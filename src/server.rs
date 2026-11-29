@@ -2993,26 +2993,30 @@ impl ConnStream {
 
     /// Awaits `future`. If replies are queued and it is not done within
     /// `hold`, they are written first, and it is then awaited to the end.
-    /// `future` is never dropped part-way, so a write already applied is
-    /// still forwarded when the flush fails. The failure is returned once
-    /// `future` is done.
-    async fn wait_for<F: Future>(&mut self, hold: Duration, future: F) -> io::Result<F::Output> {
+    /// Returns how writing the queue went alongside `future`'s output:
+    /// `future` is never dropped part-way, so a write it applied is done
+    /// even when the queue failed to write, and the caller still has to
+    /// forward it before it returns that failure (issue #2279).
+    async fn wait_for<F: Future>(
+        &mut self,
+        hold: Duration,
+        future: F,
+    ) -> (io::Result<()>, F::Output) {
         let mut future = std::pin::pin!(future);
         if self.queued.is_empty() {
-            return Ok(future.await);
+            return (Ok(()), future.await);
         }
         let first = std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx)));
         if let std::task::Poll::Ready(output) = first.await {
-            return Ok(output);
+            return (Ok(()), output);
         }
         if !hold.is_zero()
             && let Ok(output) = timeout(hold, future.as_mut()).await
         {
-            return Ok(output);
+            return (Ok(()), output);
         }
         let flushed = self.flush().await;
-        let output = future.await;
-        flushed.map(|()| output)
+        (flushed, future.await)
     }
 }
 
@@ -3055,7 +3059,7 @@ async fn queue_reply(
     if overdraft_held || cost > REPLY_QUEUE_MAX_BYTES {
         return write_reply(stream, config, response, tag, held, overdraft_held).await;
     }
-    let charge = timeout(
+    let (flushed, charge) = timeout(
         WRITE_TIMEOUT,
         stream.wait_for(
             Duration::ZERO,
@@ -3070,7 +3074,8 @@ async fn queue_reply(
             io::ErrorKind::TimedOut,
             "in-flight byte budget exhausted while answering",
         )
-    })??;
+    })?;
+    flushed?;
     match charge {
         Some(Charge::Budget(charge)) => {
             stream
@@ -4178,9 +4183,13 @@ async fn serve_connection(
             }
             Ok((Command::Get { key }, tag)) => {
                 if let Some(node_context) = &config.node_context
-                    && stream
-                        .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
-                        .await?
+                    && {
+                        let (flushed, wrong) = stream
+                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .await;
+                        flushed?;
+                        wrong
+                    }
                 {
                     queue_response(
                         &mut *stream,
@@ -4192,12 +4201,14 @@ async fn serve_connection(
                     continue;
                 }
 
-                let response = stream
+                let (flushed, response) = stream
                     .wait_for(
                         REPLY_QUEUE_HOLD,
                         execute_command(&request_tx, Command::Get { key }),
                     )
-                    .await??;
+                    .await;
+                flushed?;
+                let response = response?;
                 queue_reply(
                     &mut *stream,
                     &config,
@@ -4498,9 +4509,13 @@ async fn serve_connection(
             }
             Ok((Command::Set { key, value, ttl }, tag)) => {
                 if let Some(node_context) = &config.node_context
-                    && stream
-                        .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
-                        .await?
+                    && {
+                        let (flushed, wrong) = stream
+                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .await;
+                        flushed?;
+                        wrong
+                    }
                 {
                     trace!(
                         &key.name,
@@ -4525,7 +4540,7 @@ async fn serve_connection(
                     crate::trace::name(&value[..value.len().min(24)])
                 );
 
-                let response = stream
+                let (flushed, response) = stream
                     .wait_for(
                         REPLY_QUEUE_HOLD,
                         execute_command(
@@ -4537,13 +4552,19 @@ async fn serve_connection(
                             },
                         ),
                     )
-                    .await??;
-                stream
+                    .await;
+                let response = response?;
+                // Issue #2279: the set is applied even when the queue
+                // failed to write, so it is forwarded before that failure
+                // ends the connection. A failed write emptied the queue,
+                // so this wait writes nothing more.
+                let (forward_flushed, ()) = stream
                     .wait_for(
                         REPLY_QUEUE_HOLD,
                         forward_result(&config, &key, ForwardedResult::Set { value, ttl }),
                     )
-                    .await?;
+                    .await;
+                flushed.and(forward_flushed)?;
 
                 queue_response(
                     &mut *stream,
@@ -4831,9 +4852,13 @@ async fn serve_connection(
             }
             Ok((Command::Delete { key }, tag)) => {
                 if let Some(node_context) = &config.node_context
-                    && stream
-                        .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
-                        .await?
+                    && {
+                        let (flushed, wrong) = stream
+                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .await;
+                        flushed?;
+                        wrong
+                    }
                 {
                     queue_response(
                         &mut *stream,
@@ -4845,18 +4870,22 @@ async fn serve_connection(
                     continue;
                 }
 
-                let response = stream
+                let (flushed, response) = stream
                     .wait_for(
                         REPLY_QUEUE_HOLD,
                         execute_command(&request_tx, Command::Delete { key: key.clone() }),
                     )
-                    .await??;
-                stream
+                    .await;
+                let response = response?;
+                // Issue #2279: as for `S`, an applied delete is forwarded
+                // before a failed write of the queue ends the connection.
+                let (forward_flushed, ()) = stream
                     .wait_for(
                         REPLY_QUEUE_HOLD,
                         forward_result(&config, &key, ForwardedResult::Delete),
                     )
-                    .await?;
+                    .await;
+                flushed.and(forward_flushed)?;
 
                 queue_response(
                     &mut *stream,
@@ -24849,31 +24878,15 @@ mod tests {
         assert_eq!(frames[1], b"u 0 3 8\ntok-peerkey");
     }
 
-    /// Issue #833: runs `exchanges` (a request frame and the reply it must
-    /// get, and how many frames it must forward to each peer) through one
-    /// client connection of a node that has both kinds of
-    /// forward open at once — a join in flight, whose joiner is a
-    /// migration target (`migration_targets_for`), and an eviction mirror,
-    /// whose promoted owner is a handoff target (`handoff_targets_for`).
-    /// Each exchange waits for its own forwards to arrive before the next
-    /// one starts, since the forward queue replaces a queued write with a
-    /// later one to the same key. Returns the frames each of the two peers
-    /// recorded; a write that forgets one of the two forwards leaves one
-    /// peer short, and a no-op that forwards anyway adds a frame.
-    async fn frames_forwarded_to_joiner_and_promoted_owner(
-        exchanges: &[(&[u8], &[u8], usize)],
-    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-        let (request_tx, request_rx) = mpsc::channel(4);
-        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
-
-        let joiner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let joiner_addr = joiner_listener.local_addr().unwrap().to_string();
-        let (joiner_frames, joiner_task) = spawn_recording_peer(joiner_listener);
-        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = peer_listener.local_addr().unwrap().to_string();
-        let (peer_frames, peer_task) = spawn_recording_peer(peer_listener);
-
-        let node_context = NodeContext {
+    /// The node of `frames_forwarded_to_joiner_and_promoted_owner`: a join
+    /// to `joiner_addr` in flight and an eviction mirror to `peer_addr`
+    /// open, so every write forwards to both.
+    fn joiner_and_promoted_owner_context(
+        request_tx: &mpsc::Sender<CacheRequest>,
+        joiner_addr: String,
+        peer_addr: &str,
+    ) -> NodeContext {
+        NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
             token: "tk-me".to_string(),
@@ -24911,14 +24924,41 @@ mod tests {
             request_tx: request_tx.clone(),
             leaving: Arc::new(Mutex::new(None)),
             rereplication_forward: Arc::new(Mutex::new(Some(rereplication_window(
-                &peer_addr, None,
+                peer_addr, None,
             )))),
             active_rereplication: Arc::new(Mutex::new(None)),
             ring_history: RingHistory::default(),
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
-        };
+        }
+    }
+
+    /// Issue #833: runs `exchanges` (a request frame and the reply it must
+    /// get, and how many frames it must forward to each peer) through one
+    /// client connection of a node that has both kinds of
+    /// forward open at once — a join in flight, whose joiner is a
+    /// migration target (`migration_targets_for`), and an eviction mirror,
+    /// whose promoted owner is a handoff target (`handoff_targets_for`).
+    /// Each exchange waits for its own forwards to arrive before the next
+    /// one starts, since the forward queue replaces a queued write with a
+    /// later one to the same key. Returns the frames each of the two peers
+    /// recorded; a write that forgets one of the two forwards leaves one
+    /// peer short, and a no-op that forwards anyway adds a frame.
+    async fn frames_forwarded_to_joiner_and_promoted_owner(
+        exchanges: &[(&[u8], &[u8], usize)],
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (request_tx, request_rx) = mpsc::channel(4);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+
+        let joiner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let joiner_addr = joiner_listener.local_addr().unwrap().to_string();
+        let (joiner_frames, joiner_task) = spawn_recording_peer(joiner_listener);
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let (peer_frames, peer_task) = spawn_recording_peer(peer_listener);
+
+        let node_context = joiner_and_promoted_owner_context(&request_tx, joiner_addr, &peer_addr);
 
         let (mut client, server) = tcp_pair().await;
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -25027,6 +25067,119 @@ mod tests {
         let (joiner, peer) =
             frames_forwarded_to_joiner_and_promoted_owner(&[(b"S 3 2\nkeyv1", b"S\n", 1)]).await;
         let (expected_joiner, expected_peer) = per_peer(vec![set_forward(b"key", b"v1")]);
+        assert_eq!(joiner, expected_joiner, "joiner");
+        assert_eq!(peer, expected_peer, "promoted owner");
+    }
+
+    /// Issue #2279: a `S` or `D` that waits on the cache longer than
+    /// `REPLY_QUEUE_HOLD` behind a queued reply writes the queue. The
+    /// server's socket is shut for writing from the start, so that write
+    /// fails; the cache applies the write anyway, and it must still reach
+    /// the joiner and the promoted owner before the connection ends.
+    async fn forwards_of_a_write_applied_while_the_queue_failed_to_write(
+        write: &[u8],
+        applied: Response,
+    ) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let (request_tx, mut requests) = mpsc::channel(4);
+        let joiner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let joiner_addr = joiner_listener.local_addr().unwrap().to_string();
+        let (joiner_frames, joiner_task) = spawn_recording_peer(joiner_listener);
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let (peer_frames, peer_task) = spawn_recording_peer(peer_listener);
+        let node_context = joiner_and_promoted_owner_context(&request_tx, joiner_addr, &peer_addr);
+
+        let (mut client, server) = tcp_pair().await;
+        let server = server.into_std().unwrap();
+        server
+            .try_clone()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        let server = TcpStream::from_std(server).unwrap();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (forward_tx, mut forward_rx) = mpsc::channel::<MigrationTask>(4);
+        let forward_relay = tokio::spawn(async move {
+            while let Some(task) = forward_rx.recv().await {
+                task.await;
+            }
+        });
+        let connection = tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx,
+            ConnectionConfig {
+                idle_timeout: IDLE_TIMEOUT,
+                auth_secret: None,
+                tls_acceptor: None,
+                node_context: Some(node_context),
+                migration_tx: mpsc::channel(1).0,
+                forward_tx,
+                forward_queues: Arc::new(ForwardQueues::default()),
+                in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
+            },
+            shutdown_rx,
+        ));
+
+        let mut burst = b"G 1\na".to_vec();
+        burst.extend_from_slice(write);
+        client.write_all(&burst).await.unwrap();
+        let get = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(get.command, Command::Get { .. }));
+        get.response_tx
+            .send(Response::Value(Bytes::from_static(b"x")))
+            .unwrap();
+        let write_request = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // Long past the hold: the queue has been written, and failed.
+        sleep(REPLY_QUEUE_HOLD * 50).await;
+        write_request.response_tx.send(applied).unwrap();
+
+        let result = timeout(Duration::from_secs(5), connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err(), "the failed write ends the connection");
+        for _ in 0..500 {
+            if !joiner_frames.lock().unwrap().is_empty() && !peer_frames.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        joiner_task.abort();
+        peer_task.abort();
+        drop(forward_relay);
+        let joiner = joiner_frames.lock().unwrap().clone();
+        let peer = peer_frames.lock().unwrap().clone();
+        (joiner, peer)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_set_applied_while_the_queue_failed_to_write_is_still_forwarded() {
+        let (joiner, peer) = forwards_of_a_write_applied_while_the_queue_failed_to_write(
+            b"S 3 2\nkeyv1",
+            Response::Stored,
+        )
+        .await;
+        let (expected_joiner, expected_peer) = per_peer(vec![set_forward(b"key", b"v1")]);
+        assert_eq!(joiner, expected_joiner, "joiner");
+        assert_eq!(peer, expected_peer, "promoted owner");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_applied_while_the_queue_failed_to_write_is_still_forwarded() {
+        let (joiner, peer) = forwards_of_a_write_applied_while_the_queue_failed_to_write(
+            b"D 3\nkey",
+            Response::Deleted,
+        )
+        .await;
+        let (expected_joiner, expected_peer) = per_peer(vec![delete_forward(b"key")]);
         assert_eq!(joiner, expected_joiner, "joiner");
         assert_eq!(peer, expected_peer, "promoted owner");
     }
