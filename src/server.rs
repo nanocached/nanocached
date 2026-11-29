@@ -3042,10 +3042,11 @@ async fn queue_response(
 /// wait, so the connection does not wait for budget while it holds some.
 /// A value larger than `REPLY_QUEUE_MAX_BYTES`, a frame that holds the
 /// overdraft token, and a reply that ends up uncharged go through
-/// `write_reply`, with the queue written first: `write_reply` may wait
-/// for budget, and the queue's charge is not pinned, so `room` would
-/// count it as bytes to wait for although only this connection can
-/// release them (issue #2278).
+/// `write_reply`. For the large value the queue is written first:
+/// `write_reply` may wait for its budget, and the queue's charge is not
+/// pinned, so `room` would count it as bytes to wait for although only
+/// this connection can release them (issue #2278). A reply under the
+/// token does not wait, and `write_response` adds it to the queue.
 async fn queue_reply(
     stream: &mut ConnStream,
     config: &ConnectionConfig,
@@ -3055,8 +3056,10 @@ async fn queue_reply(
     overdraft_held: bool,
 ) -> io::Result<()> {
     let cost = reply_bytes(response);
-    if overdraft_held || cost > REPLY_QUEUE_MAX_BYTES {
+    if cost > REPLY_QUEUE_MAX_BYTES {
         stream.flush().await?;
+    }
+    if overdraft_held || cost > REPLY_QUEUE_MAX_BYTES {
         return write_reply(stream, config, response, tag, held, overdraft_held).await;
     }
     let charge = timeout(
