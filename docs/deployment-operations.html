@@ -96,7 +96,11 @@ what client connections hold outside the cache, node-wide, 256&nbsp;MiB by
 default (at least 1&nbsp;MiB):</p>
 <ul>
   <li>A reply's values are charged before it is built and released once it
-  is written.</li>
+  is written. A pipelining client's get, set and delete replies
+  (<code>G</code>/<code>g</code>, <code>S</code>/<code>s</code>,
+  <code>D</code>/<code>d</code>) are queued and written together, up to
+  64&nbsp;KiB per connection, and the queued bytes are charged until they
+  are written.</li>
   <li>A receive buffer's growth past 64&nbsp;KiB is charged before it is
   allocated.</li>
   <li>A multi-key frame (<code>m</code>, <code>o</code> or <code>y</code>)
