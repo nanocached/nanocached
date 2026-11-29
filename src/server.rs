@@ -916,7 +916,7 @@ async fn charge_multi_key_frame(
 /// `overdraft_held` says that the frame this answers holds the overdraft
 /// token (`holds_overdraft`), so the reply runs under it (issue #1315).
 async fn write_reply(
-    stream: &mut ServerStream,
+    stream: &mut ConnStream,
     config: &ConnectionConfig,
     response: &Response,
     tag: Option<u32>,
@@ -2872,8 +2872,218 @@ fn log_connection_warning(line: std::fmt::Arguments<'_>) {
 /// different failure modes (a normal gap between requests vs. a peer that
 /// isn't draining its receive buffer at all), and reusing the 60s read
 /// timeout let a stuck write hold a permit far longer than necessary.
-async fn write_response(stream: &mut ServerStream, data: &[u8]) -> io::Result<()> {
-    infra::write_all_within(stream, data, WRITE_TIMEOUT).await
+/// Issue #2274: replies queued on the connection go out first, so the
+/// connection keeps answering in order. While a pipelined client's
+/// frames are being answered, a reply that already has to be written
+/// joins those queued in the same write when there is room.
+async fn write_response(stream: &mut ConnStream, data: &[u8]) -> io::Result<()> {
+    if !stream.queued.is_empty() && stream.queued.len() + data.len() <= REPLY_QUEUE_MAX_BYTES {
+        stream.queued.extend_from_slice(data);
+        return stream.flush().await;
+    }
+    stream.flush().await?;
+    stream.write_direct(data).await
+}
+
+/// The most a connection queues in replies before it writes them
+/// (issue #2274). One reply larger than this is written from its own
+/// buffer, after what is queued, rather than copied into the queue.
+const REPLY_QUEUE_MAX_BYTES: usize = 64 * 1024;
+
+/// How long a hot-path frame (`G`, `S`, `D`) may wait on something,
+/// usually the cache actor, before the replies queued ahead of it are
+/// written anyway (issue #2274). A cache round-trip is normally far
+/// shorter. The bound is for an actor, a roster refresh or a forward
+/// queue that is slow at that moment, so that the replies already
+/// produced are not held behind it. Through the proxy's shared backend
+/// connection, every client multiplexed on it waits for them.
+const REPLY_QUEUE_HOLD: Duration = Duration::from_millis(1);
+
+#[cfg(test)]
+thread_local! {
+    /// Socket writes made by `ConnStream` on this thread, so tests can
+    /// count how many writes a pipelined burst takes (issue #2274).
+    static CONNECTION_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most bytes a `ConnStream` on this thread has queued at once.
+    static QUEUED_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A node connection's socket and the replies queued on it (issue
+/// #2274). A pipelined client's frames arrive in one read, and answering
+/// each with its own write took one `sendto` per reply, which was most of
+/// the node's CPU under pipelined load. `G`, `S` and `D` replies are
+/// queued instead (`queue_response`, `queue_reply`) and written
+/// together:
+///
+/// - once every frame already buffered has been answered, before the
+///   connection reads again;
+/// - when the queue reaches `REPLY_QUEUE_MAX_BYTES`;
+/// - before any other reply (`write_response`), so replies stay in order;
+/// - before any other frame is served, so a frame that may wait (a
+///   migration, a clear, a budget charge) does not hold them;
+/// - when a hot-path frame waits longer than `REPLY_QUEUE_HOLD`
+///   (`wait_for`);
+/// - when the connection ends, whichever way it ends (`handle_connection`).
+///
+/// Queued bytes stay charged against the in-flight budget until they
+/// have been written. A charge that cannot be had at once writes the
+/// queue first, so a connection never waits for budget while it holds
+/// budget for replies it has not sent (the #1264 shape).
+struct ConnStream {
+    inner: ServerStream,
+    queued: Vec<u8>,
+    /// The in-flight budget held for `queued`, released once it has been
+    /// written.
+    queued_charge: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl ConnStream {
+    fn new(inner: ServerStream) -> Self {
+        Self {
+            inner,
+            queued: Vec::new(),
+            queued_charge: None,
+        }
+    }
+
+    async fn write_direct(&mut self, data: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        CONNECTION_WRITES.with(|writes| writes.set(writes.get() + 1));
+        infra::write_all_within(&mut self.inner, data, WRITE_TIMEOUT).await
+    }
+
+    /// Writes what is queued and releases its budget charge, whether the
+    /// write succeeds or not.
+    async fn flush(&mut self) -> io::Result<()> {
+        if self.queued.is_empty() {
+            return Ok(());
+        }
+        let queued = std::mem::take(&mut self.queued);
+        let result = self.write_direct(&queued).await;
+        self.queued_charge = None;
+        // Keep the allocation for the next burst, unless a reply grew it
+        // past the cap.
+        if queued.capacity() <= REPLY_QUEUE_MAX_BYTES {
+            self.queued = queued;
+            self.queued.clear();
+        }
+        result
+    }
+
+    /// Queues `data` under `charge`, then writes the queue if it is full.
+    async fn push(
+        &mut self,
+        data: &[u8],
+        charge: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> io::Result<()> {
+        if self.queued.len() + data.len() > REPLY_QUEUE_MAX_BYTES {
+            self.flush().await?;
+        }
+        self.queued.extend_from_slice(data);
+        #[cfg(test)]
+        QUEUED_PEAK.with(|peak| peak.set(peak.get().max(self.queued.len())));
+        if let Some(charge) = charge {
+            self.queued_charge = Some(merge_permit(self.queued_charge.take(), charge));
+        }
+        if self.queued.len() >= REPLY_QUEUE_MAX_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Awaits `future`. If replies are queued and it is not done within
+    /// `hold`, they are written first, and it is then awaited to the end.
+    /// `future` is never dropped part-way, so a write already applied is
+    /// still forwarded when the flush fails. The failure is returned once
+    /// `future` is done.
+    async fn wait_for<F: Future>(&mut self, hold: Duration, future: F) -> io::Result<F::Output> {
+        let mut future = std::pin::pin!(future);
+        if self.queued.is_empty() {
+            return Ok(future.await);
+        }
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx)));
+        if let std::task::Poll::Ready(output) = first.await {
+            return Ok(output);
+        }
+        if !hold.is_zero()
+            && let Ok(output) = timeout(hold, future.as_mut()).await
+        {
+            return Ok(output);
+        }
+        let flushed = self.flush().await;
+        let output = future.await;
+        flushed.map(|()| output)
+    }
+}
+
+/// Queues a reply that carries no value (an ack, a miss, `W`) on a
+/// connection (issue #2274). It is charged against the in-flight budget
+/// while it is queued. When the budget has no room at once, or the frame
+/// it answers holds the overdraft token (whose reply must be written
+/// before the token goes), it is written now, as `write_response` does.
+async fn queue_response(
+    stream: &mut ConnStream,
+    config: &ConnectionConfig,
+    data: &[u8],
+    overdraft_held: bool,
+) -> io::Result<()> {
+    if overdraft_held {
+        return write_response(stream, data).await;
+    }
+    match config.in_flight_bytes.try_charge_exact(data.len()) {
+        Some(charge) => stream.push(data, Some(charge)).await,
+        None => write_response(stream, data).await,
+    }
+}
+
+/// `write_reply` for a hot-path reply that may carry a value (issue
+/// #2274): charged as `write_reply` charges it, and queued while the
+/// charge is held. The queue is written first when the charge has to
+/// wait, so the connection does not wait for budget while it holds some.
+/// A value larger than `REPLY_QUEUE_MAX_BYTES`, a frame that holds the
+/// overdraft token, and a reply that ends up uncharged go through
+/// `write_reply`.
+async fn queue_reply(
+    stream: &mut ConnStream,
+    config: &ConnectionConfig,
+    response: &Response,
+    tag: Option<u32>,
+    held: usize,
+    overdraft_held: bool,
+) -> io::Result<()> {
+    let cost = reply_bytes(response);
+    if overdraft_held || cost > REPLY_QUEUE_MAX_BYTES {
+        return write_reply(stream, config, response, tag, held, overdraft_held).await;
+    }
+    let charge = timeout(
+        WRITE_TIMEOUT,
+        stream.wait_for(
+            Duration::ZERO,
+            config
+                .in_flight_bytes
+                .charge_within_room(cost, held, overdraft_held),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "in-flight byte budget exhausted while answering",
+        )
+    })??;
+    match charge {
+        Some(Charge::Budget(charge)) => {
+            stream
+                .push(&encode_response(response, tag), Some(charge))
+                .await
+        }
+        // A miss, or a connection that holds the whole budget itself.
+        None if cost == 0 => {
+            queue_response(stream, config, &encode_response(response, tag), false).await
+        }
+        // Uncharged, or under the token: written while it is held.
+        _charge => write_response(stream, &encode_response(response, tag)).await,
+    }
 }
 
 /// How long `reject_oversized_request` keeps reading after its `En\n`
@@ -2887,7 +3097,7 @@ const REJECTED_REQUEST_DRAIN_WINDOW: Duration = Duration::from_secs(1);
 /// request from a dropped connection. The reply is best effort (a peer
 /// that already went away gets nothing, and that is not worth reporting
 /// over `reason`); the returned error is what the WARN line carries.
-async fn reject_request(stream: &mut ServerStream, reason: String) -> io::Error {
+async fn reject_request(stream: &mut ConnStream, reason: String) -> io::Error {
     let _ = write_response(stream, &Response::Malformed.encode()).await;
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
@@ -2903,17 +3113,17 @@ async fn reject_request(stream: &mut ServerStream, reason: String) -> io::Error 
 /// before the socket is dropped. Not used for the unauthenticated form
 /// of the same limit: a peer that has not authenticated does not get to
 /// hold a connection permit for that long.
-async fn reject_oversized_request(stream: &mut ServerStream, reason: String) -> io::Error {
+async fn reject_oversized_request(stream: &mut ConnStream, reason: String) -> io::Error {
     let error = reject_request(stream, reason).await;
     // The half-close is inside the window too: over TLS it first flushes
     // the pending records, which blocks for as long as a peer that has
     // stopped reading keeps the send buffer full.
     let drain = async {
-        let _ = stream.shutdown().await;
+        let _ = stream.inner.shutdown().await;
         let mut sink = [0_u8; 8192];
         let mut discarded = 0;
         while discarded < MAX_REQUEST_SIZE {
-            match stream.read(&mut sink).await {
+            match stream.inner.read(&mut sink).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => discarded += n,
             }
@@ -3362,7 +3572,7 @@ fn render_node_metrics(
 /// clear racing a migration can't resurrect entries there. See
 /// `route_clear` for which path the replay takes.
 async fn handle_clear(
-    stream: &mut ServerStream,
+    stream: &mut ConnStream,
     request_tx: &mpsc::Sender<CacheRequest>,
     config: &ConnectionConfig,
     scope: ClearScope,
@@ -3482,7 +3692,23 @@ fn encode_response(response: &Response, tag: Option<u32>) -> Vec<u8> {
 }
 
 async fn handle_connection(
-    mut stream: ServerStream,
+    stream: ServerStream,
+    address: SocketAddr,
+    request_tx: mpsc::Sender<CacheRequest>,
+    config: ConnectionConfig,
+    shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let mut stream = ConnStream::new(stream);
+    let result = serve_connection(&mut stream, address, request_tx, config, shutdown_rx).await;
+    // Every way out of `serve_connection` (an error, EOF, shutdown) comes
+    // through here, so replies queued for frames already applied are
+    // written before the socket is dropped (issue #2274).
+    let flushed = stream.flush().await;
+    result.and(flushed)
+}
+
+async fn serve_connection(
+    stream: &mut ConnStream,
     address: SocketAddr,
     request_tx: mpsc::Sender<CacheRequest>,
     config: ConnectionConfig,
@@ -3548,7 +3774,7 @@ async fn handle_connection(
         // authenticates and pipelines commands behind the `A` in one
         // write is unaffected: it leads with `A`.)
         if !authenticated && received.first().is_some_and(|lead| *lead != b'A') {
-            write_response(&mut stream, &Response::Unauthorized.encode()).await?;
+            write_response(&mut *stream, &Response::Unauthorized.encode()).await?;
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "command sent before authenticating",
@@ -3586,11 +3812,14 @@ async fn handle_connection(
         {
             if request_is_too_large(frame_len, lead) {
                 return Err(reject_oversized_request(
-                    &mut stream,
+                    &mut *stream,
                     "request is too large".to_string(),
                 )
                 .await);
             }
+            // A multi-key frame is not on the queued path, and its charge
+            // may wait: what is queued goes out first (issue #2274).
+            stream.flush().await?;
             frame_charge = Some(
                 charge_multi_key_frame(
                     &config,
@@ -3618,7 +3847,7 @@ async fn handle_connection(
             // for the other clients.
             if request_is_too_large(buffered_before - received.len(), lead) {
                 return Err(reject_oversized_request(
-                    &mut stream,
+                    &mut *stream,
                     "request is too large".to_string(),
                 )
                 .await);
@@ -3629,6 +3858,18 @@ async fn handle_connection(
             // command can't renew its own budget one byte at a time. See
             // `IDLE_TIMEOUT`'s doc comment.
             deadline = Instant::now() + config.idle_timeout;
+        }
+
+        // Issue #2274: only `G`, `S` and `D` queue their replies. Any other
+        // frame may wait on something slow before it answers (a migration,
+        // a clear replay, a forward), so what is queued goes out first.
+        if let Ok((command, _)) = &parsed
+            && !matches!(
+                command,
+                Command::Get { .. } | Command::Set { .. } | Command::Delete { .. }
+            )
+        {
+            stream.flush().await?;
         }
 
         match parsed {
@@ -3664,18 +3905,18 @@ async fn handle_connection(
                 if accepted {
                     authenticated = true;
                     tagged = tagging;
-                    write_response(&mut stream, &identity(&Response::AuthOk)).await?;
+                    write_response(&mut *stream, &identity(&Response::AuthOk)).await?;
                     continue;
                 }
 
-                write_response(&mut stream, &identity(&Response::Unauthorized)).await?;
+                write_response(&mut *stream, &identity(&Response::Unauthorized)).await?;
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "invalid auth secret",
                 ));
             }
             Ok(_) if !authenticated => {
-                write_response(&mut stream, &Response::Unauthorized.encode()).await?;
+                write_response(&mut *stream, &Response::Unauthorized.encode()).await?;
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "command sent before authenticating",
@@ -3719,7 +3960,7 @@ async fn handle_connection(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .is_some()
                 {
-                    write_response(&mut stream, &Response::MigrationRejected.encode()).await?;
+                    write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
                     continue;
                 }
 
@@ -3736,7 +3977,7 @@ async fn handle_connection(
                         "WARN rejected M from {address}: membership token mismatch \
                          (sender is not this node's discovery server)"
                     );
-                    write_response(&mut stream, &Response::MigrationRejected.encode()).await?;
+                    write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "M carried the wrong membership token",
@@ -3784,7 +4025,7 @@ async fn handle_connection(
                         // and the drain hands them on.
                         if node_context.drain.begun() {
                             drop(guard);
-                            write_response(&mut stream, &Response::MigrationRejected.encode())
+                            write_response(&mut *stream, &Response::MigrationRejected.encode())
                                 .await?;
                             continue;
                         }
@@ -3796,12 +4037,15 @@ async fn handle_connection(
                     // instead of starting a second migration. See
                     // `MigrationGuard::new`'s doc comment.
                     MigrationOutcome::DuplicateAcked(entries) => {
-                        write_response(&mut stream, &Response::MigrationAccepted(entries).encode())
-                            .await?;
+                        write_response(
+                            &mut *stream,
+                            &Response::MigrationAccepted(entries).encode(),
+                        )
+                        .await?;
                         continue;
                     }
                     MigrationOutcome::Conflict => {
-                        write_response(&mut stream, &Response::MigrationRejected.encode()).await?;
+                        write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
                         continue;
                     }
                 };
@@ -3839,7 +4083,7 @@ async fn handle_connection(
                 migration_guard.ack(entries_to_send);
 
                 write_response(
-                    &mut stream,
+                    &mut *stream,
                     &Response::MigrationAccepted(entries_to_send).encode(),
                 )
                 .await?;
@@ -3896,7 +4140,7 @@ async fn handle_connection(
                     // same shape `M`/`U` use on a token mismatch, so the
                     // caller reads a rejection rather than only observing a
                     // bare connection reset.
-                    write_response(&mut stream, &Response::MigrationRejected.encode()).await?;
+                    write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "X carried the wrong membership token",
@@ -3928,22 +4172,34 @@ async fn handle_connection(
                     AbandonOutcome::NoMatch => {}
                 }
 
-                write_response(&mut stream, &Response::MigrationCancelled.encode()).await?;
+                write_response(&mut *stream, &Response::MigrationCancelled.encode()).await?;
 
                 continue;
             }
             Ok((Command::Get { key }, tag)) => {
                 if let Some(node_context) = &config.node_context
-                    && wrong_node_refreshed(node_context, &key).await
+                    && stream
+                        .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                        .await?
                 {
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
-                        .await?;
+                    queue_response(
+                        &mut *stream,
+                        &config,
+                        &encode_response(&Response::WrongNode, tag),
+                        frame_overdraft.is_some(),
+                    )
+                    .await?;
                     continue;
                 }
 
-                let response = execute_command(&request_tx, Command::Get { key }).await?;
-                write_reply(
-                    &mut stream,
+                let response = stream
+                    .wait_for(
+                        REPLY_QUEUE_HOLD,
+                        execute_command(&request_tx, Command::Get { key }),
+                    )
+                    .await??;
+                queue_reply(
+                    &mut *stream,
                     &config,
                     &response,
                     tag,
@@ -4027,7 +4283,7 @@ async fn handle_connection(
                 // the receive buffer's charge.
                 let kept = keep_reply_phase(&mut frame_charge, entries.len());
                 write_reply(
-                    &mut stream,
+                    &mut *stream,
                     &config,
                     &Response::Multi(entries),
                     tag,
@@ -4233,7 +4489,7 @@ async fn handle_connection(
                 // charge is not held through a write that can block.
                 keep_ack_phase(&mut frame_charge, entries.len());
                 write_response(
-                    &mut stream,
+                    &mut *stream,
                     &encode_response(&Response::MultiAck(entries), tag),
                 )
                 .await?;
@@ -4242,7 +4498,9 @@ async fn handle_connection(
             }
             Ok((Command::Set { key, value, ttl }, tag)) => {
                 if let Some(node_context) = &config.node_context
-                    && wrong_node_refreshed(node_context, &key).await
+                    && stream
+                        .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                        .await?
                 {
                     trace!(
                         &key.name,
@@ -4250,8 +4508,13 @@ async fn handle_connection(
                         crate::trace::name(&key.name),
                         address
                     );
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
-                        .await?;
+                    queue_response(
+                        &mut *stream,
+                        &config,
+                        &encode_response(&Response::WrongNode, tag),
+                        frame_overdraft.is_some(),
+                    )
+                    .await?;
                     continue;
                 }
                 trace!(
@@ -4262,18 +4525,33 @@ async fn handle_connection(
                     crate::trace::name(&value[..value.len().min(24)])
                 );
 
-                let response = execute_command(
-                    &request_tx,
-                    Command::Set {
-                        key: key.clone(),
-                        value: value.clone(),
-                        ttl,
-                    },
+                let response = stream
+                    .wait_for(
+                        REPLY_QUEUE_HOLD,
+                        execute_command(
+                            &request_tx,
+                            Command::Set {
+                                key: key.clone(),
+                                value: value.clone(),
+                                ttl,
+                            },
+                        ),
+                    )
+                    .await??;
+                stream
+                    .wait_for(
+                        REPLY_QUEUE_HOLD,
+                        forward_result(&config, &key, ForwardedResult::Set { value, ttl }),
+                    )
+                    .await?;
+
+                queue_response(
+                    &mut *stream,
+                    &config,
+                    &encode_response(&response, tag),
+                    frame_overdraft.is_some(),
                 )
                 .await?;
-                forward_result(&config, &key, ForwardedResult::Set { value, ttl }).await;
-
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
@@ -4317,7 +4595,7 @@ async fn handle_connection(
                          (sender is not a legitimate handoff source for this node)"
                     );
                     write_response(
-                        &mut stream,
+                        &mut *stream,
                         &encode_response(&Response::MigrationRejected, tag),
                     )
                     .await?;
@@ -4473,7 +4751,7 @@ async fn handle_connection(
                     }
                 }
 
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                write_response(&mut *stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
@@ -4493,7 +4771,7 @@ async fn handle_connection(
                          (sender is not a legitimate handoff source for this node)"
                     );
                     write_response(
-                        &mut stream,
+                        &mut *stream,
                         &encode_response(&Response::MigrationRejected, tag),
                     )
                     .await?;
@@ -4547,24 +4825,46 @@ async fn handle_connection(
                     }
                 }
 
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                write_response(&mut *stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
             Ok((Command::Delete { key }, tag)) => {
                 if let Some(node_context) = &config.node_context
-                    && wrong_node_refreshed(node_context, &key).await
+                    && stream
+                        .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                        .await?
                 {
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
-                        .await?;
+                    queue_response(
+                        &mut *stream,
+                        &config,
+                        &encode_response(&Response::WrongNode, tag),
+                        frame_overdraft.is_some(),
+                    )
+                    .await?;
                     continue;
                 }
 
-                let response =
-                    execute_command(&request_tx, Command::Delete { key: key.clone() }).await?;
-                forward_result(&config, &key, ForwardedResult::Delete).await;
+                let response = stream
+                    .wait_for(
+                        REPLY_QUEUE_HOLD,
+                        execute_command(&request_tx, Command::Delete { key: key.clone() }),
+                    )
+                    .await??;
+                stream
+                    .wait_for(
+                        REPLY_QUEUE_HOLD,
+                        forward_result(&config, &key, ForwardedResult::Delete),
+                    )
+                    .await?;
 
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                queue_response(
+                    &mut *stream,
+                    &config,
+                    &encode_response(&response, tag),
+                    frame_overdraft.is_some(),
+                )
+                .await?;
 
                 continue;
             }
@@ -4579,7 +4879,7 @@ async fn handle_connection(
                         address,
                         tag
                     );
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
+                    write_response(&mut *stream, &encode_response(&Response::WrongNode, tag))
                         .await?;
                     continue;
                 }
@@ -4623,7 +4923,7 @@ async fn handle_connection(
                     forward_result(&config, &key, result).await;
                 }
 
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                write_response(&mut *stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
@@ -4639,7 +4939,7 @@ async fn handle_connection(
                 if let Some(node_context) = &config.node_context
                     && not_the_primary_refreshed(node_context, &key).await
                 {
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
+                    write_response(&mut *stream, &encode_response(&Response::WrongNode, tag))
                         .await?;
                     continue;
                 }
@@ -4662,7 +4962,7 @@ async fn handle_connection(
                     forward_result(&config, &key, ForwardedResult::Set { value, ttl }).await;
                 }
 
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                write_response(&mut *stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
@@ -4676,7 +4976,7 @@ async fn handle_connection(
                 if let Some(node_context) = &config.node_context
                     && not_the_primary_refreshed(node_context, &key).await
                 {
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
+                    write_response(&mut *stream, &encode_response(&Response::WrongNode, tag))
                         .await?;
                     continue;
                 }
@@ -4694,7 +4994,7 @@ async fn handle_connection(
                     forward_result(&config, &key, ForwardedResult::Delete).await;
                 }
 
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                write_response(&mut *stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
@@ -4874,7 +5174,7 @@ async fn handle_connection(
                 let kept = keep_reply_phase(&mut frame_charge, entries.len());
                 if get {
                     write_reply(
-                        &mut stream,
+                        &mut *stream,
                         &config,
                         &Response::Multi(entries),
                         tag,
@@ -4892,7 +5192,7 @@ async fn handle_connection(
                         })
                         .collect();
                     write_response(
-                        &mut stream,
+                        &mut *stream,
                         &encode_response(&Response::MultiTouch(roster), tag),
                     )
                     .await?;
@@ -4907,7 +5207,7 @@ async fn handle_connection(
                 if let Some(node_context) = &config.node_context
                     && wrong_node_refreshed(node_context, &key).await
                 {
-                    write_response(&mut stream, &encode_response(&Response::WrongNode, tag))
+                    write_response(&mut *stream, &encode_response(&Response::WrongNode, tag))
                         .await?;
                     continue;
                 }
@@ -4926,7 +5226,7 @@ async fn handle_connection(
                 // to, like `i`/`k`/`x` (see `ForwardedResult`): the
                 // remaining TTL is the one just set.
                 let Response::Touched(value, remaining_ttl) = response else {
-                    write_response(&mut stream, &encode_response(&response, tag)).await?;
+                    write_response(&mut *stream, &encode_response(&response, tag)).await?;
                     continue;
                 };
                 let result = ForwardedResult::Set {
@@ -4938,7 +5238,7 @@ async fn handle_connection(
                 if get {
                     let reply = Response::Touched(value, remaining_ttl);
                     write_reply(
-                        &mut stream,
+                        &mut *stream,
                         &config,
                         &reply,
                         tag,
@@ -4947,19 +5247,19 @@ async fn handle_connection(
                     )
                     .await?;
                 } else {
-                    write_response(&mut stream, &encode_response(&Response::Stored, tag)).await?;
+                    write_response(&mut *stream, &encode_response(&Response::Stored, tag)).await?;
                 }
 
                 continue;
             }
             Ok((Command::Clear { namespace }, tag)) => {
                 let scope = ClearScope::Namespace(namespace);
-                handle_clear(&mut stream, &request_tx, &config, scope, tag).await?;
+                handle_clear(&mut *stream, &request_tx, &config, scope, tag).await?;
 
                 continue;
             }
             Ok((Command::ClearAll, tag)) => {
-                handle_clear(&mut stream, &request_tx, &config, ClearScope::All, tag).await?;
+                handle_clear(&mut *stream, &request_tx, &config, ClearScope::All, tag).await?;
 
                 continue;
             }
@@ -4983,7 +5283,7 @@ async fn handle_connection(
                          (sender is not a legitimate handoff source for this node)"
                     );
                     write_response(
-                        &mut stream,
+                        &mut *stream,
                         &encode_response(&Response::MigrationRejected, tag),
                     )
                     .await?;
@@ -5061,7 +5361,7 @@ async fn handle_connection(
                         .await;
                     }
                 }
-                write_response(&mut stream, &encode_response(&response, tag)).await?;
+                write_response(&mut *stream, &encode_response(&response, tag)).await?;
 
                 continue;
             }
@@ -5071,7 +5371,7 @@ async fn handle_connection(
                 // server-side tasks, never by `parse()` — this arm exists
                 // only so the match stays exhaustive.
                 let response = execute_command(&request_tx, command).await?;
-                write_response(&mut stream, &response.encode()).await?;
+                write_response(&mut *stream, &response.encode()).await?;
 
                 continue;
             }
@@ -5081,7 +5381,7 @@ async fn handle_connection(
                 // `UNAUTHENTICATED_MAX_REQUEST_SIZE`.
                 if !authenticated && received.len() > UNAUTHENTICATED_MAX_REQUEST_SIZE {
                     return Err(reject_request(
-                        &mut stream,
+                        &mut *stream,
                         "unauthenticated request is too large".to_string(),
                     )
                     .await);
@@ -5093,16 +5393,21 @@ async fn handle_connection(
                 // arriving (the complete-frame case is handled above).
                 if request_is_too_large(received.len(), lead) {
                     return Err(reject_oversized_request(
-                        &mut stream,
+                        &mut *stream,
                         "request is too large".to_string(),
                     )
                     .await);
                 }
             }
             Err(error) => {
-                return Err(reject_request(&mut stream, format!("{error:?}")).await);
+                return Err(reject_request(&mut *stream, format!("{error:?}")).await);
             }
         }
+
+        // Every complete frame buffered has been answered: write the
+        // queued replies before the connection charges a larger receive
+        // buffer or waits to read (issue #2274).
+        stream.flush().await?;
 
         // Issue #6: checked here — only once `parse` has drained every
         // complete command already buffered (an `Incomplete` result means
@@ -5318,7 +5623,7 @@ async fn handle_connection(
         let bytes_read = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
 
-            result = timeout(remaining, stream.read_buf(&mut received)) => {
+            result = timeout(remaining, stream.inner.read_buf(&mut received)) => {
                 match result {
                     Ok(read) => Some(read?),
                     // The overdraft bound, not the frame deadline: dealt
@@ -13629,6 +13934,225 @@ mod tests {
         cache_task.await.unwrap();
     }
 
+    /// Issue #2274: the connection under test, with a cache actor the
+    /// test serves by hand.
+    fn connection_with_hand_served_cache(
+        server: TcpStream,
+        budget: &InFlightBudget,
+    ) -> (
+        tokio::task::JoinHandle<io::Result<()>>,
+        mpsc::Receiver<CacheRequest>,
+        watch::Sender<bool>,
+    ) {
+        let (request_tx, request_rx) = mpsc::channel(64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connection = tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx,
+            connection_config_with_budget(budget, IDLE_TIMEOUT),
+            shutdown_rx,
+        ));
+        (connection, request_rx, shutdown_tx)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pipelined_frames_are_answered_in_one_write() {
+        let (mut client, server) = tcp_pair().await;
+        let (request_tx, request_rx) = mpsc::channel(1);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let budget = InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES);
+        let connection_task = tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx.clone(),
+            connection_config_with_budget(&budget, IDLE_TIMEOUT),
+            shutdown_rx,
+        ));
+
+        let mut burst = Vec::new();
+        let mut expected = Vec::new();
+        for i in 0..20 {
+            burst.extend_from_slice(format!("S 5 5\nkey{i:02}value").as_bytes());
+            expected.extend_from_slice(b"S\n");
+        }
+        for i in 0..20 {
+            burst.extend_from_slice(format!("G 5\nkey{i:02}").as_bytes());
+            expected.extend_from_slice(b"V 5\nvalue");
+        }
+        burst.extend_from_slice(b"G 3\nnah");
+        expected.extend_from_slice(b"N\n");
+        burst.extend_from_slice(b"D 5\nkey00");
+        expected.extend_from_slice(b"D\n");
+
+        CONNECTION_WRITES.with(|writes| writes.set(0));
+        client.write_all(&burst).await.unwrap();
+        let mut response = vec![0_u8; expected.len()];
+        timeout(Duration::from_secs(5), client.read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, expected);
+        assert_eq!(
+            CONNECTION_WRITES.with(|writes| writes.get()),
+            1,
+            "42 frames read at once are answered in one write"
+        );
+
+        client.shutdown().await.unwrap();
+        connection_task.await.unwrap().unwrap();
+        drop(request_tx);
+        cache_task.await.unwrap();
+        assert_eq!(budget.room(0), DEFAULT_MAX_IN_FLIGHT_BYTES);
+        assert_eq!(
+            budget.permits.available_permits(),
+            DEFAULT_MAX_IN_FLIGHT_BYTES,
+            "the queued replies' charge is released once they are written"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_reply_goes_out_before_the_en_of_a_malformed_frame_behind_it() {
+        let (mut client, server) = tcp_pair().await;
+        let budget = InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES);
+        let (connection, mut requests, _shutdown) =
+            connection_with_hand_served_cache(server, &budget);
+
+        client.write_all(b"S 1 1\nkvS x 5\n").await.unwrap();
+        let request = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(request.command, Command::Set { .. }));
+        request.response_tx.send(Response::Stored).unwrap();
+
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, b"S\nEn\n", "the applied write's ack comes first");
+        let error = connection.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_replies_are_written_while_the_next_frame_waits_on_a_slow_cache() {
+        // The replies already produced must not be held behind a later
+        // frame of the same read that waits: through the proxy's shared
+        // connection every client waits for them. A `S` (queued path)
+        // waits at most REPLY_QUEUE_HOLD; an `i` (not queued) writes them
+        // before it starts.
+        for (second, second_is) in [
+            (&b"S 1 1\nbv"[..], "a set"),
+            (&b"i 0 1 1\nb"[..], "an incr"),
+        ] {
+            let (mut client, server) = tcp_pair().await;
+            let budget = InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES);
+            let (_connection, mut requests, _shutdown) =
+                connection_with_hand_served_cache(server, &budget);
+
+            let mut burst = b"G 1\na".to_vec();
+            burst.extend_from_slice(second);
+            client.write_all(&burst).await.unwrap();
+            let get = timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            get.response_tx
+                .send(Response::Value(Bytes::from_static(b"x")))
+                .unwrap();
+            let _waiting = timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut reply = [0_u8; 5];
+            timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+                .await
+                .unwrap_or_else(|_| panic!("the get's reply is held while {second_is} waits"))
+                .unwrap();
+            assert_eq!(&reply, b"V 1\nx");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_reply_is_written_before_waiting_for_budget_it_holds() {
+        // The queue holds budget for its replies until they are written.
+        // A reply that has to wait for budget writes the queue first, or
+        // it would wait for bytes only its own queue holds (#1264).
+        let budget = InFlightBudget::new(MAX_REQUEST_SIZE);
+        let _others = budget.charge(MAX_REQUEST_SIZE - 1000).await;
+        let config = connection_config_with_budget(&budget, IDLE_TIMEOUT);
+        let (mut client, server) = tcp_pair().await;
+        let mut server = ConnStream::new(ServerStream::Plain(server));
+        let response = Response::Value(Bytes::from(vec![b'v'; 1000]));
+
+        queue_reply(&mut server, &config, &response, None, 0, false)
+            .await
+            .unwrap();
+        assert_eq!(budget.permits.available_permits(), 0, "the premise");
+        timeout(
+            Duration::from_secs(2),
+            queue_reply(&mut server, &config, &response, None, 0, false),
+        )
+        .await
+        .expect("the second reply is not left waiting for the first one's budget")
+        .unwrap();
+        server.flush().await.unwrap();
+
+        let mut replies = vec![0_u8; 2 * 1007];
+        timeout(Duration::from_secs(2), client.read_exact(&mut replies))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(replies.starts_with(b"V 1000\n"));
+        assert_eq!(&replies[1007..1014], b"V 1000\n");
+        assert_eq!(budget.permits.available_permits(), 1000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_value_over_the_queue_cap_is_written_without_being_queued() {
+        let budget = InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES);
+        let config = connection_config_with_budget(&budget, IDLE_TIMEOUT);
+        let (mut client, server) = tcp_pair().await;
+        let mut server = ConnStream::new(ServerStream::Plain(server));
+        let small = Response::Value(Bytes::from_static(b"s"));
+        let large = Response::Value(Bytes::from(vec![b'L'; REPLY_QUEUE_MAX_BYTES + 1]));
+
+        QUEUED_PEAK.with(|peak| peak.set(0));
+        let reader = tokio::spawn(async move {
+            let mut all = Vec::new();
+            client.read_to_end(&mut all).await.unwrap();
+            all
+        });
+        queue_reply(&mut server, &config, &small, None, 0, false)
+            .await
+            .unwrap();
+        queue_reply(&mut server, &config, &large, None, 0, false)
+            .await
+            .unwrap();
+        queue_reply(&mut server, &config, &small, None, 0, false)
+            .await
+            .unwrap();
+        server.flush().await.unwrap();
+        drop(server);
+
+        let all = timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = small.encode();
+        expected.extend_from_slice(&large.encode());
+        expected.extend_from_slice(&small.encode());
+        assert!(all == expected, "the replies arrive whole and in order");
+        assert!(
+            QUEUED_PEAK.with(|peak| peak.get()) < 64,
+            "the large value was copied into the queue"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn handle_connection_keeps_namespaces_apart() {
         // Issue #105: the same key name in two namespaces and in the
@@ -15711,7 +16235,7 @@ mod tests {
         let config = connection_config_with_budget(&budget, IDLE_TIMEOUT);
 
         let (mut client, server) = tcp_pair().await;
-        let mut server = ServerStream::Plain(server);
+        let mut server = ConnStream::new(ServerStream::Plain(server));
         let response = Response::Value(Bytes::from(vec![b'v'; 1000]));
         let write = write_reply(&mut server, &config, &response, None, 0, false);
         tokio::pin!(write);
@@ -15790,7 +16314,7 @@ mod tests {
         let _held = budget.charge(MAX_REQUEST_SIZE).await;
         let config = connection_config_with_budget(&budget, IDLE_TIMEOUT);
         let (mut client, server) = tcp_pair().await;
-        let mut server = ServerStream::Plain(server);
+        let mut server = ConnStream::new(ServerStream::Plain(server));
         let response = Response::Value(Bytes::from(vec![b'v'; 1000]));
         timeout(
             Duration::from_secs(2),
@@ -16211,7 +16735,7 @@ mod tests {
         let kept = keep_reply_phase(&mut first, 1_000);
         assert_eq!(kept, 0);
         let (mut client, server) = tcp_pair().await;
-        let mut server = ServerStream::Plain(server);
+        let mut server = ConnStream::new(ServerStream::Plain(server));
         let response = Response::Multi(vec![MultiEntry::Value(Bytes::from(vec![b'v'; 1000]))]);
         timeout(
             Duration::from_secs(2),
