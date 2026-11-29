@@ -14559,6 +14559,25 @@ mod tests {
         (client.unwrap(), server.unwrap().0)
     }
 
+    /// `tcp_pair` with a small send buffer on the client's end and a small
+    /// receive buffer on the node's (issue #2282): what a node connection
+    /// leaves unread while it waits for budget fills them at once, so a
+    /// client write blocks there every time and not only when the kernel
+    /// is short of memory. The other two buffers keep the kernel's sizes,
+    /// so a reply does not block on them (`tcp_pair_with_small_client_buffer`
+    /// is the pair for that).
+    async fn tcp_pair_with_small_buffers() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpSocket::new_v4().unwrap();
+        listener.set_recv_buffer_size(16 * 1024).unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(16).unwrap();
+        let address = listener.local_addr().unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(16 * 1024).unwrap();
+        let (client, server) = tokio::join!(socket.connect(address), listener.accept());
+        (client.unwrap(), server.unwrap().0)
+    }
+
     fn connection_config_with_budget(
         budget: &InFlightBudget,
         idle_timeout: Duration,
@@ -14928,16 +14947,26 @@ mod tests {
     /// buffers together need more than the source's share, so each waits
     /// for bytes only the others can free, the shape of issue #1869 inside
     /// one source.
+    ///
+    /// Issue #2282: a connection that waits for the share reads no more,
+    /// so the rest of its first part waits in the socket buffers, and a
+    /// write the kernel cannot hold blocks until the connection is let
+    /// through. Each client therefore writes from a task of its own: from
+    /// the test's task, the write blocked the last 1,000 bytes of the
+    /// connection holding the share, which is what lets the others
+    /// through, and that connection was closed at the idle timeout. The
+    /// buffers are kept small so this happens on every run.
     async fn stores_from_one_source(connections: usize, size: usize) {
         let (request_tx, request_rx) = mpsc::channel(8);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
         let budget = InFlightBudget::new(MAX_REQUEST_SIZE);
 
-        let mut clients = Vec::new();
+        let (send_rest, rest_go) = watch::channel(false);
+        let mut readers = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..connections {
-            let (mut client, server) = tcp_pair().await;
+            let (mut client, server) = tcp_pair_with_small_buffers().await;
             tasks.push(tokio::spawn(handle_connection(
                 ServerStream::Plain(server),
                 test_client_addr(),
@@ -14947,21 +14976,32 @@ mod tests {
             )));
             let mut head = format!("S 1 {size}\nk").into_bytes();
             head.extend(std::iter::repeat_n(b'v', size - 1_000));
-            client.write_all(&head).await.unwrap();
-            clients.push(client);
-            sleep(Duration::from_millis(200)).await;
-        }
-
-        let mut readers = Vec::new();
-        for mut client in clients {
-            client.write_all(&[b'v'; 1_000]).await.unwrap();
+            let mut rest_go = rest_go.clone();
             readers.push(tokio::spawn(async move {
+                client.write_all(&head).await.unwrap();
+                rest_go.wait_for(|go| *go).await.unwrap();
+                client.write_all(&[b'v'; 1_000]).await.unwrap();
                 let mut reply = [0u8; 2];
                 client.read_exact(&mut reply).await.unwrap();
                 assert_eq!(&reply, b"S\n");
                 client
             }));
+            sleep(Duration::from_millis(200)).await;
         }
+
+        // The premise: the uploads pin the source's whole share before any
+        // of them is finished. Waited for rather than read once: the first
+        // parts are written by the tasks, as far as the node reads them.
+        {
+            let share = budget.receive_share(test_client_addr().ip());
+            let pinned = || share.pinned.load(Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pinned() < share.bytes && Instant::now() < deadline {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(pinned(), share.bytes, "the premise: the share is pinned");
+        }
+        send_rest.send_replace(true);
         let mut clients = Vec::new();
         for reader in readers {
             clients.push(
