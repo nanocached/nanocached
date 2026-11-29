@@ -454,6 +454,17 @@ const MIN_FORCED_REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 /// ledger.
 const MAX_BACKEND_IN_FLIGHT: usize = 256;
 
+/// Issue #2275: a backend writer stops adding queued frames to one write
+/// once the frames it holds reach this many bytes. It bounds the copy and
+/// how long the first frame of a batch waits behind the rest.
+const BACKEND_WRITE_BATCH_BYTES: usize = 64 * 1024;
+
+/// Issue #2275: a frame body at least this long is written from its own
+/// buffer instead of being copied into the batch (issue #335: a body is
+/// up to `MAX_VALUE_SIZE` and goes to the socket from the client's frame
+/// unmodified).
+const BACKEND_WRITE_COPY_MAX: usize = 16 * 1024;
+
 /// Issue #110: how many requests may queue for a backend connection's
 /// writer before enqueueing clients start waiting. Queueing is FIFO
 /// across client connections — that, plus this bound and
@@ -2913,7 +2924,9 @@ struct BackendIdentity {
 /// The shared backend connection's writer half (issue #110): assigns
 /// each queued request the next sequence tag, reserves its slot in the
 /// reader's pending FIFO (blocking — the in-flight cap,
-/// `MAX_BACKEND_IN_FLIGHT`), then writes the frame. Requests from every
+/// `MAX_BACKEND_IN_FLIGHT`), then writes the frame — together with every
+/// frame already queued behind it that gets a slot without waiting, in
+/// one write (issue #2275; see `BackendWriteBatch`). Requests from every
 /// client connection interleave here in strict queue order; replies are
 /// matched by the reader half. Unlike #109's serial
 /// write-then-await-reply loop, writing never waits for replies — the
@@ -3054,7 +3067,8 @@ async fn run_backend(
                 // Issue #497: everything still queued behind the failed
                 // reply was reserved *before* its frame was written (see
                 // the writer's `pending_tx.send` below), so by now each of
-                // those frames is on the wire — or mid-write — and the
+                // those frames is on the wire, mid-write or in the batch
+                // the writer is about to write (issue #2275), and the
                 // node may already have applied it. Returning here and
                 // just dropping the queue would resolve every one of them
                 // as `RecvError`, which `SharedBackends::enqueue` maps to
@@ -3120,9 +3134,19 @@ async fn run_backend(
             }
         };
 
+        // Issue #2275: one write for every frame already queued, not
+        // two (header, body) per frame. Every request routed to this node
+        // passes through this one loop, so per-frame syscalls were the
+        // proxy's throughput ceiling. The first frame's slot is reserved
+        // the way it always was, waiting for the in-flight cap. The ones
+        // after it are taken only while a slot is free *right now*
+        // (`try_reserve`): the reader pulls each reserved slot off the
+        // queue and waits for its reply, and a frame that is reserved but
+        // not yet written gets no reply, so a reservation that waited
+        // behind it would wait for good.
+        let mut batch = BackendWriteBatch::default();
         let tag = next_tag;
         next_tag = next_tag.wrapping_add(1);
-
         let (header, body) = substitute_tag(frame, tag);
 
         // Reserve the reply slot before writing: if the reader is gone
@@ -3132,15 +3156,42 @@ async fn run_backend(
             poisoned_exit = true;
             break;
         }
+        batch.push(&header, body);
 
-        // Issue #335: two writes instead of one, so `body` — up to
-        // `MAX_VALUE_SIZE` and unmodified by tag substitution — can go
-        // straight from `substitute_tag`'s zero-copy slice to the socket
-        // instead of through a freshly copied combined buffer first (see
-        // `substitute_tag`'s doc comment). Both target the same
-        // exclusively-owned stream in the same order the single write
-        // used to, so this is not observable on the wire.
+        // A slot is reserved before its request is taken off `receiver`,
+        // so a reservation that fails here leaves that request queued and
+        // unsent (`not_sent` once the queue is dropped below). The frames
+        // already reserved are written first, as a reserved frame always
+        // was: the reader resolves every reserved slot as possibly
+        // written.
         //
+        // The price: when the write itself fails, every frame of the
+        // batch resolves as possibly written, where one frame per write
+        // left only the frame being written that way and the rest
+        // `not_sent`. An INCR/CAS among them answers the client with an
+        // error instead of being replayed on a redial. Nothing is applied
+        // twice. The batch is at most `BACKEND_WRITE_BATCH_BYTES`, and the
+        // frames it can hold were queued at the moment the node went away.
+        let mut reader_gone = false;
+        while batch.len() < BACKEND_WRITE_BATCH_BYTES {
+            let permit = match pending_tx.try_reserve() {
+                Ok(permit) => permit,
+                Err(mpsc::error::TrySendError::Full(())) => break,
+                Err(mpsc::error::TrySendError::Closed(())) => {
+                    reader_gone = true;
+                    break;
+                }
+            };
+            let Ok(request) = receiver.try_recv() else {
+                break;
+            };
+            let tag = next_tag;
+            next_tag = next_tag.wrapping_add(1);
+            let (header, body) = substitute_tag(request.frame, tag);
+            permit.send((tag, request.expect, Some(request.reply)));
+            batch.push(&header, body);
+        }
+
         // Issue #420: bounded by `UPSTREAM_IO_TIMEOUT`, like every other
         // I/O site against this connection. A node that stops draining
         // its receive buffer while keeping the connection open would
@@ -3159,12 +3210,7 @@ async fn run_backend(
         // reader's timeout would poison the connection. The client-facing
         // writes already go through `infra::write_all_within`, which
         // flushes for the same reason.
-        let write_result = timeout(UPSTREAM_IO_TIMEOUT, async {
-            write_half.write_all(&header).await?;
-            write_half.write_all(&body).await?;
-            write_half.flush().await
-        })
-        .await;
+        let write_result = timeout(UPSTREAM_IO_TIMEOUT, batch.write_to(&mut write_half)).await;
         if !matches!(write_result, Ok(Ok(()))) {
             // The reader will observe the broken stream (or time out)
             // and poison; nothing more to write here.
@@ -3172,6 +3218,10 @@ async fn run_backend(
             break;
         }
         last_write = tokio::time::Instant::now();
+        if reader_gone {
+            poisoned_exit = true;
+            break;
+        }
     }
 
     // The writer is done, whatever the reason, but the receiver would
@@ -3439,9 +3489,66 @@ fn backend_frame_wire_bound(frame: &Bytes) -> usize {
         .saturating_add(TAG_MAX_DIGITS)
 }
 
+/// Issue #2275: the frames one pass of `run_backend`'s writer sends,
+/// in tag order. Headers and short bodies are copied into one buffer.
+/// A body of `BACKEND_WRITE_COPY_MAX` or more stays in its own buffer
+/// and is written between the copied parts around it, so a large value
+/// still goes to the socket uncopied.
+#[derive(Default)]
+struct BackendWriteBatch {
+    /// Parts already closed off by a large body, in order.
+    parts: Vec<Bytes>,
+    /// Copied bytes after the last part.
+    staged: Vec<u8>,
+    /// Every frame byte in the batch, copied or not.
+    len: usize,
+}
+
+impl BackendWriteBatch {
+    fn push(&mut self, header: &[u8], body: Bytes) {
+        self.len += header.len() + body.len();
+        self.staged.extend_from_slice(header);
+        if body.len() >= BACKEND_WRITE_COPY_MAX {
+            self.parts
+                .push(Bytes::from(std::mem::take(&mut self.staged)));
+            self.parts.push(body);
+        } else {
+            self.staged.extend_from_slice(&body);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    async fn write_to<W: tokio::io::AsyncWrite + Unpin>(self, writer: &mut W) -> io::Result<()> {
+        for part in self
+            .parts
+            .iter()
+            .chain(std::iter::once(&Bytes::from(self.staged)))
+        {
+            if part.is_empty() {
+                continue;
+            }
+            #[cfg(test)]
+            BACKEND_WRITES.with(|writes| writes.set(writes.get() + 1));
+            writer.write_all(part).await?;
+        }
+        writer.flush().await
+    }
+}
+
+// How many `write_all` calls backend writers have made on the current
+// thread, for the tests that check queued frames go out in one write.
+#[cfg(test)]
+thread_local! {
+    static BACKEND_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits `frame` into its header — with `{tag}` substituted for `tag` —
-/// and its body, for the caller to write as two separate pieces instead
-/// of one concatenated buffer.
+/// and its body, so the body need not be copied after the new header:
+/// `BackendWriteBatch` copies a short one into its batch and writes a
+/// long one from this slice as it is.
 ///
 /// Issue #335: this used to `extend_from_slice` the body onto the
 /// rebuilt header and return the result as a single `Bytes`, which
@@ -4031,8 +4138,8 @@ fn frame_clear_all() -> Bytes {
 /// `write_half.write_all`) before the connection poisoned. Issue #497:
 /// a request that *was* reserved on the reader's queue is never in this
 /// class — once the reader poisons it drains that queue with a plain
-/// error, because each of those frames was written (or mid-write) and
-/// may have been applied. Wraps the
+/// error, because each of those frames was written, mid-write or in the
+/// batch about to be written (issue #2275), and may have been applied. Wraps the
 /// original error rather than replacing it, so logging still shows the
 /// real cause; `request_not_sent` is how a caller tests for the marker.
 /// Mirrors `sdk/go`'s `errRequestNotSent` (issue #225) — the same
@@ -15788,6 +15895,175 @@ mod tests {
             node.saw_pipelined.load(Ordering::SeqCst),
             "later requests must reach the node while an earlier one is still unanswered"
         );
+    }
+
+    /// Issue #2275: starts `run_backend` on one end of a loopback pair with
+    /// `frames` already queued, so its writer finds them all waiting. The
+    /// returned sender keeps the queue open; the other end plays the node.
+    async fn backend_with_queued(
+        frames: Vec<(Bytes, Expect)>,
+    ) -> (
+        TcpStream,
+        Vec<oneshot::Receiver<io::Result<NodeReply>>>,
+        mpsc::Sender<BackendRequest>,
+    ) {
+        let (proxy_end, node_end) = tcp_pair().await;
+        let (sender, receiver) = mpsc::channel(frames.len().max(1));
+        let mut replies = Vec::new();
+        for (frame, expect) in frames {
+            let (reply, reply_rx) = oneshot::channel();
+            sender
+                .try_send(BackendRequest {
+                    frame,
+                    expect,
+                    reply,
+                })
+                .unwrap();
+            replies.push(reply_rx);
+        }
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
+        tokio::spawn(run_backend(
+            infra::MaybeTls::Plain(proxy_end),
+            BytesMut::new(),
+            receiver,
+            BackendIdentity {
+                addr: "node-under-test".to_string(),
+                slot: Arc::downgrade(&slot),
+                dialed: Arc::new(AtomicUsize::new(0)),
+                own_id: 0,
+                keepalive_interval: Duration::from_secs(3600),
+                exit_log: Arc::new(BackendExitLog::new()),
+            },
+        ));
+        (node_end, replies, sender)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn frames_already_queued_for_a_backend_go_out_in_one_write() {
+        // Issue #2275: the writer wrote each frame's header and body with
+        // writes of their own, two syscalls per request on the one loop
+        // every request to this node passes through.
+        BACKEND_WRITES.with(|writes| writes.set(0));
+        let frames: Vec<(Bytes, Expect)> = (0..20)
+            .map(|index| {
+                (
+                    frame_get(b"", format!("k{index:02}").as_bytes()),
+                    Expect::Value,
+                )
+            })
+            .collect();
+        let (mut node, replies, _queue) = backend_with_queued(frames).await;
+
+        let mut expected = Vec::new();
+        for index in 0..20 {
+            expected.extend_from_slice(format!("G 3 {index}\nk{index:02}").as_bytes());
+        }
+        let mut received = vec![0_u8; expected.len()];
+        timeout(Duration::from_secs(5), node.read_exact(&mut received))
+            .await
+            .expect("every queued frame arrives")
+            .unwrap();
+        assert_eq!(received, expected, "in queue order, each with its own tag");
+        assert_eq!(
+            BACKEND_WRITES.with(|writes| writes.get()),
+            1,
+            "twenty short frames already queued are one write"
+        );
+
+        let mut answers = Vec::new();
+        for index in 0..20 {
+            answers.extend_from_slice(format!("N {index}\n").as_bytes());
+        }
+        node.write_all(&answers).await.unwrap();
+        for reply in replies {
+            let reply = timeout(Duration::from_secs(5), reply)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(reply, Ok(NodeReply::NotFound)), "{reply:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_batch_that_meets_the_in_flight_cap_is_written_rather_than_waiting() {
+        // Issue #2275: the reader takes each reserved slot off its queue
+        // and waits for that frame's reply. A batch that waited for a slot
+        // while holding frames it had reserved but not written would wait
+        // for replies to frames the node never got: the in-flight cap is
+        // reached with the first frame still unwritten.
+        let count = MAX_BACKEND_IN_FLIGHT * 2 + 10;
+        let frames: Vec<(Bytes, Expect)> = (0..count)
+            .map(|index| {
+                (
+                    frame_get(b"", format!("{index:04}").as_bytes()),
+                    Expect::Value,
+                )
+            })
+            .collect();
+        let (node, replies, _queue) = backend_with_queued(frames).await;
+
+        let answer = tokio::spawn(async move {
+            let mut node = node;
+            let mut buf = BytesMut::new();
+            for _ in 0..count {
+                let line = read_line(&mut node, &mut buf).await.unwrap();
+                let tag = line.rsplit(' ').next().unwrap().to_string();
+                read_exact_into(&mut node, &mut buf, 4).await.unwrap();
+                let _ = buf.split_to(4);
+                node.write_all(format!("N {tag}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            node
+        });
+        for reply in replies {
+            let reply = timeout(Duration::from_secs(5), reply)
+                .await
+                .expect("a full in-flight window is written, not held")
+                .unwrap();
+            assert!(matches!(reply, Ok(NodeReply::NotFound)), "{reply:?}");
+        }
+        let _node = answer.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_large_body_in_a_batch_is_written_from_its_own_buffer_in_order() {
+        // Issue #2275 keeps issue #335: a body of BACKEND_WRITE_COPY_MAX or
+        // more goes to the socket from the client's frame, not through the
+        // batch's copy, and still between the frames around it.
+        BACKEND_WRITES.with(|writes| writes.set(0));
+        let value = vec![b'v'; BACKEND_WRITE_COPY_MAX];
+        let frames = vec![
+            (frame_get(b"", b"a"), Expect::Value),
+            (frame_set(b"", b"b", &value, None), Expect::Stored),
+            (frame_get(b"", b"c"), Expect::Value),
+        ];
+        let (mut node, replies, _queue) = backend_with_queued(frames).await;
+
+        let mut expected = b"G 1 0\na".to_vec();
+        expected.extend_from_slice(format!("S 1 {} 1\nb", value.len()).as_bytes());
+        expected.extend_from_slice(&value);
+        expected.extend_from_slice(b"G 1 2\nc");
+        let mut received = vec![0_u8; expected.len()];
+        timeout(Duration::from_secs(5), node.read_exact(&mut received))
+            .await
+            .expect("every queued frame arrives")
+            .unwrap();
+        assert!(received == expected, "the three frames, in order, intact");
+        assert_eq!(
+            BACKEND_WRITES.with(|writes| writes.get()),
+            3,
+            "the copied part before the body, the body, the copied part after"
+        );
+
+        node.write_all(b"N 0\nS 1\nN 2\n").await.unwrap();
+        for reply in replies {
+            let reply = timeout(Duration::from_secs(5), reply)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(reply.is_ok(), "{reply:?}");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
