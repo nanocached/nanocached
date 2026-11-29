@@ -14,6 +14,14 @@ framework adapters at one version, whether or not a component changed.
 
 ### Changed
 
+- `nanocached-proxy`: a shared backend connection now writes every frame
+  already queued for its node in one write. It used to write each frame
+  with two writes of its own (header, body). With 64 clients sending one
+  request at a time through the proxy to one node, throughput went from
+  about 61,000 to about 102,000 requests a second (macOS loopback). Bodies
+  of 16 KiB or more are still written from the client's frame without a
+  copy (#2275).
+
 - `nanocached-discovery`: a node or proxy registered from an IPv6
   address is listed (in `L`, `Q`, `T`, the heartbeat ack and `M`) with
   its host in brackets, `[2001:db8::1]:8356`. It used to be written bare,
