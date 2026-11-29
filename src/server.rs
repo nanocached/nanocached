@@ -25090,6 +25090,20 @@ mod tests {
         let node_context = joiner_and_promoted_owner_context(&request_tx, joiner_addr, &peer_addr);
 
         let (mut client, server) = tcp_pair().await;
+        // The two frames must reach the node in one read: a later read
+        // would come only after the queue was written, and that write
+        // fails before the second frame is served.
+        let mut burst = b"G 1\na".to_vec();
+        burst.extend_from_slice(write);
+        client.write_all(&burst).await.unwrap();
+        let mut peeked = vec![0_u8; burst.len() + 1];
+        timeout(Duration::from_secs(5), async {
+            while server.peek(&mut peeked).await.unwrap() < burst.len() {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the burst is buffered on the node's side");
         let server = server.into_std().unwrap();
         server
             .try_clone()
@@ -25121,9 +25135,6 @@ mod tests {
             shutdown_rx,
         ));
 
-        let mut burst = b"G 1\na".to_vec();
-        burst.extend_from_slice(write);
-        client.write_all(&burst).await.unwrap();
         let get = timeout(Duration::from_secs(5), requests.recv())
             .await
             .unwrap()
@@ -25154,7 +25165,7 @@ mod tests {
         }
         joiner_task.abort();
         peer_task.abort();
-        drop(forward_relay);
+        forward_relay.abort();
         let joiner = joiner_frames.lock().unwrap().clone();
         let peer = peer_frames.lock().unwrap().clone();
         (joiner, peer)
