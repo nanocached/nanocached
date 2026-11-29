@@ -3042,7 +3042,10 @@ async fn queue_response(
 /// wait, so the connection does not wait for budget while it holds some.
 /// A value larger than `REPLY_QUEUE_MAX_BYTES`, a frame that holds the
 /// overdraft token, and a reply that ends up uncharged go through
-/// `write_reply`.
+/// `write_reply`, with the queue written first: `write_reply` may wait
+/// for budget, and the queue's charge is not pinned, so `room` would
+/// count it as bytes to wait for although only this connection can
+/// release them (issue #2278).
 async fn queue_reply(
     stream: &mut ConnStream,
     config: &ConnectionConfig,
@@ -3053,6 +3056,7 @@ async fn queue_reply(
 ) -> io::Result<()> {
     let cost = reply_bytes(response);
     if overdraft_held || cost > REPLY_QUEUE_MAX_BYTES {
+        stream.flush().await?;
         return write_reply(stream, config, response, tag, held, overdraft_held).await;
     }
     let charge = timeout(
@@ -14110,6 +14114,51 @@ mod tests {
         assert!(replies.starts_with(b"V 1000\n"));
         assert_eq!(&replies[1007..1014], b"V 1000\n");
         assert_eq!(budget.permits.available_permits(), 1000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_value_over_the_queue_cap_does_not_wait_for_budget_its_queue_holds() {
+        // Issue #2278: the queue's charge is not pinned, so a reply over
+        // the cap, which `write_reply` charges with a wait, could wait for
+        // the bytes its own queued replies hold until WRITE_TIMEOUT.
+        let large_len = REPLY_QUEUE_MAX_BYTES * 3;
+        let budget = InFlightBudget::new(MAX_REQUEST_SIZE);
+        let _others = budget.charge(MAX_REQUEST_SIZE - large_len - 500).await;
+        let config = connection_config_with_budget(&budget, IDLE_TIMEOUT);
+        let (mut client, server) = tcp_pair().await;
+        let mut server = ConnStream::new(ServerStream::Plain(server));
+        let small = Response::Value(Bytes::from(vec![b's'; 1000]));
+        let large = Response::Value(Bytes::from(vec![b'L'; large_len]));
+        let reader = tokio::spawn(async move {
+            let mut all = Vec::new();
+            client.read_to_end(&mut all).await.unwrap();
+            all
+        });
+
+        queue_reply(&mut server, &config, &small, None, 0, false)
+            .await
+            .unwrap();
+        assert!(
+            budget.permits.available_permits() < large_len,
+            "the premise: the large reply needs the queued reply's bytes"
+        );
+        timeout(
+            Duration::from_secs(2),
+            queue_reply(&mut server, &config, &large, None, 0, false),
+        )
+        .await
+        .expect("the large reply is not left waiting for the queued reply's budget")
+        .unwrap();
+        drop(server);
+
+        let all = timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = small.encode();
+        expected.extend_from_slice(&large.encode());
+        assert!(all == expected, "the replies arrive whole and in order");
+        assert_eq!(budget.permits.available_permits(), large_len + 500);
     }
 
     #[tokio::test(flavor = "current_thread")]
