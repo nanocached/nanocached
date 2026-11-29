@@ -14,6 +14,15 @@ framework adapters at one version, whether or not a component changed.
 
 ### Changed
 
+- `nanocached-node`: the replies to a pipelining client's gets, sets and
+  deletes are now written together, up to 64 KiB at a time, instead of
+  one write per reply. With 64 connections each pipelining 32 gets,
+  throughput went from about 235,000 to about 670,000 keys a second
+  (macOS loopback). Replies queued ahead of a frame that waits more than
+  1 ms, or of any other kind of frame, are written first. Queued replies
+  are charged against `--max-in-flight-bytes` until they are written
+  (#2274).
+
 - `nanocached-proxy`: a shared backend connection now writes every frame
   already queued for its node in one write. It used to write each frame
   with two writes of its own (header, body). With 64 clients sending one
