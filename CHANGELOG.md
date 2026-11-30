@@ -12,6 +12,8 @@ framework adapters at one version, whether or not a component changed.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - `nanocached-node`: the replies to a pipelining client's gets, sets and
@@ -59,6 +61,94 @@ framework adapters at one version, whether or not a component changed.
   join after the restart, which then waits out one migration timeout. No
   code change: the member cannot tell that join from a stale resend it
   must refuse (#2125).
+
+- Docs: the accepted-behaviour item on increments rewound by a lagging
+  forward described one to three lost increments for concurrent callers
+  and, for one caller sending four increments about 1 ms apart, one lost
+  increment on about a fifth of the counters. A counter incremented in a
+  sustained stream loses far more: with 64 increments in flight on one
+  counter, a 30,000-increment burst sent 6 s after a join ended at 8,542 to
+  16,662 through the proxy and 6,209 to 8,520 through the Rust SDK, every
+  increment acknowledged, because each result the old owner forwards back
+  rewinds the counter by the increments sent since. The accepted-behaviour list, the proxy ordering section, the
+  SDKs page and the protocol page now give that scale (#2047).
+
+- Docs: the proxy ordering section now says that a delete (`D`/`d`) is in
+  the connection's order like an expiring touch: a later request on the key
+  waits a round trip to the primary, and the delete's reply takes the
+  primary's round trip and then the other owners'. The accepted-behaviour
+  item on refused over-cap connections now names the proxy too. The HELP of
+  `nanocached_proxy_upstream_failures_total` now says it also counts the
+  failures answered `R` to a retry-capable client (#2003).
+
+- Docs: the accepted-behaviour list and the SDKs page now say that read
+  repair rechecks both owners before writing, and that a read racing a
+  delete can still write the deleted value back to the primary for the
+  60 s repair TTL when the delete reaches the replica after that recheck
+  (#2004).
+
+- Docs: the accepted-behaviour list and the getting-started limits now say
+  that the 128 rejected-connection slots of a node and of discovery are
+  process-wide: a source keeping 128 rejected connections lingering makes
+  other clients being turned away at that moment get a reset instead of `B`.
+  Only refused connections are affected. The code comment says the same
+  (#1830).
+- Docs: the accepted-behaviour list and the operations page now say that a
+  proxy's first registration (`Y`) is paced per source like a node's: more
+  than 64 proxies behind one NAT address or IPv6 /64 re-register at one per
+  2 s after a discovery restart, a refused `Y` closes the connection and the
+  proxy sends it again at its next refresh (every 5 s), and `Q` is partial
+  meanwhile (#1825).
+- Docs: the accepted-behaviour list and the proxy ordering section now say
+  that a deferred `m`/`o`/`y` of more than 64 keys is registered for its
+  whole namespace, so a later request on the same connection and namespace
+  waits for it even for a key it does not carry (an `i` that would have been
+  sent at once is deferred), as the price of not keeping an entry per key
+  (#1823).
+- Docs: the SDKs page said nothing about the limit on an `o` or `y` frame
+  (namespace length times the number of keys, at most 64 MiB), and the
+  protocol page said the SDKs reach it only with a namespace over 167,772
+  bytes. Both now say that the SDKs cap the keys per frame at
+  min(400, floor(64 MiB / namespace length)), so a long namespace means more,
+  smaller frames and never a refused batch (#1730).
+
+- Docs: the accepted-behaviour list now names a touch forwarded as a `U`
+  to a leaving node that only moves the TTL: it is not relayed to the
+  node's entrant, since it cannot be told apart from the delayed echo of
+  the node's own drain and relaying it would make the loop depend on timing
+  (#1719).
+
+- Docs: the accepted-behaviour list now says that a proxied delete whose
+  answer was lost after the write, and which is then sent again, answers `N`
+  when the first attempt had already removed the key (#1714). A test pins it.
+- Docs: the decommission section said an attempt's connect and its send are
+  each bounded by 10 s, and that the leave notification adds nothing to the
+  budget while also giving it 2 s when the handoff used the budget up. An
+  attempt is bounded by the sum of its legs, each limited to 10 s (TCP
+  connect, TLS handshake, auth exchange, send): 20 s on a plain connection
+  and 40 s with TLS and an auth secret. The leave notification gets what is
+  left of the budget, or 2 s past it, on top of the attempt that overran.
+  The stop-grace sizing rule is adjusted to match (the budget plus 45 s,
+  from the budget plus 30 s, to cover a receiver that stops answering)
+  (#1605).
+
+- Docs: the SDKs page listed "transparent reconnect with a single retry" as
+  behaviour common to all six SDKs. It now says what each SDK does when a
+  request loses its connection: in cluster mode every SDK retries once after
+  a node-list refresh; in single-node and proxy mode Go, Rust, Java and .NET
+  redial and retry once, while Python (both modes) and TypeScript
+  (single-node mode) fail the call and redial on the next one. The Python
+  and TypeScript READMEs said the same of every mode and are corrected
+  (#1604).
+
+- `nanocached-proxy`: `NANOCACHED_SECRET`, the name the proxy read before
+  node, discovery and the docs agreed on `NANOCACHED_AUTH_SECRET`, is no
+  longer read. A proxy with only the old name set (and non-empty) now
+  exits at start-up with a message naming the new variable, instead of
+  accepting it with a deprecation warning; silently reading nothing would
+  have started it without authentication. With both set, the new name is
+  used and a warning says the old one is ignored. Rename the variable
+  before upgrading.
 
 ### Fixed
 
@@ -559,8 +649,6 @@ framework adapters at one version, whether or not a component changed.
   limited to one line per 10 s (the rest counted in a summary) and lists the
   first 5 names followed by a count (#1717).
 
-### Fixed
-
 - Discovery: `Y` (proxy announce) registered new proxy names with no
   limiter, so one connection looping `Y` under fresh names filled the
   1024-entry proxy registry in milliseconds and real proxies with new names
@@ -569,106 +657,12 @@ framework adapters at one version, whether or not a component changed.
   name is never gated. The `INFO proxy deregistered` line a `Z` writes is
   now rate limited like the node register and announce lines (#1716).
 
-### Fixed
-
 - Node, discovery: the number of rejected connections lingering in their
   busy-reply drain (up to 200 ms each, for a peer that does not close) was
   bounded only by the accept rate, since a connection turned away by the
   per-IP cap no longer holds a global slot (#1664). At most 128 rejected
   connections now drain at once; past that a rejected connection gets a
   non-blocking busy reply and is closed at once, with no drain (#1720).
-
-### Changed
-
-- Docs: the accepted-behaviour item on increments rewound by a lagging
-  forward described one to three lost increments for concurrent callers
-  and, for one caller sending four increments about 1 ms apart, one lost
-  increment on about a fifth of the counters. A counter incremented in a
-  sustained stream loses far more: with 64 increments in flight on one
-  counter, a 30,000-increment burst sent 6 s after a join ended at 8,542 to
-  16,662 through the proxy and 6,209 to 8,520 through the Rust SDK, every
-  increment acknowledged, because each result the old owner forwards back
-  rewinds the counter by the increments sent since. The accepted-behaviour list, the proxy ordering section, the
-  SDKs page and the protocol page now give that scale (#2047).
-
-- Docs: the proxy ordering section now says that a delete (`D`/`d`) is in
-  the connection's order like an expiring touch: a later request on the key
-  waits a round trip to the primary, and the delete's reply takes the
-  primary's round trip and then the other owners'. The accepted-behaviour
-  item on refused over-cap connections now names the proxy too. The HELP of
-  `nanocached_proxy_upstream_failures_total` now says it also counts the
-  failures answered `R` to a retry-capable client (#2003).
-
-- Docs: the accepted-behaviour list and the SDKs page now say that read
-  repair rechecks both owners before writing, and that a read racing a
-  delete can still write the deleted value back to the primary for the
-  60 s repair TTL when the delete reaches the replica after that recheck
-  (#2004).
-
-- Docs: the accepted-behaviour list and the getting-started limits now say
-  that the 128 rejected-connection slots of a node and of discovery are
-  process-wide: a source keeping 128 rejected connections lingering makes
-  other clients being turned away at that moment get a reset instead of `B`.
-  Only refused connections are affected. The code comment says the same
-  (#1830).
-- Docs: the accepted-behaviour list and the operations page now say that a
-  proxy's first registration (`Y`) is paced per source like a node's: more
-  than 64 proxies behind one NAT address or IPv6 /64 re-register at one per
-  2 s after a discovery restart, a refused `Y` closes the connection and the
-  proxy sends it again at its next refresh (every 5 s), and `Q` is partial
-  meanwhile (#1825).
-- Docs: the accepted-behaviour list and the proxy ordering section now say
-  that a deferred `m`/`o`/`y` of more than 64 keys is registered for its
-  whole namespace, so a later request on the same connection and namespace
-  waits for it even for a key it does not carry (an `i` that would have been
-  sent at once is deferred), as the price of not keeping an entry per key
-  (#1823).
-- Docs: the SDKs page said nothing about the limit on an `o` or `y` frame
-  (namespace length times the number of keys, at most 64 MiB), and the
-  protocol page said the SDKs reach it only with a namespace over 167,772
-  bytes. Both now say that the SDKs cap the keys per frame at
-  min(400, floor(64 MiB / namespace length)), so a long namespace means more,
-  smaller frames and never a refused batch (#1730).
-
-- Docs: the accepted-behaviour list now names a touch forwarded as a `U`
-  to a leaving node that only moves the TTL: it is not relayed to the
-  node's entrant, since it cannot be told apart from the delayed echo of
-  the node's own drain and relaying it would make the loop depend on timing
-  (#1719).
-
-- Docs: the accepted-behaviour list now says that a proxied delete whose
-  answer was lost after the write, and which is then sent again, answers `N`
-  when the first attempt had already removed the key (#1714). A test pins it.
-- Docs: the decommission section said an attempt's connect and its send are
-  each bounded by 10 s, and that the leave notification adds nothing to the
-  budget while also giving it 2 s when the handoff used the budget up. An
-  attempt is bounded by the sum of its legs, each limited to 10 s (TCP
-  connect, TLS handshake, auth exchange, send): 20 s on a plain connection
-  and 40 s with TLS and an auth secret. The leave notification gets what is
-  left of the budget, or 2 s past it, on top of the attempt that overran.
-  The stop-grace sizing rule is adjusted to match (the budget plus 45 s,
-  from the budget plus 30 s, to cover a receiver that stops answering)
-  (#1605).
-
-- Docs: the SDKs page listed "transparent reconnect with a single retry" as
-  behaviour common to all six SDKs. It now says what each SDK does when a
-  request loses its connection: in cluster mode every SDK retries once after
-  a node-list refresh; in single-node and proxy mode Go, Rust, Java and .NET
-  redial and retry once, while Python (both modes) and TypeScript
-  (single-node mode) fail the call and redial on the next one. The Python
-  and TypeScript READMEs said the same of every mode and are corrected
-  (#1604).
-
-- `nanocached-proxy`: `NANOCACHED_SECRET`, the name the proxy read before
-  node, discovery and the docs agreed on `NANOCACHED_AUTH_SECRET`, is no
-  longer read. A proxy with only the old name set (and non-empty) now
-  exits at start-up with a message naming the new variable, instead of
-  accepting it with a deprecation warning; silently reading nothing would
-  have started it without authentication. With both set, the new name is
-  used and a warning says the old one is ignored. Rename the variable
-  before upgrading.
-
-### Fixed
 
 - `tests/e2e`: the diagnostic scripts `i92.sh`, `i93.sh`, `i96.sh`, `lr.sh`,
   `joinstale.sh` and `repro582.sh` always exit 0 after printing what they
@@ -2841,7 +2835,8 @@ without a deprecation cycle and are listed here.
 - Container images for `nanocached-node` and `nanocached-discovery`
   (separate Dockerfile targets).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/server/v0.6.2...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/server/v0.7.0...HEAD
+[0.7.0]: https://github.com/nanocached/nanocached/compare/server/v0.6.2...server/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/server/v0.6.1...server/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/server/v0.6.0...server/v0.6.1
 [0.6.0]: https://github.com/nanocached/nanocached/compare/server/v0.5.1...server/v0.6.0

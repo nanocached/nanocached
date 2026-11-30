@@ -11,6 +11,8 @@ There is no `sdk/java/v0.4.3` tag: 0.4.3 was a server-only release.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - **Breaking:** `HashRing` and `DiscoveredNode` are no longer public (package-private). No public method took or returned either.
@@ -717,7 +719,8 @@ without a deprecation cycle and are listed below.
 - First tag-driven release of the aligned SDK line (see the repository
   release history for earlier changes).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.2...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.7.0...HEAD
+[0.7.0]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.2...sdk/java/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.1...sdk/java/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.0...sdk/java/v0.6.1
 [0.6.0]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.5.1...sdk/java/v0.6.0

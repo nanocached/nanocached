@@ -10,6 +10,8 @@ There is no `sdk/go/v0.4.3` tag because 0.4.3 was a server-only release.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - `Connect` rejects a `ReadHedgeAfter` over 365 days with `ErrInvalidArgument`, as it rejects a negative one. There was no upper bound; every SDK now accepts at most 365 days. (#2191)

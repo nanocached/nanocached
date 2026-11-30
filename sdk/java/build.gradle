@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'org.nanocached'
-version = '0.6.2'
+version = '0.7.0'
 
 mavenPublishing {
     // The release does not use this task: CI publishes the four Maven

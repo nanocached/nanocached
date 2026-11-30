@@ -9,6 +9,8 @@ whether or not a component changed (there is no `sdk/python/v0.4.3` tag:
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - `stats().refresh_failures` now counts one failure per node-list refresh that did not produce a usable list, as in the Go and Rust SDKs, instead of one per failed discovery address: a refresh that a later address answered is no longer counted, a refresh whose addresses all failed counts once however many there were, and an empty roster (or an address that is not a discovery server) now counts. The same holds for the proxy-mode roster fetch. A failed dial of a newly listed node is no longer counted (it used to be, one each), as in Go and Rust. (#1736)
@@ -605,7 +607,8 @@ without a deprecation cycle and are listed below.
 - First tag-driven release of the aligned SDK line (see the repository
   release history for earlier changes).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/python/v0.6.2...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/python/v0.7.0...HEAD
+[0.7.0]: https://github.com/nanocached/nanocached/compare/sdk/python/v0.6.2...sdk/python/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/sdk/python/v0.6.1...sdk/python/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/sdk/python/v0.6.0...sdk/python/v0.6.1
 [0.6.0]: https://github.com/nanocached/nanocached/compare/sdk/python/v0.5.1...sdk/python/v0.6.0

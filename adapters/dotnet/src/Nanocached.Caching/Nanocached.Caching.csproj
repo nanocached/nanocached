@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
 
     <PackageId>Nanocached.Caching</PackageId>
-    <Version>0.6.2</Version>
+    <Version>0.7.0</Version>
     <Authors>Takashi Yamashina</Authors>
     <Description>IDistributedCache adapter for nanocached, on top of the Nanocached .NET SDK.</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

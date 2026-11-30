@@ -6,6 +6,8 @@ follow the `sdk/rust/vX.Y.Z` tags.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - Five doc comments on public methods (`read_hedge_after`, `touch_many`, `get_many_bytes`, `set_many_bytes`) linked to private items and rendered as broken links on docs.rs; they now state the values (24 hours, 400 keys per sub-frame) in plain text. The crate's CI builds the docs with `-D warnings` so this cannot recur. (#1455)

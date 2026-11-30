@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'org.nanocached'
-version = '0.6.2'
+version = '0.7.0'
 
 mavenPublishing {
     // The release does not use this task: CI publishes the four Maven
@@ -94,7 +94,7 @@ dependencies {
     // A starter is a dependency aggregator: pulling this in is meant to be
     // the only nanocached-related dependency a Boot app needs, so both the
     // adapter and Boot's own autoconfigure/base starter are `api`.
-    api 'org.nanocached:nanocached-spring:0.6.2'
+    api 'org.nanocached:nanocached-spring:0.7.0'
     api platform('org.springframework.boot:spring-boot-dependencies:4.2.0')
     api 'org.springframework.boot:spring-boot-starter'
     implementation 'org.springframework.boot:spring-boot-autoconfigure'

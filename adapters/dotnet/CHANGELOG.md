@@ -9,6 +9,8 @@ changed. What 1.0.0 will promise is described on the
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - **Breaking:** `NanocachedDistributedCache` is `sealed`, and its `(NanocachedClient, NanocachedCacheOptions)` constructor is gone: it read only `Namespace` and ignored every other option. Use `(client, namespace)`, or `AddNanocachedDistributedCache`. A container still disposes the cache it created through the registration that owns its client.
