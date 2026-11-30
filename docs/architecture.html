@@ -617,7 +617,8 @@ here.</p>
   value (one to seven of 2,000 chains lost an acknowledged update, out
   of about 11,000 acknowledged replaces, in each of three six-round join,
   decommission and kill runs with two clients appending to the same
-  key). The old owner cannot tell a replicated result from a
+  key; the runs that lose more come from a displaced copy coming back or
+  from two primaries after a join, both below). The old owner cannot tell a replicated result from a
   client&rsquo;s write it must forward. Accepted 2026-10-17, and for
   compare-and-set 2026-10-28: the stale
   is bounded by TTL and needs a membership change, a double write with
@@ -829,7 +830,16 @@ here.</p>
   by the ownership reclaim pass after the 120&nbsp;s grace; an eviction
   that flips membership back inside the grace makes it live again, so a
   key deleted on the owners after that rewrite can come back with the
-  rewritten value. The mark is released on rewrite because a mark that
+  rewritten value. Such a copy can also hide acknowledged writes: it missed
+  every write made after the join displaced it, yet once it is an owner
+  again, re-replication writes only where the key is absent, so the copy
+  refuses the other owner&rsquo;s newer one and, when it reaches a node that
+  restarted empty first, is the copy that node keeps. In six-round join,
+  decommission and kill runs with two clients appending to 2,000
+  compare-and-set chains, 9 of about 170 runs lost an acknowledged update on
+  31 to 46 chains, against a median of 5, and in the three of them traced on
+  the nodes this path was the source of 19 of the 34 stale copies (measured
+  2026-11-30). The mark is released on rewrite because a mark that
   outlived its value once deleted fresh writes, and the grace exists so
   that a membership that flips back is not treated as a loss. A displaced
   copy that was never rewritten does not come back this way: the mark
@@ -980,7 +990,11 @@ here.</p>
   because the old owner&rsquo;s forward has not arrived, and two
   <code>putIfAbsent</code> on the same key both answer true (one to seven
   of 2,000 racing keys per six-round join, decommission and kill run, two
-  clients). Replicas receive the
+  clients). The same split lets two <code>replace</code> calls that read the
+  same value both answer true, and the update applied on the other side is
+  lost: up to 11 of 2,000 compare-and-set chains in the runs checked, and 151 and 159
+  in two of about 170 runs, where the split lasted about 4&nbsp;s after a
+  killed node rejoined (measured 2026-11-30). Replicas receive the
   <em>result</em> as a set, because replaying the operation could drift a
   replica from the primary.</li>
   <li>The memory bound is approximate: key and value bytes plus a
