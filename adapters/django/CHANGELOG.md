@@ -9,6 +9,8 @@ changed. What 1.0.0 will promise is described on the
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Added
 
 - `OPTIONS["DISABLE_RECONNECT_COOLDOWN"]` is passed through to the SDK as

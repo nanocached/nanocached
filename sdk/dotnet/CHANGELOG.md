@@ -10,6 +10,8 @@ whether or not a component changed. There is no `sdk/dotnet/v0.4.3` tag:
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Added
 
 - Every public async method of `NanocachedClient` and `NanocachedNamespace`, and `ConnectAsync`, takes an optional trailing `CancellationToken cancellationToken = default`. Cancelling abandons the wait (`OperationCanceledException`) while the operation may still complete on the cluster; a token that is already cancelled sends nothing; a client that finishes connecting after a cancelled `ConnectAsync` is closed. Added now because a trailing parameter is a binary break once the API is frozen.
@@ -724,7 +726,8 @@ changes ship without a deprecation cycle and are listed below.
   pipeline-validation releases (see the repository release history for
   earlier changes).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.2...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.7.0...HEAD
+[0.7.0]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.2...sdk/dotnet/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.1...sdk/dotnet/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.0...sdk/dotnet/v0.6.1
 [0.6.0]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.5.1...sdk/dotnet/v0.6.0

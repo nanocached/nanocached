@@ -9,6 +9,8 @@ tag: 0.4.3 was a server-only release.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-01
+
 ### Changed
 
 - `stats().refreshFailures` now counts one failure per node-list refresh that did not produce a usable list (every discovery address unreachable, warming up, not a discovery server, or knowing no nodes or proxies), as in the Go and Rust SDKs. It used to add one per failed discovery address, so a single refresh could add several, and it also counted a failed dial of a newly listed node or proxy and a listed address that is not a node, none of which fail the refresh. (#1777)
@@ -659,7 +661,8 @@ changes ship without a deprecation cycle and are listed below.
 0.1.x were pipeline-validation releases: 0.1.1 failed to publish, and
 0.1.2 is the first release published by CI.
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/typescript/v0.6.2...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/typescript/v0.7.0...HEAD
+[0.7.0]: https://github.com/nanocached/nanocached/compare/sdk/typescript/v0.6.2...sdk/typescript/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/sdk/typescript/v0.6.1...sdk/typescript/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/sdk/typescript/v0.6.0...sdk/typescript/v0.6.1
 [0.6.0]: https://github.com/nanocached/nanocached/compare/sdk/typescript/v0.5.1...sdk/typescript/v0.6.0
