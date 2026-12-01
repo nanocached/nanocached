@@ -11,6 +11,8 @@ changed. What 1.0.0 will promise is described on the
 
 ## [0.7.0] - 2026-12-01
 
+Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
+
 ### Fixed
 
 - **Key format change:** two `equals()`-equal `Serializable` keys could get different wire keys when one held the same `String`, boxed primitive, `UUID`, `BigInteger` or `BigDecimal` instance twice and the other two equal copies: JDK serialization writes a repeated instance as a back-reference. A key object `Pair(s, s)` (alone or as a `SimpleKey` argument) was stored under one key and looked up or evicted under another when the equal key was built from separately parsed values, so the lookup missed, `evictIfPresent` returned `false` and `@CacheEvict` left the stale value in place. A value of those types equal to one already written is now always written as a back-reference, so such keys encode the same. An entry cached under a key that held two separate equal values of those types becomes a miss once. (#2097)
