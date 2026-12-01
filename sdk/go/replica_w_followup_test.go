@@ -279,3 +279,39 @@ func TestTwoReplicasRefusingAFireAndForgetWriteSendItToTheAddedOwnerOnce(t *test
 		t.Fatalf("the added owner got %d sets, want 1", got)
 	}
 }
+
+func TestABatchedSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce(t *testing.T) {
+	// The primary's `W` sends the keys to the retry pass, the replica's to
+	// the follow-up: the follow-up runs after the retry pass, which has
+	// already sent them to both new owners, so it sends nothing more (a
+	// second copy could overwrite a newer concurrent write).
+	keys := keysWithPrimaryZero(20)
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, false)
+	for _, node := range nodes {
+		node.multiWrongNodeFramesLeft.Store(1)
+	}
+	first, second := startMockNode(t, nil), startMockNode(t, nil)
+	discovery.setNodes([]discoveredNode{
+		{Name: "new-one", Address: first.address()},
+		{Name: "new-two", Address: second.address()},
+	})
+
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		values[key] = "v"
+	}
+	if _, err := client.SetMany(values, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []*mockNode{first, second} {
+		for _, key := range keys {
+			if !node.hasKey(key) {
+				t.Fatalf("%s missing on a new owner", key)
+			}
+		}
+		if got := node.oCount.Load(); got != 1 {
+			t.Fatalf("a new owner got %d o frames, want 1", got)
+		}
+	}
+}

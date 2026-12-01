@@ -280,6 +280,9 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 	if ttlSeconds == 0 {
 		c.touchReplicasAfterPrimary(namespace, keyBytes, state)
 	}
+	if len(state.refused) > 0 {
+		c.sendTouchKeysToAddedOwners(namespace, state.refused, keyBytes, ttlSeconds, state.sent)
+	}
 	if state.rejected {
 		return keys, state.results, errors.Join(ErrServerTooOldBatch, state.lastErr)
 	}
@@ -403,8 +406,11 @@ type multiTouchState struct {
 	// does not touch it a second time.
 	answeredBy map[int]string
 	// sent holds, per key, every owner the call has sent the touch to,
-	// detached legs included (issue #2308's follow-up claims from it).
-	sent []*sentOwners
+	// detached legs included (issue #2308's follow-up claims from it), and
+	// refused the keys an awaited replica leg of a pass answered `W`,
+	// followed up once the passes are over.
+	sent    []*sentOwners
+	refused []int
 }
 
 // multiTouchPass runs one pass of the cluster routing of TouchMany and
@@ -477,7 +483,7 @@ func (c *Client) multiTouchPass(
 		}
 	}
 
-	runLeg := func(leg *touchLeg, retry *[]int) {
+	runLeg := func(leg *touchLeg, retry *[]int, detached bool) {
 		groupKeys := make([][]byte, len(leg.indices))
 		for i, idx := range leg.indices {
 			groupKeys[i] = keyBytes[idx]
@@ -488,16 +494,22 @@ func (c *Client) multiTouchPass(
 		}
 		entries, resolved, sentEnd, err := c.multiTouchChunked(leg.name, namespace, groupKeys, ttlSeconds, leg.get, !anyPrimary)
 
-		// The keys this owner refused as a replica (issue #2308), followed
-		// up once state.mu is released.
+		// The keys this owner refused as a replica (issue #2308): an awaited
+		// leg leaves them in state.refused for TouchMany to follow up after
+		// the passes (a key whose primary is retried must not reach the
+		// added owner from both); a detached leg follows up itself, once
+		// state.mu is released.
 		var refused []int
 		defer func() {
-			if len(refused) > 0 {
+			if detached && len(refused) > 0 {
 				c.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, ttlSeconds, state.sent)
 			}
 		}()
 		state.mu.Lock()
 		defer state.mu.Unlock()
+		if !detached {
+			defer func() { state.refused = append(state.refused, refused...) }()
+		}
 		// A touch that expires (ttlSeconds == 0) is not safe to resend once
 		// its frame was written (issue #901): the node may have applied it,
 		// and a resend would report the keys as missing — and, with `G`,
@@ -566,7 +578,7 @@ func (c *Client) multiTouchPass(
 			// A pure-replica leg holds no primary key, so it appends
 			// nothing to the retry list.
 			var none []int
-			runLeg(leg, &none)
+			runLeg(leg, &none, true)
 		}) {
 			continue
 		}
@@ -574,7 +586,7 @@ func (c *Client) multiTouchPass(
 		wg.Add(1)
 		go func(leg *touchLeg) {
 			defer wg.Done()
-			runLeg(leg, &legRetry)
+			runLeg(leg, &legRetry, false)
 		}(leg)
 	}
 	wg.Wait()

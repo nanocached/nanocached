@@ -2051,12 +2051,20 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 	for i := range sent {
 		sent[i] = newSentOwners(nil)
 	}
-	retry := c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, nil, stored, acknowledged, sent)
+	// The keys an awaited replica leg refused, followed up once the passes
+	// are over and before the call returns, whatever it returns.
+	var refused []int
+	defer func() {
+		if len(refused) > 0 {
+			c.sendKeysToAddedOwners(namespace, refused, keyBytes, valueBytes, wireTTL, sent)
+		}
+	}()
+	retry := c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, nil, stored, acknowledged, sent, &refused)
 	if len(retry) == 0 {
 		return stored, nil
 	}
 	c.maybeRefresh(true)
-	retry = c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, retry, stored, acknowledged, sent)
+	retry = c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, retry, stored, acknowledged, sent, &refused)
 	if len(retry) == 0 {
 		return stored, nil
 	}
@@ -2212,7 +2220,7 @@ func (c *Client) multiSetChunked(slot string, namespace []byte, keys, values [][
 func (c *Client) multiSetPass(
 	namespace []byte, keys []string, keyBytes, valueBytes [][]byte, ttlSeconds int64,
 	retryIndices []int, stored map[string]bool, acknowledged *ackTracker,
-	sent []*sentOwners,
+	sent []*sentOwners, refused *[]int,
 ) []int {
 	indices := retryIndices
 	if indices == nil {
@@ -2296,7 +2304,7 @@ func (c *Client) multiSetPass(
 						defer c.backgroundReplicaWG.Done()
 						defer func() { <-c.backgroundReplicaSem }()
 						c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
-							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent)
+							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent, nil)
 					}(name, batch, legValues)
 					continue
 				}
@@ -2310,7 +2318,7 @@ func (c *Client) multiSetPass(
 		go func(name string, batch *ownerBatch) {
 			defer wg.Done()
 			c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
-				keys, keyBytes, valueBytes, ttlSeconds, &mu, &retry, stored, acknowledged, sent)
+				keys, keyBytes, valueBytes, ttlSeconds, &mu, &retry, stored, acknowledged, sent, refused)
 		}(name, batch)
 	}
 	wg.Wait()
@@ -2326,7 +2334,8 @@ func (c *Client) multiSetPass(
 // Stats().ReplicaWriteFailures instead of affecting the caller's
 // result, mirroring fanReplicas' own stance for single-key Set, and the
 // keys it answered `W` are followed up (sendKeysToAddedOwners, issue
-// #2308) once mu is released.
+// #2308): by SetManyBytes after both passes for an awaited leg, by the
+// leg itself for a detached one.
 //
 // A connection-level failure partway through this leg's (possibly
 // chunked, see multiSetChunked) sub-batch is handled key by key rather
@@ -2343,7 +2352,7 @@ func (c *Client) runMultiSetLeg(
 	namespace []byte, name string, indices []int, isPrimary []bool,
 	keys []string, keyBytes, valueBytes [][]byte, ttlSeconds int64,
 	mu *sync.Mutex, retry *[]int, stored map[string]bool, acknowledged *ackTracker,
-	sent []*sentOwners,
+	sent []*sentOwners, refusedOut *[]int,
 ) {
 	groupKeys := make([][]byte, len(indices))
 	groupValues := make([][]byte, len(indices))
@@ -2356,16 +2365,23 @@ func (c *Client) runMultiSetLeg(
 		acknowledged.fail(err)
 	}
 
-	// The keys this owner refused as a replica (issue #2308), followed up
-	// once mu is released.
+	// The keys this owner refused as a replica (issue #2308). An awaited
+	// leg hands them to SetManyBytes through refusedOut, which follows them
+	// up once both passes are over: earlier, a key whose primary was
+	// retried would reach the added owner twice, the retry pass not knowing
+	// of the follow-up's acknowledgement. A detached leg (refusedOut nil)
+	// follows up itself, once mu is released.
 	var refused []int
 	defer func() {
-		if len(refused) > 0 {
+		if refusedOut == nil && len(refused) > 0 {
 			c.sendKeysToAddedOwners(namespace, refused, keyBytes, valueBytes, ttlSeconds, sent)
 		}
 	}()
 	mu.Lock()
 	defer mu.Unlock()
+	if refusedOut != nil {
+		defer func() { *refusedOut = append(*refusedOut, refused...) }()
+	}
 	for i, idx := range indices {
 		if entries[i].ok {
 			if acknowledged != nil {
