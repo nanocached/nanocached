@@ -1423,6 +1423,31 @@ func (c *Client) sendToOtherOwnersAfterLostPrimary(namespace, key []byte, op fun
 	wg.Wait()
 }
 
+// replicaFanout is a key's replica fan-out (fanReplicasValue): the legs
+// the caller waits for, and whether one of them answered `W`.
+type replicaFanout struct {
+	wg        sync.WaitGroup
+	refused   atomic.Bool
+	c         *Client
+	namespace []byte
+	key       []byte
+	sent      *sentOwners
+	op        func(*connection) error
+}
+
+// finish waits for the awaited legs and then, if one of them answered `W`
+// and primaryOK, follows the write up to the owners the refreshed list adds
+// (issue #2308). A failed primary is followed by the caller's retry over a
+// refreshed list, which reaches those owners itself: following up as well
+// would send them the write twice, the second copy possibly over a newer
+// concurrent write.
+func (f *replicaFanout) finish(primaryOK bool) {
+	f.wg.Wait()
+	if primaryOK && f.refused.Load() {
+		f.c.sendToAddedOwners(f.namespace, f.key, f.sent, f.op)
+	}
+}
+
 // sentOwners is the set of owners one key of one call has been sent to
 // (issue #2308), shared by every leg of the call, detached ones included:
 // a follow-up claims an added owner by inserting it here, so two replicas
@@ -2533,10 +2558,9 @@ func (c *Client) incr(namespace, key []byte, delta int64) (value int64, ok bool,
 		}
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && ok {
-			wg := c.fanReplicas(namespace, key, newSentOwners(names), names[1:], func(conn *connection) error {
+			c.fanReplicas(namespace, key, newSentOwners(names), names[1:], func(conn *connection) error {
 				return conn.setNS(namespace, key, raw, ttlSeconds)
-			})
-			wg.Wait()
+			}).finish(true)
 		}
 	}
 	if primaryErr != nil || !ok {
@@ -3492,17 +3516,16 @@ func (c *Client) writeWithValue(
 		}
 		others := c.ownersExcept(namespace, key, names[0])
 		sent := newSentOwners(append([]string{names[0]}, others...))
-		wg := c.fanReplicasValue(namespace, key, sent, others, callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) })
-		wg.Wait()
+		c.fanReplicasValue(namespace, key, sent, others, callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) }).finish(true)
 		return nil
 	}
 
 	// Fan out to the replicas concurrently with the primary write — see
 	// fanReplicas for the failure/fire-and-forget semantics both this and
 	// Incr's post-success result fan-out (issue #129) share.
-	wg := c.fanReplicasValue(namespace, key, newSentOwners(names), names[1:], callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) })
+	fan := c.fanReplicasValue(namespace, key, newSentOwners(names), names[1:], callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) })
 	err := applyPrimary(names[0], primaryOp)
-	wg.Wait()
+	fan.finish(err == nil)
 	return err
 }
 
@@ -3540,7 +3563,7 @@ func (c *Client) ownersExcept(namespace, key []byte, answered string) []string {
 // fan-out (issue #129's Incr/Decr, which calls this only after the primary
 // already succeeded — see incr's own doc comment for why it fans out the
 // literal result via Set instead of replaying `i`).
-func (c *Client) fanReplicas(namespace, key []byte, sent *sentOwners, replicas []string, op func(conn *connection) error) *sync.WaitGroup {
+func (c *Client) fanReplicas(namespace, key []byte, sent *sentOwners, replicas []string, op func(conn *connection) error) *replicaFanout {
 	return c.fanReplicasValue(namespace, key, sent, replicas, nil, func(conn *connection, _ []byte) error { return op(conn) })
 }
 
@@ -3552,23 +3575,28 @@ func (c *Client) fanReplicas(namespace, key []byte, sent *sentOwners, replicas [
 // slice, so it is handed a copy, made here before the goroutine starts and
 // shared by every detached leg of this call.
 //
-// A leg that answers `W` (issue #2308) runs sendToAddedOwners with the same
-// op before it is done, so a leg the caller waits for has followed up by
-// the time Wait returns, and a detached one follows up in its goroutine.
-// sent holds every owner this call has sent the write to.
-func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, replicas []string, callerValue []byte, op func(conn *connection, value []byte) error) *sync.WaitGroup {
-	replicaWrite := func(replica string, value []byte) {
+// A leg that answers `W` (issue #2308) is followed up with the same op:
+// a detached one by its own goroutine, an awaited one by finish once the
+// primary's outcome is known. sent holds every owner this call has sent
+// the write to.
+func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, replicas []string, callerValue []byte, op func(conn *connection, value []byte) error) *replicaFanout {
+	fan := &replicaFanout{c: c, namespace: namespace, key: key, sent: sent,
+		op: func(conn *connection) error { return op(conn, nil) }}
+	replicaWrite := func(replica string, value []byte, detached bool) {
 		legOp := func(conn *connection) error { return op(conn, value) }
 		if err := c.applyReconnecting(replica, legOp); err != nil {
 			c.stats.replicaWriteFailures.Add(1)
 			if errors.Is(err, ErrWrongNode) {
-				c.sendToAddedOwners(namespace, key, sent, legOp)
+				if detached {
+					c.sendToAddedOwners(namespace, key, sent, legOp)
+				} else {
+					fan.refused.Store(true)
+				}
 			}
 		}
 	}
 	var detachedValue []byte
 
-	var wg sync.WaitGroup
 	for _, name := range replicas {
 		if c.fireAndForgetReplicas {
 			select {
@@ -3592,7 +3620,7 @@ func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, repli
 					go func(replica string, value []byte) {
 						defer c.backgroundReplicaWG.Done()
 						defer func() { <-c.backgroundReplicaSem }()
-						replicaWrite(replica, value)
+						replicaWrite(replica, value, true)
 					}(name, detachedValue)
 					continue
 				}
@@ -3602,13 +3630,13 @@ func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, repli
 			}
 		}
 
-		wg.Add(1)
+		fan.wg.Add(1)
 		go func(replica string) {
-			defer wg.Done()
-			replicaWrite(replica, nil)
+			defer fan.wg.Done()
+			replicaWrite(replica, nil, false)
 		}(name)
 	}
-	return &wg
+	return fan
 }
 
 // ── 遅延再接続 ────────────────────────────────────────────────────

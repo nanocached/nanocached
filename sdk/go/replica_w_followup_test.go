@@ -315,3 +315,32 @@ func TestABatchedSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce(t *t
 		}
 	}
 }
+
+func TestASetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce(t *testing.T) {
+	// The primary's `W` reruns the write over the refreshed list, which
+	// reaches the new owners itself: the replica's refusal must not send
+	// it to them as well.
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, false)
+	for _, node := range nodes {
+		node.setWrongNodeLeft.Store(1)
+	}
+	first, second := startMockNode(t, nil), startMockNode(t, nil)
+	discovery.setNodes([]discoveredNode{
+		{Name: "new-one", Address: first.address()},
+		{Name: "new-two", Address: second.address()},
+	})
+
+	if err := client.Set(key, "v", 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []*mockNode{first, second} {
+		if !node.hasKey(key) {
+			t.Fatal("missing on a new owner")
+		}
+		if got := node.sCount.Load(); got != 1 {
+			t.Fatalf("a new owner got %d sets, want 1", got)
+		}
+	}
+}
