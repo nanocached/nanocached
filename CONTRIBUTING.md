@@ -76,8 +76,10 @@ section, its build and test steps.
 
 ## Releases
 
-A release ships the server, the six SDKs and the seven framework adapters at
-one version. [`tools/release-all.sh`](tools/release-all.sh) documents the
+A minor or major release ships the server, the six SDKs and the seven
+framework adapters at one version. A patch release may ship only some
+languages (the server counts as one), an SDK always together with its
+language's adapters. [`tools/release-all.sh`](tools/release-all.sh) documents the
 procedure.
 
 ## License

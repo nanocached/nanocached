@@ -7,10 +7,20 @@ images) are documented here. The format follows
 the `server/vX.Y.Z` tags. SDK and adapter changes are in their own
 changelogs.
 
-From 0.4.4 on, every release ships the server, the six SDKs and the seven
-framework adapters at one version, whether or not a component changed.
+From 0.4.4 on, every minor or major release ships the server, the six SDKs and
+the seven framework adapters at one version, whether or not a component
+changed; a patch release may ship only some of them, an SDK always together
+with its language's adapters.
 
 ## [Unreleased]
+
+### Changed
+
+- `ci`: `tools/release-all.sh` takes an optional list of languages after the
+  version (`server`, `rust`, `python`, `go`, `java`, `typescript`, `dotnet`)
+  and then pushes only those tags, each SDK with its language's adapters. A
+  list is accepted only for a patch version (`X.Y.Z` with `Z` above 0); a minor
+  or major release names none and ships all fourteen components, as before.
 
 ## [0.7.0] - 2026-12-01
 
