@@ -3429,15 +3429,15 @@ impl NanocachedClient {
                             // detached task, as unordered as the leg.
                             let refused =
                                 std::mem::take(&mut own.inner.lock().unwrap().replica_refused);
-                            let items = refused
-                                .into_iter()
-                                .filter_map(|idx| {
-                                    let position = leg.indices.iter().position(|&i| i == idx)?;
-                                    Some(AddedOwnersItem {
-                                        key: Arc::from(leg.keys[position].as_slice()),
-                                        body: OwnedWriteBody::Touch { ttl_seconds },
-                                        sent: sent.get(&idx).cloned().unwrap_or_default(),
-                                    })
+                            let items = leg
+                                .indices
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, idx)| refused.contains(idx))
+                                .map(|(position, idx)| AddedOwnersItem {
+                                    key: Arc::from(leg.keys[position].as_slice()),
+                                    body: OwnedWriteBody::Touch { ttl_seconds },
+                                    sent: sent.get(idx).cloned().unwrap_or_default(),
                                 })
                                 .collect();
                             client
@@ -4520,19 +4520,20 @@ impl NanocachedClient {
                                 .await;
                             // Issue #2308: the follow-up runs in this
                             // detached task, as unordered as the leg.
-                            let items = refused
-                                .refused
-                                .into_iter()
-                                .filter_map(|idx| {
-                                    let position = batch.indices.iter().position(|&i| i == idx)?;
-                                    Some(AddedOwnersItem {
-                                        key: Arc::clone(&batch.keys[position]),
-                                        body: OwnedWriteBody::Set {
-                                            value: batch.values[position].to_vec(),
-                                            ttl_seconds,
-                                        },
-                                        sent: sent.get(&idx).cloned().unwrap_or_default(),
-                                    })
+                            let refused: std::collections::HashSet<usize> =
+                                refused.refused.into_iter().collect();
+                            let items = batch
+                                .indices
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, idx)| refused.contains(idx))
+                                .map(|(position, idx)| AddedOwnersItem {
+                                    key: Arc::clone(&batch.keys[position]),
+                                    body: OwnedWriteBody::Set {
+                                        value: batch.values[position].to_vec(),
+                                        ttl_seconds,
+                                    },
+                                    sent: sent.get(idx).cloned().unwrap_or_default(),
                                 })
                                 .collect();
                             client

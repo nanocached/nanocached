@@ -12513,3 +12513,39 @@ async fn a_replica_refusing_a_large_batched_set_follows_up_in_batched_frames() {
         node.stop();
     }
 }
+
+#[tokio::test]
+async fn a_replica_refusing_a_fire_and_forget_batched_set_follows_up_in_the_background() {
+    let keys = keys_with_primary_zero(500);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .wrong_node_replies
+        .store(100, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let values: HashMap<String, String> = keys
+        .iter()
+        .map(|key| (key.clone(), "v".to_string()))
+        .collect();
+    client.set_many(&values, 0).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !keys.iter().all(|key| stored(&added, key)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the detached legs never followed up"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
