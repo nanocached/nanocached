@@ -102,7 +102,13 @@ enable_error_code = ["ignore-without-code"]
 # test module here. check_untyped_defs is off because what it adds is the
 # suite's deliberate reaching into private state (module constants patched
 # per test, StreamWriter._protocol, methods borrowed across TestCases).
-module = ["test_client", "test_compression", "test_hashring", "mock_servers"]
+module = [
+  "test_client",
+  "test_compression",
+  "test_hashring",
+  "test_replica_w_followup",
+  "mock_servers",
+]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 disallow_untyped_calls = false

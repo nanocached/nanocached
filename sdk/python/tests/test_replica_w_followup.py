@@ -1,0 +1,266 @@
+"""Issue #2308: a replica leg that answers ``W`` sends the write to the
+owners the refreshed node list adds."""
+
+import asyncio
+import unittest
+
+from mock_servers import MockDiscovery, MockNode
+from nanocached import NanocachedClient
+from nanocached._client import _FORCED_REFRESH_MIN_INTERVAL
+from nanocached._hashring import HashRing
+
+NAMES = [
+    "5f8a9c2e-1b3d-4e6f-8a90-c1d2e3f4a5b6",
+    "0d47b1a9-7e2c-4f58-9b31-6a8d0c9e2f47",
+]
+ADDED = "a9e1c3d5-2f4b-4a6c-8e0d-1b3c5d7e9f20"
+
+
+def keys_with_primary_zero(count: int) -> list[str]:
+    """Keys whose primary is NAMES[0] under the two-node list, so the other
+    node is a replica for every one of them."""
+    ring = HashRing(NAMES)
+    keys: list[str] = []
+    i = 0
+    while len(keys) < count:
+        key = f"k{i}"
+        if ring.owners(key.encode(), 2)[0] == NAMES[0]:
+            keys.append(key)
+        i += 1
+    return keys
+
+
+class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.primary = await MockNode().start()
+        self.replica = await MockNode().start()
+        self.discovery = await MockDiscovery(
+            [(NAMES[0], self.primary.address), (NAMES[1], self.replica.address)],
+            replication=2,
+        ).start()
+        self.extra: list[MockNode] = []
+        self.client: NanocachedClient | None = None
+
+    async def asyncTearDown(self):
+        if self.client is not None:
+            await self.client.close()
+        await self.discovery.close()
+        for node in [self.primary, self.replica, *self.extra]:
+            await node.close()
+
+    async def connect(self, **kwargs) -> NanocachedClient:
+        self.client = await NanocachedClient.connect([("127.0.0.1", self.discovery.port)], **kwargs)
+        # Past the minimum interval between forced refreshes, so the
+        # follow-up's refresh is not folded into the bootstrap fetch.
+        await asyncio.sleep(_FORCED_REFRESH_MIN_INTERVAL + 0.05)
+        return self.client
+
+    async def new_node(self) -> MockNode:
+        node = await MockNode().start()
+        self.extra.append(node)
+        return node
+
+    async def swap_in_added(self) -> MockNode:
+        """Discovery lists a new node in place of the replica; the client
+        keeps routing by the two-node list until it refreshes."""
+        added = await self.new_node()
+        self.discovery.nodes = [(NAMES[0], self.primary.address), (ADDED, added.address)]
+        return added
+
+    async def wait_for(self, condition, what: str) -> None:
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail(what)
+
+    async def test_a_refused_set_reaches_the_owner_the_refreshed_list_adds(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.replica.answer_wrong_node_on_set_once()
+        added = await self.swap_in_added()
+
+        await client.set(key, "v")
+        # Before set returned, not eventually.
+        self.assertIn(key.encode(), added.store)
+        self.assertIn(key.encode(), self.primary.store)
+        self.assertNotIn(key.encode(), self.replica.store)
+        self.assertEqual(client.stats().replica_write_failures, 1)
+
+    async def test_a_refused_set_sends_nothing_more_when_the_list_is_unchanged(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.replica.answer_wrong_node_on_set_once()
+        self.replica.answer_wrong_node_on_set_once()
+        fetches = self.discovery.list_count
+
+        await client.set(key, "v")
+        self.assertEqual(self.replica.set_count, 1, "the refusing node was sent it again")
+        self.assertEqual(self.discovery.list_count, fetches + 1)
+
+    async def test_a_refused_increment_result_reaches_the_added_owner(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.primary.store[key.encode()] = b"1"
+        self.replica.answer_wrong_node_on_set_once()
+        added = await self.swap_in_added()
+
+        self.assertEqual(await client.incr(key, 1), 2)
+        self.assertEqual(added.store.get(key.encode()), b"2")
+
+    async def test_a_refused_delete_or_conditional_write_reaches_the_added_owner(self):
+        for round_ in ["delete", "put_if_absent"]:
+            with self.subTest(round_):
+                key = keys_with_primary_zero(2)[0 if round_ == "delete" else 1]
+                client = await self.connect()
+                added = await self.new_node()
+                if round_ == "delete":
+                    for node in [self.primary, self.replica, added]:
+                        node.store[key.encode()] = b"v"
+                self.replica.answer_wrong_node_once()
+                self.discovery.nodes = [
+                    (NAMES[0], self.primary.address),
+                    (ADDED, added.address),
+                ]
+                if round_ == "delete":
+                    self.assertTrue(await client.delete(key))
+                    self.assertNotIn(key.encode(), added.store)
+                else:
+                    self.assertTrue(await client.put_if_absent(key, "v"))
+                    self.assertIn(key.encode(), added.store)
+                await client.close()
+                self.client = None
+                self.discovery.nodes = [
+                    (NAMES[0], self.primary.address),
+                    (NAMES[1], self.replica.address),
+                ]
+
+    async def test_a_refused_batched_set_reaches_the_added_owner_in_batched_frames(self):
+        keys = keys_with_primary_zero(3000)
+        client = await self.connect()
+        self.replica.answer_wrong_node_for_keys({key.encode() for key in keys}, times=100)
+        added = await self.swap_in_added()
+
+        await client.set_many(dict.fromkeys(keys, "v"))
+        for key in keys:
+            self.assertIn(key.encode(), added.store, key)
+        # A displaced replica refuses its whole share: the follow-up must
+        # not turn that into a frame per key.
+        self.assertLessEqual(added.multi_set_count, -(-len(keys) // 400))
+        self.assertEqual(client.stats().replica_write_failures, len(keys))
+
+    async def test_a_refused_batched_touch_reaches_the_added_owner(self):
+        for ttl in [30, 0]:
+            with self.subTest(ttl=ttl):
+                keys = keys_with_primary_zero(4)
+                for node in [self.primary, self.replica]:
+                    for key in keys:
+                        node.store[key.encode()] = b"v"
+                client = await self.connect()
+                self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
+                added = await self.swap_in_added()
+
+                await client.touch_many(keys, ttl)
+                frames = added.multi_touch_frames
+                self.assertEqual(len(frames), 1, frames)
+                self.assertEqual(sorted(frames[0][1]), sorted(key.encode() for key in keys))
+                self.assertEqual(frames[0][2], ttl)
+                await client.close()
+                self.client = None
+                self.discovery.nodes = [
+                    (NAMES[0], self.primary.address),
+                    (NAMES[1], self.replica.address),
+                ]
+
+    async def test_a_refused_fire_and_forget_leg_follows_up_in_the_background(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect(fire_and_forget_replicas=True)
+        self.replica.answer_wrong_node_on_set_once()
+        added = await self.swap_in_added()
+        await client.set(key, "v")
+        await self.wait_for(lambda: key.encode() in added.store, "never followed up")
+
+    async def test_a_refused_fire_and_forget_batched_set_follows_up_in_the_background(self):
+        keys = keys_with_primary_zero(500)
+        client = await self.connect(fire_and_forget_replicas=True)
+        self.replica.answer_wrong_node_for_keys({key.encode() for key in keys}, times=100)
+        added = await self.swap_in_added()
+        await client.set_many(dict.fromkeys(keys, "v"))
+        await self.wait_for(
+            lambda: all(key.encode() in added.store for key in keys), "never followed up"
+        )
+
+    async def test_a_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once(self):
+        # The primary's `W` reruns the write over the refreshed list, which
+        # reaches the new owners itself: the replica's refusal must not
+        # send it to them as well.
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.primary.answer_wrong_node_on_set_once()
+        self.replica.answer_wrong_node_on_set_once()
+        first, second = await self.new_node(), await self.new_node()
+        self.discovery.nodes = [("new-one", first.address), ("new-two", second.address)]
+
+        await client.set(key, "v")
+        for node in [first, second]:
+            self.assertIn(key.encode(), node.store)
+            self.assertEqual(node.set_count, 1)
+
+    async def test_a_batched_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once(
+        self,
+    ):
+        keys = keys_with_primary_zero(20)
+        client = await self.connect()
+        for node in [self.primary, self.replica]:
+            node.answer_wrong_node_for_keys({key.encode() for key in keys})
+        first, second = await self.new_node(), await self.new_node()
+        self.discovery.nodes = [("new-one", first.address), ("new-two", second.address)]
+
+        await client.set_many(dict.fromkeys(keys, "v"))
+        for node in [first, second]:
+            for key in keys:
+                self.assertIn(key.encode(), node.store, key)
+            self.assertEqual(node.multi_set_count, 1)
+
+
+class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):
+    async def test_two_refusing_fire_and_forget_replicas_send_to_the_added_owner_once(self):
+        names = ["n-one", "n-two", "n-three"]
+        nodes = {name: await MockNode().start() for name in names}
+        added = await MockNode().start()
+        discovery = await MockDiscovery(
+            [(name, node.address) for name, node in nodes.items()], replication=3
+        ).start()
+        client = await NanocachedClient.connect(
+            [("127.0.0.1", discovery.port)], fire_and_forget_replicas=True
+        )
+        try:
+            await asyncio.sleep(_FORCED_REFRESH_MIN_INTERVAL + 0.05)
+            key = "shared-key"
+            owners = HashRing(names).owners(key.encode(), 3)
+            for replica in owners[1:]:
+                nodes[replica].answer_wrong_node_on_set_once()
+            discovery.nodes = [
+                *((name, nodes[name].address) for name in owners[:2]),
+                (ADDED, added.address),
+            ]
+            await client.set(key, "v")
+            # Until every detached leg, follow-ups included, has finished:
+            # the second follow-up waits out the minimum interval between
+            # forced refreshes first.
+            for _ in range(500):
+                if not client._background_replica_writes:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertFalse(client._background_replica_writes)
+            self.assertIn(key.encode(), added.store)
+            self.assertEqual(added.set_count, 1)
+        finally:
+            await client.close()
+            await discovery.close()
+            for node in [*nodes.values(), added]:
+                await node.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

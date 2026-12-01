@@ -154,6 +154,8 @@ class MockNode:
         # never two).
         self.multi_get_count = 0
         self.multi_set_count = 0
+        # Issue #2308: every S/s frame this node has read, answered or not.
+        self.set_count = 0
         # Issue #222: the exact wire size (header line + namespace + key
         # (+ value) bytes) of every m/o frame received, in send order —
         # lets a test assert a byte-bound-driven split actually keeps
@@ -720,6 +722,7 @@ class MockNode:
                         writer.write(b"R" + tag_suffix + b"\n")
                         await writer.drain()
                         continue
+                    self.set_count += 1
                     if self._set_delay > 0:
                         await asyncio.sleep(self._set_delay)
                     if self._wrong_node_on_set_replies > 0:
