@@ -129,6 +129,8 @@ struct NodeState {
     /// How many `o` (multi-set, issue #151) requests this node has ever
     /// received.
     multi_sets: AtomicUsize,
+    /// How many `S` frames this node has read, answered or not.
+    sets: AtomicUsize,
     /// The total on-wire size (header line + newline + namespace + every
     /// key) of each `m` frame this node has ever received, in receipt
     /// order — lets a test confirm the client's batch-chunking byte bound
@@ -474,6 +476,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
                 }
                 *state.last_set_header.lock().unwrap() = Some(header.clone());
+                state.sets.fetch_add(1, Ordering::SeqCst);
                 if take_one(&state.retryable_replies) {
                     let reply = format!("R{tag_suffix}\n");
                     if stream.get_mut().write_all(reply.as_bytes()).await.is_err() {
@@ -12541,6 +12544,59 @@ async fn a_replica_refusing_a_fire_and_forget_batched_set_follows_up_in_the_back
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn two_replicas_refusing_a_fire_and_forget_write_send_it_to_the_added_owner_once() {
+    // Replication 3: both detached replica legs answer `W` and follow up
+    // on their own; the added owner is claimed by whichever comes first.
+    let names = ["n-one", "n-two", "n-three"];
+    let mut nodes = Vec::new();
+    for name in names {
+        nodes.push((name.to_string(), MockNode::start().await));
+    }
+    let listed = nodes
+        .iter()
+        .map(|(name, node)| (name.clone(), node.address()))
+        .collect();
+    let discovery = MockDiscovery::start(listed, 3).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let key = "shared-key";
+    let owners: Vec<String> = HashRing::new(names.iter().map(|n| n.to_string()).collect())
+        .owners(b"", key.as_bytes(), 3)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for replica in &owners[1..] {
+        node_named(&nodes, replica)
+            .state
+            .set_wrong_node_replies
+            .store(1, Ordering::SeqCst);
+    }
+    let added = swap_in_added(&discovery, &nodes, &owners[2]).await;
+
+    client.set(key, "v", 0).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !stored(&added, key) {
+        assert!(tokio::time::Instant::now() < deadline, "never followed up");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Both follow-ups have run by the time both refusals are counted.
+    while client.stats().replica_write_failures < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(added.state.sets.load(Ordering::SeqCst), 1);
 
     client.close().await;
     discovery.stop();

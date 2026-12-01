@@ -859,12 +859,18 @@ struct MultiSetLegOutcome {
     refused: Vec<usize>,
 }
 
+/// The owners one key of one call has been sent to (issue #2308), shared
+/// by every leg of the call, detached ones included: a follow-up claims an
+/// added owner by inserting it here, so two replicas that both refused the
+/// write do not both send it to the same owner.
+type SentOwners = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
 /// One key of a batched write a replica refused (issue #2308): what to
 /// send and the owners the call already sent it to.
 struct AddedOwnersItem {
     key: Arc<[u8]>,
     body: OwnedWriteBody,
-    sent: Vec<String>,
+    sent: SentOwners,
 }
 
 impl OwnedWriteBody {
@@ -926,7 +932,7 @@ struct MultiSetTrackerInner {
     /// Issue #2308: every owner a pass sent each position to, and the
     /// positions a replica leg refused with `W`, for the follow-up after
     /// the passes.
-    sent: HashMap<usize, std::collections::HashSet<String>>,
+    sent: HashMap<usize, SentOwners>,
     replica_refused: std::collections::BTreeSet<usize>,
 }
 
@@ -998,7 +1004,7 @@ struct MultiTouchStateInner {
     /// Issue #2308: every owner each position was sent to, and the
     /// positions a replica leg refused with `W`, for the follow-up once
     /// the passes and the deferred fan-out are over.
-    sent: HashMap<usize, std::collections::HashSet<String>>,
+    sent: HashMap<usize, SentOwners>,
     replica_refused: std::collections::BTreeSet<usize>,
 }
 
@@ -2668,7 +2674,9 @@ impl NanocachedClient {
         }
         // Issue #2308, as for every replica leg.
         if refused {
-            self.send_to_added_owners(namespace, key, &owners, &body)
+            let sent: SentOwners =
+                Arc::new(std::sync::Mutex::new(owners.iter().cloned().collect()));
+            self.send_to_added_owners(namespace, key, &sent, &body)
                 .await;
         }
     }
@@ -3199,13 +3207,7 @@ impl NanocachedClient {
                 .map(|&idx| AddedOwnersItem {
                     key: Arc::from(key_bytes[idx].as_slice()),
                     body: OwnedWriteBody::Touch { ttl_seconds },
-                    sent: inner
-                        .sent
-                        .get(&idx)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .collect(),
+                    sent: inner.sent.get(&idx).cloned().unwrap_or_default(),
                 })
                 .collect()
         };
@@ -3351,14 +3353,8 @@ impl NanocachedClient {
                     if primary_only && rank > 0 {
                         break;
                     }
-                    state
-                        .inner
-                        .lock()
-                        .unwrap()
-                        .sent
-                        .entry(idx)
-                        .or_default()
-                        .insert(name.clone());
+                    let sent = Arc::clone(state.inner.lock().unwrap().sent.entry(idx).or_default());
+                    sent.lock().unwrap().insert(name.clone());
                     let form = get && rank == 0;
                     let leg = legs
                         .entry(format!("{}{name}", if form { 'G' } else { 'P' }))
@@ -3409,14 +3405,11 @@ impl NanocachedClient {
                     } else {
                         let client = self.clone();
                         let owned_namespace: Arc<[u8]> = Arc::from(namespace.to_vec());
-                        let sent: HashMap<usize, Vec<String>> = {
-                            let inner = state.inner.lock().unwrap();
+                        let sent: HashMap<usize, SentOwners> = {
+                            let mut inner = state.inner.lock().unwrap();
                             leg.indices
                                 .iter()
-                                .map(|idx| {
-                                    let names = inner.sent.get(idx).into_iter().flatten();
-                                    (*idx, names.cloned().collect())
-                                })
+                                .map(|idx| (*idx, Arc::clone(inner.sent.entry(*idx).or_default())))
                                 .collect()
                         };
                         tokio::spawn(async move {
@@ -3524,14 +3517,9 @@ impl NanocachedClient {
                         if name == skip {
                             continue;
                         }
-                        state
-                            .inner
-                            .lock()
-                            .unwrap()
-                            .sent
-                            .entry(idx)
-                            .or_default()
-                            .insert(name.clone());
+                        let sent =
+                            Arc::clone(state.inner.lock().unwrap().sent.entry(idx).or_default());
+                        sent.lock().unwrap().insert(name.clone());
                         let leg = legs.entry(name.clone()).or_insert_with(|| MultiTouchLeg {
                             owner: name,
                             ..Default::default()
@@ -4264,13 +4252,7 @@ impl NanocachedClient {
                         value: value_bytes[idx].clone(),
                         ttl_seconds,
                     },
-                    sent: inner
-                        .sent
-                        .get(&idx)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .collect(),
+                    sent: inner.sent.get(&idx).cloned().unwrap_or_default(),
                 })
                 .collect()
         };
@@ -4438,14 +4420,8 @@ impl NanocachedClient {
                 // at replication > 1.
                 let shared_key: Arc<[u8]> = Arc::from(key_bytes[idx].as_slice());
                 let shared_value: Arc<[u8]> = Arc::from(value_bytes[idx].as_slice());
-                tracker
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .sent
-                    .entry(idx)
-                    .or_default()
-                    .extend(names.iter().cloned());
+                let sent = Arc::clone(tracker.inner.lock().unwrap().sent.entry(idx).or_default());
+                sent.lock().unwrap().extend(names.iter().cloned());
                 for (rank, name) in names.into_iter().enumerate() {
                     // An owner that already stored this position on the
                     // previous pass is not sent it again (see
@@ -4496,15 +4472,12 @@ impl NanocachedClient {
                         // Its outcome is never waited for, so it records
                         // nothing in the tracker: the retry pass (if any)
                         // sends this owner its positions again, as before.
-                        let sent: HashMap<usize, Vec<String>> = {
-                            let inner = tracker.inner.lock().unwrap();
+                        let sent: HashMap<usize, SentOwners> = {
+                            let mut inner = tracker.inner.lock().unwrap();
                             batch
                                 .indices
                                 .iter()
-                                .map(|idx| {
-                                    let names = inner.sent.get(idx).into_iter().flatten();
-                                    (*idx, names.cloned().collect())
-                                })
+                                .map(|idx| (*idx, Arc::clone(inner.sent.entry(*idx).or_default())))
                                 .collect()
                         };
                         tokio::spawn(async move {
@@ -5751,9 +5724,11 @@ impl NanocachedClient {
     ) {
         // Every owner this call sends the write to, for the follow-up
         // after a refused leg (issue #2308).
-        let sent: Vec<String> = std::iter::once(primary.to_string())
-            .chain(replicas.iter().cloned())
-            .collect();
+        let sent: SentOwners = Arc::new(std::sync::Mutex::new(
+            std::iter::once(primary.to_string())
+                .chain(replicas.iter().cloned())
+                .collect(),
+        ));
         // Names that end up needing the synchronous path this call
         // (fire-and-forget off, or its permit pool was exhausted this
         // time) — collected instead of awaited inline in the loop below
@@ -5783,7 +5758,7 @@ impl NanocachedClient {
                         let namespace = namespace.to_vec();
                         let key = key.to_vec();
                         let body = body.to_owned();
-                        let sent = sent.clone();
+                        let sent = Arc::clone(&sent);
                         tokio::spawn(async move {
                             let _permit = permit; // held until this task finishes
                             let body = body.as_body();
@@ -5876,15 +5851,16 @@ impl NanocachedClient {
         &self,
         namespace: &[u8],
         key: &[u8],
-        sent: &[String],
+        sent: &SentOwners,
         body: &WriteBody<'_>,
     ) {
         self.maybe_refresh(true).await;
         let added: Vec<String> = {
             let state = self.inner.state.lock().await;
+            let mut sent = sent.lock().unwrap();
             Self::owner_names(&state, namespace, key)
                 .into_iter()
-                .filter(|name| !sent.contains(name))
+                .filter(|name| sent.insert(name.clone()))
                 .collect()
         };
         let outcomes = futures_util::future::join_all(
@@ -5915,8 +5891,9 @@ impl NanocachedClient {
         {
             let state = self.inner.state.lock().await;
             for item in &items {
+                let mut sent = item.sent.lock().unwrap();
                 for name in Self::owner_names(&state, namespace, &item.key) {
-                    if !item.sent.contains(&name) {
+                    if sent.insert(name.clone()) {
                         by_owner.entry(name).or_default().push(item);
                     }
                 }
