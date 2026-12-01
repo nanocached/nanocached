@@ -6,6 +6,10 @@ follow the `sdk/rust/vX.Y.Z` tags.
 
 ## [Unreleased]
 
+### Changed
+
+- A replica leg of a write that a node answered `W` (it no longer owns the key by its own view of the membership) was only counted in `replica_write_failures`, so an owner the current node list names could be left without the write until the next one. Before the call returns, the client now forces a node-list refresh and sends the same write to every owner of the refreshed list it has not sent it to yet: `set`, `delete`, `touch`, the replicated result of `incr`/`decr` and of the CAS methods, and each key of `set_many` and `touch_many` (with fire-and-forget replica writes, in the detached leg). One round; a follow-up that fails is counted in `replica_write_failures` and never fails the call. No API change. (#2308)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

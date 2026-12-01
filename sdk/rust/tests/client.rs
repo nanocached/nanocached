@@ -12166,3 +12166,350 @@ async fn the_first_connect_still_reports_a_garbage_handshake_as_a_protocol_error
 
     garbage.stop();
 }
+
+// ── Issue #2308: a replica's `W` sends the write to the added owner ──
+
+/// The cluster of `start_cluster(2)` plus a third node, `ADDED`, that the
+/// roster names in place of `replaced` once the test swaps it in. Until
+/// then the client routes by the two-node list.
+const ADDED: &str = "a9e1c3d5-2f4b-4a6c-8e0d-1b3c5d7e9f20";
+
+async fn swap_in_added(
+    discovery: &MockDiscovery,
+    nodes: &[(String, MockNode)],
+    replaced: &str,
+) -> MockNode {
+    let added = MockNode::start().await;
+    let mut roster: Vec<(String, String)> = nodes
+        .iter()
+        .filter(|(name, _)| name != replaced)
+        .map(|(name, node)| (name.clone(), node.address()))
+        .collect();
+    roster.push((ADDED.to_string(), added.address()));
+    *discovery.nodes.lock().unwrap() = roster;
+    added
+}
+
+/// Keys whose primary is `NAMES[0]` under the two-node list, so the other
+/// node is a replica for every one of them.
+fn keys_with_primary_zero(count: usize) -> Vec<String> {
+    (0..)
+        .map(|i| format!("k{i}"))
+        .filter(|key| owners_of(key)[0] == NAMES[0])
+        .take(count)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_set_sends_it_to_the_owner_the_refreshed_list_adds() {
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    client.set(key, "v", 0).await.unwrap();
+    // Before the call returned, not eventually.
+    assert!(stored(&added, key), "the added owner never got the write");
+    assert!(stored(node_named(&nodes, NAMES[0]), key));
+    assert!(!stored(replica, key));
+    assert_eq!(client.stats().replica_write_failures, 1);
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_set_sends_nothing_more_when_the_list_is_unchanged() {
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .set_wrong_node_replies
+        .store(2, Ordering::SeqCst);
+    let fetches = discovery.l_requests.load(Ordering::SeqCst);
+
+    client.set(key, "v", 0).await.unwrap();
+    assert_eq!(
+        replica.state.set_wrong_node_replies.load(Ordering::SeqCst),
+        1,
+        "the refusing node was sent the write again"
+    );
+    // The refusal costs one node-list fetch, no more.
+    assert_eq!(discovery.l_requests.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(client.stats().replica_write_failures, 1);
+
+    client.close().await;
+    discovery.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_an_increments_result_sends_it_to_the_added_owner() {
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let primary = node_named(&nodes, NAMES[0]);
+    primary
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .insert(store_key(b"", key.as_bytes()), b"1".to_vec());
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    assert_eq!(client.incr(key, 1).await.unwrap(), Some(2));
+    assert_eq!(
+        added
+            .state
+            .store
+            .lock()
+            .unwrap()
+            .get(&store_key(b"", key.as_bytes()))
+            .cloned(),
+        Some(b"2".to_vec())
+    );
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_batched_set_sends_those_keys_to_the_added_owner() {
+    let keys = keys_with_primary_zero(8);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let values: HashMap<String, String> = keys
+        .iter()
+        .map(|key| (key.clone(), "v".to_string()))
+        .collect();
+    client.set_many(&values, 0).await.unwrap();
+    for key in &keys {
+        assert!(stored(&added, key), "{key} never reached the added owner");
+        assert!(stored(node_named(&nodes, NAMES[0]), key));
+    }
+    assert_eq!(client.stats().replica_write_failures, keys.len() as u64);
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_batched_touch_sends_those_keys_to_the_added_owner() {
+    let keys = keys_with_primary_zero(4);
+    let (nodes, discovery) = start_cluster(2).await;
+    for (_, node) in &nodes {
+        let mut store = node.state.store.lock().unwrap();
+        for key in &keys {
+            store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+        }
+    }
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let touched = client.touch_many(&keys, Some(30)).await.unwrap();
+    assert!(touched.values().all(|touched| *touched));
+    // In one batched frame, not one frame per key.
+    let frames = multi_touch_frames(&added);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    for key in &keys {
+        assert!(frames[0].keys.contains(key), "{key}: {frames:?}");
+    }
+    assert_eq!(frames[0].ttl_seconds, Some(30));
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_an_expiring_batched_touch_expires_those_keys_on_the_added_owner() {
+    // `Some(0)` reaches the other owners only after the passes, through
+    // the deferred fan-out; its refusals are followed up all the same.
+    let keys = keys_with_primary_zero(4);
+    let (nodes, discovery) = start_cluster(2).await;
+    for (_, node) in &nodes {
+        let mut store = node.state.store.lock().unwrap();
+        for key in &keys {
+            store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+        }
+    }
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    client.touch_many(&keys, Some(0)).await.unwrap();
+    let frames = multi_touch_frames(&added);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].ttl_seconds, Some(0));
+    for key in &keys {
+        assert!(frames[0].keys.contains(key), "{key}: {frames:?}");
+    }
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_delete_or_a_conditional_write_sends_it_to_the_added_owner() {
+    for round in ["delete", "put_if_absent"] {
+        let key = &keys_with_primary_zero(1)[0];
+        let (nodes, discovery) = start_cluster(2).await;
+        let client = NanocachedClient::connect(options(discovery.port))
+            .await
+            .unwrap();
+        let primary = node_named(&nodes, NAMES[0]);
+        let replica = node_named(&nodes, NAMES[1]);
+        let added = MockNode::start().await;
+        if round == "delete" {
+            for node in [primary, replica, &added] {
+                node.state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+            }
+        }
+        replica.state.wrong_node_replies.store(1, Ordering::SeqCst);
+        let mut roster = vec![(NAMES[0].to_string(), primary.address())];
+        roster.push((ADDED.to_string(), added.address()));
+        *discovery.nodes.lock().unwrap() = roster;
+
+        if round == "delete" {
+            assert!(client.delete(key).await.unwrap());
+            assert!(!stored(&added, key), "{round}");
+        } else {
+            assert!(client.put_if_absent(key, "v", 0).await.unwrap());
+            assert!(stored(&added, key), "{round}");
+        }
+
+        client.close().await;
+        discovery.stop();
+        added.stop();
+        for (_, node) in nodes {
+            node.stop();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_fire_and_forget_leg_follows_up_in_the_background() {
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    client.set(key, "v", 0).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !stored(&added, key) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the detached leg never followed up"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_replica_refusing_a_large_batched_set_follows_up_in_batched_frames() {
+    // A displaced replica refuses its whole share of a batch: the
+    // follow-up must not turn that into a frame per key.
+    let keys = keys_with_primary_zero(3000);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .wrong_node_replies
+        .store(100, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let values: HashMap<String, String> = keys
+        .iter()
+        .map(|key| (key.clone(), "v".to_string()))
+        .collect();
+    client.set_many(&values, 0).await.unwrap();
+    for key in &keys {
+        assert!(stored(&added, key), "{key}");
+    }
+    let frames = added.state.multi_sets.load(Ordering::SeqCst);
+    assert!(
+        frames <= keys.len().div_ceil(400),
+        "{frames} frames for {} keys",
+        keys.len()
+    );
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
