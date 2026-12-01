@@ -660,9 +660,12 @@ impl Client {
         }
         let line = String::from_utf8_lossy(&line).trim_end().to_string();
         let mut body = Vec::new();
+        // `V <len> [ttl]` and an increment's `I <len> [ttl]` carry a body.
         if let Some(n) = line
             .strip_prefix("V ")
-            .and_then(|n| n.trim().parse::<usize>().ok())
+            .or_else(|| line.strip_prefix("I "))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<usize>().ok())
         {
             body = vec![0u8; n];
             conn.read_exact(&mut body).await?;
@@ -687,6 +690,18 @@ impl Client {
         let (line, body) = self.request(port, req.as_bytes()).await;
         line.starts_with('V')
             .then(|| String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// `i` by `delta` in the default namespace: the new value, or the reply
+    /// line if it is not `I`.
+    async fn incr(&mut self, port: u16, key: &str, delta: i64) -> Result<i64, String> {
+        let req = format!("i 0 {} {delta}\n{key}", key.len());
+        let (line, body) = self.request(port, req.as_bytes()).await;
+        if line.starts_with("I ") {
+            Ok(String::from_utf8_lossy(&body).parse().unwrap())
+        } else {
+            Err(line)
+        }
     }
 
     async fn delete(&mut self, port: u16, key: &str) -> String {
@@ -2987,5 +3002,471 @@ async fn a_joiner_whose_join_went_through_serves_the_writes_made_after_it() {
         out.j_stale_rewritten + out.j_resurrected_deleted + out.j_wrong_other,
         0,
         "{out:?}"
+    );
+}
+
+/// Writes `value` to `port`, as a client whose node list is current would:
+/// a `W` (this node is not serving the key yet) makes it wait and try
+/// again, as an SDK refreshes and retries. Returns the last reply.
+async fn set_until_accepted(client: &mut Client, port: u16, key: &str, value: &str) -> String {
+    let mut waited = Duration::ZERO;
+    loop {
+        let reply = client.set(port, key, value).await;
+        if reply != "W" || waited >= Duration::from_secs(30) {
+            return reply;
+        }
+        run_for(Duration::from_millis(250)).await;
+        waited += Duration::from_millis(250);
+    }
+}
+
+/// What one run of a forwarding-window overwrite scenario saw.
+#[derive(Debug)]
+struct WindowOverwriteOutcome {
+    /// Keys that move to the node under test, written `v2` by a client
+    /// with the old node list (through the old owners, or the new ones if
+    /// an old owner refused) and then `v3`, acknowledged, by a client with
+    /// the new list.
+    keys: usize,
+    /// Of those, keys the new owner answers `v2` for once the old owners'
+    /// forwards have landed: an older acknowledged write over a newer one.
+    rewound: usize,
+    /// Keys it answers neither `v2` nor `v3` for.
+    other: usize,
+}
+
+/// After a join is promoted, an old owner that has not yet adopted the new
+/// ring (it learns it from its next heartbeat's answer, up to 5 s later)
+/// still takes writes for the keys the joiner took and forwards them to it
+/// unconditionally, while clients with the new list write to the joiner
+/// directly. A forward that lags lands after a newer direct write and
+/// replaces it. (Once it has adopted the ring, an owner the join displaced
+/// answers `W` for those keys.)
+///
+/// A and B hold the keys (R=2); C joins and is promoted, and A and B's
+/// heartbeats and forward queues are held at once. A client with the old
+/// list writes `v2` to A and B; then a client with the new list writes `v3`
+/// to the new owners; then A and B are let through. Every key C owns must
+/// answer the last acknowledged write, `v3`. The check does not depend on
+/// how a fix orders the switch: a refusal is followed the way an SDK
+/// follows it.
+async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let (dport, a, b, c) = (dp.number, pa.number, pb.number, pc.number);
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(25)).await;
+    let roster2 = roster(dport).await;
+    assert_eq!(roster2.len(), 2, "A and B are members: {roster2:?}");
+    let (name_a, name_b) = (name_at(&roster2, a), name_at(&roster2, b));
+    let keys: Vec<String> = (0..200).map(|i| format!("w{i}")).collect();
+    for key in &keys {
+        for port in [a, b] {
+            assert_eq!(client.set(port, key, "v1").await, "S", "{key}");
+        }
+    }
+
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    // Catch the promotion in small steps and hold A and B's heartbeats at
+    // once: they learn the new ring from a heartbeat's answer, so until
+    // they are released they still take writes for the keys C took and
+    // forward them. That is the stretch (up to one heartbeat interval in a
+    // real cluster) a client with the old list writes in.
+    let mut waited = Duration::ZERO;
+    while roster(dport).await.len() != 3 {
+        assert!(waited < Duration::from_secs(30), "C was never promoted");
+        tokio::time::advance(Duration::from_millis(20)).await;
+        settle().await;
+        waited += Duration::from_millis(20);
+    }
+    na.gates.heartbeat.hold();
+    nb.gates.heartbeat.hold();
+    let roster3 = roster(dport).await;
+    let name_c = name_at(&roster3, c);
+    let ring3 = HashRing::new(vec![name_a.clone(), name_b.clone(), name_c.clone()]);
+    let port_of = |name: &str| {
+        [
+            (name_a.as_str(), a),
+            (name_b.as_str(), b),
+            (name_c.as_str(), c),
+        ]
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+        .unwrap()
+    };
+    let moved: Vec<(String, Vec<u16>)> = keys
+        .iter()
+        .filter_map(|key| {
+            let owners = ring3.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2);
+            owners
+                .contains(&name_c.as_str())
+                .then(|| (key.clone(), owners.iter().map(|n| port_of(n)).collect()))
+        })
+        .collect();
+
+    na.gates.forward.hold();
+    nb.gates.forward.hold();
+    let release = || {
+        for node in [&na, &nb] {
+            node.gates.forward.release();
+            node.gates.heartbeat.release();
+        }
+    };
+    let mut written = Vec::new();
+    for (key, new_owners) in &moved {
+        // A client with the old list writes to A and B. A node that
+        // refuses (`W`) sends it to refresh, and it writes to the new
+        // owners instead, as an SDK does.
+        let mut refused = false;
+        for port in [a, b] {
+            match client.set(port, key, "v2").await.as_str() {
+                "S" => {}
+                "W" => refused = true,
+                other => panic!("{key}: v2 on {port}: {other}"),
+            }
+        }
+        if refused {
+            for &port in new_owners {
+                assert_eq!(
+                    set_until_accepted(&mut client, port, key, "v2").await,
+                    "S",
+                    "{key}"
+                );
+            }
+        }
+        // A client with the new list writes v3 after that. If a new owner
+        // is not serving the key yet, the old owners must be let through to
+        // finish the switch before it will.
+        let mut acked = true;
+        for &port in new_owners {
+            let mut reply = client.set(port, key, "v3").await;
+            if reply == "W" {
+                release();
+                reply = set_until_accepted(&mut client, port, key, "v3").await;
+            }
+            acked &= reply == "S";
+        }
+        if acked {
+            written.push(key.clone());
+        }
+    }
+    run_for(Duration::from_secs(1)).await;
+    // A first, then B: of the keys whose old owners both forward, the one
+    // released last lands last, so the keys B no longer owns (B forwards
+    // v2 alone, A forwards v2 then v3) are the ones that rewind.
+    release();
+    run_for(Duration::from_secs(6)).await;
+
+    let mut out = WindowOverwriteOutcome {
+        keys: written.len(),
+        rewound: 0,
+        other: 0,
+    };
+    for key in &written {
+        match client.value(c, key).await.as_deref() {
+            Some("v3") => {}
+            Some("v2") => out.rewound += 1,
+            _ => out.other += 1,
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_lagging_forward_from_an_old_owner_does_not_replace_a_newer_write_on_the_joiner() {
+    let _spin = spin();
+    let out = scenario_join_window_overwrite().await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        out.rewound + out.other,
+        0,
+        "the joiner holds an older write than the last one acknowledged: {out:?}"
+    );
+}
+
+/// The same race in a decommission's window, which is longer: a leaving
+/// node hands its keys to its entrants, leaves the membership, and keeps
+/// serving and forwarding every write for the rest of its drain budget
+/// while clients catch up. A client still routing with the older list
+/// writes `v2` through it (its forward held); a client with the new list
+/// writes `v3` to the new owners; then the leaver's forward is let through.
+/// Every entrant must answer the last acknowledged write, `v3`.
+async fn scenario_decommission_window_overwrite() -> WindowOverwriteOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let keys: Vec<String> = (0..200).map(|i| format!("x{i}")).collect();
+    let Trio {
+        dport,
+        disc,
+        a,
+        b,
+        names,
+        nodes: [na, nb, nc],
+        mut client,
+    } = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+    let c = pc.number;
+    let [name_a, name_b, name_c] = names;
+    let ring3 = HashRing::new(vec![name_a.clone(), name_b.clone(), name_c.clone()]);
+    let port_of = |name: &str| {
+        [
+            (name_a.as_str(), a),
+            (name_b.as_str(), b),
+            (name_c.as_str(), c),
+        ]
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+        .unwrap()
+    };
+    // Keys C owned: their old owners are C and one of A, B; the other one
+    // is C's entrant for them.
+    let moved: Vec<(String, Vec<u16>, u16)> = keys
+        .iter()
+        .filter_map(|key| {
+            let owners = ring3.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2);
+            if !owners.contains(&name_c.as_str()) {
+                return None;
+            }
+            let old: Vec<u16> = owners.iter().map(|n| port_of(n)).collect();
+            let entrant = [a, b].into_iter().find(|p| !old.contains(p)).unwrap();
+            Some((key.clone(), old, entrant))
+        })
+        .collect();
+
+    nc.leave.notify_one();
+    run_until_members(dport, 2).await;
+    // A and B have adopted the ring without C; C is still serving out its
+    // drain budget.
+    run_for(Duration::from_secs(1)).await;
+    assert!(!nc.handle.is_finished(), "C exited before the writes");
+
+    nc.gates.forward.hold();
+    let mut written = Vec::new();
+    for (key, old_owners, entrant) in &moved {
+        // A client with the old list writes to C and the other owner; a
+        // refusal sends it to the new owners, A and B.
+        let mut refused = false;
+        for &port in old_owners {
+            match client.set(port, key, "v2").await.as_str() {
+                "S" => {}
+                "W" => refused = true,
+                other => panic!("{key}: v2 on {port}: {other}"),
+            }
+        }
+        if refused {
+            for port in [a, b] {
+                assert_eq!(
+                    set_until_accepted(&mut client, port, key, "v2").await,
+                    "S",
+                    "{key}"
+                );
+            }
+        }
+        // A client with the new list writes v3 to A and B after that.
+        let mut acked = true;
+        for port in [a, b] {
+            let mut reply = client.set(port, key, "v3").await;
+            if reply == "W" {
+                nc.gates.forward.release();
+                reply = set_until_accepted(&mut client, port, key, "v3").await;
+            }
+            acked &= reply == "S";
+        }
+        if acked {
+            written.push((key.clone(), *entrant));
+        }
+    }
+    run_for(Duration::from_secs(1)).await;
+    nc.gates.forward.release();
+    run_for(Duration::from_secs(3)).await;
+
+    let mut out = WindowOverwriteOutcome {
+        keys: written.len(),
+        rewound: 0,
+        other: 0,
+    };
+    for (key, entrant) in &written {
+        match client.value(*entrant, key).await.as_deref() {
+            Some("v3") => {}
+            Some("v2") => out.rewound += 1,
+            _ => out.other += 1,
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_lagging_forward_from_a_leaving_node_does_not_replace_a_newer_write_on_its_entrant() {
+    let _spin = spin();
+    let out = scenario_decommission_window_overwrite().await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        out.rewound + out.other,
+        0,
+        "the entrant holds an older write than the last one acknowledged: {out:?}"
+    );
+}
+
+/// `incr` as a client with a current node list sends it: a `W` makes it
+/// wait and try again, as an SDK refreshes and retries.
+async fn incr_until_accepted(client: &mut Client, port: u16, key: &str) -> i64 {
+    let mut waited = Duration::ZERO;
+    loop {
+        match client.incr(port, key, 1).await {
+            Ok(value) => return value,
+            Err(line) if line == "W" && waited < Duration::from_secs(30) => {
+                run_for(Duration::from_millis(250)).await;
+                waited += Duration::from_millis(250);
+            }
+            Err(line) => panic!("{key}: i on {port}: {line}"),
+        }
+    }
+}
+
+/// What one run of the counter rewind scenario saw.
+#[derive(Debug)]
+struct CounterRewindOutcome {
+    /// Counters C took as primary from A and B, each incremented three
+    /// times on C (every increment acknowledged), from 1.
+    counters: usize,
+    /// Counters C answers less than 3 for once Y's forward has landed,
+    /// after the second increment was acknowledged at 3.
+    rewound: usize,
+    /// Counters C does not end at 4: an increment acknowledged and lost.
+    lost: usize,
+}
+
+/// A join's forwarding window rewinds a counter through an owner that
+/// stays one. After C joins and is promoted it is the primary of some
+/// counters A and B held, and one of A, B stays their other owner (Y). A
+/// client increments on C and writes each result to Y as an ordinary set,
+/// as an SDK replicates an increment; Y, inside its forwarding window for
+/// C, forwards that set to C unconditionally. If it lands after a later
+/// increment on C, the counter goes back, and the next increment builds on
+/// the older value. Y answers no `W`: it owns the key under the new ring
+/// too, so this stretch is the whole forwarding window, not the heartbeat
+/// before the old owners adopt the ring.
+///
+/// Y's forward is held while the client increments (1 to 2), writes 2 to
+/// Y, and increments again (2 to 3) with that result's write to Y still to
+/// come, as a pipelined burst sends the next increment before the previous
+/// result's replica write; then the forward is let through, and the client
+/// increments a third time before writing the outstanding results to Y.
+/// Three acknowledged increments from 1 must leave 4 on C.
+async fn scenario_join_window_counter_rewind() -> CounterRewindOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let (dport, a, b, c) = (dp.number, pa.number, pb.number, pc.number);
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(25)).await;
+    let roster2 = roster(dport).await;
+    assert_eq!(roster2.len(), 2, "A and B are members: {roster2:?}");
+    let (name_a, name_b) = (name_at(&roster2, a), name_at(&roster2, b));
+    let keys: Vec<String> = (0..200).map(|i| format!("n{i}")).collect();
+    for key in &keys {
+        for port in [a, b] {
+            assert_eq!(client.set(port, key, "1").await, "S", "{key}");
+        }
+    }
+
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_until_members(dport, 3).await;
+    // Every node has adopted the ring with C; the old owners' forwarding
+    // windows for C (60 s and up after their handoffs) are still open.
+    run_for(Duration::from_secs(6)).await;
+    let name_c = name_at(&roster(dport).await, c);
+    let ring3 = HashRing::new(vec![name_a.clone(), name_b.clone(), name_c.clone()]);
+    let counters: Vec<(String, u16)> = keys
+        .iter()
+        .filter_map(|key| {
+            let owners = ring3.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2);
+            (owners[0] == name_c.as_str()).then(|| {
+                let y = if owners[1] == name_a.as_str() { a } else { b };
+                (key.clone(), y)
+            })
+        })
+        .collect();
+
+    na.gates.forward.hold();
+    nb.gates.forward.hold();
+    let mut outstanding = Vec::new();
+    for (key, y) in &counters {
+        let first = incr_until_accepted(&mut client, c, key).await;
+        assert_eq!(client.set(*y, key, &first.to_string()).await, "S", "{key}");
+        let second = incr_until_accepted(&mut client, c, key).await;
+        outstanding.push(second);
+    }
+    na.gates.forward.release();
+    nb.gates.forward.release();
+    run_for(Duration::from_secs(1)).await;
+    let mut out = CounterRewindOutcome {
+        counters: counters.len(),
+        rewound: 0,
+        lost: 0,
+    };
+    for ((key, y), second) in counters.iter().zip(outstanding) {
+        if client.value(c, key).await.as_deref() != Some("3") {
+            out.rewound += 1;
+        }
+        // The burst goes on: the third increment reaches C before the
+        // replica writes it is still to send.
+        let third = incr_until_accepted(&mut client, c, key).await;
+        for result in [second, third] {
+            assert_eq!(client.set(*y, key, &result.to_string()).await, "S", "{key}");
+        }
+    }
+    run_for(Duration::from_secs(2)).await;
+    for (key, _) in &counters {
+        if client.value(c, key).await.as_deref() != Some("4") {
+            out.lost += 1;
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_lagging_forward_of_a_replicated_increment_does_not_rewind_the_counter_on_its_new_primary()
+ {
+    let _spin = spin();
+    let out = scenario_join_window_counter_rewind().await;
+    eprintln!("{out:?}");
+    assert!(out.counters > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        out.lost, 0,
+        "acknowledged increments were lost on the new primary: {out:?}"
     );
 }
