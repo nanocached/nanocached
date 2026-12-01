@@ -2,7 +2,10 @@
 owners the refreshed node list adds."""
 
 import asyncio
+import contextlib
+import io
 import unittest
+from unittest import mock
 
 from mock_servers import MockDiscovery, MockNode
 from nanocached import NanocachedClient
@@ -277,6 +280,28 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
         await self.drain(client)
         await asyncio.wait_for(client.close(), 5)
         self.client = None
+
+    async def test_an_unexpected_error_in_a_follow_up_does_not_fail_the_write(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.replica.answer_wrong_node_on_set_once()
+        added = await self.swap_in_added()
+        member_connection = client._member_connection
+
+        async def broken(name: str):
+            if name == ADDED:
+                raise RuntimeError("a bug")
+            return await member_connection(name)
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(client, "_member_connection", broken),
+            contextlib.redirect_stderr(stderr),
+        ):
+            await client.set(key, "v")
+        self.assertIn("a bug", stderr.getvalue())
+        self.assertIn(key.encode(), self.primary.store)
+        self.assertNotIn(key.encode(), added.store)
 
 
 class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):

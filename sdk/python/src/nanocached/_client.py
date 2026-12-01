@@ -4214,7 +4214,19 @@ class NanocachedClient:
             except _SWALLOWABLE_ERRORS:
                 self._replica_write_failures += 1
 
-        await asyncio.gather(*(leg(name) for name in added))
+        self._warn_unexpected(
+            await asyncio.gather(*(leg(name) for name in added), return_exceptions=True)
+        )
+
+    @staticmethod
+    def _warn_unexpected(outcomes: list[object]) -> None:
+        """A follow-up leg handles every expected failure itself; anything
+        else escaping one is a bug, warned about like a replica leg's and
+        never raised: the primary has already answered, and raising would
+        report a completed write as failed."""
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
 
     def _claim_added_owners(
         self,
@@ -4269,7 +4281,12 @@ class NanocachedClient:
             self._replica_write_failures += sum(1 for entry in entries if entry is not True)
 
         by_owner = self._claim_added_owners(namespace, refused, key_bytes_list, sent)
-        await asyncio.gather(*(leg(name, indices) for name, indices in by_owner.items()))
+        self._warn_unexpected(
+            await asyncio.gather(
+                *(leg(name, indices) for name, indices in by_owner.items()),
+                return_exceptions=True,
+            )
+        )
 
     async def _send_touch_keys_to_added_owners(
         self,
@@ -4306,7 +4323,12 @@ class NanocachedClient:
             )
 
         by_owner = self._claim_added_owners(namespace, refused, key_bytes_list, sent)
-        await asyncio.gather(*(leg(name, indices) for name, indices in by_owner.items()))
+        self._warn_unexpected(
+            await asyncio.gather(
+                *(leg(name, indices) for name, indices in by_owner.items()),
+                return_exceptions=True,
+            )
+        )
 
     async def _write(
         self,
