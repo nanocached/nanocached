@@ -815,6 +815,7 @@ struct Member {
 /// borrowed `op` closure unchanged; this only exists to let a background
 /// `tokio::spawn` task own its own copy of the data, since `op` typically
 /// borrows from the caller's stack frame (see `set`/`delete`).
+#[derive(Clone, Copy)]
 enum WriteBody<'a> {
     Set {
         value: &'a [u8],
@@ -830,16 +831,14 @@ enum WriteBody<'a> {
 }
 
 impl WriteBody<'_> {
-    fn to_owned(&self) -> OwnedWriteBody {
+    fn to_owned(self) -> OwnedWriteBody {
         match self {
             WriteBody::Set { value, ttl_seconds } => OwnedWriteBody::Set {
                 value: value.to_vec(),
-                ttl_seconds: *ttl_seconds,
+                ttl_seconds,
             },
             WriteBody::Delete => OwnedWriteBody::Delete,
-            WriteBody::Touch { ttl_seconds } => OwnedWriteBody::Touch {
-                ttl_seconds: *ttl_seconds,
-            },
+            WriteBody::Touch { ttl_seconds } => OwnedWriteBody::Touch { ttl_seconds },
         }
     }
 }
@@ -4792,7 +4791,10 @@ impl NanocachedClient {
             value: &value_bytes,
             ttl_seconds: ttl_seconds.unwrap_or(0),
         };
-        self.replicate_writes(namespace, key, primary, replicas, body)
+        let refused = self
+            .replicate_writes(namespace, key, primary, replicas, body)
+            .await;
+        self.finish_replica_writes(namespace, key, refused, true, body)
             .await;
 
         Ok(Some(value))
@@ -4988,7 +4990,10 @@ impl NanocachedClient {
         }
 
         let body = WriteBody::Set { value, ttl_seconds };
-        self.replicate_writes(namespace, key, primary, replicas, body)
+        let refused = self
+            .replicate_writes(namespace, key, primary, replicas, body)
+            .await;
+        self.finish_replica_writes(namespace, key, refused, true, body)
             .await;
 
         Ok(true)
@@ -5069,7 +5074,10 @@ impl NanocachedClient {
             return Ok(false);
         }
 
-        self.replicate_writes(namespace, key, primary, replicas, WriteBody::Delete)
+        let refused = self
+            .replicate_writes(namespace, key, primary, replicas, WriteBody::Delete)
+            .await;
+        self.finish_replica_writes(namespace, key, refused, true, WriteBody::Delete)
             .await;
 
         Ok(true)
@@ -5657,7 +5665,10 @@ impl NanocachedClient {
                         .filter(|name| name != primary)
                         .collect()
                 };
-                self.replicate_writes(namespace, key, primary, &others, body)
+                let refused = self
+                    .replicate_writes(namespace, key, primary, &others, body)
+                    .await;
+                self.finish_replica_writes(namespace, key, refused, true, body)
                     .await;
             }
             return result;
@@ -5680,7 +5691,9 @@ impl NanocachedClient {
         };
         let replica_writes = self.replicate_writes(namespace, key, primary, replicas, body);
 
-        let (primary_result, ()) = tokio::join!(primary_write, replica_writes);
+        let (primary_result, refused) = tokio::join!(primary_write, replica_writes);
+        self.finish_replica_writes(namespace, key, refused, primary_result.is_ok(), body)
+            .await;
         primary_result
     }
 
@@ -5691,7 +5704,8 @@ impl NanocachedClient {
     /// replication). A dead replica just leaves the key under-replicated
     /// until the next node-list refresh; a replica that answers `W` (a
     /// stale list) gets the follow-up of [`Self::send_to_added_owners`]
-    /// (issue #2308), awaited like the leg itself.
+    /// (issue #2308): a detached leg runs it itself, and for the awaited
+    /// legs the sent set is returned for [`Self::finish_replica_writes`].
     ///
     /// Fire-and-forget replica writes: with `fire_and_forget_replicas`, up
     /// to `background_replica_cap` legs run detached on their own tokio
@@ -5721,7 +5735,7 @@ impl NanocachedClient {
         primary: &str,
         replicas: &[String],
         body: WriteBody<'_>,
-    ) {
+    ) -> Option<SentOwners> {
         // Every owner this call sends the write to, for the follow-up
         // after a refused leg (issue #2308).
         let sent: SentOwners = Arc::new(std::sync::Mutex::new(
@@ -5783,7 +5797,7 @@ impl NanocachedClient {
         }
 
         if sync_names.is_empty() {
-            return;
+            return None;
         }
         let outcomes = futures_util::future::join_all(
             sync_names
@@ -5801,9 +5815,27 @@ impl NanocachedClient {
                 }
             }
         }
-        // Awaited, like the legs: the caller's next write to the key must
-        // not be overtaken by this one.
-        if refused {
+        // The caller follows up (`finish_replica_writes`) once it knows
+        // the primary's outcome.
+        refused.then_some(sent)
+    }
+
+    /// Issue #2308's follow-up to an awaited replica leg that answered `W`
+    /// (`refused`, from [`Self::replicate_writes`]), run once the primary's
+    /// outcome is known and awaited, so the caller's next write to the key
+    /// is not overtaken by it. Not run when the primary failed: the retry
+    /// over the refreshed list reaches the added owners itself, and
+    /// following up as well would send them the write twice, the second
+    /// copy possibly over a newer concurrent write.
+    async fn finish_replica_writes(
+        &self,
+        namespace: &[u8],
+        key: &[u8],
+        refused: Option<SentOwners>,
+        primary_ok: bool,
+        body: WriteBody<'_>,
+    ) {
+        if let (Some(sent), true) = (refused, primary_ok) {
             self.send_to_added_owners(namespace, key, &sent, &body)
                 .await;
         }

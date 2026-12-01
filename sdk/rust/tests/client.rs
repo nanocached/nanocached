@@ -12605,3 +12605,77 @@ async fn two_replicas_refusing_a_fire_and_forget_write_send_it_to_the_added_owne
         node.stop();
     }
 }
+
+/// The two-node roster replaced by two new nodes, so both owners of every
+/// key change.
+async fn swap_in_two_new(discovery: &MockDiscovery) -> (MockNode, MockNode) {
+    let (first, second) = (MockNode::start().await, MockNode::start().await);
+    *discovery.nodes.lock().unwrap() = vec![
+        ("new-one".to_string(), first.address()),
+        ("new-two".to_string(), second.address()),
+    ];
+    (first, second)
+}
+
+#[tokio::test]
+async fn a_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once() {
+    // The primary's `W` reruns the write over the refreshed list, which
+    // reaches the new owners itself: the replica's refusal must not send
+    // it to them as well.
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    for (_, node) in &nodes {
+        node.state.set_wrong_node_replies.store(1, Ordering::SeqCst);
+    }
+    let (first, second) = swap_in_two_new(&discovery).await;
+
+    client.set(key, "v", 0).await.unwrap();
+    for node in [&first, &second] {
+        assert!(stored(node, key));
+        assert_eq!(node.state.sets.load(Ordering::SeqCst), 1);
+    }
+
+    client.close().await;
+    discovery.stop();
+    first.stop();
+    second.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_batched_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once() {
+    let keys = keys_with_primary_zero(20);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    for (_, node) in &nodes {
+        node.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    }
+    let (first, second) = swap_in_two_new(&discovery).await;
+
+    let values: HashMap<String, String> = keys
+        .iter()
+        .map(|key| (key.clone(), "v".to_string()))
+        .collect();
+    client.set_many(&values, 0).await.unwrap();
+    for node in [&first, &second] {
+        for key in &keys {
+            assert!(stored(node, key), "{key}");
+        }
+        assert_eq!(node.state.multi_sets.load(Ordering::SeqCst), 1);
+    }
+
+    client.close().await;
+    discovery.stop();
+    first.stop();
+    second.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
