@@ -29,6 +29,9 @@ friends run against a nanocached cluster.
 
 ## Install
 
+> 0.7.0 is not on Maven Central yet: its publish is planned for January 2027.
+> Until then, the newest version there is 0.6.2.
+
 ```groovy
 implementation 'org.nanocached:nanocached-spring:0.7.0'
 ```
