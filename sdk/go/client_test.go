@@ -171,6 +171,12 @@ type mockNode struct {
 	// instead of naming a single key inside a batch.
 	multiWrongNodeKey  atomic.Value // string
 	multiWrongNodeLeft atomic.Int32
+	// multiWrongNodeFramesLeft answers every key of the next N `o`/`y`
+	// frames `W` (issue #2308: a displaced replica refuses its whole
+	// share of a batch).
+	multiWrongNodeFramesLeft atomic.Int32
+	// sCount counts every S/s frame this node has read.
+	sCount atomic.Int32
 	// mFrameSizes/oFrameSizes record the total wire bytes (header line,
 	// including its trailing newline, plus namespace plus every key's
 	// and value's bytes) of every `m`/`o` frame this node has received,
@@ -807,6 +813,7 @@ func (m *mockNode) serve(conn net.Conn) {
 				}
 				continue
 			}
+			m.sCount.Add(1)
 			reply := "S" + tagSuffix + "\n"
 			if m.takeOne(&m.setWrongNodeLeft) || m.takeWrongNode() {
 				reply = "W" + tagSuffix + "\n"
@@ -857,6 +864,7 @@ func (m *mockNode) serve(conn net.Conn) {
 				}
 				continue
 			}
+			m.sCount.Add(1)
 			reply := "S" + tagSuffix + "\n"
 			if m.takeOne(&m.setWrongNodeLeft) || m.takeWrongNode() {
 				reply = "W" + tagSuffix + "\n"
@@ -986,8 +994,9 @@ func (m *mockNode) serve(conn net.Conn) {
 				continue
 			}
 			header := "O " + strconv.Itoa(count)
+			refuseAll := m.takeOne(&m.multiWrongNodeFramesLeft)
 			for i, key := range keys {
-				if m.takeMultiWrongNode(key) {
+				if refuseAll || m.takeMultiWrongNode(key) {
 					header += " W"
 					continue
 				}
@@ -1321,8 +1330,9 @@ func (m *mockNode) serve(conn net.Conn) {
 				value []byte
 			}
 			results := make([]yResult, 0, count)
+			refuseAll := m.takeOne(&m.multiWrongNodeFramesLeft)
 			for _, key := range keys {
-				if m.takeMultiWrongNode(key) {
+				if refuseAll || m.takeMultiWrongNode(key) {
 					results = append(results, yResult{token: "W"})
 					continue
 				}

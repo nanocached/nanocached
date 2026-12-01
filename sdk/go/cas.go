@@ -258,7 +258,7 @@ func (c *Client) cas(namespace, key []byte, value []byte, callerOwnsValue bool, 
 			if callerOwnsValue {
 				callerValue = value
 			}
-			wg := c.fanReplicasValue(names[1:], callerValue, func(conn *connection, detached []byte) error {
+			wg := c.fanReplicasValue(namespace, key, newSentOwners(names), names[1:], callerValue, func(conn *connection, detached []byte) error {
 				if detached == nil {
 					detached = value
 				}
@@ -347,7 +347,7 @@ func (c *Client) deleteIfMatches(namespace, key []byte, digest string) (bool, er
 		}
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && deleted {
-			wg := c.fanReplicas(names[1:], func(conn *connection) error {
+			wg := c.fanReplicas(namespace, key, newSentOwners(names), names[1:], func(conn *connection) error {
 				_, delErr := conn.deleteNS(namespace, key)
 				return delErr
 			})
