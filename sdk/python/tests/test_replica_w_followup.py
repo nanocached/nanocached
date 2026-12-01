@@ -43,7 +43,8 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         if self.client is not None:
-            await self.client.close()
+            # Bounded: a detached leg left waiting would hang close().
+            await asyncio.wait_for(self.client.close(), 5)
         await self.discovery.close()
         for node in [self.primary, self.replica, *self.extra]:
             await node.close()
@@ -221,6 +222,61 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
             for key in keys:
                 self.assertIn(key.encode(), node.store, key)
             self.assertEqual(node.multi_set_count, 1)
+
+    async def drain(self, client: NanocachedClient) -> None:
+        for _ in range(500):
+            if not client._background_replica_writes:
+                return
+            await asyncio.sleep(0.01)
+        self.fail("detached legs never finished")
+
+    async def test_a_fire_and_forget_write_whose_primary_also_refuses_reaches_new_owners_once(
+        self,
+    ):
+        # The detached leg's follow-up waits for the primary: it failed,
+        # and the retry over the refreshed list reaches the new owners.
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect(fire_and_forget_replicas=True)
+        self.primary.answer_wrong_node_on_set_once()
+        self.replica.answer_wrong_node_on_set_once()
+        first, second = await self.new_node(), await self.new_node()
+        self.discovery.nodes = [("new-one", first.address), ("new-two", second.address)]
+
+        await client.set(key, "v")
+        await self.drain(client)
+        for node in [first, second]:
+            self.assertIn(key.encode(), node.store)
+            self.assertEqual(node.set_count, 1)
+
+    async def test_a_fire_and_forget_batch_whose_primary_also_refuses_reaches_new_owners_once(
+        self,
+    ):
+        keys = keys_with_primary_zero(20)
+        client = await self.connect(fire_and_forget_replicas=True)
+        for node in [self.primary, self.replica]:
+            node.answer_wrong_node_for_keys({key.encode() for key in keys})
+        first, second = await self.new_node(), await self.new_node()
+        self.discovery.nodes = [("new-one", first.address), ("new-two", second.address)]
+
+        await client.set_many(dict.fromkeys(keys, "v"))
+        await self.drain(client)
+        for node in [first, second]:
+            for key in keys:
+                self.assertIn(key.encode(), node.store, key)
+            self.assertEqual(node.multi_set_count, 1)
+
+    async def test_a_cancelled_write_does_not_leave_a_detached_follow_up_waiting(self):
+        # The detached leg waits for the primary's outcome; a caller that
+        # gives up must still settle it, or close() would wait for ever.
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect(fire_and_forget_replicas=True)
+        self.primary.delay_sets(1.0)
+        self.replica.answer_wrong_node_on_set_once()
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(client.set(key, "v"), 0.2)
+        await self.drain(client)
+        await asyncio.wait_for(client.close(), 5)
+        self.client = None
 
 
 class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):

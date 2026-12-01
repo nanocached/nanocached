@@ -135,7 +135,8 @@ the replicated result of `incr`/`decr` and of the CAS methods, and each key of
 `set_many` and `touch_many`/`get_many_and_touch` (sent per added owner in
 batched frames, once the batch's passes are over). With
 `fire_and_forget_replicas` the follow-up runs in the detached leg, after the
-call has returned. It is one round: if the refreshed list names no owner
+call has returned; it still waits for the primary's answer (for a batch, for
+the passes) before it sends anything. It is one round: if the refreshed list names no owner
 beyond those already sent to, nothing more is sent; two replicas that both
 refused do not both send to the same owner; when the primary failed too,
 nothing is sent, since the retry over the refreshed list reaches those owners
