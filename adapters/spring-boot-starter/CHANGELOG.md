@@ -11,6 +11,8 @@ changed. What 1.0.0 will promise is described on the
 
 ## [0.7.0] - 2026-12-01
 
+Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
+
 ### Fixed
 
 - **Breaking:** a `nanocached.cache.ttl.<name>` property that can never bind now stops startup with a message naming it and the bracketed form, where it used to be ignored. Spring Boot's binder reads an unbracketed dotted key as a nested path, so `nanocached.cache.ttl.users.by.id=40s` bound nothing and `@Cacheable("users.by.id")` silently used the default TTL, which is no expiry unless `cache.default-ttl` is set; `nanocached.cache.ttl.[users.by.id]=40s` binds. An environment variable such as `NANOCACHED_CACHE_TTL_USER_SESSIONS` (read as `nanocached.cache.ttl.user.sessions`) is rejected for the same reason. The README now documents the bracket form next to the warning about bare numbers. (#1680)

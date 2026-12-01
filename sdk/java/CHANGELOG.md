@@ -13,6 +13,8 @@ There is no `sdk/java/v0.4.3` tag: 0.4.3 was a server-only release.
 
 ## [0.7.0] - 2026-12-01
 
+Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
+
 ### Changed
 
 - **Breaking:** `HashRing` and `DiscoveredNode` are no longer public (package-private). No public method took or returned either.
