@@ -1,11 +1,12 @@
 # Changelog
 
-All notable changes to the Python SDK are documented here. The format
-follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
-follow the `sdk/python/vX.Y.Z` tags. From 0.4.4 on, every release ships the
-server, the six SDKs and the seven framework adapters at one version,
-whether or not a component changed (there is no `sdk/python/v0.4.3` tag:
-0.4.3 was a server-only release).
+All notable changes to the Python SDK are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the
+`sdk/python/vX.Y.Z` tags. From 0.4.4 on, every minor or major release ships
+the server, the six SDKs and the seven framework adapters at one version,
+whether or not a component changed; a patch release may ship only some of
+them, an SDK always together with its language's adapters (there is no
+`sdk/python/v0.4.3` tag: 0.4.3 was a server-only release).
 
 ## [Unreleased]
 

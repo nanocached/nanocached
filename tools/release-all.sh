@@ -1,10 +1,23 @@
 #!/usr/bin/env bash
-# Release every component — six SDKs, the server images and the seven
-# framework adapters — at one aligned version:
-#   tools/release-all.sh 0.4.4
+# Release the components — six SDKs, the server images and the seven
+# framework adapters — at one version:
+#   tools/release-all.sh 0.8.0                  # all fourteen
+#   tools/release-all.sh 0.8.1 python dotnet    # a patch for some languages
 #
-# Every release ships all fourteen, whether or not a component changed:
-# one version number means "these were built and tested together".
+# A minor or major release ships all fourteen, whether or not a component
+# changed: one version number means "these were built and tested together".
+# A patch release may name the languages it ships, each with its adapters:
+#   server      the node, discovery and proxy images
+#   rust        sdk/rust
+#   python      sdk/python, adapter/django
+#   go          sdk/go
+#   java        sdk/java, adapter/spring, adapter/jcache,
+#               adapter/spring-boot-starter
+#   typescript  sdk/typescript, adapter/cache-manager, adapter/keyv
+#   dotnet      sdk/dotnet, adapter/dotnet
+# An adapter always ships with its language's SDK because its published
+# manifest depends on the SDK release of the same version. A version whose
+# patch number is 0 is refused with a list of languages.
 #
 # Verifies each manifest already carries the version, then pushes the release
 # tags ONE AT A TIME — pushing four or more tags in a single `git push`
@@ -76,43 +89,74 @@ check_ci_green() { # <sha>
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
-ver="${1:?usage: tools/release-all.sh <version>  (e.g. 0.4.4)}"
+ver="${1:?usage: tools/release-all.sh <version> [language...]  (e.g. 0.8.0, or 0.8.1 python)}"
+shift
+langs=("$@")
+all_langs=(server rust python go java typescript dotnet)
+
+if [ ${#langs[@]} -eq 0 ]; then
+    langs=("${all_langs[@]}")
+else
+    for l in "${langs[@]}"; do
+        case " ${all_langs[*]} " in
+            *" $l "*) ;;
+            *) echo "error: unknown language '$l' (one of: ${all_langs[*]})" >&2; exit 1 ;;
+        esac
+    done
+    # Only a patch may leave languages out: a minor or major release ships all.
+    if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.([0-9]+)$ ]] || [ "${BASH_REMATCH[1]}" = 0 ]; then
+        echo "error: $ver is not a patch version (X.Y.Z with Z > 0); a minor or major release ships every language, so name none" >&2
+        exit 1
+    fi
+fi
+ships() { case " ${langs[*]} " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
 fail() { echo "error: $1 does not carry version $ver" >&2; exit 1; }
 
-# server + six SDKs
-grep -q "^version = \"$ver\"\$" Cargo.toml                 || fail Cargo.toml
-grep -q "^version = \"$ver\"\$" sdk/rust/Cargo.toml        || fail sdk/rust/Cargo.toml
-grep -q "^version = \"$ver\"\$" sdk/python/pyproject.toml  || fail sdk/python/pyproject.toml
-grep -q "^__version__ = \"$ver\"\$" sdk/python/src/nanocached/__init__.py \
-                                                           || fail 'sdk/python __init__.py (__version__)'
-grep -q "^version = '$ver'\$"   sdk/java/build.gradle      || fail sdk/java/build.gradle
-grep -q "<Version>$ver</Version>" sdk/dotnet/src/Nanocached/Nanocached.csproj \
-                                                           || fail Nanocached.csproj
-[ "$(node -p 'require("./sdk/typescript/package.json").version')" = "$ver" ] \
-                                                           || fail sdk/typescript/package.json
-
-# seven adapters — the version, and the pin on the SDK of the same version
-grep -q "^version = \"$ver\"\$" adapters/django/pyproject.toml || fail adapters/django/pyproject.toml
-grep -q "\"nanocached>=$ver\"" adapters/django/pyproject.toml  || fail 'adapters/django (nanocached pin)'
-grep -q "<Version>$ver</Version>" adapters/dotnet/src/Nanocached.Caching/Nanocached.Caching.csproj \
-                                                               || fail Nanocached.Caching.csproj
-for a in spring jcache spring-boot-starter; do
-    grep -q "^version = '$ver'\$" "adapters/$a/build.gradle"  || fail "adapters/$a/build.gradle"
-done
-grep -q "org.nanocached:nanocached:$ver'" adapters/spring/build.gradle || fail 'adapters/spring (nanocached pin)'
-grep -q "org.nanocached:nanocached:$ver'" adapters/jcache/build.gradle || fail 'adapters/jcache (nanocached pin)'
-grep -q "org.nanocached:nanocached-spring:$ver'" adapters/spring-boot-starter/build.gradle \
+# Each shipped language's manifests carry the version, and its adapters pin
+# the SDK of the same version.
+if ships server; then
+    grep -q "^version = \"$ver\"\$" Cargo.toml                 || fail Cargo.toml
+fi
+if ships rust; then
+    grep -q "^version = \"$ver\"\$" sdk/rust/Cargo.toml        || fail sdk/rust/Cargo.toml
+fi
+if ships python; then
+    grep -q "^version = \"$ver\"\$" sdk/python/pyproject.toml  || fail sdk/python/pyproject.toml
+    grep -q "^__version__ = \"$ver\"\$" sdk/python/src/nanocached/__init__.py \
+                                                               || fail 'sdk/python __init__.py (__version__)'
+    grep -q "^version = \"$ver\"\$" adapters/django/pyproject.toml || fail adapters/django/pyproject.toml
+    grep -q "\"nanocached>=$ver\"" adapters/django/pyproject.toml  || fail 'adapters/django (nanocached pin)'
+fi
+if ships java; then
+    grep -q "^version = '$ver'\$"   sdk/java/build.gradle      || fail sdk/java/build.gradle
+    for a in spring jcache spring-boot-starter; do
+        grep -q "^version = '$ver'\$" "adapters/$a/build.gradle"  || fail "adapters/$a/build.gradle"
+    done
+    grep -q "org.nanocached:nanocached:$ver'" adapters/spring/build.gradle || fail 'adapters/spring (nanocached pin)'
+    grep -q "org.nanocached:nanocached:$ver'" adapters/jcache/build.gradle || fail 'adapters/jcache (nanocached pin)'
+    grep -q "org.nanocached:nanocached-spring:$ver'" adapters/spring-boot-starter/build.gradle \
                                                                || fail 'adapters/spring-boot-starter (nanocached-spring pin)'
-for a in cache-manager keyv; do
-    [ "$(node -p "require('./adapters/$a/package.json').version")" = "$ver" ] \
-                                                               || fail "adapters/$a/package.json"
-done
-# The Java adapters' READMEs quote the Maven coordinates with a version.
-for a in spring jcache spring-boot-starter; do
-    grep -q "org.nanocached:nanocached-$a:$ver'" "adapters/$a/README.md" \
+    # The Java adapters' READMEs quote the Maven coordinates with a version.
+    for a in spring jcache spring-boot-starter; do
+        grep -q "org.nanocached:nanocached-$a:$ver'" "adapters/$a/README.md" \
                                                                || fail "adapters/$a/README.md (install snippet)"
-done
+    done
+fi
+if ships dotnet; then
+    grep -q "<Version>$ver</Version>" sdk/dotnet/src/Nanocached/Nanocached.csproj \
+                                                               || fail Nanocached.csproj
+    grep -q "<Version>$ver</Version>" adapters/dotnet/src/Nanocached.Caching/Nanocached.Caching.csproj \
+                                                               || fail Nanocached.Caching.csproj
+fi
+if ships typescript; then
+    [ "$(node -p 'require("./sdk/typescript/package.json").version')" = "$ver" ] \
+                                                               || fail sdk/typescript/package.json
+    for a in cache-manager keyv; do
+        [ "$(node -p "require('./adapters/$a/package.json').version")" = "$ver" ] \
+                                                               || fail "adapters/$a/package.json"
+    done
+fi
 
 check_clean_tree
 check_head_is_origin_main "$ver"
@@ -123,11 +167,19 @@ check_ci_green "$(git rev-parse HEAD)"
 # stopped — a tag already created locally is reused if it points at HEAD
 # (and refused otherwise), and one already on the remote is skipped.
 head="$(git rev-parse HEAD)"
-for tag in "sdk/rust/v$ver" "sdk/python/v$ver" "sdk/go/v$ver" "sdk/java/v$ver" \
-           "sdk/typescript/v$ver" "sdk/dotnet/v$ver" "server/v$ver" \
-           "adapter/django/v$ver" "adapter/dotnet/v$ver" \
-           "adapter/cache-manager/v$ver" "adapter/keyv/v$ver" \
-           "adapter/spring/v$ver" "adapter/jcache/v$ver" "adapter/spring-boot-starter/v$ver"; do
+tags=()
+ships rust       && tags+=("sdk/rust/v$ver")
+ships python     && tags+=("sdk/python/v$ver")
+ships go         && tags+=("sdk/go/v$ver")
+ships java       && tags+=("sdk/java/v$ver")
+ships typescript && tags+=("sdk/typescript/v$ver")
+ships dotnet     && tags+=("sdk/dotnet/v$ver")
+ships server     && tags+=("server/v$ver")
+ships python     && tags+=("adapter/django/v$ver")
+ships dotnet     && tags+=("adapter/dotnet/v$ver")
+ships typescript && tags+=("adapter/cache-manager/v$ver" "adapter/keyv/v$ver")
+ships java       && tags+=("adapter/spring/v$ver" "adapter/jcache/v$ver" "adapter/spring-boot-starter/v$ver")
+for tag in "${tags[@]}"; do
     if local_target="$(git rev-parse -q --verify "refs/tags/$tag^{commit}")"; then
         if [ "$local_target" != "$head" ]; then
             echo "error: tag $tag already exists locally but points at $local_target, not HEAD ($head)" >&2
@@ -150,4 +202,4 @@ for tag in "sdk/rust/v$ver" "sdk/python/v$ver" "sdk/go/v$ver" "sdk/java/v$ver" \
     sleep 2
 done
 
-echo "All release tags for $ver pushed. Watch: gh run list --limit 20"
+echo "All release tags for $ver (${langs[*]}) pushed. Watch: gh run list --limit 20"

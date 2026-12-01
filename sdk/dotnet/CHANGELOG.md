@@ -1,12 +1,13 @@
 # Changelog
 
 All notable changes to the .NET SDK (NuGet package `Nanocached`) are
-documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
-the `sdk/dotnet/vX.Y.Z` tags. From 0.4.4 on, every release ships the
-server, the six SDKs and the seven framework adapters at one version,
-whether or not a component changed. There is no `sdk/dotnet/v0.4.3` tag:
-0.4.3 was a server-only release.
+documented here. The format follows [Keep a
+Changelog](https://keepachangelog.com/en/1.1.0/); versions follow the
+`sdk/dotnet/vX.Y.Z` tags. From 0.4.4 on, every minor or major release ships
+the server, the six SDKs and the seven framework adapters at one version,
+whether or not a component changed; a patch release may ship only some of
+them, an SDK always together with its language's adapters. There is no
+`sdk/dotnet/v0.4.3` tag: 0.4.3 was a server-only release.
 
 ## [Unreleased]
 
