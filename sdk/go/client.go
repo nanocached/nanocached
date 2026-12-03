@@ -1405,8 +1405,144 @@ func (c *Client) sendToOtherOwnersAfterLostPrimary(namespace, key []byte, op fun
 	if len(names) < 2 {
 		return
 	}
+	sent := newSentOwners(names)
 	var wg sync.WaitGroup
 	for _, name := range names[1:] {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.applyReconnecting(name, op); err != nil {
+				c.stats.replicaWriteFailures.Add(1)
+				// Issue #2308, as for every replica leg.
+				if errors.Is(err, ErrWrongNode) {
+					c.sendToAddedOwners(namespace, key, sent, op)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// replicaFanout is a key's replica fan-out (fanReplicasValue): the legs
+// the caller waits for, and whether one of them answered `W`.
+type replicaFanout struct {
+	wg      sync.WaitGroup
+	refused atomic.Bool
+	// settled is closed once the primary's outcome is known, primaryOK set
+	// just before: a detached leg that answered `W` waits for it and
+	// follows up only if the primary succeeded, as finish does.
+	settled   chan struct{}
+	primaryOK atomic.Bool
+	c         *Client
+	namespace []byte
+	key       []byte
+	sent      *sentOwners
+	op        func(*connection) error
+}
+
+// finish waits for the awaited legs and then, if one of them answered `W`
+// and primaryOK, follows the write up to the owners the refreshed list adds
+// (issue #2308). A failed primary is followed by the caller's retry over a
+// refreshed list, which reaches those owners itself: following up as well
+// would send them the write twice, the second copy possibly over a newer
+// concurrent write.
+//
+// Every fan-out must be finished, on every path: its detached legs wait for
+// it.
+func (f *replicaFanout) finish(primaryOK bool) {
+	f.primaryOK.Store(primaryOK)
+	close(f.settled)
+	f.wg.Wait()
+	if primaryOK && f.refused.Load() {
+		f.c.sendToAddedOwners(f.namespace, f.key, f.sent, f.op)
+	}
+}
+
+// sentOwners is the set of owners one key of one call has been sent to
+// (issue #2308), shared by every leg of the call, detached ones included:
+// a follow-up claims an added owner by inserting it here, so two replicas
+// that both answered `W` do not both send the write to the same owner.
+type sentOwners struct {
+	mu    sync.Mutex
+	names map[string]struct{}
+}
+
+func newSentOwners(names []string) *sentOwners {
+	s := &sentOwners{names: make(map[string]struct{}, len(names))}
+	s.add(names)
+	return s
+}
+
+func (s *sentOwners) add(names []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, name := range names {
+		s.names[name] = struct{}{}
+	}
+}
+
+// claim returns the owners not sent to yet and marks them sent.
+func (s *sentOwners) claim(owners []string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var added []string
+	for _, name := range owners {
+		if _, ok := s.names[name]; !ok {
+			s.names[name] = struct{}{}
+			added = append(added, name)
+		}
+	}
+	return added
+}
+
+// sendKeysToAddedOwners is sendToAddedOwners for the keys of a batched set
+// that a replica refused (positions into keyBytes/valueBytes): one forced
+// refresh for all of them, then each added owner gets its keys in `o`
+// frames (chunked as usual), since a displaced replica refuses its whole
+// share of a batch, not a key or two. A key the owner does not store
+// counts in Stats().ReplicaWriteFailures.
+func (c *Client) sendKeysToAddedOwners(namespace []byte, refused []int, keyBytes, valueBytes [][]byte, ttlSeconds int64, sent []*sentOwners) {
+	c.maybeRefresh(true)
+	byOwner := make(map[string][]int)
+	for _, idx := range refused {
+		for _, name := range sent[idx].claim(c.ownerNames(namespace, keyBytes[idx])) {
+			byOwner[name] = append(byOwner[name], idx)
+		}
+	}
+	var wg sync.WaitGroup
+	for name, indices := range byOwner {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			groupKeys := make([][]byte, len(indices))
+			groupValues := make([][]byte, len(indices))
+			for i, idx := range indices {
+				groupKeys[i] = keyBytes[idx]
+				groupValues[i] = valueBytes[idx]
+			}
+			entries, _ := c.multiSetChunked(name, namespace, groupKeys, groupValues, ttlSeconds)
+			for _, entry := range entries {
+				if !entry.ok {
+					c.stats.replicaWriteFailures.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// sendToAddedOwners is issue #2308's follow-up to a replica leg that
+// answered `W`: that node no longer owns the key by its own view, so the
+// list the call routed by is stale and an owner the current list names may
+// never have been sent the write. It forces one refresh (single-flight and
+// spaced like every forced refresh) and runs op against every owner of the
+// refreshed list not in sent, awaiting them. One round: a leg that fails,
+// `W` included, only counts in Stats().ReplicaWriteFailures.
+func (c *Client) sendToAddedOwners(namespace, key []byte, sent *sentOwners, op func(*connection) error) {
+	c.maybeRefresh(true)
+	added := sent.claim(c.ownerNames(namespace, key))
+	var wg sync.WaitGroup
+	for _, name := range added {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -1943,13 +2079,29 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 	// traffic, and a chance to re-apply an older value over a newer
 	// concurrent write. (A detached fire-and-forget replica leg is not
 	// tracked: its outcome may not be known when the retry runs.)
-	acknowledged := &ackTracker{owners: map[int]map[string]bool{}, unreachable: map[int]bool{}}
-	retry := c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, nil, stored, acknowledged)
+	acknowledged := &ackTracker{owners: map[int]map[string]bool{}, unreachable: map[int]bool{}, passesDone: make(chan struct{})}
+	// The owners each key has been sent to, across both passes and every
+	// leg, detached ones included (issue #2308).
+	sent := make([]*sentOwners, len(keys))
+	for i := range sent {
+		sent[i] = newSentOwners(nil)
+	}
+	// The keys an awaited replica leg refused, followed up once the passes
+	// are over and before the call returns, whatever it returns.
+	var refused []int
+	defer func() {
+		if len(refused) > 0 {
+			c.sendKeysToAddedOwners(namespace, refused, keyBytes, valueBytes, wireTTL, sent)
+		}
+	}()
+	// Releases the detached legs' follow-ups, on every way out (issue #2308).
+	defer close(acknowledged.passesDone)
+	retry := c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, nil, stored, acknowledged, sent, &refused)
 	if len(retry) == 0 {
 		return stored, nil
 	}
 	c.maybeRefresh(true)
-	retry = c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, retry, stored, acknowledged)
+	retry = c.multiSetPass(namespace, keys, keyBytes, valueBytes, wireTTL, retry, stored, acknowledged, sent, &refused)
 	if len(retry) == 0 {
 		return stored, nil
 	}
@@ -1984,6 +2136,9 @@ type ackTracker struct {
 	owners      map[int]map[string]bool
 	unreachable map[int]bool
 	lastErr     error
+	// passesDone is closed once SetManyBytes's passes are over (issue
+	// #2308): a detached leg a replica refused waits for it to follow up.
+	passesDone chan struct{}
 }
 
 func (a *ackTracker) markPrimary(idx int, unreachable bool) {
@@ -2105,6 +2260,7 @@ func (c *Client) multiSetChunked(slot string, namespace []byte, keys, values [][
 func (c *Client) multiSetPass(
 	namespace []byte, keys []string, keyBytes, valueBytes [][]byte, ttlSeconds int64,
 	retryIndices []int, stored map[string]bool, acknowledged *ackTracker,
+	sent []*sentOwners, refused *[]int,
 ) []int {
 	indices := retryIndices
 	if indices == nil {
@@ -2126,6 +2282,7 @@ func (c *Client) multiSetPass(
 			retry = append(retry, idx)
 			continue
 		}
+		sent[idx].add(names)
 		for rank, name := range names {
 			// An owner that already acknowledged this key in an earlier
 			// pass is not sent it again. If the refresh between the
@@ -2186,8 +2343,15 @@ func (c *Client) multiSetPass(
 					go func(name string, batch *ownerBatch, legValues [][]byte) {
 						defer c.backgroundReplicaWG.Done()
 						defer func() { <-c.backgroundReplicaSem }()
+						var refused []int
 						c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
-							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil)
+							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent, &refused)
+						// Issue #2308: after the passes, so the claim sees
+						// what the retry pass sent and does not send it again.
+						if len(refused) > 0 {
+							<-acknowledged.passesDone
+							c.sendKeysToAddedOwners(namespace, refused, keyBytes, legValues, ttlSeconds, sent)
+						}
 					}(name, batch, legValues)
 					continue
 				}
@@ -2201,7 +2365,7 @@ func (c *Client) multiSetPass(
 		go func(name string, batch *ownerBatch) {
 			defer wg.Done()
 			c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
-				keys, keyBytes, valueBytes, ttlSeconds, &mu, &retry, stored, acknowledged)
+				keys, keyBytes, valueBytes, ttlSeconds, &mu, &retry, stored, acknowledged, sent, refused)
 		}(name, batch)
 	}
 	wg.Wait()
@@ -2215,7 +2379,10 @@ func (c *Client) multiSetPass(
 // no primary key at all, so there is nothing for it to retry). Every
 // replica-held key's failure or `W` is counted in
 // Stats().ReplicaWriteFailures instead of affecting the caller's
-// result, mirroring fanReplicas' own stance for single-key Set.
+// result, mirroring fanReplicas' own stance for single-key Set, and the
+// keys it answered `W` are followed up (sendKeysToAddedOwners, issue
+// #2308) after both passes: by SetManyBytes for an awaited leg, by the
+// detached leg's goroutine for a detached one.
 //
 // A connection-level failure partway through this leg's (possibly
 // chunked, see multiSetChunked) sub-batch is handled key by key rather
@@ -2232,6 +2399,7 @@ func (c *Client) runMultiSetLeg(
 	namespace []byte, name string, indices []int, isPrimary []bool,
 	keys []string, keyBytes, valueBytes [][]byte, ttlSeconds int64,
 	mu *sync.Mutex, retry *[]int, stored map[string]bool, acknowledged *ackTracker,
+	sent []*sentOwners, refusedOut *[]int,
 ) {
 	groupKeys := make([][]byte, len(indices))
 	groupValues := make([][]byte, len(indices))
@@ -2244,8 +2412,16 @@ func (c *Client) runMultiSetLeg(
 		acknowledged.fail(err)
 	}
 
+	// The keys this owner refused as a replica (issue #2308), handed back
+	// through refusedOut and followed up once both passes are over: by
+	// SetManyBytes for an awaited leg, by its own goroutine for a detached
+	// one. Earlier, a key whose primary was retried would reach the added
+	// owner twice, the retry pass not knowing of the follow-up's
+	// acknowledgement.
+	var refused []int
 	mu.Lock()
 	defer mu.Unlock()
+	defer func() { *refusedOut = append(*refusedOut, refused...) }()
 	for i, idx := range indices {
 		if entries[i].ok {
 			if acknowledged != nil {
@@ -2258,6 +2434,9 @@ func (c *Client) runMultiSetLeg(
 		}
 		if !isPrimary[i] {
 			c.stats.replicaWriteFailures.Add(1)
+			if entries[i].wrongNode {
+				refused = append(refused, idx)
+			}
 			continue
 		}
 		// A primary position with no answer at all (the leg's connection
@@ -2394,10 +2573,9 @@ func (c *Client) incr(namespace, key []byte, delta int64) (value int64, ok bool,
 		}
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && ok {
-			wg := c.fanReplicas(names[1:], func(conn *connection) error {
+			c.fanReplicas(namespace, key, newSentOwners(names), names[1:], func(conn *connection) error {
 				return conn.setNS(namespace, key, raw, ttlSeconds)
-			})
-			wg.Wait()
+			}).finish(true)
 		}
 	}
 	if primaryErr != nil || !ok {
@@ -3351,17 +3529,21 @@ func (c *Client) writeWithValue(
 		if err := applyPrimary(names[0], primaryOp); err != nil {
 			return err
 		}
-		wg := c.fanReplicasValue(c.ownersExcept(namespace, key, names[0]), callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) })
-		wg.Wait()
+		others := c.ownersExcept(namespace, key, names[0])
+		sent := newSentOwners(append([]string{names[0]}, others...))
+		c.fanReplicasValue(namespace, key, sent, others, callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) }).finish(true)
 		return nil
 	}
 
 	// Fan out to the replicas concurrently with the primary write — see
 	// fanReplicas for the failure/fire-and-forget semantics both this and
 	// Incr's post-success result fan-out (issue #129) share.
-	wg := c.fanReplicasValue(names[1:], callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) })
+	fan := c.fanReplicasValue(namespace, key, newSentOwners(names), names[1:], callerValue, func(conn *connection, value []byte) error { return op(conn, false, value) })
+	// Deferred so a panicking primary leg still releases the detached legs.
+	primaryOK := false
+	defer func() { fan.finish(primaryOK) }()
 	err := applyPrimary(names[0], primaryOp)
-	wg.Wait()
+	primaryOK = err == nil
 	return err
 }
 
@@ -3380,11 +3562,11 @@ func (c *Client) ownersExcept(namespace, key []byte, answered string) []string {
 // fanReplicas runs op against every name in replicas (a key's non-primary
 // owners) concurrently, without waiting for them — the returned
 // *sync.WaitGroup lets the caller decide when (or whether) to wait. A
-// failing leg is swallowed by design (client-side replication) — a dead or
-// disagreeing replica leaves the key under-replicated until the next
-// node-list refresh, never fails the caller's operation — and counted in
-// Stats().ReplicaWriteFailures so operators can spot silently degrading
-// replication.
+// failing leg never fails the caller's operation (client-side
+// replication) and is counted in Stats().ReplicaWriteFailures so operators
+// can spot silently degrading replication: a dead replica leaves the key
+// under-replicated until the next node-list refresh, and one that answers
+// `W` gets the follow-up described below.
 //
 // With FireAndForgetReplicas, up to maxInFlightBackgroundReplicaWrites legs
 // run detached in the background instead — tracked on backgroundReplicaWG
@@ -3399,8 +3581,8 @@ func (c *Client) ownersExcept(namespace, key []byte, answered string) []string {
 // fan-out (issue #129's Incr/Decr, which calls this only after the primary
 // already succeeded — see incr's own doc comment for why it fans out the
 // literal result via Set instead of replaying `i`).
-func (c *Client) fanReplicas(replicas []string, op func(conn *connection) error) *sync.WaitGroup {
-	return c.fanReplicasValue(replicas, nil, func(conn *connection, _ []byte) error { return op(conn) })
+func (c *Client) fanReplicas(namespace, key []byte, sent *sentOwners, replicas []string, op func(conn *connection) error) *replicaFanout {
+	return c.fanReplicasValue(namespace, key, sent, replicas, nil, func(conn *connection, _ []byte) error { return op(conn) })
 }
 
 // fanReplicasValue is fanReplicas for an op that sends the caller's own
@@ -3410,15 +3592,34 @@ func (c *Client) fanReplicas(replicas []string, op func(conn *connection) error)
 // write on its connection when the call returns and the caller reuses its
 // slice, so it is handed a copy, made here before the goroutine starts and
 // shared by every detached leg of this call.
-func (c *Client) fanReplicasValue(replicas []string, callerValue []byte, op func(conn *connection, value []byte) error) *sync.WaitGroup {
-	replicaWrite := func(replica string, value []byte) {
-		if err := c.applyReconnecting(replica, func(conn *connection) error { return op(conn, value) }); err != nil {
+//
+// A leg that answers `W` (issue #2308) is followed up with the same op
+// once the primary's outcome is known (finish) and only if it succeeded: a
+// detached one by its own goroutine, an awaited one by finish itself. sent holds every owner this call has sent
+// the write to.
+func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, replicas []string, callerValue []byte, op func(conn *connection, value []byte) error) *replicaFanout {
+	fan := &replicaFanout{c: c, namespace: namespace, key: key, sent: sent,
+		op: func(conn *connection) error { return op(conn, nil) }, settled: make(chan struct{})}
+	replicaWrite := func(replica string, value []byte, detached bool) {
+		legOp := func(conn *connection) error { return op(conn, value) }
+		if err := c.applyReconnecting(replica, legOp); err != nil {
 			c.stats.replicaWriteFailures.Add(1)
+			if errors.Is(err, ErrWrongNode) {
+				if detached {
+					// Once the primary has answered, and not when it
+					// failed: the retry reaches the added owners itself.
+					<-fan.settled
+					if fan.primaryOK.Load() {
+						c.sendToAddedOwners(namespace, key, sent, legOp)
+					}
+				} else {
+					fan.refused.Store(true)
+				}
+			}
 		}
 	}
 	var detachedValue []byte
 
-	var wg sync.WaitGroup
 	for _, name := range replicas {
 		if c.fireAndForgetReplicas {
 			select {
@@ -3442,7 +3643,7 @@ func (c *Client) fanReplicasValue(replicas []string, callerValue []byte, op func
 					go func(replica string, value []byte) {
 						defer c.backgroundReplicaWG.Done()
 						defer func() { <-c.backgroundReplicaSem }()
-						replicaWrite(replica, value)
+						replicaWrite(replica, value, true)
 					}(name, detachedValue)
 					continue
 				}
@@ -3452,13 +3653,13 @@ func (c *Client) fanReplicasValue(replicas []string, callerValue []byte, op func
 			}
 		}
 
-		wg.Add(1)
+		fan.wg.Add(1)
 		go func(replica string) {
-			defer wg.Done()
-			replicaWrite(replica, nil)
+			defer fan.wg.Done()
+			replicaWrite(replica, nil, false)
 		}(name)
 	}
-	return &wg
+	return fan
 }
 
 // ── 遅延再接続 ────────────────────────────────────────────────────
