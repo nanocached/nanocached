@@ -1,0 +1,388 @@
+// Issue #2308: a replica leg that answers `W` refreshes the node list once
+// and sends the write to the owners the refreshed list adds.
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import assert from "node:assert/strict";
+import { NanocachedClient } from "../src/index.js";
+import { HashRing } from "../src/hashRing.js";
+import { startMockDiscovery, startMockNode, type MockDiscovery, type MockNode } from "./mockServers.js";
+
+const NAMES = ["5f8a9c2e-1b3d-4e6f-8a90-c1d2e3f4a5b6", "0d47b1a9-7e2c-4f58-9b31-6a8d0c9e2f47"];
+const ADDED = "a9e1c3d5-2f4b-4a6c-8e0d-1b3c5d7e9f20";
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(condition: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    if (condition()) return;
+    await delay(10);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+/** Keys whose primary is NAMES[0] under the two-node list, so NAMES[1] is a
+ * replica for every one of them. */
+function keysWithPrimaryZero(count: number): string[] {
+  const ring = new HashRing(NAMES);
+  const keys: string[] = [];
+  for (let i = 0; keys.length < count; i++) {
+    const key = `k${i}`;
+    if (ring.owners(Buffer.from(key), 2)[0] === NAMES[0]) keys.push(key);
+  }
+  return keys;
+}
+
+/** Waits for every background replica write of `client`, follow-ups
+ * included, bounded. */
+async function drainBackground(client: NanocachedClient): Promise<void> {
+  const writes = (client as unknown as { backgroundReplicaWrites: Set<Promise<void>> }).backgroundReplicaWrites;
+  const drain = (async () => {
+    while (writes.size > 0) await Promise.allSettled(writes);
+  })();
+  await Promise.race([drain, delay(5000).then(() => Promise.reject(new Error("background writes did not drain in 5 s")))]);
+}
+
+async function closeBounded(client: NanocachedClient): Promise<void> {
+  await Promise.race([client.close(), delay(5000).then(() => Promise.reject(new Error("close() did not return in 5 s")))]);
+}
+
+describe("a replica's W sends the write to the owner the refreshed list adds (issue #2308)", () => {
+  let primary: MockNode;
+  let replica: MockNode;
+  let discovery: MockDiscovery;
+  const extra: MockNode[] = [];
+  const clients: NanocachedClient[] = [];
+
+  beforeEach(async () => {
+    [primary, replica] = await Promise.all([startMockNode(), startMockNode()]);
+    discovery = await startMockDiscovery(
+      [
+        { name: NAMES[0], address: primary.address },
+        { name: NAMES[1], address: replica.address },
+      ],
+      { replication: 2 },
+    );
+  });
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) if (!client.isClosed()) await closeBounded(client);
+    await Promise.all([discovery.close(), primary.close(), replica.close(), ...extra.splice(0).map((node) => node.close())]);
+  });
+
+  async function connect(fireAndForgetReplicas = false): Promise<NanocachedClient> {
+    const client = await NanocachedClient.connect({
+      addresses: [{ host: "127.0.0.1", port: discovery.port }],
+      fireAndForgetReplicas,
+    });
+    clients.push(client);
+    // Past the minimum interval between forced refreshes, so the follow-up's
+    // refresh is not folded into the bootstrap fetch.
+    await delay(250);
+    return client;
+  }
+
+  /** Lists a new node in place of the replica. The client keeps routing by
+   * the two-node list until it refreshes. */
+  async function swapInAdded(): Promise<MockNode> {
+    const added = await startMockNode();
+    extra.push(added);
+    discovery.setNodes([
+      { name: NAMES[0], address: primary.address },
+      { name: ADDED, address: added.address },
+    ]);
+    return added;
+  }
+
+  /** Lists two new nodes in place of both, so both owners of every key change. */
+  async function swapInTwoNew(): Promise<[MockNode, MockNode]> {
+    const [first, second] = await Promise.all([startMockNode(), startMockNode()]);
+    extra.push(first, second);
+    discovery.setNodes([
+      { name: "new-one", address: first.address },
+      { name: "new-two", address: second.address },
+    ]);
+    return [first, second];
+  }
+
+  it("a refused set reaches the added owner before the call returns", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    replica.answerWrongNodeOnSetOnce();
+    const added = await swapInAdded();
+
+    await client.set(key, "v");
+    assert.equal(added.store.get(key)?.toString(), "v");
+    assert.ok(primary.store.has(key));
+    assert.ok(!replica.store.has(key));
+    assert.equal(client.stats().replicaWriteFailures, 1);
+  });
+
+  it("sends nothing more when the refreshed list is unchanged, for one node-list fetch", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    replica.answerWrongNodeOnSetOnce();
+    const fetches = discovery.listCount();
+
+    await client.set(key, "v");
+    assert.equal(discovery.listCount(), fetches + 1);
+    assert.equal(replica.setCount(), 1);
+    assert.equal(primary.setCount(), 1);
+    assert.equal(client.stats().replicaWriteFailures, 1);
+  });
+
+  it("an increment's replicated result reaches the added owner", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    await client.set(key, "41");
+    replica.answerWrongNodeOnSetOnce();
+    const added = await swapInAdded();
+
+    assert.equal(await client.incr(key), 42);
+    assert.equal(added.store.get(key)?.toString(), "42");
+  });
+
+  it("a delete reaches the added owner", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    await client.set(key, "v");
+    replica.answerWrongNodeOnce();
+    const added = await swapInAdded();
+    added.store.set(key, Buffer.from("stale"));
+
+    assert.equal(await client.delete(key), true);
+    assert.ok(!added.store.has(key), "the added owner kept the deleted key");
+  });
+
+  it("a conditional write's result reaches the added owner", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    replica.answerWrongNodeOnSetOnce();
+    const added = await swapInAdded();
+
+    assert.equal(await client.putIfAbsent(key, "v"), true);
+    assert.equal(added.store.get(key)?.toString(), "v");
+  });
+
+  it("a refused batched set reaches the added owner in batched frames", async () => {
+    const keys = keysWithPrimaryZero(3000);
+    const client = await connect();
+    replica.answerMultiWrongNodeFrames(1000);
+    const added = await swapInAdded();
+
+    await client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    for (const key of keys) assert.ok(added.store.has(key), `${key} missing on the added owner`);
+    assert.ok(
+      added.multiSetCount() <= replica.multiSetCount(),
+      `${added.multiSetCount()} o frames for the added owner, the batch's own chunking took ${replica.multiSetCount()}`,
+    );
+    assert.equal(added.setCount(), 0);
+  });
+
+  it("a refused batched touch reaches the added owner", async () => {
+    const keys = keysWithPrimaryZero(20);
+    const client = await connect();
+    await client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    replica.answerMultiWrongNodeFrames(1);
+    const added = await swapInAdded();
+
+    await client.touchMany(keys, 30);
+    const frames = added.multiTouchFrames();
+    assert.equal(frames.length, 1);
+    assert.deepEqual([...frames[0].keys].sort(), [...keys].sort());
+    assert.equal(frames[0].ttl, 30);
+  });
+
+  it("a refused expiring batched touch expires the keys on the added owner", async () => {
+    const keys = keysWithPrimaryZero(20);
+    const client = await connect();
+    await client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    replica.answerMultiWrongNodeFrames(1);
+    const added = await swapInAdded();
+
+    await client.touchMany(keys, 0);
+    const frames = added.multiTouchFrames();
+    assert.equal(frames.length, 1);
+    assert.deepEqual([...frames[0].keys].sort(), [...keys].sort());
+    assert.equal(frames[0].ttl, 0);
+  });
+
+  it("a refused fire-and-forget leg follows up in the background", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect(true);
+    replica.answerWrongNodeOnSetOnce();
+    const added = await swapInAdded();
+
+    await client.set(key, "v");
+    await waitFor(() => added.store.has(key), "the detached leg's follow-up");
+  });
+
+  it("a refused fire-and-forget batched set follows up in the background", async () => {
+    const keys = keysWithPrimaryZero(500);
+    const client = await connect(true);
+    replica.answerMultiWrongNodeFrames(100);
+    const added = await swapInAdded();
+
+    await client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    await waitFor(() => keys.every((key) => added.store.has(key)), "the detached legs' follow-ups");
+  });
+
+  it("a fire-and-forget follow-up routes by its own copy of a key the caller reuses", async () => {
+    // Three nodes after the swap, so a key's owners depend on its bytes: the
+    // caller overwrites its key buffer once set() has returned, and the
+    // detached follow-up must still route the key it sent.
+    const other = await startMockNode();
+    extra.push(other);
+    const newRing = new HashRing([NAMES[0], ADDED, "other"]);
+    const candidates = Array.from({ length: 1000 }, (_, i) => `key-${String(i).padStart(4, "0")}`);
+    const key = candidates.find((candidate) => newRing.owners(Buffer.from(candidate), 2).includes(ADDED))!;
+    const reused = candidates.find((candidate) => !newRing.owners(Buffer.from(candidate), 2).includes(ADDED))!;
+    const client = await connect(true);
+    replica.answerWrongNodeOnSetOnce();
+    const added = await startMockNode();
+    extra.push(added);
+    discovery.setNodes([
+      { name: NAMES[0], address: primary.address },
+      { name: ADDED, address: added.address },
+      { name: "other", address: other.address },
+    ]);
+
+    const buffer = Buffer.from(key);
+    await client.set(buffer, "v");
+    buffer.write(reused);
+    await drainBackground(client);
+    assert.equal(added.store.get(key)?.toString(), "v");
+  });
+
+  it("a set whose primary and replica both refuse reaches each new owner once", async () => {
+    // The primary's `W` reruns the write over the refreshed list, which
+    // reaches the new owners itself: the replica's refusal must not send it
+    // to them as well.
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    primary.answerWrongNodeOnSetOnce();
+    replica.answerWrongNodeOnSetOnce();
+    const newOwners = await swapInTwoNew();
+
+    await client.set(key, "v");
+    for (const node of newOwners) {
+      assert.ok(node.store.has(key));
+      assert.equal(node.setCount(), 1);
+    }
+  });
+
+  it("a batched set whose primary and replica both refuse reaches each new owner once", async () => {
+    const keys = keysWithPrimaryZero(20);
+    const client = await connect();
+    primary.answerMultiWrongNodeFrames(1);
+    replica.answerMultiWrongNodeFrames(1);
+    const newOwners = await swapInTwoNew();
+
+    await client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    for (const node of newOwners) {
+      for (const key of keys) assert.ok(node.store.has(key), `${key} missing on a new owner`);
+      assert.equal(node.multiSetCount(), 1);
+    }
+  });
+
+  it("a fire-and-forget set whose primary and replica both refuse reaches each new owner once", async () => {
+    // The detached leg waits for the primary's outcome and does not follow
+    // up after a failed one.
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect(true);
+    primary.answerWrongNodeOnSetOnce();
+    replica.answerWrongNodeOnSetOnce();
+    const newOwners = await swapInTwoNew();
+
+    await client.set(key, "v");
+    await drainBackground(client);
+    // Past the forced-refresh interval a follow-up would wait out.
+    await delay(300);
+    for (const node of newOwners) {
+      assert.ok(node.store.has(key));
+      assert.equal(node.setCount(), 1);
+    }
+  });
+
+  it("a fire-and-forget batched set whose primary and replica both refuse reaches each new owner once", async () => {
+    // The detached leg follows up only after the passes, so its claim sees
+    // what the retry pass sent.
+    const keys = keysWithPrimaryZero(20);
+    const client = await connect(true);
+    primary.answerMultiWrongNodeFrames(1);
+    replica.answerMultiWrongNodeFrames(1);
+    // The replica's refusal arrives first, so a leg that did not wait would
+    // claim the new owners before the retry pass.
+    primary.delayMultiSets(300);
+    const newOwners = await swapInTwoNew();
+
+    await client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    await drainBackground(client);
+    await delay(300);
+    for (const node of newOwners) {
+      for (const key of keys) assert.ok(node.store.has(key), `${key} missing on a new owner`);
+      assert.equal(node.multiSetCount(), 1);
+    }
+  });
+
+  it("an unexpected error in a follow-up is warned, not thrown", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    replica.answerWrongNodeOnSetOnce();
+    const added = await swapInAdded();
+    const internals = client as unknown as { memberConnection: (name: string) => Promise<unknown> };
+    const memberConnection = internals.memberConnection.bind(client);
+    internals.memberConnection = (name: string) => {
+      if (name === ADDED) throw new TypeError("a bug");
+      return memberConnection(name);
+    };
+    const warn = mock.method(console, "warn", () => {});
+    try {
+      await client.set(key, "v");
+    } finally {
+      warn.mock.restore();
+    }
+    assert.ok(
+      warn.mock.calls.some((call) => call.arguments.some((argument) => argument instanceof TypeError)),
+      "the follow-up's error was not warned",
+    );
+    assert.ok(primary.store.has(key));
+    assert.ok(!added.store.has(key));
+  });
+});
+
+describe("replication 3 (issue #2308)", () => {
+  it("two refusing fire-and-forget replicas send to the added owner once", async () => {
+    const names = ["n-one", "n-two", "n-three"];
+    const nodes = new Map<string, MockNode>();
+    for (const name of names) nodes.set(name, await startMockNode());
+    const added = await startMockNode();
+    const discovery = await startMockDiscovery(
+      names.map((name) => ({ name, address: nodes.get(name)!.address })),
+      { replication: 3 },
+    );
+    const client = await NanocachedClient.connect({
+      addresses: [{ host: "127.0.0.1", port: discovery.port }],
+      fireAndForgetReplicas: true,
+    });
+    try {
+      await delay(250);
+      const key = "shared-key";
+      const owners = new HashRing(names).owners(Buffer.from(key), 3);
+      for (const replica of owners.slice(1)) nodes.get(replica)!.answerWrongNodeOnSetOnce();
+      discovery.setNodes([
+        ...owners.slice(0, 2).map((name) => ({ name, address: nodes.get(name)!.address })),
+        { name: ADDED, address: added.address },
+      ]);
+
+      await client.set(key, "v");
+      await drainBackground(client);
+      assert.ok(added.store.has(key));
+      assert.equal(added.setCount(), 1);
+      assert.equal(client.stats().replicaWriteFailures, 2);
+    } finally {
+      await closeBounded(client);
+      await Promise.all([discovery.close(), added.close(), ...[...nodes.values()].map((node) => node.close())]);
+    }
+  });
+});

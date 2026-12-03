@@ -10,6 +10,10 @@ some of them, an SDK always together with its language's adapters. There is no
 
 ## [Unreleased]
 
+### Changed
+
+- A replica leg of a write that a node answered `W` (it no longer owns the key by its own view of the membership) was only counted in `replicaWriteFailures`, so an owner the current node list names could be left without the write until the next one. Before the call returns, the client now forces a node-list refresh and sends the same write to every owner of the refreshed list it has not sent it to yet: `set`, `delete`, `touch`, the replicated result of `incr`/`decr` and of the CAS methods, and each key of `setMany` and `touchMany`/`getManyAndTouch`, per added owner in batched frames once the passes are over (with `fireAndForgetReplicas`, in the background leg, which still waits for the primary's answer, or for the batch's passes, before it sends anything). The owners already sent to are shared by every leg of the call, so two refusing replicas do not both send to the same owner, and when the primary failed too no follow-up is sent: the call is retried over the refreshed list, which reaches those owners itself. One round; a follow-up that fails is counted in `replicaWriteFailures` and never fails the call, and an unexpected error in one is only warned. No API change. (#2308)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
