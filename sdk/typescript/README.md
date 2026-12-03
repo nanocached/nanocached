@@ -205,6 +205,24 @@ share one follow-up refresh that starts when the window has passed. A discovery
 outage degrades only topology updates: existing connections keep serving
 traffic on the last-known node list.
 
+A replica that answers `W` does not own the key by its own view of the
+membership, so the node list the write was routed by is out of date and an
+owner the current list names may never have been sent the write. The write
+still succeeds on the primary's answer, and the refusal counts in
+`stats().replicaWriteFailures`, but before the call returns the SDK forces a
+refresh and sends the same write to every owner of the refreshed list it has
+not sent it to yet. This covers every replica write: `set`, `delete`, `touch`,
+the replicated result of `incr`/`decr` and of the CAS methods, and each key of
+`setMany` and `touchMany`/`getManyAndTouch` (sent per added owner in batched
+frames, once the batch's passes are over). With `fireAndForgetReplicas` the
+follow-up runs in the background leg, after the call has returned; it still
+waits for the primary's answer (for a batch, for the passes) before it sends
+anything. It is one round: if the refreshed list names no owner beyond those
+already sent to, nothing more is sent; two replicas that both refused do not
+both send to the same owner; when the primary failed too, nothing is sent,
+since the retry over the refreshed list reaches those owners itself; and a
+follow-up that fails only counts in `stats().replicaWriteFailures`.
+
 ### Fire-and-forget replica writes
 
 Off by default. `set`/`delete` normally wait for every replica leg to
@@ -573,7 +591,8 @@ decides. `getManyAndTouch` asks only a key's primary for the value, so a node
 that is the primary of some keys in the batch and a replica of others
 receives two frames, one with `G` and one without. A replica's failure is
 counted in `stats().replicaWriteFailures` (once per key) and never fails the
-batch. A value that did not fit in the node's reply (16 MiB per frame) is
+batch; a replica's `W` is followed up per key as for a plain `set` (see
+[Replication](#replication)). A value that did not fit in the node's reply (16 MiB per frame) is
 left untouched and reads as a miss.
 
 Keys whose primary still answers a wrong-node after one refresh and retry
@@ -657,8 +676,9 @@ Within one `setMany`/`setManyBytes` batch, the same node can be one
 key's primary and another key's replica at once; it receives exactly
 one `o` sub-frame either way, and only its answer for the keys it is
 primary for decides those keys' outcome — a replica-held key's failure
-is logged-and-swallowed into `stats().replicaWriteFailures`, exactly
-like a plain `set`'s own replica legs.
+is counted in `stats().replicaWriteFailures` and never fails the batch,
+and a replica's `W` is followed up per key as for a plain `set` (see
+[Replication](#replication)).
 
 Very large batches are transparently split into more than one `m`/`o`
 sub-frame per owner — callers never need to think about this. Hedged reads and read repair do not apply to batches.

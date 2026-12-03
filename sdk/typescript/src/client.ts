@@ -221,11 +221,75 @@ async function dialMember(options: IdentifyOptions): Promise<IdentifyResult> {
  * rather than a `W`; `primaryAcknowledged` the indices whose primary
  * stored them; `lastCause` the most recent leg-level connection
  * failure. */
-interface MultiSetTracker {
+interface MultiSetTracker extends BatchFollowUp {
   acknowledged: Map<number, Set<string>>;
   primaryUnreachable: Set<number>;
   primaryAcknowledged: Set<number>;
   lastCause: unknown;
+}
+
+/** What a batched write needs for issue #2308's follow-up: `sent` holds,
+ * per key index, every owner the call has sent the key to (detached legs
+ * included; a follow-up claims an added owner by adding it), and
+ * `replicaRefused` the keys an awaited replica leg answered `W` for,
+ * followed up once the passes are over. `passesDone` resolves then, on
+ * every way out: a detached leg that a replica refused waits for it, so its
+ * claim sees what the retry pass sent and does not send it again. */
+interface BatchFollowUp {
+  sent: Map<number, Set<string>>;
+  replicaRefused: Set<number>;
+  passesDone: Promise<void>;
+  endPasses: () => void;
+}
+
+function batchFollowUp(): BatchFollowUp {
+  let endPasses!: () => void;
+  const passesDone = new Promise<void>((resolve) => {
+    endPasses = resolve;
+  });
+  return { sent: new Map(), replicaRefused: new Set(), passesDone, endPasses };
+}
+
+/** Records that key `index` of a batch is sent to `name` (issue #2308). */
+function markSent(sent: Map<number, Set<string>>, index: number, name: string): void {
+  let owners = sent.get(index);
+  if (!owners) {
+    owners = new Set();
+    sent.set(index, owners);
+  }
+  owners.add(name);
+}
+
+/** One key's replica fan-out (issue #2308): what a follow-up to a replica
+ * leg that answered `W` needs. `sent` is every owner the call has sent the
+ * write to, shared by all its legs (detached ones included): a follow-up
+ * claims an added owner by adding it, so two replicas that both answered
+ * `W` do not both send to it. `refused` is set by an awaited leg; the
+ * caller follows up once the primary has answered. A detached leg waits
+ * for `settled` and follows up only if `primaryOk`: a failed primary is
+ * retried over the refreshed list, which reaches the added owners itself.
+ * `primaryOk` given to the constructor settles at once (the primary had
+ * answered before the fan-out began); otherwise the caller must call
+ * settle() on every path. */
+class ReplicaFanout {
+  readonly sent: Set<string>;
+  refused = false;
+  primaryOk = false;
+  readonly settled: Promise<void>;
+  private resolveSettled!: () => void;
+
+  constructor(sent: Iterable<string>, primaryOk?: boolean) {
+    this.sent = new Set(sent);
+    this.settled = new Promise<void>((resolve) => {
+      this.resolveSettled = resolve;
+    });
+    if (primaryOk !== undefined) this.settle(primaryOk);
+  }
+
+  settle(primaryOk: boolean): void {
+    this.primaryOk = primaryOk;
+    this.resolveSettled();
+  }
 }
 
 /** One key's answer from a batched touch's primary (issue #871): a `hit`
@@ -261,6 +325,8 @@ interface MultiTouchState {
    * since that node may have expired them. A key whose primary leg never
    * left is not here, and no other owner is touched for it (issue #2140). */
   lostOn: Map<number, string>;
+  /** Issue #2308, as in MultiSetTracker. */
+  followUp: BatchFollowUp;
 }
 
 /** Snapshot of counters for failures this client swallows by design
@@ -596,6 +662,12 @@ interface LegBytes {
   /** Only for an op that sends the caller's own value bytes (an
    * uncompressed `set`/`replace`); `undefined` when the op builds its own. */
   readonly value: Buffer | undefined;
+}
+
+/** A follow-up to a refused replica write (issue #2308) never fails the
+ * call: an unexpected error in one is warned, like a replica leg's. */
+function warnFollowUp(error: unknown): void {
+  console.warn("nanocached: a replica write raised an unexpected error:", error);
 }
 
 /** What a replica leg that outlives its call may read. A leg awaited by the
@@ -2141,7 +2213,11 @@ export class NanocachedClient {
     namespace: Uint8Array,
     op: (connection: Connection) => Promise<unknown>,
   ): Promise<void> {
-    const [, ...replicaNames] = this.ownerNames(key, namespace);
+    const names = this.ownerNames(key, namespace);
+    const [, ...replicaNames] = names;
+    // The primary failed, but the write goes to these owners whatever it
+    // answers, so a refusal is followed up regardless (issue #2308).
+    const fan = new ReplicaFanout(names, true);
     const results = await Promise.allSettled(
       replicaNames.map(async (name) => {
         try {
@@ -2150,6 +2226,7 @@ export class NanocachedClient {
         } catch (error) {
           if (!isSwallowable(error)) throw error;
           this.replicaWriteFailures++;
+          if (error instanceof WrongNodeError) fan.refused = true;
         }
       }),
     );
@@ -2158,6 +2235,7 @@ export class NanocachedClient {
         console.warn("nanocached: a replica write raised an unexpected error:", result.reason);
       }
     }
+    await this.finishReplicaWrites(fan, key, namespace, op);
   }
 
   private async touchInNamespace(namespace: Uint8Array, key: string | Uint8Array, ttlSeconds: number | null): Promise<boolean> {
@@ -2364,29 +2442,38 @@ export class NanocachedClient {
       lostCause: undefined,
       answeredBy: new Map(),
       lostOn: new Map(),
+      followUp: batchFollowUp(),
     };
     // With `get`, the hits other primaries already returned ride along
     // (issue #924): a `ttlSeconds === 0` call consumed them.
     const tooOld = (): ServerTooOldError =>
       get && state.results.size > 0 ? new PartialServerTooOldError(collect(state.results)) : new ServerTooOldError("y");
-    let retryIndices = await this.multiTouchPass(namespace, keyBytes, ttlSeconds, get, undefined, state);
-    // `En` is final: the node would refuse the same frame again, so neither
-    // the refresh nor the second pass (which would redial it) is worth it.
-    const finalRejection = retryIndices.length > 0 && state.rejected;
-    if (retryIndices.length > 0 && !finalRejection) {
-      // One bounded refresh-and-retry over everything a primary left
-      // unresolved: a `W` is stale routing the refresh fixes, a primary
-      // that could not be reached gets a fresh view of who the owners
-      // are. A touch is idempotent, so the keys go to every owner of the
-      // fresh ring again.
-      await this.maybeRefreshNodeList({ force: true });
-      retryIndices = await this.multiTouchPass(namespace, keyBytes, ttlSeconds, get, retryIndices, state);
+    let retryIndices: number[];
+    let finalRejection: boolean;
+    // A detached leg's follow-up waits for the passes to end (issue #2308):
+    // they end on every way out, so none waits for ever.
+    try {
+      retryIndices = await this.multiTouchPass(namespace, keyBytes, ttlSeconds, get, undefined, state);
+      // `En` is final: the node would refuse the same frame again, so neither
+      // the refresh nor the second pass (which would redial it) is worth it.
+      finalRejection = retryIndices.length > 0 && state.rejected;
+      if (retryIndices.length > 0 && !finalRejection) {
+        // One bounded refresh-and-retry over everything a primary left
+        // unresolved: a `W` is stale routing the refresh fixes, a primary
+        // that could not be reached gets a fresh view of who the owners
+        // are. A touch is idempotent, so the keys go to every owner of the
+        // fresh ring again.
+        await this.maybeRefreshNodeList({ force: true });
+        retryIndices = await this.multiTouchPass(namespace, keyBytes, ttlSeconds, get, retryIndices, state);
+      }
+    } finally {
+      state.followUp.endPasses();
     }
     // An expiring touch (issue #934) sent only the primary legs; now that
     // the primaries have answered, expire the other owners' copies too. Runs
     // before any of the outcomes below, whichever way the call ends.
     if (ttlSeconds === 0) {
-      await this.multiTouchReplicaFanOut(namespace, keyBytes, state.answeredBy, true);
+      await this.multiTouchReplicaFanOut(namespace, keyBytes, state.answeredBy, true, state.followUp);
       // Issue #2052: a key whose primary's reply was lost after its frame
       // was written got no replica leg, so a read falling back to a replica
       // would return the value the primary may have expired, and the
@@ -2397,8 +2484,13 @@ export class NanocachedClient {
       // still lists) gets nothing (issue #2140): nothing was expired, and
       // the resend the not-sent error invites must still find the value.
       // A `W` or `En` key keeps its own path.
-      if (state.lostOn.size > 0 && !this.closed) await this.multiTouchReplicaFanOut(namespace, keyBytes, state.lostOn, false);
+      if (state.lostOn.size > 0 && !this.closed) {
+        await this.multiTouchReplicaFanOut(namespace, keyBytes, state.lostOn, false, state.followUp);
+      }
     }
+    // Issue #2308: what an awaited replica leg refused goes to the owners
+    // the refreshed list adds, before any of the outcomes below.
+    await this.sendTouchKeysToAddedOwners(namespace, state.followUp.replicaRefused, keyBytes, ttlSeconds, state.followUp.sent);
     if (finalRejection) throw tooOld();
     if (retryIndices.length === 0 && state.lost.size === 0) return collect(state.results);
     if (state.rejected) throw tooOld();
@@ -2526,15 +2618,18 @@ export class NanocachedClient {
         }
         leg.indices.push(index);
         leg.isPrimary.push(rank === 0);
+        markSent(state.followUp.sent, index, name);
       });
     }
 
     const syncLegs: Promise<void>[] = [];
     // The real fire-and-forget leg promises (issue #188), kept so a genuine
     // programming bug on one of them can still surface, as in multiSetPass.
-    const backgroundLegs: Promise<void>[] = [];
+    const backgroundLegs: Promise<unknown>[] = [];
     for (const leg of legs.values()) {
-      const runLeg = async (): Promise<void> => {
+      // Returns the keys this owner refused as a replica (issue #2308).
+      const runLeg = async (): Promise<number[]> => {
+        const refused: number[] = [];
         const holdsPrimary = leg.isPrimary.some(Boolean);
         // A touch that expires the keys is resent only if never sent (issue
         // #901): a frame none of whose keys has this node as primary decides
@@ -2571,6 +2666,7 @@ export class NanocachedClient {
           const answered = i < resolved && entries[i].kind !== "wrongNode";
           if (!leg.isPrimary[i]) {
             if (!answered) this.replicaWriteFailures++;
+            if (i < resolved && entries[i].kind === "wrongNode") refused.push(index);
           } else if (answered) {
             state.results.set(index, entries[i]);
             state.answeredBy.set(index, leg.name);
@@ -2587,6 +2683,7 @@ export class NanocachedClient {
             retry.push(index);
           }
         }
+        return refused;
       };
 
       const pureReplica = leg.isPrimary.every((primary) => !primary);
@@ -2599,16 +2696,22 @@ export class NanocachedClient {
         // Detached, as in multiSetPass: a pure-replica leg holds no
         // primary key, so it has nothing to contribute to `retry`, and
         // `!this.closed` is rechecked synchronously, with no `await`
-        // between it and `.add()` (issue #47 audit invariant).
+        // between it and `.add()` (issue #47 audit invariant). Its
+        // follow-up is kept out of `backgroundLegs`, as in multiSetPass.
         const background = runLeg();
-        const settled = background.catch(() => {});
-        this.backgroundReplicaWrites.add(background);
-        void settled.finally(() => this.backgroundReplicaWrites.delete(background));
         backgroundLegs.push(background);
+        const tracked = this.detachedBatchFollowUp(background, state.followUp, (refused) =>
+          this.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, ttlSeconds, state.followUp.sent),
+        );
+        const settled = tracked.catch(() => {});
+        this.backgroundReplicaWrites.add(tracked);
+        void settled.finally(() => this.backgroundReplicaWrites.delete(tracked));
         continue;
       }
 
-      const promise = runLeg();
+      const promise = runLeg().then((refused) => {
+        for (const index of refused) state.followUp.replicaRefused.add(index);
+      });
       promise.catch(() => {});
       syncLegs.push(promise);
     }
@@ -2640,6 +2743,7 @@ export class NanocachedClient {
     keyBytes: readonly Buffer[],
     primaries: ReadonlyMap<number, string>,
     detachable: boolean,
+    followUp: BatchFollowUp,
   ): Promise<void> {
     const legs = new Map<string, number[]>();
     for (const [index, primaryName] of primaries) {
@@ -2648,13 +2752,15 @@ export class NanocachedClient {
         const indices = legs.get(name);
         if (indices) indices.push(index);
         else legs.set(name, [index]);
+        markSent(followUp.sent, index, name);
       }
     }
 
     const syncLegs: Promise<void>[] = [];
-    const backgroundLegs: Promise<void>[] = [];
+    const backgroundLegs: Promise<unknown>[] = [];
     for (const [name, indices] of legs) {
-      const runLeg = async (): Promise<void> => {
+      // Returns the keys this owner refused (issue #2308).
+      const runLeg = async (): Promise<number[]> => {
         const { entries, resolved } = await this.multiTouchChunked(
           () => this.memberConnection(name),
           namespace,
@@ -2662,9 +2768,12 @@ export class NanocachedClient {
           0,
           false,
         );
+        const refused: number[] = [];
         for (let i = 0; i < indices.length; i++) {
           if (!(i < resolved && entries[i].kind !== "wrongNode")) this.replicaWriteFailures++;
+          if (i < resolved && entries[i].kind === "wrongNode") refused.push(indices[i]);
         }
+        return refused;
       };
 
       if (
@@ -2674,14 +2783,19 @@ export class NanocachedClient {
         this.backgroundReplicaWrites.size < FIRE_AND_FORGET_TUNING.maxInFlight
       ) {
         const background = runLeg();
-        const settled = background.catch(() => {});
-        this.backgroundReplicaWrites.add(background);
-        void settled.finally(() => this.backgroundReplicaWrites.delete(background));
         backgroundLegs.push(background);
+        const tracked = this.detachedBatchFollowUp(background, followUp, (refused) =>
+          this.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, 0, followUp.sent),
+        );
+        const settled = tracked.catch(() => {});
+        this.backgroundReplicaWrites.add(tracked);
+        void settled.finally(() => this.backgroundReplicaWrites.delete(tracked));
         continue;
       }
 
-      const promise = runLeg();
+      const promise = runLeg().then((refused) => {
+        for (const index of refused) followUp.replicaRefused.add(index);
+      });
       promise.catch(() => {});
       syncLegs.push(promise);
     }
@@ -3213,7 +3327,31 @@ export class NanocachedClient {
       primaryUnreachable: new Set(),
       primaryAcknowledged: new Set(),
       lastCause: undefined,
+      ...batchFollowUp(),
     };
+    try {
+      await this.setManyPasses(namespace, keys, keyBytes, valueBytes, ttlSeconds, tracker);
+    } finally {
+      // Issue #2308: what a replica refused goes to the owners the
+      // refreshed list adds once the passes are over, whichever way they
+      // ended, before the call returns or throws; detached legs follow up
+      // on their own once they see the passes end.
+      tracker.endPasses();
+      await this.sendSetKeysToAddedOwners(namespace, tracker.replicaRefused, keyBytes, valueBytes, ttlSeconds, tracker.sent);
+    }
+  }
+
+  /** The passes of a cluster setMany: the first over every key, a forced
+   * refresh and a second over the keys whose primary did not store them,
+   * then the error for what is still unresolved. */
+  private async setManyPasses(
+    namespace: Uint8Array,
+    keys: readonly string[],
+    keyBytes: readonly Buffer[],
+    valueBytes: readonly Buffer[],
+    ttlSeconds: number,
+    tracker: MultiSetTracker,
+  ): Promise<void> {
     let retryIndices = await this.multiSetPass(namespace, keyBytes, valueBytes, ttlSeconds, undefined, tracker);
     if (retryIndices.length === 0) return;
 
@@ -3341,6 +3479,7 @@ export class NanocachedClient {
         }
         group.indices.push(index);
         group.isPrimary.push(rank === 0);
+        markSent(tracker.sent, index, name);
       });
     }
 
@@ -3348,7 +3487,7 @@ export class NanocachedClient {
     // The real fire-and-forget leg promises (issue #188), kept so a
     // genuine programming bug on one of them can still surface — see the
     // fire-and-forget branch below and the drain after Promise.all(legs).
-    const backgroundLegs: Promise<void>[] = [];
+    const backgroundLegs: Promise<unknown>[] = [];
     for (const [name, group] of groups) {
       const acknowledge = (index: number, primary: boolean): void => {
         let owners = acknowledged.get(index);
@@ -3367,7 +3506,10 @@ export class NanocachedClient {
         else tracker.primaryUnreachable.add(index);
         retry.push(index);
       };
-      const runLeg = async (): Promise<void> => {
+      // The keys this owner refused as a replica (issue #2308), followed up
+      // once the passes are over.
+      const runLeg = async (): Promise<number[]> => {
+        const refused: number[] = [];
         let entries: MultiAckEntry[];
         try {
           const groupKeyBytes = group.indices.map((index) => keyBytes[index]);
@@ -3397,7 +3539,10 @@ export class NanocachedClient {
               if (i < partial.length) {
                 if (partial[i].kind === "stored") acknowledge(group.indices[i], group.isPrimary[i]);
                 if (!group.isPrimary[i]) {
-                  if (partial[i].kind === "wrongNode") this.replicaWriteFailures++;
+                  if (partial[i].kind === "wrongNode") {
+                    this.replicaWriteFailures++;
+                    refused.push(group.indices[i]);
+                  }
                   continue;
                 }
                 if (partial[i].kind === "wrongNode") unresolvedPrimary(group.indices[i], true);
@@ -3407,7 +3552,7 @@ export class NanocachedClient {
                 this.replicaWriteFailures++;
               }
             }
-            return;
+            return refused;
           }
           // Swallowed by design, mirroring writeToOwners' replicaWrite
           // closure — an actual programming bug (isSwallowable) still
@@ -3418,16 +3563,20 @@ export class NanocachedClient {
             if (group.isPrimary[i]) unresolvedPrimary(group.indices[i], false);
             else this.replicaWriteFailures++;
           }
-          return;
+          return refused;
         }
         for (let i = 0; i < group.indices.length; i++) {
           if (entries[i].kind === "stored") acknowledge(group.indices[i], group.isPrimary[i]);
           if (!group.isPrimary[i]) {
-            if (entries[i].kind === "wrongNode") this.replicaWriteFailures++;
+            if (entries[i].kind === "wrongNode") {
+              this.replicaWriteFailures++;
+              refused.push(group.indices[i]);
+            }
             continue;
           }
           if (entries[i].kind === "wrongNode") unresolvedPrimary(group.indices[i], true);
         }
+        return refused;
       };
 
       const pureReplica = group.isPrimary.every((primary) => !primary);
@@ -3446,16 +3595,23 @@ export class NanocachedClient {
         // pure-replica leg takes, defeating fireAndForgetReplicas'
         // point) — `backgroundLegs` keeps the real promise around so a
         // genuine bug on it can still surface below if a primary-holding
-        // leg fails anyway (issue #188).
+        // leg fails anyway (issue #188). Its follow-up (issue #2308) waits
+        // for the passes to end, so it is kept out of `backgroundLegs`,
+        // which a failing pass awaits; close() drains it.
         const background = runLeg();
-        const settled = background.catch(() => {});
-        this.backgroundReplicaWrites.add(background);
-        void settled.finally(() => this.backgroundReplicaWrites.delete(background));
         backgroundLegs.push(background);
+        const tracked = this.detachedBatchFollowUp(background, tracker, (refused) =>
+          this.sendSetKeysToAddedOwners(namespace, refused, keyBytes, valueBytes, ttlSeconds, tracker.sent),
+        );
+        const settled = tracked.catch(() => {});
+        this.backgroundReplicaWrites.add(tracked);
+        void settled.finally(() => this.backgroundReplicaWrites.delete(tracked));
         continue;
       }
 
-      const leg = runLeg();
+      const leg = runLeg().then((refused) => {
+        for (const index of refused) tracker.replicaRefused.add(index);
+      });
       leg.catch(() => {});
       legs.push(leg);
     }
@@ -3897,9 +4053,14 @@ export class NanocachedClient {
    * replica leg goes on to hit a genuine bug — replica failures are
    * swallowed — a dead replica must not fail writes, it just leaves the
    * key under-replicated until the next node-list refresh drops the dead
-   * node out of the ranking. (A replica may also answer `W` when its own
-   * membership view disagrees; equally ignorable — the refresh converges
-   * everyone.) */
+   * node out of the ranking. A replica that answers `W` (its own
+   * membership view disagrees: this client's list is stale) gets a
+   * follow-up instead (issue #2308): one forced refresh, then the write to
+   * the owners the refreshed list adds — once the primary has answered,
+   * and only if it succeeded, since a failed primary is retried over the
+   * refreshed list, which reaches them itself. An awaited leg's follow-up
+   * is awaited before the call returns; a detached leg's runs in that
+   * leg. */
   private async writeToOwners<T>(
     key: string | Uint8Array,
     namespace: Uint8Array,
@@ -3945,6 +4106,8 @@ export class NanocachedClient {
     const backgroundBugs: unknown[] = [];
     const liveBytes: LegBytes = { key, value: callerValue };
     const detachBytes = detachedLegBytes(key, callerValue);
+    // The owners are added as their legs launch (issue #2308).
+    const fan = new ReplicaFanout([primaryName]);
     const replicaWrite = async (name: string, background = false): Promise<void> => {
       // Before the first `await`: a background leg may resume after the
       // call has resolved.
@@ -3963,6 +4126,9 @@ export class NanocachedClient {
           throw error;
         }
         this.replicaWriteFailures++;
+        if (error instanceof WrongNodeError) {
+          await this.followUpRefusedLeg(fan, background, key, namespace, (connection) => replicaOp(connection, bytes));
+        }
       }
     };
 
@@ -3987,6 +4153,7 @@ export class NanocachedClient {
     // refresh-and-retry behind it.
     const synchronousReplicaWrites: Promise<void>[] = [];
     const launchReplicaLegs = (names: string[]): void => {
+      for (const name of names) fan.sent.add(name);
       for (const name of names) {
         // `!this.closed` is rechecked here, synchronously and immediately
         // before this leg is ever registered in backgroundReplicaWrites —
@@ -4039,6 +4206,7 @@ export class NanocachedClient {
     } catch (error) {
       primary = { ok: false, error };
     }
+    fan.settle(primary.ok);
 
     // The deferred legs (issue #934): only a primary that answered gets
     // them; a failure or a `W` is rerouted with no replica touched yet.
@@ -4057,7 +4225,10 @@ export class NanocachedClient {
     // ever surfaced when the primary itself failed, same as before.
     const replicaResults = await Promise.allSettled(synchronousReplicaWrites);
 
-    if (primary.ok) return primary.value;
+    if (primary.ok) {
+      await this.finishReplicaWrites(fan, key, namespace, (connection) => replicaOp(connection, liveBytes));
+      return primary.value;
+    }
 
     // The primary failed. A genuine bug on a fire-and-forget leg that has
     // already surfaced is reported too (issue #188) instead of silently
@@ -4068,6 +4239,196 @@ export class NanocachedClient {
     if (syncBug) throw syncBug.reason;
     if (backgroundBugs.length > 0) throw backgroundBugs[0];
     throw primary.error;
+  }
+
+  /** A replica leg of `fan` answered `W` (issue #2308). An awaited leg
+   * only records it, for finishReplicaWrites once the primary has answered;
+   * a detached one waits for the primary here and follows up itself, with
+   * `send` (its own copy of the bytes), unless the primary failed. */
+  private async followUpRefusedLeg(
+    fan: ReplicaFanout,
+    background: boolean,
+    key: string | Uint8Array,
+    namespace: Uint8Array,
+    send: (connection: Connection) => Promise<unknown>,
+  ): Promise<void> {
+    if (!background) {
+      fan.refused = true;
+      return;
+    }
+    await fan.settled;
+    if (fan.primaryOk) await this.sendToAddedOwners(key, namespace, fan.sent, send);
+  }
+
+  /** Issue #2308's follow-up to the awaited replica legs of `fan`, once the
+   * primary has answered: if one of them answered `W` and the primary
+   * succeeded, the write goes to the owners the refreshed list adds. Not
+   * run when the primary failed: the retry over the refreshed list reaches
+   * those owners itself, and following up as well would send them the write
+   * twice, the second copy possibly over a newer concurrent write. */
+  private async finishReplicaWrites(
+    fan: ReplicaFanout,
+    key: string | Uint8Array,
+    namespace: Uint8Array,
+    send: (connection: Connection) => Promise<unknown>,
+  ): Promise<void> {
+    if (fan.refused && fan.primaryOk) await this.sendToAddedOwners(key, namespace, fan.sent, send);
+  }
+
+  /** Issue #2308: a replica leg answered `W` — the node no longer owns the
+   * key by its own view, so the list the call routed by is stale and an
+   * owner the current list has may never have been sent the write.
+   * Refreshes once (forced, with the usual single flight and minimum
+   * interval) and sends the write to every owner of the refreshed list not
+   * in `sent`, claiming each by adding it. One round: a follow-up leg that
+   * fails, `W` included, only counts in replicaWriteFailures. Never throws:
+   * an unexpected error is warned, like a replica leg's. */
+  private async sendToAddedOwners(
+    key: string | Uint8Array,
+    namespace: Uint8Array,
+    sent: Set<string>,
+    send: (connection: Connection) => Promise<unknown>,
+  ): Promise<void> {
+    try {
+      await this.maybeRefreshNodeList({ force: true });
+      const added = this.ownerNames(key, namespace).filter((name) => !sent.has(name));
+      for (const name of added) sent.add(name);
+      const results = await Promise.allSettled(
+        added.map(async (name) => {
+          try {
+            await send(await this.memberConnection(name));
+          } catch (error) {
+            if (!isSwallowable(error)) throw error;
+            this.replicaWriteFailures++;
+          }
+        }),
+      );
+      for (const result of results) {
+        if (result.status === "rejected") warnFollowUp(result.reason);
+      }
+    } catch (error) {
+      warnFollowUp(error);
+    }
+  }
+
+  /** sendToAddedOwners for the keys of a batched set a replica refused
+   * (positions into keyBytes/valueBytes): one forced refresh for all of
+   * them, then each key to the owners of the refreshed list not in its
+   * `sent`, grouped per added owner into `o` frames (chunked as usual),
+   * since a displaced replica refuses its whole share of a batch. Every key
+   * an owner does not store counts in replicaWriteFailures. Never throws. */
+  private async sendSetKeysToAddedOwners(
+    namespace: Uint8Array,
+    refused: Iterable<number>,
+    keyBytes: readonly Buffer[],
+    valueBytes: readonly Buffer[],
+    ttlSeconds: number,
+    sent: Map<number, Set<string>>,
+  ): Promise<void> {
+    const indices = [...refused];
+    if (indices.length === 0) return;
+    try {
+      const byOwner = await this.claimAddedOwners(namespace, indices, keyBytes, sent);
+      const results = await Promise.allSettled(
+        [...byOwner].map(async ([name, group]) => {
+          let entries: MultiAckEntry[];
+          try {
+            entries = await this.multiSetChunked(
+              () => this.memberConnection(name),
+              namespace,
+              group.map((index) => keyBytes[index]),
+              group.map((index) => valueBytes[index]),
+              ttlSeconds,
+            );
+          } catch (error) {
+            if (!isSwallowable(error)) throw error;
+            const partial = error instanceof PartialConnectionLostError ? (error.partialValues as MultiAckEntry[]) : [];
+            for (let i = 0; i < group.length; i++) {
+              if (!(i < partial.length && partial[i].kind === "stored")) this.replicaWriteFailures++;
+            }
+            return;
+          }
+          for (const entry of entries) if (entry.kind !== "stored") this.replicaWriteFailures++;
+        }),
+      );
+      for (const result of results) {
+        if (result.status === "rejected") warnFollowUp(result.reason);
+      }
+    } catch (error) {
+      warnFollowUp(error);
+    }
+  }
+
+  /** sendSetKeysToAddedOwners for a batched touch: `y` frames per added
+   * owner. Never throws. */
+  private async sendTouchKeysToAddedOwners(
+    namespace: Uint8Array,
+    refused: Iterable<number>,
+    keyBytes: readonly Buffer[],
+    ttlSeconds: number | null,
+    sent: Map<number, Set<string>>,
+  ): Promise<void> {
+    const indices = [...refused];
+    if (indices.length === 0) return;
+    try {
+      const byOwner = await this.claimAddedOwners(namespace, indices, keyBytes, sent);
+      const results = await Promise.allSettled(
+        [...byOwner].map(async ([name, group]) => {
+          const { entries, resolved } = await this.multiTouchChunked(
+            () => this.memberConnection(name),
+            namespace,
+            group.map((index) => keyBytes[index]),
+            ttlSeconds,
+            false,
+          );
+          for (let i = 0; i < group.length; i++) {
+            if (!(i < resolved && entries[i].kind !== "wrongNode")) this.replicaWriteFailures++;
+          }
+        }),
+      );
+      for (const result of results) {
+        if (result.status === "rejected") warnFollowUp(result.reason);
+      }
+    } catch (error) {
+      warnFollowUp(error);
+    }
+  }
+
+  /** A detached batch leg's follow-up (issue #2308): once the leg has
+   * answered and the call's passes are over, the keys the owner refused go
+   * to the owners the refreshed list adds. */
+  private async detachedBatchFollowUp(
+    leg: Promise<number[]>,
+    batch: BatchFollowUp,
+    followUp: (refused: number[]) => Promise<void>,
+  ): Promise<void> {
+    const refused = await leg;
+    if (refused.length === 0) return;
+    await batch.passesDone;
+    await followUp(refused);
+  }
+
+  /** The forced refresh of a batched follow-up (issue #2308) and its
+   * claims: each refused key's owners under the refreshed list that are
+   * not in its `sent`, added there and grouped per owner. */
+  private async claimAddedOwners(
+    namespace: Uint8Array,
+    indices: readonly number[],
+    keyBytes: readonly Buffer[],
+    sent: Map<number, Set<string>>,
+  ): Promise<Map<string, number[]>> {
+    await this.maybeRefreshNodeList({ force: true });
+    const byOwner = new Map<string, number[]>();
+    for (const index of indices) {
+      for (const name of this.ownerNames(keyBytes[index], namespace)) {
+        if (sent.get(index)?.has(name)) continue;
+        markSent(sent, index, name);
+        const group = byOwner.get(name);
+        if (group) group.push(index);
+        else byOwner.set(name, [index]);
+      }
+    }
+    return byOwner;
   }
 
   /** Cluster INCR/DECR (issue #129) — deliberately **not**
@@ -4137,18 +4498,21 @@ export class NanocachedClient {
     const ttlSeconds = Math.min(result.ttlSeconds ?? 0, Number.MAX_SAFE_INTEGER);
 
     const detachBytes = detachedLegBytes(key);
+    const fan = new ReplicaFanout([primaryName, ...replicaNames], true);
     const replicaWrite = async (name: string, background = false): Promise<void> => {
       // Before the first `await`, as in writeToOwners.
       const legKey = background ? detachBytes().key : key;
+      const send = (connection: Connection): Promise<void> => connection.set(legKey, valueBytes, ttlSeconds, namespace);
       try {
         const connection = await this.memberConnection(name);
-        await connection.set(legKey, valueBytes, ttlSeconds, namespace);
+        await send(connection);
       } catch (error) {
         // Swallowed by design — see the doc comment above (and
         // writeToOwners', which this mirrors). An actual programming bug
         // (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
+        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, key, namespace, send);
       }
     };
 
@@ -4190,6 +4554,7 @@ export class NanocachedClient {
     // is deliberately not drained here (see the comment above it) — it's
     // already tracked via `this.backgroundReplicaWrites` for close().
     await Promise.allSettled(synchronousReplicaWrites);
+    await this.finishReplicaWrites(fan, key, namespace, (connection) => connection.set(key, valueBytes, ttlSeconds, namespace));
 
     return { value: result.value, raw: result.raw };
   }
@@ -4243,18 +4608,22 @@ export class NanocachedClient {
     }
 
     const detachBytes = detachedLegBytes(key, callerOwnsValue ? value : undefined);
+    const fan = new ReplicaFanout([primaryName, ...replicaNames], true);
     const replicaWrite = async (name: string, background = false): Promise<void> => {
       // Before the first `await`, as in writeToOwners.
       const bytes = background ? detachBytes() : undefined;
+      const send = (connection: Connection): Promise<void> =>
+        connection.set(bytes?.key ?? key, bytes?.value ?? value, ttlSeconds, namespace);
       try {
         const connection = await this.memberConnection(name);
-        await connection.set(bytes?.key ?? key, bytes?.value ?? value, ttlSeconds, namespace);
+        await send(connection);
       } catch (error) {
         // Swallowed by design — see the doc comment above (and
         // incrOnOwners'/writeToOwners', which this mirrors). An actual
         // programming bug (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
+        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, key, namespace, send);
       }
     };
 
@@ -4292,6 +4661,7 @@ export class NanocachedClient {
     // here can turn it into a failure. `backgroundLegs` is deliberately
     // not drained here — see `incrOnOwners`.
     await Promise.allSettled(synchronousReplicaWrites);
+    await this.finishReplicaWrites(fan, key, namespace, (connection) => connection.set(key, value, ttlSeconds, namespace));
 
     return true;
   }
@@ -4320,15 +4690,18 @@ export class NanocachedClient {
     }
 
     const detachBytes = detachedLegBytes(key);
+    const fan = new ReplicaFanout([primaryName, ...replicaNames], true);
     const replicaWrite = async (name: string, background = false): Promise<void> => {
       // Before the first `await`, as in writeToOwners.
       const legKey = background ? detachBytes().key : key;
+      const send = (connection: Connection): Promise<boolean> => connection.delete(legKey, namespace);
       try {
         const connection = await this.memberConnection(name);
-        await connection.delete(legKey, namespace);
+        await send(connection);
       } catch (error) {
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
+        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, key, namespace, send);
       }
     };
 
@@ -4352,6 +4725,7 @@ export class NanocachedClient {
     }
 
     await Promise.allSettled(synchronousReplicaWrites);
+    await this.finishReplicaWrites(fan, key, namespace, (connection) => connection.delete(key, namespace));
 
     return true;
   }

@@ -190,6 +190,15 @@ export interface MockNode extends MockServerBase {
    * analogue of `answerWrongNodeOnce`, which answers a whole G/S `W`
    * instead of naming a single key inside a roster. */
   answerMultiWrongNodeTimes(key: string, times: number): void;
+  /** Issue #2308: the next `frames` `o`/`y` frames answer every key `W` —
+   * a displaced replica refusing its whole share of a batch. */
+  answerMultiWrongNodeFrames(frames: number): void;
+  /** How many `S`/`s` requests this server has received, counted before
+   * any `R`/`W` hook answers. */
+  setCount(): number;
+  /** Makes every future `o` reply wait `ms` first (0 turns it off). The
+   * keys are stored at once; only the reply is late. */
+  delayMultiSets(ms: number): void;
   /** Retryable-error status (issue #125): queue `n` one-off `R` replies
    * (tagged correctly on a tagged connection) for the next `n` data
    * requests — any of `G`/`S`/`D`/`g`/`s`/`d`/`c`/`F`, in whatever order
@@ -504,6 +513,9 @@ export async function startMockNode(
   // a whole G/S `W` instead of naming a single key inside a batch.
   let multiWrongNodeKey: string | undefined;
   let multiWrongNodeLeft = 0;
+  let multiWrongNodeFrames = 0;
+  let sets = 0;
+  let multiSetDelayMs = 0;
 
   const server = createServer((socket) => {
     connections++;
@@ -714,6 +726,7 @@ export async function startMockNode(
             // tag sits after it as the last field.
             const ttlFieldCount = parts.length - (tagged ? 4 + offset : 3 + offset);
             lastSetTtl = ttlFieldCount > 0 ? Number(parts[3 + offset]) : 0;
+            sets++;
 
             if (silent) break;
 
@@ -877,8 +890,14 @@ export async function startMockNode(
             const targetTtls = ttlsFor(namespace);
             lastSetTtl = ttl;
             let header = `O ${count}`;
+            const refuseFrame = multiWrongNodeFrames > 0;
+            if (refuseFrame) multiWrongNodeFrames--;
             for (let i = 0; i < count; i++) {
               const key = keys[i];
+              if (refuseFrame) {
+                header += " W";
+                continue;
+              }
               if (multiWrongNodeKey === key && multiWrongNodeLeft > 0) {
                 multiWrongNodeLeft--;
                 header += " W";
@@ -889,7 +908,8 @@ export async function startMockNode(
               else targetTtls.delete(key);
               header += " S";
             }
-            socket.write(`${header}${tag}\n`);
+            if (multiSetDelayMs > 0) setTimeout(() => socket.write(`${header}${tag}\n`), multiSetDelayMs);
+            else socket.write(`${header}${tag}\n`);
             break;
           }
 
@@ -1156,7 +1176,13 @@ export async function startMockNode(
             const targetTtls = ttlsFor(namespace);
             let tokens: string[] = [];
             let hits: Buffer[] = [];
+            const refuseFrame = multiWrongNodeFrames > 0;
+            if (refuseFrame) multiWrongNodeFrames--;
             for (const key of keys) {
+              if (refuseFrame) {
+                tokens.push("W");
+                continue;
+              }
               if (multiWrongNodeKey === key && multiWrongNodeLeft > 0) {
                 multiWrongNodeLeft--;
                 tokens.push("W");
@@ -1479,6 +1505,13 @@ export async function startMockNode(
     clearCount: () => clears,
     multiGetCount: () => multiGets,
     multiSetCount: () => multiSets,
+    setCount: () => sets,
+    answerMultiWrongNodeFrames: (frames) => {
+      multiWrongNodeFrames += frames;
+    },
+    delayMultiSets: (ms) => {
+      multiSetDelayMs = ms;
+    },
     multiGetFrameBytes: () => [...multiGetFrameBytes],
     multiSetFrameBytes: () => [...multiSetFrameBytes],
     multiSetKeyCounts: () => [...multiSetKeyCounts],
