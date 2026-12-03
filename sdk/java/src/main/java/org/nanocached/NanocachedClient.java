@@ -3158,7 +3158,8 @@ public final class NanocachedClient implements AutoCloseable {
      * primary answered (issue #934) and the keys whose primary frame was sent and whose reply was
      * lost; a key whose primary was never sent the touch is sent to no other owner. A replica's
      * failure or {@code W} is counted in {@link ClientStats#replicaWriteFailures()} and never fails
-     * the batch. Larger batches are
+     * the batch; a {@code W} is followed up on the owners a refreshed node list adds (issue
+     * #2308). Larger batches are
      * transparently split into more than one {@code y} sub-frame per node (see {@link
      * #MAX_BATCH_KEYS}). If some keys' primaries are still wrong-node after one bounded
      * refresh-and-retry this throws a plain {@link NanocachedException.WrongNode}, and a key whose
@@ -3491,12 +3492,60 @@ public final class NanocachedClient implements AutoCloseable {
     }
 
     /**
+     * One key's replica fan-out (issue #2308): what a follow-up to a replica leg that answered
+     * {@code W} needs. {@code sent} is every owner the call has sent the write to, shared by all
+     * its legs (detached ones included): a follow-up claims an added owner by adding it, so two
+     * replicas that both answered {@code W} do not both send to it. {@code refused} is set by an
+     * awaited leg; the caller follows up once the primary has answered. A detached leg waits for
+     * {@code primaryOk} and follows up only if it is true: a failed primary is retried over the
+     * refreshed list, which reaches the added owners itself. The caller must settle it on every
+     * path, or a detached leg would wait until close() gives up on it.
+     */
+    private static final class ReplicaFanout {
+        final Set<String> sent = ConcurrentHashMap.newKeySet();
+        final CompletableFuture<Boolean> primaryOk = new CompletableFuture<>();
+        volatile boolean refused;
+
+        ReplicaFanout(Collection<String> sent) {
+            this.sent.addAll(sent);
+        }
+
+        /** A fan-out that begins once the primary has answered {@code primaryOk}. */
+        ReplicaFanout(Collection<String> sent, boolean primaryOk) {
+            this(sent);
+            settle(primaryOk);
+        }
+
+        void settle(boolean ok) {
+            primaryOk.complete(ok);
+        }
+    }
+
+    /**
+     * What a batched write needs for issue #2308's follow-up: {@code sent} holds, per position,
+     * every owner the call has sent the key to (detached legs included; a follow-up claims an
+     * added owner by adding it), and {@code replicaRefused} the positions an awaited replica leg
+     * answered {@code W} for, followed up once the passes are over. {@code passesDone} completes
+     * then, on every way out: a detached leg that a replica refused waits for it, so its claim sees
+     * what the retry pass sent and does not send it again.
+     */
+    private static class BatchFollowUp {
+        final Map<Integer, Set<String>> sent = new ConcurrentHashMap<>();
+        final Set<Integer> replicaRefused = ConcurrentHashMap.newKeySet();
+        final CompletableFuture<Void> passesDone = new CompletableFuture<>();
+
+        void markSent(int idx, String owner) {
+            sent.computeIfAbsent(idx, ignored -> ConcurrentHashMap.newKeySet()).add(owner);
+        }
+    }
+
+    /**
      * What the passes of one multiTouch call learn, shared by its legs (which run concurrently, so
      * every member is thread-safe): {@code results} maps a position to its primary's answer; {@code
      * wrongNode} holds the positions whose primary leg's latest outcome was a {@code W} rather than
      * a connection failure.
      */
-    private static final class MultiTouchState {
+    private static final class MultiTouchState extends BatchFollowUp {
         final Map<Integer, Connection.MultiEntry> results = new ConcurrentHashMap<>();
 
         /**
@@ -3611,19 +3660,26 @@ public final class NanocachedClient implements AutoCloseable {
         // is retried over the refreshed ring, where that replica becomes
         // the primary, finds the key gone and answers `N`.
         boolean expiring = expiresAtOnce(wireTtl);
-        List<Integer> retry = multiTouchPass(namespace, keys, wireTtl, get, null, state, expiring);
-        // A primary that answered `En` predates `y` and always will, so a
-        // refresh and a second pass could only dial it again; the caller
-        // raises ServerTooOld whatever the other keys do.
-        if (!retry.isEmpty() && !state.rejected) {
-            // One bounded refresh-and-retry over everything a primary left
-            // unresolved: a `W` is stale routing the refresh fixes, a
-            // primary that could not be reached gets a fresh view of who
-            // the owners are. A touch is idempotent, so the keys go to
-            // every owner of the fresh ring again (the primary alone when
-            // the TTL expires them, see above).
-            maybeRefresh(true);
-            retry = multiTouchPass(namespace, keys, wireTtl, get, retry, state, expiring);
+        List<Integer> retry;
+        // A detached leg's follow-up waits for the passes to end (issue
+        // #2308): they end on every way out, so none waits for ever.
+        try {
+            retry = multiTouchPass(namespace, keys, wireTtl, get, null, state, expiring);
+            // A primary that answered `En` predates `y` and always will, so a
+            // refresh and a second pass could only dial it again; the caller
+            // raises ServerTooOld whatever the other keys do.
+            if (!retry.isEmpty() && !state.rejected) {
+                // One bounded refresh-and-retry over everything a primary left
+                // unresolved: a `W` is stale routing the refresh fixes, a
+                // primary that could not be reached gets a fresh view of who
+                // the owners are. A touch is idempotent, so the keys go to
+                // every owner of the fresh ring again (the primary alone when
+                // the TTL expires them, see above).
+                maybeRefresh(true);
+                retry = multiTouchPass(namespace, keys, wireTtl, get, retry, state, expiring);
+            }
+        } finally {
+            state.passesDone.complete(null);
         }
         if (expiring) {
             multiTouchReplicas(namespace, keys, wireTtl, state.answeredBy, true, state);
@@ -3640,6 +3696,9 @@ public final class NanocachedClient implements AutoCloseable {
                 multiTouchReplicas(namespace, keys, wireTtl, new java.util.HashMap<>(state.lostOn), false, state);
             }
         }
+        // Issue #2308: what an awaited replica leg refused goes to the
+        // owners the refreshed list adds, before any outcome is reported.
+        sendTouchKeysToAddedOwners(namespace, state.replicaRefused, keys, wireTtl, state.sent);
         for (Map.Entry<Integer, Connection.MultiEntry> result : state.results.entrySet()) {
             answers[result.getKey()] = result.getValue();
         }
@@ -3761,6 +3820,7 @@ public final class NanocachedClient implements AutoCloseable {
                 TouchLeg leg = legs.computeIfAbsent((form ? "G" : "P") + owner, id -> new TouchLeg(owner, form));
                 leg.indices.add(idx);
                 leg.isPrimary.add(rank == 0);
+                state.markSent(idx, owner);
             }
         }
 
@@ -3796,6 +3856,7 @@ public final class NanocachedClient implements AutoCloseable {
                 TouchLeg leg = legs.computeIfAbsent("P" + owner, id -> new TouchLeg(owner, false));
                 leg.indices.add(idx);
                 leg.isPrimary.add(false);
+                state.markSent(idx, owner);
             }
         }
         if (legs.isEmpty()) return;
@@ -3830,8 +3891,15 @@ public final class NanocachedClient implements AutoCloseable {
                 // arrays for a positional byte[][] call) and the namespace.
                 byte[][] backgroundKeys = copyValuesForBackground(keyBytes, leg.indices);
                 byte[] backgroundNamespace = namespace.clone();
-                Runnable backgroundLeg =
-                        () -> runMultiTouchLeg(backgroundNamespace, leg, backgroundKeys, wireTtl, retry, state);
+                // What it refused (issue #2308) it follows up itself once
+                // the passes are over, as a detached multi-set leg does.
+                Runnable backgroundLeg = () -> {
+                    List<Integer> refused =
+                            runMultiTouchLeg(backgroundNamespace, leg, backgroundKeys, wireTtl, retry, state);
+                    if (refused.isEmpty()) return;
+                    state.passesDone.join();
+                    sendTouchKeysToAddedOwners(backgroundNamespace, refused, backgroundKeys, wireTtl, state.sent);
+                };
                 try {
                     CompletableFuture.runAsync(backgroundLeg, backgroundLegs).whenComplete((ignoredResult, error) -> {
                         backgroundReplicaWritePermits.release();
@@ -3839,11 +3907,15 @@ public final class NanocachedClient implements AutoCloseable {
                     });
                 } catch (RejectedExecutionException rejected) {
                     backgroundReplicaWritePermits.release();
-                    backgroundLeg.run();
+                    // Inline, possibly during a pass: no waiting; followed
+                    // up with the awaited legs' (issue #2308).
+                    state.replicaRefused.addAll(
+                            runMultiTouchLeg(backgroundNamespace, leg, backgroundKeys, wireTtl, retry, state));
                 }
                 continue;
             }
-            futures.add(submitReplicaWrite(() -> runMultiTouchLeg(namespace, leg, keyBytes, wireTtl, retry, state)));
+            futures.add(submitReplicaWrite(() ->
+                    state.replicaRefused.addAll(runMultiTouchLeg(namespace, leg, keyBytes, wireTtl, retry, state))));
         }
 
         // Always drain every leg, even after one has already failed — see
@@ -3860,9 +3932,9 @@ public final class NanocachedClient implements AutoCloseable {
      * by position, since the same sub-frame can carry both primary- and replica-held keys; when a
      * chunk after the first failed (issue #411) only the positions from it onward are unresolved.
      * {@code retry} must already be a thread-safe list — this runs concurrently with every other
-     * leg.
+     * leg. Returns the replica-held positions this owner answered {@code W} for (issue #2308).
      */
-    private void runMultiTouchLeg(
+    private List<Integer> runMultiTouchLeg(
             byte[] namespace,
             TouchLeg leg,
             byte[][] keyBytes,
@@ -3892,12 +3964,14 @@ public final class NanocachedClient implements AutoCloseable {
             if (failure instanceof NanocachedException.ServerRejected) state.rejected = true;
         }
 
+        List<Integer> refused = new ArrayList<>();
         for (int i = 0; i < leg.indices.size(); i++) {
             int idx = leg.indices.get(i);
             Connection.MultiEntry entry = entries.get(i);
             boolean answered = entry != null && !entry.wrongNode();
             if (!leg.isPrimary.get(i)) {
                 if (!answered) replicaWriteFailures.incrementAndGet();
+                if (entry != null && entry.wrongNode()) refused.add(idx);
             } else if (answered) {
                 state.results.put(idx, entry);
                 state.answeredBy.put(idx, leg.owner);
@@ -3917,6 +3991,7 @@ public final class NanocachedClient implements AutoCloseable {
                 retry.add(idx);
             }
         }
+        return refused;
     }
 
     /**
@@ -3968,16 +4043,13 @@ public final class NanocachedClient implements AutoCloseable {
         }
         // Concurrent and always awaited, fireAndForgetReplicas or not: the
         // caller's error must not arrive before the other owners have the
-        // delete (the same rule as the other SDKs).
+        // delete (the same rule as the other SDKs). The primary failed, but
+        // the op goes to these owners whatever it answered, so a refusal is
+        // followed up regardless (issue #2308).
+        ReplicaFanout fan = new ReplicaFanout(names, true);
         List<CompletableFuture<Void>> legs = new ArrayList<>();
         for (String owner : names.subList(1, names.size())) {
-            legs.add(submitReplicaWrite(() -> {
-                try {
-                    applyReconnecting(() -> memberConnection(owner), op);
-                } catch (NanocachedException failed) {
-                    replicaWriteFailures.incrementAndGet();
-                }
-            }));
+            legs.add(submitReplicaWrite(replicaLeg(owner, op, fan, false, namespace, key)));
         }
         for (CompletableFuture<Void> pending : legs) {
             try {
@@ -3986,6 +4058,7 @@ public final class NanocachedClient implements AutoCloseable {
                 reportBackgroundWriteBug(unwrapReplicaBug(wrapped));
             }
         }
+        finishReplicaWrites(fan, namespace, key, op);
     }
 
     public void setMany(Map<String, String> values) {
@@ -4020,8 +4093,9 @@ public final class NanocachedClient implements AutoCloseable {
      * <p>Within one batch, the same node can be a key's primary and another key's replica at once —
      * it receives exactly one {@code o} sub-frame either way, and only its answer for the keys it
      * is primary for decides that key's outcome; a replica-held key's failure or {@code W} is
-     * logged-and-swallowed into {@link #stats()}'s {@code replicaWriteFailures}, exactly like
-     * {@link #set(byte[], byte[], long)}'s own replica legs ({@link #write}). A batch never fails
+     * counted in {@link #stats()}'s {@code replicaWriteFailures}, exactly like {@link #set(byte[],
+     * byte[], long)}'s own replica legs ({@link #write}), and a {@code W} is followed up on the
+     * owners a refreshed node list adds (issue #2308). A batch never fails
      * as a whole: if some keys' primaries are still wrong-node after one bounded refresh-and-retry,
      * this throws {@link NanocachedException.WrongNode} — every other key in the batch was still
      * stored. In single-node/proxy mode a {@code W} propagates immediately, exactly as {@link
@@ -4129,6 +4203,24 @@ public final class NanocachedClient implements AutoCloseable {
         }
 
         MultiSetTracker tracker = new MultiSetTracker();
+        try {
+            setManyPasses(namespace, keys, valueBytes, wireTtlSeconds, tracker);
+        } finally {
+            // Issue #2308: what a replica refused goes to the owners the
+            // refreshed list adds once the passes are over, whichever way
+            // they ended, before the call returns or throws; detached legs
+            // follow up on their own once they see the passes end.
+            tracker.passesDone.complete(null);
+            sendSetKeysToAddedOwners(namespace, tracker.replicaRefused, keys, valueBytes, wireTtlSeconds, tracker.sent);
+        }
+    }
+
+    /**
+     * The passes of a cluster setMany: the first over every key, a forced refresh and a second
+     * over the keys whose primary did not store them, then the error for what is still unresolved.
+     */
+    private void setManyPasses(
+            byte[] namespace, byte[][] keys, byte[][] valueBytes, Long wireTtlSeconds, MultiSetTracker tracker) {
         List<Integer> retry = multiSetPass(namespace, keys, valueBytes, wireTtlSeconds, null, tracker);
         if (retry.isEmpty()) return;
         maybeRefresh(true);
@@ -4167,7 +4259,7 @@ public final class NanocachedClient implements AutoCloseable {
      * primary stored them; {@code lastCause} the most recent leg-level connection failure. Legs run
      * concurrently, so every member is thread-safe.
      */
-    private static final class MultiSetTracker {
+    private static final class MultiSetTracker extends BatchFollowUp {
         final Map<Integer, Set<String>> acknowledged = new ConcurrentHashMap<>();
         final Set<Integer> primaryUnreachable = ConcurrentHashMap.newKeySet();
         final Set<Integer> primaryAcknowledged = ConcurrentHashMap.newKeySet();
@@ -4336,6 +4428,7 @@ public final class NanocachedClient implements AutoCloseable {
                 OwnerBatch batch = owners.computeIfAbsent(names.get(rank), name -> new OwnerBatch());
                 batch.indices.add(idx);
                 batch.isPrimary.add(rank == 0);
+                tracker.markSent(idx, names.get(rank));
             }
         }
 
@@ -4370,9 +4463,24 @@ public final class NanocachedClient implements AutoCloseable {
                 byte[] backgroundNamespace = namespace.clone();
                 // Its outcome is never waited for, so it records nothing
                 // in the tracker: the retry pass (if any) sends this
-                // owner its positions again, as before.
-                Runnable backgroundLeg = () -> runMultiSetLeg(
-                        backgroundNamespace, name, batch, backgroundKeys, backgroundValues, ttlSeconds, retry, null);
+                // owner its positions again, as before. What it refused
+                // (issue #2308) it follows up itself once the passes are
+                // over, so its claim sees what the retry pass sent.
+                Runnable backgroundLeg = () -> {
+                    List<Integer> refused = runMultiSetLeg(
+                            backgroundNamespace,
+                            name,
+                            batch,
+                            backgroundKeys,
+                            backgroundValues,
+                            ttlSeconds,
+                            retry,
+                            null);
+                    if (refused.isEmpty()) return;
+                    tracker.passesDone.join();
+                    sendSetKeysToAddedOwners(
+                            backgroundNamespace, refused, backgroundKeys, backgroundValues, ttlSeconds, tracker.sent);
+                };
                 try {
                     CompletableFuture.runAsync(backgroundLeg, backgroundLegs).whenComplete((ignoredResult, error) -> {
                         backgroundReplicaWritePermits.release();
@@ -4380,13 +4488,24 @@ public final class NanocachedClient implements AutoCloseable {
                     });
                 } catch (RejectedExecutionException rejected) {
                     backgroundReplicaWritePermits.release();
-                    backgroundLeg.run();
+                    // Inline, during the pass: it must not wait for the
+                    // passes to end, so what it refused is followed up with
+                    // the awaited legs' (issue #2308).
+                    tracker.replicaRefused.addAll(runMultiSetLeg(
+                            backgroundNamespace,
+                            name,
+                            batch,
+                            backgroundKeys,
+                            backgroundValues,
+                            ttlSeconds,
+                            retry,
+                            null));
                 }
                 continue;
             }
 
-            Runnable leg =
-                    () -> runMultiSetLeg(namespace, name, batch, keyBytes, valueBytes, ttlSeconds, retry, tracker);
+            Runnable leg = () -> tracker.replicaRefused.addAll(
+                    runMultiSetLeg(namespace, name, batch, keyBytes, valueBytes, ttlSeconds, retry, tracker));
             legs.add(submitReplicaWrite(leg));
         }
 
@@ -4480,7 +4599,7 @@ public final class NanocachedClient implements AutoCloseable {
         return copy;
     }
 
-    private void runMultiSetLeg(
+    private List<Integer> runMultiSetLeg(
             byte[] namespace,
             String name,
             OwnerBatch batch,
@@ -4502,15 +4621,13 @@ public final class NanocachedClient implements AutoCloseable {
             entries = multiSetChunked(() -> memberConnection(name), namespace, groupKeys, groupValues, ttlSeconds);
         } catch (ChunkedConnectionFailure partial) {
             if (tracker != null) tracker.lastCause.set(partial.cause);
-            applyLegOutcome(name, batch, partial.partialEntries, retry, tracker);
-            return;
+            return applyLegOutcome(name, batch, partial.partialEntries, retry, tracker);
         } catch (NanocachedException connectionFailure) {
             if (tracker != null) tracker.lastCause.set(connectionFailure);
-            applyLegOutcome(name, batch, Collections.nCopies(batch.indices.size(), null), retry, tracker);
-            return;
+            return applyLegOutcome(name, batch, Collections.nCopies(batch.indices.size(), null), retry, tracker);
         }
 
-        applyLegOutcome(name, batch, entries, retry, tracker);
+        return applyLegOutcome(name, batch, entries, retry, tracker);
     }
 
     /**
@@ -4523,13 +4640,17 @@ public final class NanocachedClient implements AutoCloseable {
      * with a real {@code entry.ok()} answer is recorded as acknowledged by this owner in {@code
      * tracker} (when there is one — a fire-and-forget leg passes {@code null}) so the retry pass
      * skips it, and is otherwise left alone: it already succeeded.
+     *
+     * <p>Returns the replica-held positions this owner answered {@code W} for (issue #2308), for
+     * the caller's follow-up; a connection failure is not a refusal.
      */
-    private void applyLegOutcome(
+    private List<Integer> applyLegOutcome(
             String owner,
             OwnerBatch batch,
             List<Connection.MultiEntry> entries,
             List<Integer> retry,
             MultiSetTracker tracker) {
+        List<Integer> refused = new ArrayList<>();
         for (int i = 0; i < batch.indices.size(); i++) {
             Connection.MultiEntry entry = entries.get(i);
             int idx = batch.indices.get(i);
@@ -4553,8 +4674,10 @@ public final class NanocachedClient implements AutoCloseable {
                 retry.add(idx);
             } else {
                 replicaWriteFailures.incrementAndGet();
+                if (entry != null) refused.add(idx);
             }
         }
+        return refused;
     }
 
     // INCR/DECR (issue #129): as volatile as set — LRU eviction and TTL
@@ -5956,19 +6079,29 @@ public final class NanocachedClient implements AutoCloseable {
             throw new NanocachedException("nanocached: no owner is reachable for this key");
         }
 
+        // Issue #2308: the owners are added as their legs launch.
+        ReplicaFanout fan = new ReplicaFanout(List.of(names.get(0)));
         List<CompletableFuture<Void>> replicaWrites = new ArrayList<>();
-        if (!replicasAfterPrimary) {
-            replicaWrites.addAll(startReplicaWrites(names.subList(1, names.size()), op, backgroundSafeOp, replicaOp));
-        }
-
         T value = null;
         RuntimeException primaryError = null;
+        boolean primaryOk = false;
+        // The fan-out is settled on every way out, an Error included: a
+        // detached leg that a replica refused waits for it.
         try {
-            value = primaryReplaySafe
-                    ? applyReconnecting(() -> memberConnection(names.get(0)), op)
-                    : applyReconnectingUnlessSent(() -> memberConnection(names.get(0)), op);
-        } catch (RuntimeException error) {
-            primaryError = error;
+            if (!replicasAfterPrimary) {
+                replicaWrites.addAll(startReplicaWrites(
+                        names.subList(1, names.size()), op, backgroundSafeOp, replicaOp, namespace, key, fan));
+            }
+            try {
+                value = primaryReplaySafe
+                        ? applyReconnecting(() -> memberConnection(names.get(0)), op)
+                        : applyReconnectingUnlessSent(() -> memberConnection(names.get(0)), op);
+                primaryOk = true;
+            } catch (RuntimeException error) {
+                primaryError = error;
+            }
+        } finally {
+            fan.settle(primaryOk);
         }
 
         if (replicasAfterPrimary && primaryError == null) {
@@ -5979,7 +6112,7 @@ public final class NanocachedClient implements AutoCloseable {
             // force now, minus the node that answered.
             List<String> others = new ArrayList<>(ownerNames(namespace, key));
             others.remove(names.get(0));
-            replicaWrites.addAll(startReplicaWrites(others, op, backgroundSafeOp, replicaOp));
+            replicaWrites.addAll(startReplicaWrites(others, op, backgroundSafeOp, replicaOp, namespace, key, fan));
         }
 
         // Always drain the synchronous replica legs — for close()'s
@@ -6019,6 +6152,7 @@ public final class NanocachedClient implements AutoCloseable {
             RuntimeException replicaRuntimeBug = asRuntimeOrThrowError(replicaBug);
             throw replicaRuntimeBug != null ? replicaRuntimeBug : primaryError;
         }
+        finishReplicaWrites(fan, namespace, key, replicaOp != null ? replicaOp : op);
         return value;
     }
 
@@ -6028,14 +6162,25 @@ public final class NanocachedClient implements AutoCloseable {
      * them). A replica's failure is swallowed and counted in {@link #replicaWriteFailures}; see the
      * matching comments in the body for the rest of the contract the single-key {@link #write}
      * documents.
+     *
+     * <p>Every replica is added to {@code fan.sent} as its leg launches. A leg that answers {@code
+     * W} (issue #2308) records it in {@code fan} when awaited, for {@link #finishReplicaWrites};
+     * a detached one waits for the primary's outcome in {@code fan} and follows up itself, routing
+     * by its own copies of {@code namespace} and {@code key}.
      */
     private <T> List<CompletableFuture<Void>> startReplicaWrites(
             List<String> replicas,
             ConnectionOp<T> op,
             java.util.function.Supplier<ConnectionOp<T>> backgroundSafeOp,
-            ConnectionOp<?> replicaOp) {
+            ConnectionOp<?> replicaOp,
+            byte[] namespace,
+            byte[] key,
+            ReplicaFanout fan) {
         ConnectionOp<T> backgroundOp = null; // lazily built at most once; see write()'s javadoc (issue #326)
+        byte[] backgroundNamespace = null;
+        byte[] backgroundKey = null;
         List<CompletableFuture<Void>> replicaWrites = new ArrayList<>();
+        fan.sent.addAll(replicas);
         for (String replica : replicas) {
 
             // Fire-and-forget replica writes: with fireAndForgetReplicas, up to
@@ -6046,25 +6191,13 @@ public final class NanocachedClient implements AutoCloseable {
             if (fireAndForgetReplicas && backgroundReplicaWritePermits.tryAcquire()) {
                 if (backgroundOp == null) {
                     backgroundOp = backgroundSafeOp != null ? backgroundSafeOp.get() : op;
+                    // Issue #2308: a detached follow-up routes after the call
+                    // returned, so by copies the caller cannot change.
+                    backgroundNamespace = ownedForBackground(namespace);
+                    backgroundKey = ownedForBackground(key);
                 }
                 ConnectionOp<?> legOp = replicaOp != null ? replicaOp : backgroundOp;
-                Runnable replicaWrite = () -> {
-                    try {
-                        applyReconnecting(() -> memberConnection(replica), legOp);
-                    } catch (NanocachedException ignored) {
-                        // Swallowed by design (client-side replication): a dead or
-                        // disagreeing
-                        // replica leaves the key under-replicated until the next
-                        // node-list refresh, never fails the write. Counted via
-                        // stats().replicaWriteFailures so operators can spot
-                        // silently degrading replication. Narrowed to the
-                        // connection layer's own failure types, covering both
-                        // the fire-and-forget and synchronous-fallback callers
-                        // of this lambda, so a programming bug doesn't get
-                        // treated the same way as a dead replica.
-                        replicaWriteFailures.incrementAndGet();
-                    }
-                };
+                Runnable replicaWrite = replicaLeg(replica, legOp, fan, true, backgroundNamespace, backgroundKey);
                 try {
                     CompletableFuture.runAsync(replicaWrite, backgroundLegs).whenComplete((ignoredResult, error) -> {
                         backgroundReplicaWritePermits.release();
@@ -6082,27 +6215,227 @@ public final class NanocachedClient implements AutoCloseable {
                     // it — release it here instead of leaking it, and run
                     // the leg inline rather than losing it (audit
                     // finding, background-write permit leak on close race).
+                    // Inline it runs as an awaited leg: on this thread,
+                    // possibly before the primary, it must not wait for the
+                    // primary's outcome (issue #2308).
                     backgroundReplicaWritePermits.release();
-                    replicaWrite.run();
+                    replicaLeg(replica, legOp, fan, false, namespace, key).run();
                 }
                 continue;
             }
 
             ConnectionOp<?> syncLegOp = replicaOp != null ? replicaOp : op;
-            Runnable replicaWrite = () -> {
-                try {
-                    applyReconnecting(() -> memberConnection(replica), syncLegOp);
-                } catch (NanocachedException ignored) {
-                    // Swallowed by design (client-side replication) — see the
-                    // matching catch in the fire-and-forget branch above for
-                    // the full rationale; both callers of this lambda shape
-                    // share it verbatim.
-                    replicaWriteFailures.incrementAndGet();
-                }
-            };
-            replicaWrites.add(submitReplicaWrite(replicaWrite));
+            replicaWrites.add(submitReplicaWrite(replicaLeg(replica, syncLegOp, fan, false, namespace, key)));
         }
         return replicaWrites;
+    }
+
+    /**
+     * One replica leg of a single-key write: sends {@code op} to {@code replica}. A failure is
+     * swallowed by design (client-side replication): a dead or disagreeing replica leaves the key
+     * under-replicated, never fails the write. It is counted via {@code
+     * stats().replicaWriteFailures} so operators can spot silently degrading replication, and
+     * narrowed to the connection layer's own failure types so a programming bug is not treated
+     * like a dead replica. A {@code W} also gets {@link #followUpRefusedLeg} (issue #2308); a
+     * {@code detached} leg routes it by {@code namespace} and {@code key}, which must then be
+     * copies the caller cannot change.
+     */
+    private Runnable replicaLeg(
+            String replica, ConnectionOp<?> op, ReplicaFanout fan, boolean detached, byte[] namespace, byte[] key) {
+        return () -> {
+            try {
+                applyReconnecting(() -> memberConnection(replica), op);
+            } catch (NanocachedException failed) {
+                replicaWriteFailures.incrementAndGet();
+                if (failed instanceof NanocachedException.WrongNode) {
+                    followUpRefusedLeg(fan, detached, namespace, key, op);
+                }
+            }
+        };
+    }
+
+    /**
+     * A replica leg of {@code fan} answered {@code W} (issue #2308). An awaited leg only records
+     * it, for {@link #finishReplicaWrites} once the primary has answered; a detached one waits for
+     * the primary here and follows up itself, unless the primary failed.
+     */
+    private void followUpRefusedLeg(
+            ReplicaFanout fan, boolean detached, byte[] namespace, byte[] key, ConnectionOp<?> op) {
+        if (!detached) {
+            fan.refused = true;
+            return;
+        }
+        if (fan.primaryOk.join()) sendToAddedOwners(namespace, key, fan.sent, op);
+    }
+
+    /**
+     * Issue #2308's follow-up to the awaited replica legs of {@code fan}, once the primary has
+     * answered: if one of them answered {@code W} and the primary succeeded, the write goes to the
+     * owners the refreshed list adds. Not run when the primary failed: the retry over the refreshed
+     * list reaches those owners itself, and following up as well would send them the write twice,
+     * the second copy possibly over a newer concurrent write.
+     */
+    private void finishReplicaWrites(ReplicaFanout fan, byte[] namespace, byte[] key, ConnectionOp<?> op) {
+        if (fan.refused && fan.primaryOk.getNow(false)) sendToAddedOwners(namespace, key, fan.sent, op);
+    }
+
+    /**
+     * Issue #2308: a replica leg answered {@code W}: the node no longer owns the key by its own
+     * view, so the list the call routed by is stale and an owner the current list has may never
+     * have been sent the write. Refreshes once (forced, with the usual single flight and minimum
+     * interval) and sends {@code op} to every owner of the refreshed list not in {@code sent},
+     * claiming each by adding it. One round: a follow-up leg that fails, {@code W} included, only
+     * counts in {@link #replicaWriteFailures}. Never throws: an unexpected error is reported like a
+     * background write's.
+     */
+    private void sendToAddedOwners(byte[] namespace, byte[] key, Set<String> sent, ConnectionOp<?> op) {
+        try {
+            maybeRefresh(true);
+            List<CompletableFuture<Void>> legs = new ArrayList<>();
+            for (String owner : ownerNames(namespace, key)) {
+                if (!sent.add(owner)) continue;
+                legs.add(submitReplicaWrite(() -> {
+                    try {
+                        applyReconnecting(() -> memberConnection(owner), op);
+                    } catch (NanocachedException failed) {
+                        replicaWriteFailures.incrementAndGet();
+                    }
+                }));
+            }
+            joinFollowUpLegs(legs);
+        } catch (RuntimeException bug) {
+            reportBackgroundWriteBug(bug);
+        }
+    }
+
+    /**
+     * Waits for a follow-up's legs (issue #2308); a bug on one is reported, never thrown. An {@link
+     * Error} is still thrown, after every leg has been waited for.
+     */
+    private void joinFollowUpLegs(List<CompletableFuture<Void>> legs) {
+        Error fatal = null;
+        for (CompletableFuture<Void> pending : legs) {
+            try {
+                pending.join();
+            } catch (CompletionException wrapped) {
+                Throwable bug = unwrapReplicaBug(wrapped);
+                if (bug instanceof Error error) {
+                    if (fatal == null) fatal = error;
+                } else {
+                    reportBackgroundWriteBug(bug);
+                }
+            }
+        }
+        if (fatal != null) throw fatal;
+    }
+
+    /**
+     * {@link #sendToAddedOwners} for the positions of a batched set a replica refused: one forced
+     * refresh for all of them, then each key to the owners of the refreshed list not in its {@code
+     * sent}, grouped per added owner into {@code o} frames (chunked as usual), since a displaced
+     * replica refuses its whole share of a batch. Every key an owner does not store counts in
+     * {@link #replicaWriteFailures}. Never throws.
+     */
+    private void sendSetKeysToAddedOwners(
+            byte[] namespace,
+            Collection<Integer> refused,
+            byte[][] keyBytes,
+            byte[][] valueBytes,
+            Long ttlSeconds,
+            Map<Integer, Set<String>> sent) {
+        if (refused.isEmpty()) return;
+        try {
+            List<CompletableFuture<Void>> legs = new ArrayList<>();
+            for (Map.Entry<String, List<Integer>> group :
+                    claimAddedOwners(namespace, refused, keyBytes, sent).entrySet()) {
+                String owner = group.getKey();
+                List<Integer> indices = group.getValue();
+                byte[][] groupKeys = new byte[indices.size()][];
+                byte[][] groupValues = new byte[indices.size()][];
+                for (int i = 0; i < indices.size(); i++) {
+                    groupKeys[i] = keyBytes[indices.get(i)];
+                    groupValues[i] = valueBytes[indices.get(i)];
+                }
+                legs.add(submitReplicaWrite(() -> {
+                    List<Connection.MultiEntry> entries;
+                    try {
+                        entries = multiSetChunked(
+                                () -> memberConnection(owner), namespace, groupKeys, groupValues, ttlSeconds);
+                    } catch (ChunkedConnectionFailure partial) {
+                        entries = partial.partialEntries;
+                    } catch (NanocachedException failed) {
+                        entries = Collections.nCopies(groupKeys.length, null);
+                    }
+                    for (Connection.MultiEntry entry : entries) {
+                        if (entry == null || !entry.ok()) replicaWriteFailures.incrementAndGet();
+                    }
+                }));
+            }
+            joinFollowUpLegs(legs);
+        } catch (RuntimeException bug) {
+            reportBackgroundWriteBug(bug);
+        }
+    }
+
+    /**
+     * {@link #sendSetKeysToAddedOwners} for a batched touch: {@code y} frames, in the plain form,
+     * per added owner. Never throws.
+     */
+    private void sendTouchKeysToAddedOwners(
+            byte[] namespace,
+            Collection<Integer> refused,
+            byte[][] keyBytes,
+            Long wireTtl,
+            Map<Integer, Set<String>> sent) {
+        if (refused.isEmpty()) return;
+        try {
+            List<CompletableFuture<Void>> legs = new ArrayList<>();
+            for (Map.Entry<String, List<Integer>> group :
+                    claimAddedOwners(namespace, refused, keyBytes, sent).entrySet()) {
+                String owner = group.getKey();
+                List<Integer> indices = group.getValue();
+                byte[][] groupKeys = new byte[indices.size()][];
+                for (int i = 0; i < indices.size(); i++) {
+                    groupKeys[i] = keyBytes[indices.get(i)];
+                }
+                legs.add(submitReplicaWrite(() -> {
+                    List<Connection.MultiEntry> entries;
+                    try {
+                        entries =
+                                multiTouchChunked(() -> memberConnection(owner), namespace, groupKeys, wireTtl, false);
+                    } catch (ChunkedTouchFailure partial) {
+                        entries = partial.partialEntries;
+                    } catch (NanocachedException failed) {
+                        entries = Collections.nCopies(groupKeys.length, null);
+                    }
+                    for (Connection.MultiEntry entry : entries) {
+                        if (entry == null || entry.wrongNode()) replicaWriteFailures.incrementAndGet();
+                    }
+                }));
+            }
+            joinFollowUpLegs(legs);
+        } catch (RuntimeException bug) {
+            reportBackgroundWriteBug(bug);
+        }
+    }
+
+    /**
+     * The batch follow-up's refresh and claim (issue #2308): refreshes once, then maps each added
+     * owner of the refreshed list to the positions of {@code refused} it gets, claiming each in
+     * {@code sent} so that no other follow-up of the call sends it again.
+     */
+    private Map<String, List<Integer>> claimAddedOwners(
+            byte[] namespace, Collection<Integer> refused, byte[][] keyBytes, Map<Integer, Set<String>> sent) {
+        maybeRefresh(true);
+        Map<String, List<Integer>> byOwner = new LinkedHashMap<>();
+        for (int idx : new java.util.TreeSet<>(refused)) {
+            Set<String> owners = sent.computeIfAbsent(idx, ignored -> ConcurrentHashMap.newKeySet());
+            for (String owner : ownerNames(namespace, keyBytes[idx])) {
+                if (owners.add(owner))
+                    byOwner.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(idx);
+            }
+        }
+        return byOwner;
     }
 
     // ── INCR/DECR (issue #129) ───────────────────────────────────────
@@ -6166,7 +6499,7 @@ public final class NanocachedClient implements AutoCloseable {
         // Issue #1255: a background replica leg frames these after the call returned.
         byte[] ownedNamespace = ownedForBackground(namespace);
         byte[] ownedKey = ownedForBackground(key);
-        replicateResultToReplicas(names, connection -> {
+        replicateResultToReplicas(ownedNamespace, ownedKey, names, connection -> {
             connection.set(ownedNamespace, ownedKey, valueBytes, result.ttlSeconds());
             return null;
         });
@@ -6186,74 +6519,33 @@ public final class NanocachedClient implements AutoCloseable {
      * concurrently and are joined here, with every expected failure swallowed and counted via
      * {@link #replicaWriteFailures}.
      */
-    private void replicateResultToReplicas(List<String> names, ConnectionOp<Void> op) {
-        replicateResultToReplicas(names, op, null);
+    private void replicateResultToReplicas(byte[] namespace, byte[] key, List<String> names, ConnectionOp<Void> op) {
+        replicateResultToReplicas(namespace, key, names, op, null);
     }
 
     /**
-     * As {@link #replicateResultToReplicas(List, ConnectionOp)}, but {@code backgroundSafeOp} —
-     * when non-null — lazily supplies a variant of {@code op} for any leg that ends up running via
-     * the {@code fireAndForgetReplicas} background path, exactly mirroring {@link #write}'s own
-     * {@code backgroundSafeOp} parameter (issue #326) — see that overload's javadoc for the full
-     * rationale. {@link #replicateIncrResult} (issue #129) never needs this: its {@code valueBytes}
-     * is always a fresh {@code Long.toString(...) .getBytes(...)} array, never caller-owned, so it
-     * keeps calling the two-argument overload above unchanged. Only {@link
+     * As {@link #replicateResultToReplicas(byte[], byte[], List, ConnectionOp)}, but {@code
+     * backgroundSafeOp} — when non-null — lazily supplies a variant of {@code op} for any leg that
+     * ends up running via the {@code fireAndForgetReplicas} background path, exactly mirroring
+     * {@link #write}'s own {@code backgroundSafeOp} parameter (issue #326) — see that overload's
+     * javadoc for the full rationale. {@link #replicateIncrResult} (issue #129) never needs this:
+     * its {@code valueBytes} is always a fresh {@code Long.toString(...) .getBytes(...)} array,
+     * never caller-owned, so it keeps calling the overload above unchanged. Only {@link
      * #casPrimaryThenReplicate} (issue #141) — whose {@code value} can be the caller's own array
      * when {@code compress} is off, see {@link #cas} — passes one.
+     *
+     * <p>{@code namespace} and {@code key} route a follow-up to a replica that answered {@code W}
+     * (issue #2308): the primary has already succeeded, so it follows up whatever happens next.
      */
     private void replicateResultToReplicas(
+            byte[] namespace,
+            byte[] key,
             List<String> names,
             ConnectionOp<Void> op,
             java.util.function.Supplier<ConnectionOp<Void>> backgroundSafeOp) {
-        ConnectionOp<Void> backgroundOp = null; // lazily built at most once; see write()'s matching field
-        List<CompletableFuture<Void>> replicaWrites = new ArrayList<>();
-        for (int i = 1; i < names.size(); i++) {
-            String replica = names.get(i);
-
-            if (fireAndForgetReplicas && backgroundReplicaWritePermits.tryAcquire()) {
-                if (backgroundOp == null) {
-                    backgroundOp = backgroundSafeOp != null ? backgroundSafeOp.get() : op;
-                }
-                ConnectionOp<Void> legOp = backgroundOp;
-                Runnable replicaWrite = () -> {
-                    try {
-                        applyReconnecting(() -> memberConnection(replica), legOp);
-                    } catch (NanocachedException ignored) {
-                        // Swallowed by design, exactly like write()'s own
-                        // replica leg — see that method's matching catch for
-                        // the full rationale (audit finding covers
-                        // both identically).
-                        replicaWriteFailures.incrementAndGet();
-                    }
-                };
-                try {
-                    CompletableFuture.runAsync(replicaWrite, backgroundLegs).whenComplete((ignoredResult, error) -> {
-                        backgroundReplicaWritePermits.release();
-                        reportBackgroundWriteBug(error);
-                    });
-                } catch (RejectedExecutionException rejected) {
-                    // close() shut backgroundLegs down concurrently — see
-                    // write()'s identical handling.
-                    backgroundReplicaWritePermits.release();
-                    replicaWrite.run();
-                }
-                continue;
-            }
-
-            Runnable replicaWrite = () -> {
-                try {
-                    applyReconnecting(() -> memberConnection(replica), op);
-                } catch (NanocachedException ignored) {
-                    // Swallowed by design, exactly like write()'s own
-                    // replica leg — see that method's matching catch for
-                    // the full rationale (audit finding covers
-                    // both identically).
-                    replicaWriteFailures.incrementAndGet();
-                }
-            };
-            replicaWrites.add(submitReplicaWrite(replicaWrite));
-        }
-
+        ReplicaFanout fan = new ReplicaFanout(names.subList(0, 1), true);
+        List<CompletableFuture<Void>> replicaWrites =
+                startReplicaWrites(names.subList(1, names.size()), op, backgroundSafeOp, null, namespace, key, fan);
         for (CompletableFuture<Void> pending : replicaWrites) {
             try {
                 pending.join();
@@ -6261,6 +6553,7 @@ public final class NanocachedClient implements AutoCloseable {
                 reportBackgroundWriteBug(unwrapReplicaBug(wrapped));
             }
         }
+        finishReplicaWrites(fan, namespace, key, op);
     }
 
     // ── Compare-and-set (issue #141) ──────────────────────────────────
@@ -6307,6 +6600,8 @@ public final class NanocachedClient implements AutoCloseable {
         byte[] ownedNamespace = ownedForBackground(namespace);
         byte[] ownedKey = ownedForBackground(key);
         replicateResultToReplicas(
+                ownedNamespace,
+                ownedKey,
                 names,
                 connection -> {
                     connection.set(ownedNamespace, ownedKey, value, ttlSeconds);
@@ -6356,7 +6651,7 @@ public final class NanocachedClient implements AutoCloseable {
         // Issue #1255: a background replica leg frames these after the call returned.
         byte[] ownedNamespace = ownedForBackground(namespace);
         byte[] ownedKey = ownedForBackground(key);
-        replicateResultToReplicas(names, connection -> {
+        replicateResultToReplicas(ownedNamespace, ownedKey, names, connection -> {
             connection.delete(ownedNamespace, ownedKey);
             return null;
         });

@@ -1,0 +1,449 @@
+package org.nanocached;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.OptionalLong;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.nanocached.MockServers.MockDiscovery;
+import org.nanocached.MockServers.MockNode;
+import org.nanocached.NanocachedClient.Address;
+
+/**
+ * Issue #2308: a replica leg that answers {@code W} refreshes the node list once and sends the
+ * write to the owners the refreshed list adds.
+ */
+@Timeout(30)
+class ReplicaWFollowUpTest {
+    private static final List<String> NAMES =
+            List.of("5f8a9c2e-1b3d-4e6f-8a90-c1d2e3f4a5b6", "0d47b1a9-7e2c-4f58-9b31-6a8d0c9e2f47");
+    private static final String ADDED = "a9e1c3d5-2f4b-4a6c-8e0d-1b3c5d7e9f20";
+
+    private MockNode primary;
+    private MockNode replica;
+    private MockDiscovery discovery;
+    private final List<AutoCloseable> closeables = new ArrayList<>();
+
+    @BeforeEach
+    void start() throws Exception {
+        primary = new MockNode();
+        replica = new MockNode();
+        discovery = new MockDiscovery(
+                List.of(
+                        new DiscoveredNode(NAMES.get(0), primary.address()),
+                        new DiscoveredNode(NAMES.get(1), replica.address())),
+                2);
+    }
+
+    @AfterEach
+    void stop() throws Exception {
+        for (int i = closeables.size() - 1; i >= 0; i--) closeables.get(i).close();
+        closeables.clear();
+        discovery.close();
+        primary.close();
+        replica.close();
+    }
+
+    private static void waitFor(java.util.function.BooleanSupplier condition, String what) throws InterruptedException {
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) throw new AssertionError("timed out waiting for " + what);
+            Thread.sleep(5);
+        }
+    }
+
+    /** Keys whose primary is NAMES[0] under the two-node list, so NAMES[1] is a replica of each. */
+    private static List<String> keysWithPrimaryZero(int count) {
+        HashRing ring = new HashRing(NAMES);
+        List<String> keys = new ArrayList<>();
+        for (int i = 0; keys.size() < count; i++) {
+            String key = "k" + i;
+            if (ring.owners(key.getBytes(StandardCharsets.UTF_8), 2).get(0).equals(NAMES.get(0))) keys.add(key);
+        }
+        return keys;
+    }
+
+    private static Map<String, String> valuesFor(List<String> keys) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String key : keys) values.put(key, "v");
+        return values;
+    }
+
+    private static boolean holds(MockNode node, String key) {
+        return node.store.containsKey(key);
+    }
+
+    private static String valueOn(MockNode node, String key) {
+        byte[] value = node.store.get(key);
+        return value == null ? null : new String(value, StandardCharsets.UTF_8);
+    }
+
+    private NanocachedClient connect(boolean fireAndForgetReplicas) throws InterruptedException {
+        NanocachedClient client = NanocachedClient.connect(NanocachedClient.builder()
+                .addresses(List.of(new Address("127.0.0.1", discovery.port())))
+                .fireAndForgetReplicas(fireAndForgetReplicas));
+        closeables.add(client);
+        // Past the minimum interval between forced refreshes, so the
+        // follow-up's refresh is not folded into the bootstrap fetch.
+        Thread.sleep(250);
+        return client;
+    }
+
+    private MockNode startNode() throws Exception {
+        MockNode node = new MockNode();
+        closeables.add(node);
+        return node;
+    }
+
+    /** Lists a new node in place of the replica; the client keeps the two-node list until it refreshes. */
+    private MockNode swapInAdded() throws Exception {
+        MockNode added = startNode();
+        discovery.nodes = List.of(
+                new DiscoveredNode(NAMES.get(0), primary.address()), new DiscoveredNode(ADDED, added.address()));
+        return added;
+    }
+
+    /** Lists two new nodes in place of both, so both owners of every key change. */
+    private List<MockNode> swapInTwoNew() throws Exception {
+        MockNode first = startNode();
+        MockNode second = startNode();
+        discovery.nodes = List.of(
+                new DiscoveredNode("new-one", first.address()), new DiscoveredNode("new-two", second.address()));
+        return List.of(first, second);
+    }
+
+    private static void refuseFrames(MockNode node, int frames) {
+        for (int i = 0; i < frames; i++) node.answerWrongNodeOnce();
+    }
+
+    @Test
+    void aRefusedSetReachesTheAddedOwnerBeforeTheCallReturns() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        client.set(key, "v");
+        assertEquals("v", valueOn(added, key));
+        assertTrue(holds(primary, key));
+        assertFalse(holds(replica, key));
+        assertEquals(1, client.stats().replicaWriteFailures());
+    }
+
+    @Test
+    void sendsNothingMoreWhenTheRefreshedListIsUnchangedForOneNodeListFetch() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        replica.answerWrongNodeOnce();
+        int fetches = discovery.connectionCount.get();
+
+        client.set(key, "v");
+        assertEquals(fetches + 1, discovery.connectionCount.get());
+        assertEquals(1, replica.setFrames.get());
+        assertEquals(1, primary.setFrames.get());
+        assertEquals(1, client.stats().replicaWriteFailures());
+    }
+
+    @Test
+    void anIncrementsReplicatedResultReachesTheAddedOwner() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        client.set(key, "41");
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        assertEquals(OptionalLong.of(42), client.incr(key));
+        assertEquals("42", valueOn(added, key));
+    }
+
+    @Test
+    void aDeleteReachesTheAddedOwner() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        client.set(key, "v");
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+        added.store.put(key, "stale".getBytes(StandardCharsets.UTF_8));
+
+        assertTrue(client.delete(key));
+        assertFalse(holds(added, key), "the added owner kept the deleted key");
+    }
+
+    @Test
+    void aConditionalWritesResultReachesTheAddedOwner() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        assertTrue(client.putIfAbsent(key, "v"));
+        assertEquals("v", valueOn(added, key));
+    }
+
+    @Test
+    void aRefusedBatchedSetReachesTheAddedOwnerInBatchedFrames() throws Exception {
+        List<String> keys = keysWithPrimaryZero(3000);
+        NanocachedClient client = connect(false);
+        refuseFrames(replica, 1000);
+        MockNode added = swapInAdded();
+
+        client.setMany(valuesFor(keys));
+        for (String key : keys) assertTrue(holds(added, key), key + " missing on the added owner");
+        assertTrue(
+                added.multiSetCount.get() <= replica.multiSetCount.get(),
+                added.multiSetCount.get() + " o frames for the added owner, the batch's own chunking took "
+                        + replica.multiSetCount.get());
+        assertEquals(0, added.setFrames.get());
+    }
+
+    @Test
+    void aRefusedBatchedTouchReachesTheAddedOwner() throws Exception {
+        List<String> keys = keysWithPrimaryZero(20);
+        NanocachedClient client = connect(false);
+        client.setMany(valuesFor(keys));
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        client.touchMany(keys, 30);
+        assertEquals(1, added.multiTouchFrames.size());
+        MockNode.MultiTouchFrame frame = added.multiTouchFrames.get(0);
+        assertEquals(
+                keys.stream().sorted().toList(), frame.keys().stream().sorted().toList());
+        assertEquals(30L, frame.ttl());
+    }
+
+    @Test
+    void aRefusedExpiringBatchedTouchExpiresTheKeysOnTheAddedOwner() throws Exception {
+        List<String> keys = keysWithPrimaryZero(20);
+        NanocachedClient client = connect(false);
+        client.setMany(valuesFor(keys));
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        client.touchMany(keys, 0);
+        assertEquals(1, added.multiTouchFrames.size());
+        MockNode.MultiTouchFrame frame = added.multiTouchFrames.get(0);
+        assertEquals(
+                keys.stream().sorted().toList(), frame.keys().stream().sorted().toList());
+        assertEquals(0L, frame.ttl());
+    }
+
+    @Test
+    void aRefusedFireAndForgetLegFollowsUpInTheBackground() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(true);
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        client.set(key, "v");
+        waitFor(() -> holds(added, key), "the detached leg's follow-up");
+    }
+
+    @Test
+    void aRefusedFireAndForgetBatchedSetFollowsUpInTheBackground() throws Exception {
+        List<String> keys = keysWithPrimaryZero(500);
+        NanocachedClient client = connect(true);
+        refuseFrames(replica, 100);
+        MockNode added = swapInAdded();
+
+        client.setMany(valuesFor(keys));
+        waitFor(() -> keys.stream().allMatch(key -> holds(added, key)), "the detached legs' follow-ups");
+    }
+
+    @Test
+    void aFireAndForgetFollowUpRoutesByItsOwnCopyOfAKeyTheCallerReuses() throws Exception {
+        // Three nodes after the swap, so a key's owners depend on its bytes:
+        // the caller overwrites its key buffer once set() has returned, and
+        // the detached follow-up must still route the key it sent.
+        MockNode other = startNode();
+        HashRing newRing = new HashRing(List.of(NAMES.get(0), ADDED, "other"));
+        String key = null;
+        String reused = null;
+        for (int i = 0; i < 1000 && (key == null || reused == null); i++) {
+            String candidate = String.format("key-%04d", i);
+            boolean ownedByAdded = newRing.owners(candidate.getBytes(StandardCharsets.UTF_8), 2)
+                    .contains(ADDED);
+            if (ownedByAdded && key == null) key = candidate;
+            if (!ownedByAdded && reused == null) reused = candidate;
+        }
+        int savedCap = NanocachedClient.maxInFlightBackgroundReplicaWrites;
+        NanocachedClient.maxInFlightBackgroundReplicaWrites = 1;
+        try {
+            NanocachedClient client = connect(true);
+            replica.answerWrongNodeOnce();
+            MockNode added = startNode();
+            discovery.nodes = List.of(
+                    new DiscoveredNode(NAMES.get(0), primary.address()),
+                    new DiscoveredNode(ADDED, added.address()),
+                    new DiscoveredNode("other", other.address()));
+
+            // The detached leg is held until the caller has reused its buffer.
+            CountDownLatch release = blockBackgroundLegs(client);
+            byte[] buffer = key.getBytes(StandardCharsets.UTF_8);
+            try {
+                client.set(buffer, "v".getBytes(StandardCharsets.UTF_8));
+                System.arraycopy(reused.getBytes(StandardCharsets.UTF_8), 0, buffer, 0, buffer.length);
+            } finally {
+                release.countDown();
+            }
+            String sent = key;
+            waitFor(() -> holds(added, sent), "the detached leg's follow-up");
+        } finally {
+            NanocachedClient.maxInFlightBackgroundReplicaWrites = savedCap;
+        }
+    }
+
+    @Test
+    void aSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce() throws Exception {
+        // The primary's W reruns the write over the refreshed list, which
+        // reaches the new owners itself: the replica's refusal must not send
+        // it to them as well.
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        primary.answerWrongNodeOnce();
+        replica.answerWrongNodeOnce();
+        List<MockNode> newOwners = swapInTwoNew();
+
+        client.set(key, "v");
+        for (MockNode node : newOwners) {
+            assertTrue(holds(node, key));
+            assertEquals(1, node.setFrames.get());
+        }
+    }
+
+    @Test
+    void aBatchedSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce() throws Exception {
+        List<String> keys = keysWithPrimaryZero(20);
+        NanocachedClient client = connect(false);
+        primary.answerWrongNodeOnce();
+        replica.answerWrongNodeOnce();
+        List<MockNode> newOwners = swapInTwoNew();
+
+        client.setMany(valuesFor(keys));
+        for (MockNode node : newOwners) {
+            for (String key : keys) assertTrue(holds(node, key), key + " missing on a new owner");
+            assertEquals(1, node.multiSetCount.get());
+        }
+    }
+
+    @Test
+    void aFireAndForgetSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce() throws Exception {
+        // The detached leg waits for the primary's outcome and does not
+        // follow up after a failed one.
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(true);
+        primary.answerWrongNodeOnce();
+        replica.answerWrongNodeOnce();
+        // The replica's refusal arrives first, so a leg that did not wait
+        // would claim the new owners before the retry.
+        primary.delaySets(300);
+        List<MockNode> newOwners = swapInTwoNew();
+
+        client.set(key, "v");
+        drainBackground(client);
+        for (MockNode node : newOwners) {
+            assertTrue(holds(node, key));
+            assertEquals(1, node.setFrames.get());
+        }
+    }
+
+    @Test
+    void aFireAndForgetBatchedSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce() throws Exception {
+        // The detached leg follows up only after the passes, so its claim
+        // sees what the retry pass sent.
+        List<String> keys = keysWithPrimaryZero(20);
+        NanocachedClient client = connect(true);
+        primary.answerWrongNodeOnce();
+        replica.answerWrongNodeOnce();
+        // The replica's refusal arrives first, so a leg that did not wait
+        // would claim the new owners before the retry pass.
+        primary.delayMultiSets(300);
+        List<MockNode> newOwners = swapInTwoNew();
+
+        client.setMany(valuesFor(keys));
+        drainBackground(client);
+        for (MockNode node : newOwners) {
+            for (String key : keys) assertTrue(holds(node, key), key + " missing on a new owner");
+            assertEquals(1, node.multiSetCount.get());
+        }
+    }
+
+    @Test
+    void twoRefusingFireAndForgetReplicasSendToTheAddedOwnerOnce() throws Exception {
+        List<String> names = List.of("n-one", "n-two", "n-three");
+        Map<String, MockNode> nodes = new LinkedHashMap<>();
+        List<DiscoveredNode> listed = new ArrayList<>();
+        for (String name : names) {
+            MockNode node = startNode();
+            nodes.put(name, node);
+            listed.add(new DiscoveredNode(name, node.address()));
+        }
+        MockNode added = startNode();
+        MockDiscovery three = new MockDiscovery(listed, 3);
+        closeables.add(three);
+        NanocachedClient client = NanocachedClient.connect(NanocachedClient.builder()
+                .addresses(List.of(new Address("127.0.0.1", three.port())))
+                .fireAndForgetReplicas(true));
+        closeables.add(client);
+        Thread.sleep(250);
+        String key = "shared-key";
+        List<String> owners = new HashRing(names).owners(key.getBytes(StandardCharsets.UTF_8), 3);
+        for (String owner : owners.subList(1, 3)) nodes.get(owner).answerWrongNodeOnce();
+        three.nodes = List.of(
+                new DiscoveredNode(owners.get(0), nodes.get(owners.get(0)).address()),
+                new DiscoveredNode(owners.get(1), nodes.get(owners.get(1)).address()),
+                new DiscoveredNode(ADDED, added.address()));
+
+        client.set(key, "v");
+        drainBackground(client);
+        assertTrue(holds(added, key));
+        assertEquals(1, added.setFrames.get());
+        assertEquals(2, client.stats().replicaWriteFailures());
+    }
+
+    /**
+     * Waits, bounded, until every background replica write of {@code client} (follow-ups included:
+     * they run in the leg) has released its permit.
+     */
+    private static void drainBackground(NanocachedClient client) throws Exception {
+        Field permitsField = NanocachedClient.class.getDeclaredField("backgroundReplicaWritePermits");
+        permitsField.setAccessible(true);
+        Field countField = NanocachedClient.class.getDeclaredField("backgroundReplicaWritePermitCount");
+        countField.setAccessible(true);
+        java.util.concurrent.Semaphore permits = (java.util.concurrent.Semaphore) permitsField.get(client);
+        int count = countField.getInt(client);
+        waitFor(() -> permits.availablePermits() == count, "the background replica writes");
+    }
+
+    /**
+     * Holds the client's only background-leg thread (with {@code maxInFlightBackgroundReplicaWrites}
+     * 1) until the returned latch is released, so a detached leg waits in the queue.
+     */
+    private static CountDownLatch blockBackgroundLegs(NanocachedClient client) throws Exception {
+        Field field = NanocachedClient.class.getDeclaredField("backgroundLegs");
+        field.setAccessible(true);
+        ExecutorService backgroundLegs = (ExecutorService) field.get(client);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch occupied = new CountDownLatch(1);
+        backgroundLegs.submit(() -> {
+            occupied.countDown();
+            release.await();
+            return null;
+        });
+        assertTrue(occupied.await(5, TimeUnit.SECONDS), "the background-leg thread did not start the dummy task");
+        return release;
+    }
+}
