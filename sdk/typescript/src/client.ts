@@ -4127,7 +4127,7 @@ export class NanocachedClient {
         }
         this.replicaWriteFailures++;
         if (error instanceof WrongNodeError) {
-          await this.followUpRefusedLeg(fan, background, key, namespace, (connection) => replicaOp(connection, bytes));
+          await this.followUpRefusedLeg(fan, background, bytes.key, namespace, (connection) => replicaOp(connection, bytes));
         }
       }
     };
@@ -4243,8 +4243,10 @@ export class NanocachedClient {
 
   /** A replica leg of `fan` answered `W` (issue #2308). An awaited leg
    * only records it, for finishReplicaWrites once the primary has answered;
-   * a detached one waits for the primary here and follows up itself, with
-   * `send` (its own copy of the bytes), unless the primary failed. */
+   * a detached one waits for the primary here and follows up itself, unless
+   * the primary failed. A detached leg passes its own copy of the key, for
+   * routing as for `send`: the caller may reuse its buffer once the call
+   * has returned. */
   private async followUpRefusedLeg(
     fan: ReplicaFanout,
     background: boolean,
@@ -4512,7 +4514,7 @@ export class NanocachedClient {
         // (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, key, namespace, send);
+        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
       }
     };
 
@@ -4623,7 +4625,7 @@ export class NanocachedClient {
         // programming bug (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, key, namespace, send);
+        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, bytes?.key ?? key, namespace, send);
       }
     };
 
@@ -4701,7 +4703,7 @@ export class NanocachedClient {
       } catch (error) {
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, key, namespace, send);
+        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
       }
     };
 

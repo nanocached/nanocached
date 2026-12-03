@@ -227,6 +227,33 @@ describe("a replica's W sends the write to the owner the refreshed list adds (is
     await waitFor(() => keys.every((key) => added.store.has(key)), "the detached legs' follow-ups");
   });
 
+  it("a fire-and-forget follow-up routes by its own copy of a key the caller reuses", async () => {
+    // Three nodes after the swap, so a key's owners depend on its bytes: the
+    // caller overwrites its key buffer once set() has returned, and the
+    // detached follow-up must still route the key it sent.
+    const other = await startMockNode();
+    extra.push(other);
+    const newRing = new HashRing([NAMES[0], ADDED, "other"]);
+    const candidates = Array.from({ length: 1000 }, (_, i) => `key-${String(i).padStart(4, "0")}`);
+    const key = candidates.find((candidate) => newRing.owners(Buffer.from(candidate), 2).includes(ADDED))!;
+    const reused = candidates.find((candidate) => !newRing.owners(Buffer.from(candidate), 2).includes(ADDED))!;
+    const client = await connect(true);
+    replica.answerWrongNodeOnSetOnce();
+    const added = await startMockNode();
+    extra.push(added);
+    discovery.setNodes([
+      { name: NAMES[0], address: primary.address },
+      { name: ADDED, address: added.address },
+      { name: "other", address: other.address },
+    ]);
+
+    const buffer = Buffer.from(key);
+    await client.set(buffer, "v");
+    buffer.write(reused);
+    await drainBackground(client);
+    assert.equal(added.store.get(key)?.toString(), "v");
+  });
+
   it("a set whose primary and replica both refuse reaches each new owner once", async () => {
     // The primary's `W` reruns the write over the refreshed list, which
     // reaches the new owners itself: the replica's refusal must not send it
