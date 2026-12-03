@@ -88,6 +88,12 @@ final class MockServers {
         /** Counts every `o` (multi-set, issue #151) frame received. */
         final AtomicInteger multiSetCount = new AtomicInteger();
 
+        /** Counts every `S` (default-namespace set) frame received, answered or not. */
+        final AtomicInteger setFrames = new AtomicInteger();
+
+        /** How long every `o` reply is held back; 0 is no delay. */
+        private volatile long multiSetDelayMillis = 0;
+
         /**
          * The total number of key/value pairs carried by every `o` frame received — lets a test
          * prove a batched set sent each key to a node exactly once, where a frame count alone
@@ -530,6 +536,11 @@ final class MockServers {
             setDelayMillis = millis;
         }
 
+        /** Holds every future `o` reply for {@code millis} first. */
+        void delayMultiSets(long millis) {
+            multiSetDelayMillis = millis;
+        }
+
         /**
          * Holds every future G reply for {@code millis} first — a slow-but-alive node, for
          * hedged-read tests (issue #64).
@@ -890,6 +901,7 @@ final class MockServers {
                             // the tag sits after it as the last field.
                             int ttlFieldCount = parts.length - (tagged ? 4 : 3);
                             lastSetTtl = ttlFieldCount > 0 ? Long.parseLong(parts[3]) : 0;
+                            setFrames.incrementAndGet();
                             if (silent) {
                                 break; // half-open: frame consumed, never answered
                             }
@@ -1265,6 +1277,14 @@ final class MockServers {
                                 out.write(("R" + tagSuffix + "\n").getBytes(StandardCharsets.US_ASCII));
                                 out.flush();
                                 break;
+                            }
+                            if (multiSetDelayMillis > 0) {
+                                try {
+                                    Thread.sleep(multiSetDelayMillis);
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
                             }
                             boolean wrongNode = takeWrongNode();
                             StringBuilder header = new StringBuilder("O ").append(n);
