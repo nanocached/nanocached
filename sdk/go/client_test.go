@@ -162,6 +162,7 @@ type mockNode struct {
 	// #128/#150/#151) frame this node has received.
 	mCount atomic.Int32
 	oCount atomic.Int32
+	oDelay atomic.Int64 // nanoseconds; sleep this long before every o reply
 	// multiWrongNodeKey/multiWrongNodeLeft (issues #128/#150/#151):
 	// when multiWrongNodeKey is set, every `m`/`o` roster containing
 	// that exact key answers just that key `W` for as long as
@@ -978,6 +979,9 @@ func (m *mockNode) serve(conn net.Conn) {
 				continue
 			}
 			m.oCount.Add(1)
+			if delay := time.Duration(m.oDelay.Load()); delay > 0 {
+				time.Sleep(delay)
+			}
 			if m.failAllMultiSets.Load() {
 				_ = conn.Close()
 				return

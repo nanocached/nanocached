@@ -344,3 +344,73 @@ func TestASetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce(t *testing.
 		}
 	}
 }
+
+func TestAFireAndForgetSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce(t *testing.T) {
+	// The detached replica leg waits for the primary's outcome: the
+	// primary's `W` reruns the write over the refreshed list, so the leg
+	// must not follow up as well.
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, true)
+	for _, node := range nodes {
+		node.setWrongNodeLeft.Store(1)
+	}
+	first, second := startMockNode(t, nil), startMockNode(t, nil)
+	discovery.setNodes([]discoveredNode{
+		{Name: "new-one", Address: first.address()},
+		{Name: "new-two", Address: second.address()},
+	})
+
+	if err := client.Set(key, "v", 0); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return client.Stats().ReplicaWriteFailures >= 1 }, "the refusal counted")
+	// Past the forced-refresh interval a follow-up would wait out.
+	time.Sleep(500 * time.Millisecond)
+	for _, node := range []*mockNode{first, second} {
+		if !node.hasKey(key) {
+			t.Fatal("missing on a new owner")
+		}
+		if got := node.sCount.Load(); got != 1 {
+			t.Fatalf("a new owner got %d sets, want 1", got)
+		}
+	}
+}
+
+func TestAFireAndForgetBatchedSetWhosePrimaryAndReplicaBothRefuseReachesEachNewOwnerOnce(t *testing.T) {
+	// The detached replica leg follows up only after the passes, so its
+	// claim sees what the retry pass sent.
+	keys := keysWithPrimaryZero(20)
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, true)
+	for _, node := range nodes {
+		node.multiWrongNodeFramesLeft.Store(1)
+	}
+	// The replica's refusal arrives first, so a leg that did not wait would
+	// claim the new owners before the retry pass.
+	nodes[testNames[0]].oDelay.Store(int64(300 * time.Millisecond))
+	first, second := startMockNode(t, nil), startMockNode(t, nil)
+	discovery.setNodes([]discoveredNode{
+		{Name: "new-one", Address: first.address()},
+		{Name: "new-two", Address: second.address()},
+	})
+
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		values[key] = "v"
+	}
+	if _, err := client.SetMany(values, 0); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	for _, node := range []*mockNode{first, second} {
+		for _, key := range keys {
+			if !node.hasKey(key) {
+				t.Fatalf("%s missing on a new owner", key)
+			}
+		}
+		if got := node.oCount.Load(); got != 1 {
+			t.Fatalf("a new owner got %d o frames, want 1", got)
+		}
+	}
+}

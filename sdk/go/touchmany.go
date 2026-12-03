@@ -263,7 +263,12 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 	state := &multiTouchState{
 		results: make(map[int]multiEntry, len(keys)), wrongNode: map[int]bool{}, lost: map[int]string{},
 		answeredBy: map[int]string{}, sent: make([]*sentOwners, len(keyBytes)),
+		passesDone: make(chan struct{}),
 	}
+	// Closed after the passes, and on every way out (a panic included), so
+	// no detached leg waits for ever.
+	passesDone := sync.OnceFunc(func() { close(state.passesDone) })
+	defer passesDone()
 	for i := range state.sent {
 		state.sent[i] = newSentOwners(nil)
 	}
@@ -277,6 +282,7 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 		c.maybeRefresh(true)
 		retry = c.multiTouchPass(namespace, keyBytes, ttlSeconds, get, retry, state)
 	}
+	passesDone()
 	if ttlSeconds == 0 {
 		c.touchReplicasAfterPrimary(namespace, keyBytes, state)
 	}
@@ -411,6 +417,10 @@ type multiTouchState struct {
 	// followed up once the passes are over.
 	sent    []*sentOwners
 	refused []int
+	// passesDone is closed once the passes are over: a detached leg a
+	// replica refused waits for it to follow up, so its claim sees what
+	// the retry pass sent and does not send it again.
+	passesDone chan struct{}
 }
 
 // multiTouchPass runs one pass of the cluster routing of TouchMany and
@@ -498,10 +508,11 @@ func (c *Client) multiTouchPass(
 		// leg leaves them in state.refused for TouchMany to follow up after
 		// the passes (a key whose primary is retried must not reach the
 		// added owner from both); a detached leg follows up itself, once
-		// state.mu is released.
+		// state.mu is released and the passes are over.
 		var refused []int
 		defer func() {
 			if detached && len(refused) > 0 {
+				<-state.passesDone
 				c.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, ttlSeconds, state.sent)
 			}
 		}()
