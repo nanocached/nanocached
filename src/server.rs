@@ -9289,7 +9289,7 @@ async fn leave_membership(
     discovery_addrs: &[String],
     heartbeat: &mut Option<HeartbeatStop>,
     deadline: Instant,
-) {
+) -> bool {
     if let Some(heartbeat) = heartbeat.as_mut() {
         heartbeat.stop_and_wait().await;
     }
@@ -9298,7 +9298,9 @@ async fn leave_membership(
     let bound = deadline
         .saturating_duration_since(Instant::now())
         .max(LEAVE_MIN_WAIT);
-    send_leave(node_context, discovery_addrs, bound).await;
+    // Whether any discovery replica took the leave (none to tell counts as
+    // taken: there is no list for this node to stay on).
+    discovery_addrs.is_empty() || send_leave(node_context, discovery_addrs, bound).await > 0
 }
 
 async fn run_decommission(
@@ -9836,19 +9838,30 @@ async fn fence_and_leave(
         deadline,
     );
     let mut leave = std::pin::pin!(leave);
-    if flushed {
+    let taken = if flushed {
         tokio::select! {
-            () = &mut leave => {}
+            taken = &mut leave => taken,
             () = tokio::time::sleep_until(hold_until) => {
                 // The leave is slow to be acknowledged: stop holding.
                 fence.set(LEAVE_FENCE_OPEN);
-                leave.await;
+                leave.await
             }
         }
     } else {
-        leave.await;
+        leave.await
+    };
+    if taken {
+        fence.set(LEAVE_FENCE_LEFT);
+    } else {
+        // No discovery replica took the leave: clients keep this node on
+        // their list until the liveness timeout, and a `W` would only send
+        // them back here. Serve and forward as before the fence.
+        fence.set(LEAVE_FENCE_OPEN);
+        eprintln!(
+            "WARN decommission: no discovery replica acknowledged the leave; serving and \
+             forwarding writes for the rest of the budget"
+        );
     }
-    fence.set(LEAVE_FENCE_LEFT);
 }
 
 /// `V <name-len> <token-len>` to every discovery replica — membership
@@ -9862,7 +9875,13 @@ async fn fence_and_leave(
 /// apiece past the drain budget, and the first of them kept the others from
 /// being told at all until its turn was over. What was not delivered in
 /// time is logged and left to the liveness timeout.
-async fn send_leave(node_context: &NodeContext, discovery_addrs: &[String], bound: Duration) {
+///
+/// Returns how many replicas acknowledged the leave.
+async fn send_leave(
+    node_context: &NodeContext,
+    discovery_addrs: &[String],
+    bound: Duration,
+) -> usize {
     let mut leaves = JoinSet::new();
     for addr in discovery_addrs {
         let node_context = node_context.clone();
@@ -9898,6 +9917,7 @@ async fn send_leave(node_context: &NodeContext, discovery_addrs: &[String], boun
     }
 
     let mut unanswered: Vec<String> = discovery_addrs.to_vec();
+    let mut acknowledged = 0;
     let all_answered = timeout(bound, async {
         while let Some(joined) = leaves.join_next().await {
             let Ok((addr, result)) = joined else {
@@ -9906,8 +9926,11 @@ async fn send_leave(node_context: &NodeContext, discovery_addrs: &[String], boun
             if let Some(position) = unanswered.iter().position(|pending| *pending == addr) {
                 unanswered.swap_remove(position);
             }
-            if let Err(error) = result {
-                eprintln!("WARN decommission: leave notification to {addr} failed: {error}");
+            match result {
+                Ok(()) => acknowledged += 1,
+                Err(error) => {
+                    eprintln!("WARN decommission: leave notification to {addr} failed: {error}");
+                }
             }
         }
     })
@@ -9921,6 +9944,7 @@ async fn send_leave(node_context: &NodeContext, discovery_addrs: &[String], boun
             bound.as_secs_f32()
         );
     }
+    acknowledged
 }
 
 /// The `U` frame (issue #124) — `set_message`'s shape with the handoff
@@ -31962,7 +31986,9 @@ mod tests {
             .await
             .expect("the leave is bounded")
             .unwrap();
-        assert!(fence.has_left());
+        // Nobody took the leave: the node is still listed, so it keeps
+        // serving rather than send clients back to itself with `W`.
+        assert_eq!(fence.state.load(Ordering::SeqCst), LEAVE_FENCE_OPEN);
         silent_discovery.abort();
     }
 

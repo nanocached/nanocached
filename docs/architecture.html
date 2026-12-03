@@ -592,7 +592,8 @@ here.</p>
   with the older node list writes the new owners itself. It remains open in
   three cases: the writes taken before the leave do not reach the new
   owners within 2&nbsp;s, or a discovery server is slow to acknowledge the
-  leave (the node then takes and forwards writes until it has), and a
+  leave or does not acknowledge it (the node then takes and forwards writes
+  until one has, or for the rest of its drain budget), and a
   client whose SDK drops a <code>W</code> from a replica instead of
   writing the owners the refreshed list adds (SDK versions up to 0.7.0):
   for the keys the leaving node held as a replica, that client&rsquo;s

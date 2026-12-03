@@ -234,7 +234,9 @@ reclaim all get the graceful path with no extra hooks.</p>
   refreshes onto the surviving nodes, then exits 0. If the writes it took
   have not reached the new owners within those 2&nbsp;s, or a discovery
   server is slow to acknowledge the leave, it lets the held writes through
-  and keeps taking and passing on writes until the leave is acknowledged.</li>
+  and keeps taking and passing on writes until the leave is acknowledged;
+  if no discovery server acknowledges it, it keeps doing so for the rest of
+  the budget, since clients still find it on their node list.</li>
 </ol>
 <p>The budget is checked between keys and between the attempts on one
 key, so it is a soft limit. An attempt that is under way when the budget
