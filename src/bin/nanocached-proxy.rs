@@ -5304,8 +5304,6 @@ async fn dispatch_request(
                 .backends
                 .enqueue_each(&context, requests, Expect::MultiAck)
                 .await;
-            let groups_legs: Vec<Vec<(usize, bool)>> =
-                groups.into_iter().map(|(_, legs)| legs).collect();
 
             tokio::spawn(async move {
                 let result = finish_multi_set(
@@ -5317,7 +5315,7 @@ async fn dispatch_request(
                         ttl,
                     },
                     missing,
-                    groups_legs,
+                    groups,
                     pending,
                     tag,
                 )
@@ -5836,11 +5834,140 @@ fn log_refused_replica_legs(what: &str, addr: Option<&str>, status: &str, legs: 
     ));
 }
 
+/// Issue #2308: what a batched write's follow-up to its refused replica
+/// legs needs. `sent` holds, per position, every owner address the request
+/// has sent the key to; `refused` the positions a replica answered `W` for.
+/// Once the passes are over, `follow_up_refused_batch` sends each refused
+/// key to the owners a refreshed ring adds, claiming them in `sent`.
+struct BatchFollowUp {
+    sent: Vec<Vec<String>>,
+    refused: std::collections::BTreeSet<usize>,
+}
+
+impl BatchFollowUp {
+    fn new(positions: usize) -> Self {
+        Self {
+            sent: vec![Vec::new(); positions],
+            refused: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Records that `addr` was sent the key at `position`; `false` if it
+    /// already had been.
+    fn claim(&mut self, position: usize, addr: &str) -> bool {
+        let sent = &mut self.sent[position];
+        if sent.iter().any(|seen| seen == addr) {
+            return false;
+        }
+        sent.push(addr.to_string());
+        true
+    }
+
+    /// Records that `addr` was sent the keys of `legs`.
+    fn sent_group(&mut self, addr: &str, legs: &[(usize, bool)]) {
+        for &(position, _) in legs {
+            self.claim(position, addr);
+        }
+    }
+}
+
+/// Issue #2308's follow-up to the refused replica legs of a batch, once its
+/// passes are over: one forced refresh, then each refused key to every
+/// owner of the refreshed ring the request has not sent it to, grouped per
+/// added address into one frame (`frame` builds it from the positions),
+/// since a displaced replica refuses its whole share of a batch. One round:
+/// a key a follow-up leg does not store is only logged and counted, like
+/// any replica leg.
+async fn follow_up_refused_batch(
+    context: &ProxyContext,
+    namespace: &[u8],
+    keys: &[Bytes],
+    follow_up: &mut BatchFollowUp,
+    (frame, expect, what): (impl Fn(&[usize]) -> Bytes, Expect, &str),
+) {
+    if follow_up.refused.is_empty() {
+        return;
+    }
+    force_refresh(context).await;
+    let Some(ring) = current_ring(context) else {
+        return;
+    };
+    let mut added: AddrGroups<Vec<usize>> = AddrGroups::new(&ring);
+    let namespace_hash = NamespaceHash::of(namespace);
+    let mut top = Vec::new();
+    let refused: Vec<usize> = follow_up.refused.iter().copied().collect();
+    for position in refused {
+        ring.rank_owners(namespace_hash, &keys[position], ring.replication, &mut top);
+        for &(_, owner) in &top {
+            if follow_up.claim(position, &ring.nodes[owner].1) {
+                added.group_for(owner).push(position);
+            }
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    let groups = added.into_named();
+    let requests: Vec<(&str, Bytes)> = groups
+        .iter()
+        .map(|(addr, positions)| (addr.as_str(), frame(positions)))
+        .collect();
+    let replies = context.backends.call_each(context, requests, expect).await;
+    let mut replica_legs = ReplicaLegTally::default();
+    for ((_, positions), reply) in groups.iter().zip(replies) {
+        match reply {
+            Ok(NodeReply::MultiAck(results)) if results.len() == positions.len() => {
+                let refused = results
+                    .iter()
+                    .filter(|entry| matches!(entry, ProxyAckEntry::WrongNode))
+                    .count();
+                replica_legs.refused(refused);
+            }
+            Ok(NodeReply::MultiTouch(results)) if results.len() == positions.len() => {
+                let refused = results
+                    .iter()
+                    .filter(|entry| matches!(entry, ProxyMultiEntry::WrongNode))
+                    .count();
+                replica_legs.refused(refused);
+            }
+            reply => replica_legs.failed(positions.len(), || describe_group_failure(&reply)),
+        }
+    }
+    replica_legs.log(context, what);
+}
+
+/// Issue #2308: a replica answered `W` for a single-key write, so the ring
+/// the request was routed by is stale and an owner the current ring names
+/// may never have been sent it. One forced refresh, then `frame` to every
+/// owner of the refreshed ring not in `sent`. One round: a follow-up leg
+/// that fails or answers `W` is only logged and counted.
+async fn send_to_added_owners(
+    context: &ProxyContext,
+    (namespace, key): (&[u8], &[u8]),
+    (frame, expect, what): (Bytes, Expect, &str),
+    sent: &[String],
+) {
+    force_refresh(context).await;
+    let Some(ring) = current_ring(context) else {
+        return;
+    };
+    let mut added: Vec<String> = Vec::new();
+    for addr in ring.owners(namespace, key) {
+        if !sent.contains(&addr) && !added.contains(&addr) {
+            added.push(addr);
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    fan_out_to_replicas(context, &added, frame, expect, what, None).await;
+}
+
 async fn finish_multi_set(
     context: &ProxyContext,
     batch: MultiSetBatch<'_>,
     missing: Vec<usize>,
-    groups_legs: Vec<Vec<(usize, bool)>>,
+    groups: Vec<SetGroup>,
     pending: Vec<PendingReply>,
     tag: Option<u32>,
 ) -> DriverResult {
@@ -5860,13 +5987,16 @@ async fn finish_multi_set(
     // Issue #1162: the replica legs are tallied and logged once per
     // request, not once per key.
     let mut replica_legs = ReplicaLegTally::default();
-    for (legs, reply) in groups_legs.into_iter().zip(pending) {
+    let mut follow_up = BatchFollowUp::new(keys.len());
+    for ((addr, legs), reply) in groups.into_iter().zip(pending) {
+        follow_up.sent_group(&addr, &legs);
         match reply.await {
             Ok(NodeReply::MultiAck(results)) if results.len() == legs.len() => {
                 for ((position, is_primary), result) in legs.into_iter().zip(results) {
                     if !is_primary {
                         if matches!(result, ProxyAckEntry::WrongNode) {
                             replica_legs.refused(1);
+                            follow_up.refused.insert(position);
                         }
                         continue;
                     }
@@ -5901,10 +6031,30 @@ async fn finish_multi_set(
                 ttl,
             },
             &retry_positions,
-            &mut entries,
+            (&mut entries, &mut follow_up),
         )
         .await;
     }
+    // Issue #2308: what a replica refused goes to the owners a refreshed
+    // ring adds, once the passes are over and before the client is
+    // answered.
+    follow_up_refused_batch(
+        context,
+        namespace,
+        keys,
+        &mut follow_up,
+        (
+            |positions: &[usize]| {
+                let group_keys: Vec<Bytes> = positions.iter().map(|&p| keys[p].clone()).collect();
+                let group_values: Vec<Bytes> =
+                    positions.iter().map(|&p| values[p].clone()).collect();
+                frame_multi_set(namespace, &group_keys, &group_values, ttl)
+            },
+            Expect::MultiAck,
+            "multi-set (follow-up)",
+        ),
+    )
+    .await;
 
     let entries: Vec<ProxyAckEntry> = entries
         .into_iter()
@@ -5924,7 +6074,7 @@ async fn retry_multi_set(
     context: &ProxyContext,
     batch: MultiSetBatch<'_>,
     retry_positions: &[usize],
-    entries: &mut [Option<ProxyAckEntry>],
+    (entries, follow_up): (&mut [Option<ProxyAckEntry>], &mut BatchFollowUp),
 ) {
     let MultiSetBatch {
         namespace,
@@ -5967,7 +6117,8 @@ async fn retry_multi_set(
         .await;
 
     let mut replica_legs = ReplicaLegTally::default();
-    for ((_, legs), reply) in groups.into_iter().zip(replies) {
+    for ((addr, legs), reply) in groups.into_iter().zip(replies) {
+        follow_up.sent_group(&addr, &legs);
         match reply {
             Ok(NodeReply::MultiAck(results)) if results.len() == legs.len() => {
                 for ((position, is_primary), result) in legs.into_iter().zip(results) {
@@ -5975,6 +6126,7 @@ async fn retry_multi_set(
                         entries[position] = Some(result);
                     } else if matches!(result, ProxyAckEntry::WrongNode) {
                         replica_legs.refused(1);
+                        follow_up.refused.insert(position);
                     }
                 }
             }
@@ -6107,10 +6259,11 @@ fn settle_multi_touch_group(
     entries: &mut [Option<ProxyMultiEntry>],
     settled_by: &mut [Option<SettledOn>],
     retry_positions: &mut Vec<usize>,
-    replica_legs: &mut ReplicaLegTally,
+    (replica_legs, follow_up): (&mut ReplicaLegTally, &mut BatchFollowUp),
     expiring: bool,
 ) -> bool {
     let legs = &group.legs;
+    follow_up.sent_group(&group.addr, legs);
     let may_have_applied = expiring
         && match &reply {
             Err(error) => !request_not_sent(error),
@@ -6135,6 +6288,7 @@ fn settle_multi_touch_group(
                 if !is_primary {
                     if matches!(result, ProxyMultiEntry::WrongNode) {
                         replica_legs.refused(1);
+                        follow_up.refused.insert(position);
                     }
                 } else if matches!(result, ProxyMultiEntry::WrongNode) {
                     retry_positions.push(position);
@@ -6201,6 +6355,7 @@ async fn finish_multi_touch(
     let expiring = batch.ttl == Some(0);
     let mut unknown = false;
     let mut replica_legs = ReplicaLegTally::default();
+    let mut follow_up = BatchFollowUp::new(batch.keys.len());
     for (group, reply) in groups.into_iter().zip(pending) {
         unknown |= settle_multi_touch_group(
             &group,
@@ -6208,7 +6363,7 @@ async fn finish_multi_touch(
             &mut entries,
             &mut settled_by,
             &mut retry_positions,
-            &mut replica_legs,
+            (&mut replica_legs, &mut follow_up),
             expiring,
         );
         if get {
@@ -6221,8 +6376,8 @@ async fn finish_multi_touch(
             context,
             batch,
             &retry_positions,
-            &mut entries,
-            &mut settled_by,
+            (&mut entries, &mut settled_by),
+            &mut follow_up,
         )
         .await;
     }
@@ -6245,8 +6400,27 @@ async fn finish_multi_touch(
                 _ => None,
             })
             .collect();
-        expire_batch_on_other_owners(context, &batch, &settled_by, signal).await;
+        expire_batch_on_other_owners(context, &batch, &settled_by, signal, &mut follow_up).await;
     }
+    // Issue #2308: what a replica refused goes to the owners a refreshed
+    // ring adds, once the passes and the deferred fan-out are over and
+    // before the client is answered.
+    follow_up_refused_batch(
+        context,
+        batch.namespace,
+        batch.keys,
+        &mut follow_up,
+        (
+            |positions: &[usize]| {
+                let group_keys: Vec<Bytes> =
+                    positions.iter().map(|&p| batch.keys[p].clone()).collect();
+                frame_multi_touch(batch.namespace, &group_keys, batch.ttl, false)
+            },
+            Expect::MultiTouch,
+            "multi-touch (follow-up)",
+        ),
+    )
+    .await;
     if unknown {
         return Err(Fatal::OutcomeUnknown);
     }
@@ -6273,7 +6447,7 @@ fn plan_expire_on_other_owners(
     ring: &RingView,
     batch: &MultiTouchBatch<'_>,
     settled_by: &[Option<String>],
-) -> Vec<(String, Vec<Bytes>)> {
+) -> Vec<(String, Vec<usize>)> {
     let mut others: AddrGroups<Vec<usize>> = AddrGroups::new(ring);
     let namespace_hash = NamespaceHash::of(batch.namespace);
     let mut top = Vec::new();
@@ -6298,17 +6472,7 @@ fn plan_expire_on_other_owners(
             }
         }
     }
-    others
-        .into_named()
-        .into_iter()
-        .map(|(addr, positions)| {
-            let keys = positions
-                .into_iter()
-                .map(|position| batch.keys[position].clone())
-                .collect();
-            (addr, keys)
-        })
-        .collect()
+    others.into_named()
 }
 
 /// Issue #934: the deferred replica legs of an expiring batch — one plain
@@ -6333,6 +6497,7 @@ async fn expire_batch_on_other_owners(
     batch: &MultiTouchBatch<'_>,
     settled_by: &[Option<String>],
     signal: Option<OrderSignal>,
+    follow_up: &mut BatchFollowUp,
 ) {
     let Some(ring) = current_ring(context) else {
         return;
@@ -6342,10 +6507,17 @@ async fn expire_batch_on_other_owners(
         return;
     }
     let frames: Vec<(String, Bytes)> = others
-        .into_iter()
-        .map(|(addr, keys)| {
+        .iter()
+        .map(|(addr, positions)| {
+            let keys: Vec<Bytes> = positions
+                .iter()
+                .map(|&position| batch.keys[position].clone())
+                .collect();
+            for &position in positions {
+                follow_up.claim(position, addr);
+            }
             (
-                addr,
+                addr.clone(),
                 frame_multi_touch(batch.namespace, &keys, Some(0), false),
             )
         })
@@ -6374,12 +6546,19 @@ async fn expire_batch_on_other_owners(
         .collect::<Vec<_>>();
     drop(signal);
     let results = join_all(legs).await;
-    for ((addr, _), result) in frames.iter().zip(results) {
+    for (((addr, _), (_, positions)), result) in frames.iter().zip(&others).zip(results) {
         match result {
             Err(error) => log_replica_warning(format_args!(
                 "WARN replica multi-touch to {addr} failed: {error}"
             )),
             Ok(NodeReply::MultiTouch(results)) => {
+                // Issue #2308: a refused key is followed up once the
+                // fan-out is over.
+                for (&position, entry) in positions.iter().zip(&results) {
+                    if matches!(entry, ProxyMultiEntry::WrongNode) {
+                        follow_up.refused.insert(position);
+                    }
+                }
                 // One line per node, not per key (issue #1162); the
                 // metric still counts each key.
                 let refused = results
@@ -6413,8 +6592,8 @@ async fn retry_multi_touch(
     context: &ProxyContext,
     batch: MultiTouchBatch<'_>,
     retry_positions: &[usize],
-    entries: &mut [Option<ProxyMultiEntry>],
-    settled_by: &mut [Option<SettledOn>],
+    (entries, settled_by): (&mut [Option<ProxyMultiEntry>], &mut [Option<SettledOn>]),
+    follow_up: &mut BatchFollowUp,
 ) -> bool {
     force_refresh(context).await;
 
@@ -6461,7 +6640,7 @@ async fn retry_multi_touch(
             entries,
             settled_by,
             &mut unresolved,
-            &mut replica_legs,
+            (&mut replica_legs, &mut *follow_up),
             expiring,
         );
         if batch.get {
@@ -6565,6 +6744,7 @@ async fn finish_write(
         // dispatch-time check above.
         return Ok(transient_reply(retry_capable, tag));
     };
+    let mut refused = false;
     for (index, replica_reply) in replies.iter().enumerate().skip(1) {
         let addr = owners.get(index).map(String::as_str);
         match replica_reply {
@@ -6574,7 +6754,10 @@ async fn finish_write(
                 )),
                 None => log_replica_warning(format_args!("WARN replica write failed: {error}")),
             },
-            Ok(reply) => note_refused_replica_leg(context, "write", addr, reply),
+            Ok(reply) => {
+                refused |= matches!(reply, NodeReply::WrongNode);
+                note_refused_replica_leg(context, "write", addr, reply);
+            }
         }
     }
 
@@ -6614,6 +6797,13 @@ async fn finish_write(
                 && let Some(primary) = owners.first()
             {
                 delete_on_other_owners(context, namespace, key, primary, signal).await;
+            } else if refused {
+                // Issue #2308: only once the primary has answered — a
+                // primary `W` or failure re-fans over the refreshed ring
+                // instead, which reaches the added owners itself.
+                let (frame, expect) = write_frame(namespace, key, write_ref);
+                send_to_added_owners(context, (namespace, key), (frame, expect, "write"), &owners)
+                    .await;
             }
             Ok(answer)
         }
@@ -6641,14 +6831,20 @@ async fn refan_write(
     let Some((primary, replicas)) = owners.split_first() else {
         return Ok(transient_reply(retry_capable, tag));
     };
-    if write.is_some() {
-        fan_out_to_replicas(context, replicas, frame.clone(), expect, "write", None).await;
-    }
-    match context.backends.call(context, primary, frame, expect).await {
+    let refused = write.is_some()
+        && fan_out_to_replicas(context, replicas, frame.clone(), expect, "write", None).await;
+    match context
+        .backends
+        .call(context, primary, frame.clone(), expect)
+        .await
+    {
         Ok(reply) => {
             let answer = write_answer(&reply, tag).ok_or(Fatal::Transient)?;
             if write.is_none() {
                 delete_on_other_owners(context, namespace, key, primary, signal).await;
+            } else if refused {
+                send_to_added_owners(context, (namespace, key), (frame, expect, "write"), &owners)
+                    .await;
             }
             Ok(answer)
         }
@@ -6681,7 +6877,28 @@ async fn delete_on_other_owners(
         return;
     }
     let frame = frame_delete(namespace, key);
-    fan_out_to_replicas(context, &others, frame, Expect::Deleted, "delete", signal).await;
+    if fan_out_to_replicas(
+        context,
+        &others,
+        frame.clone(),
+        Expect::Deleted,
+        "delete",
+        signal,
+    )
+    .await
+    {
+        // Issue #2308: whatever the primary answered, as these legs are
+        // sent regardless of it.
+        let mut sent = others;
+        sent.push(answered.to_string());
+        send_to_added_owners(
+            context,
+            (namespace, key),
+            (frame, Expect::Deleted, "delete"),
+            &sent,
+        )
+        .await;
+    }
 }
 
 /// Every owner of `key` on the current ring other than `answered`, the
@@ -6783,7 +7000,27 @@ async fn expire_on_other_owners(
         return;
     }
     let plain = frame_touch(namespace, key, Some(0), false);
-    fan_out_to_replicas(context, &others, plain, Expect::Touch, "touch", signal).await;
+    if fan_out_to_replicas(
+        context,
+        &others,
+        plain.clone(),
+        Expect::Touch,
+        "touch",
+        signal,
+    )
+    .await
+    {
+        // Issue #2308, as in `delete_on_other_owners`.
+        let mut sent = others;
+        sent.push(answered.to_string());
+        send_to_added_owners(
+            context,
+            (namespace, key),
+            (plain, Expect::Touch, "touch"),
+            &sent,
+        )
+        .await;
+    }
 }
 
 /// The client's answer to a touch, from the primary's reply.
@@ -6837,6 +7074,7 @@ async fn finish_touch(
     let Some(primary_reply) = replies.first() else {
         return Ok(transient_reply(retry_capable, tag));
     };
+    let mut refused = false;
     for (index, replica_reply) in replies.iter().enumerate().skip(1) {
         let addr = owners.get(index).map(String::as_str);
         match replica_reply {
@@ -6846,7 +7084,10 @@ async fn finish_touch(
                 )),
                 None => log_replica_warning(format_args!("WARN replica touch failed: {error}")),
             },
-            Ok(reply) => note_refused_replica_leg(context, "touch", addr, reply),
+            Ok(reply) => {
+                refused |= matches!(reply, NodeReply::WrongNode);
+                note_refused_replica_leg(context, "touch", addr, reply);
+            }
         }
     }
 
@@ -6900,7 +7141,19 @@ async fn finish_touch(
                 }
                 return Ok(answer);
             }
-            answer.ok_or(Fatal::Transient)
+            let answer = answer.ok_or(Fatal::Transient)?;
+            if refused {
+                // Issue #2308, as in `finish_write`.
+                let plain = frame_touch(namespace, key, ttl, false);
+                send_to_added_owners(
+                    context,
+                    (namespace, key),
+                    (plain, Expect::Touch, "touch"),
+                    &owners,
+                )
+                .await;
+            }
+            Ok(answer)
         }
     }
 }
@@ -6960,9 +7213,29 @@ async fn refan_touch(
         };
     }
     let plain = frame_touch(namespace, key, ttl, false);
-    fan_out_to_replicas(context, replicas, plain, Expect::Touch, "touch", None).await;
+    let refused = fan_out_to_replicas(
+        context,
+        replicas,
+        plain.clone(),
+        Expect::Touch,
+        "touch",
+        None,
+    )
+    .await;
     match context.backends.call(context, primary, frame, expect).await {
-        Ok(reply) => touch_answer(&reply, tag).ok_or(Fatal::Transient),
+        Ok(reply) => {
+            let answer = touch_answer(&reply, tag).ok_or(Fatal::Transient)?;
+            if refused {
+                send_to_added_owners(
+                    context,
+                    (namespace, key),
+                    (plain, Expect::Touch, "touch"),
+                    &owners,
+                )
+                .await;
+            }
+            Ok(answer)
+        }
         Err(_) => Err(Fatal::Transient),
     }
 }
@@ -7104,22 +7377,32 @@ impl PrimaryCommand {
 /// there since.
 async fn answer_after_fan_out(
     context: &ProxyContext,
+    (namespace, key): (&[u8], &[u8]),
     owners: &[String],
     response: Vec<u8>,
-    replicate: Option<ReplicaResult>,
-    enqueued: Option<OrderSignal>,
+    (replicate, enqueued): (Option<ReplicaResult>, Option<OrderSignal>),
 ) -> Vec<u8> {
     if let Some(result) = replicate {
         let replicas = replica_addresses(owners);
-        fan_out_to_replicas(
+        let refused = fan_out_to_replicas(
             context,
             &replicas,
-            result.frame,
+            result.frame.clone(),
             result.expect,
             result.what,
             enqueued,
         )
         .await;
+        if refused {
+            // Issue #2308: the primary has already succeeded.
+            send_to_added_owners(
+                context,
+                (namespace, key),
+                (result.frame, result.expect, result.what),
+                owners,
+            )
+            .await;
+        }
     }
     response
 }
@@ -7186,7 +7469,14 @@ async fn finish_primary_evaluated(
             PrimaryVerdict::Answer {
                 response,
                 replicate,
-            } => Ok(answer_after_fan_out(context, &owners, response, replicate, enqueued).await),
+            } => Ok(answer_after_fan_out(
+                context,
+                address,
+                &owners,
+                response,
+                (replicate, enqueued),
+            )
+            .await),
             PrimaryVerdict::WrongNode => {
                 drop(enqueued);
                 force_refresh(context).await;
@@ -7259,7 +7549,9 @@ async fn refan_primary_evaluated(
             PrimaryVerdict::Answer {
                 response,
                 replicate,
-            } => Ok(answer_after_fan_out(context, &owners, response, replicate, None).await),
+            } => Ok(
+                answer_after_fan_out(context, address, &owners, response, (replicate, None)).await,
+            ),
             PrimaryVerdict::WrongNode | PrimaryVerdict::Unexpected => Err(Fatal::Transient),
         },
         // `call_non_idempotent` already re-sent a frame that provably never
@@ -7353,6 +7645,9 @@ async fn dispatch_primary_evaluated(
 /// first attempt fails is re-sent by `finish_call`, which enqueues again
 /// after the signal has fired, so a re-sent result can land behind a later
 /// one; that retry stays outside the order, like every other retry.
+///
+/// Returns whether a replica answered `W` (issue #2308): the caller then
+/// follows up on the owners a refreshed ring adds (`send_to_added_owners`).
 async fn fan_out_to_replicas(
     context: &ProxyContext,
     replicas: &[String],
@@ -7360,7 +7655,7 @@ async fn fan_out_to_replicas(
     expect: Expect,
     what: &str,
     enqueued: Option<OrderSignal>,
-) {
+) -> bool {
     // One share of the signal per leg: the last leg to enqueue fires it.
     let enqueued = enqueued.map(Arc::new);
     let legs = replicas
@@ -7384,14 +7679,19 @@ async fn fan_out_to_replicas(
     // Every leg holds its share now; this one must not outlive the enqueues.
     drop(enqueued);
     let results = join_all(legs).await;
+    let mut refused = false;
     for (addr, result) in replicas.iter().zip(results) {
         match result {
             Err(error) => log_replica_warning(format_args!(
                 "WARN replica {what} to {addr} failed: {error}"
             )),
-            Ok(reply) => note_refused_replica_leg(context, what, Some(addr), &reply),
+            Ok(reply) => {
+                refused |= matches!(reply, NodeReply::WrongNode);
+                note_refused_replica_leg(context, what, Some(addr), &reply);
+            }
         }
     }
+    refused
 }
 
 /// Enqueues `c`/`F` on every member in one ordered pass.
@@ -12353,6 +12653,9 @@ mod tests {
         cleared: Arc<AtomicUsize>,
         flushed: Arc<AtomicUsize>,
         wrong_node_once: Arc<AtomicBool>,
+        /// Issue #2308: answers every key of the next `o`/`y` frame `W`, as a
+        /// node that no longer owns them refuses its whole share of a batch.
+        wrong_frame_once: Arc<AtomicBool>,
         /// Issue #110: drop the connection instead of answering the next
         /// request — simulates a node-side close (idle timeout, crash)
         /// on the shared connection.
@@ -12463,6 +12766,7 @@ mod tests {
                 cleared: Arc::new(AtomicUsize::new(0)),
                 flushed: Arc::new(AtomicUsize::new(0)),
                 wrong_node_once: Arc::new(AtomicBool::new(false)),
+                wrong_frame_once: Arc::new(AtomicBool::new(false)),
                 close_once: Arc::new(AtomicBool::new(false)),
                 refuse_once: Arc::new(AtomicBool::new(false)),
                 close_after_incr_apply_once: Arc::new(AtomicBool::new(false)),
@@ -12493,6 +12797,7 @@ mod tests {
             let cleared = Arc::clone(&node.cleared);
             let flushed = Arc::clone(&node.flushed);
             let wrong_once = Arc::clone(&node.wrong_node_once);
+            let wrong_frame = Arc::clone(&node.wrong_frame_once);
             let close_once = Arc::clone(&node.close_once);
             let refuse_once = Arc::clone(&node.refuse_once);
             let close_after_incr_apply_once = Arc::clone(&node.close_after_incr_apply_once);
@@ -12531,6 +12836,7 @@ mod tests {
                             cleared: Arc::clone(&cleared),
                             flushed: Arc::clone(&flushed),
                             wrong_once: Arc::clone(&wrong_once),
+                            wrong_frame_once: Arc::clone(&wrong_frame),
                             close_once: Arc::clone(&close_once),
                             refuse_once: Arc::clone(&refuse_once),
                             close_after_incr_apply_once: Arc::clone(&close_after_incr_apply_once),
@@ -12619,6 +12925,7 @@ mod tests {
         cleared: Arc<AtomicUsize>,
         flushed: Arc<AtomicUsize>,
         wrong_once: Arc<AtomicBool>,
+        wrong_frame_once: Arc<AtomicBool>,
         close_once: Arc<AtomicBool>,
         refuse_once: Arc<AtomicBool>,
         close_after_incr_apply_once: Arc<AtomicBool>,
@@ -12692,6 +12999,7 @@ mod tests {
             cleared,
             flushed,
             wrong_once,
+            wrong_frame_once,
             close_once,
             refuse_once,
             close_after_incr_apply_once,
@@ -12933,10 +13241,11 @@ mod tests {
                         // Same per-key wrong-node simulation as the "m"
                         // arm above.
                         let first_wrong = wrong_once.swap(false, Ordering::SeqCst);
+                        let all_wrong = wrong_frame_once.swap(false, Ordering::SeqCst);
 
                         let mut header = format!("O {count}");
                         for (index, (key, value)) in entries.into_iter().enumerate() {
-                            if first_wrong && index == 0 {
+                            if (first_wrong && index == 0) || all_wrong {
                                 header.push_str(" W");
                                 continue;
                             }
@@ -13292,10 +13601,11 @@ mod tests {
 
                         // The first key answered `W`, as the `m` arm does.
                         let first_wrong = wrong_once.swap(false, Ordering::SeqCst);
+                        let all_wrong = wrong_frame_once.swap(false, Ordering::SeqCst);
                         // `None`: wrong node, `Some(None)`: miss.
                         let mut roster: Vec<Option<Option<Vec<u8>>>> = Vec::new();
                         for (index, key) in keys.into_iter().enumerate() {
-                            if first_wrong && index == 0 {
+                            if (first_wrong && index == 0) || all_wrong {
                                 roster.push(None);
                                 continue;
                             }
@@ -15063,10 +15373,11 @@ mod tests {
 
         let plan = plan_expire_on_other_owners(&ring, &batch, &settled_by);
         assert_eq!(plan.len(), 1, "only the address that did not answer");
-        let (addr, listed) = &plan[0];
+        let (addr, positions) = &plan[0];
         assert_eq!(addr, "addr-2");
-        assert_eq!(listed, &keys, "each key once, in batch order");
-        let frame = frame_multi_touch(b"", listed, Some(0), false);
+        let listed: Vec<Bytes> = positions.iter().map(|&p| keys[p].clone()).collect();
+        assert_eq!(listed, keys, "each key once, in batch order");
+        let frame = frame_multi_touch(b"", &listed, Some(0), false);
         assert!(frame.starts_with(format!("y 0 {} ", keys.len()).as_bytes()));
     }
 
@@ -15280,6 +15591,394 @@ mod tests {
         assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "V 1");
         read_exact_into(&mut stream, &mut buf, 1).await.unwrap();
         assert_eq!(&buf.split_to(1)[..], b"v");
+    }
+
+    // Issue #2308: a replica leg that answers `W` refreshes the ring once and
+    // sends the write to the owners the refreshed ring adds, before the
+    // client is answered.
+
+    /// Two nodes at R=2 behind a proxy, with `primary` the primary of every
+    /// key in `keys`; `swap_in_added` lists a new node in place of the
+    /// replica, which the proxy sees only once it refreshes.
+    struct FollowUpCluster {
+        primary: MockNode,
+        replica: MockNode,
+        discovery: MockDiscoveryHandle,
+        proxy: String,
+        context: Arc<ProxyContext>,
+        keys: Vec<String>,
+    }
+
+    impl FollowUpCluster {
+        async fn start(key_count: usize) -> Self {
+            Self::start_with(key_count, 2).await
+        }
+
+        async fn start_with(key_count: usize, replication: usize) -> Self {
+            let node_a = MockNode::start().await;
+            let node_b = MockNode::start().await;
+            let roster = vec![
+                ("node-a".to_string(), node_a.addr.clone()),
+                ("node-b".to_string(), node_b.addr.clone()),
+            ];
+            let ring = RingView::new(roster.clone(), replication);
+            let keys: Vec<String> = (0..)
+                .map(|i| format!("k{i}"))
+                .filter(|key| ring.owners(b"", key.as_bytes())[0] == node_a.addr)
+                .take(key_count)
+                .collect();
+            let discovery = start_mock_discovery_handle(roster, replication).await;
+            let (proxy, _drain, context) =
+                start_proxy_with_drain(&discovery.addr, None, 64, None).await;
+            // Past the minimum interval between forced fetches, so the
+            // follow-up's refresh is not folded into the boot fetch.
+            sleep(Duration::from_millis(250)).await;
+            Self {
+                primary: node_a,
+                replica: node_b,
+                discovery,
+                proxy,
+                context,
+                keys,
+            }
+        }
+
+        async fn swap_in_added(&self) -> MockNode {
+            let added = MockNode::start().await;
+            *self.discovery.roster.lock().unwrap() = vec![
+                ("node-a".to_string(), self.primary.addr.clone()),
+                ("node-added".to_string(), added.addr.clone()),
+            ];
+            added
+        }
+
+        /// Lists two new nodes in place of both, so both owners of every
+        /// key change.
+        async fn swap_in_two_new(&self) -> [MockNode; 2] {
+            let first = MockNode::start().await;
+            let second = MockNode::start().await;
+            *self.discovery.roster.lock().unwrap() = vec![
+                ("node-new-1".to_string(), first.addr.clone()),
+                ("node-new-2".to_string(), second.addr.clone()),
+            ];
+            [first, second]
+        }
+
+        fn refusals(&self) -> u64 {
+            self.context
+                .replica_refusals_total
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    fn follow_up_set_request(keys: &[String]) -> Vec<u8> {
+        let mut request = format!("o 0 {}", keys.len());
+        for key in keys {
+            request.push_str(&format!(" {} 1", key.len()));
+        }
+        request.push('\n');
+        for key in keys {
+            request.push_str(key);
+            request.push('v');
+        }
+        request.into_bytes()
+    }
+
+    fn follow_up_touch_request(keys: &[String], ttl: u64) -> Vec<u8> {
+        let mut request = format!("y 0 {}", keys.len());
+        for key in keys {
+            request.push_str(&format!(" {}", key.len()));
+        }
+        request.push_str(&format!(" {ttl}\n"));
+        for key in keys {
+            request.push_str(key);
+        }
+        request.into_bytes()
+    }
+
+    fn set_request(key: &str, value: &str) -> Vec<u8> {
+        format!("S {} {}\n{key}{value}", key.len(), value.len()).into_bytes()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_set_reaches_the_added_owner_before_the_client_is_answered() {
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream.write_all(&set_request(&key, "v")).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        assert_eq!(added.entry(b"", key.as_bytes()), Some(b"v".to_vec()));
+        assert_eq!(
+            cluster.primary.entry(b"", key.as_bytes()),
+            Some(b"v".to_vec())
+        );
+        assert_eq!(cluster.replica.entry(b"", key.as_bytes()), None);
+        assert_eq!(cluster.refusals(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_set_sends_nothing_more_when_the_refreshed_ring_is_unchanged() {
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        let fetches = cluster.discovery.roster_fetches.load(Ordering::SeqCst);
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream.write_all(&set_request(&key, "v")).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        assert_eq!(
+            cluster.discovery.roster_fetches.load(Ordering::SeqCst),
+            fetches + 1,
+            "one forced fetch"
+        );
+        // The mock records a stored set only: a resend would have been
+        // stored, its one `W` used up.
+        assert!(
+            cluster.replica.set_ttls().is_empty(),
+            "the replica is not sent it again"
+        );
+        assert_eq!(cluster.primary.set_ttls().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_increments_replicated_result_reaches_the_added_owner() {
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+        stream.write_all(&set_request(&key, "41")).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+
+        stream
+            .write_all(format!("i 0 {} 1\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "I 2");
+        read_exact_into(&mut stream, &mut buf, 2).await.unwrap();
+        assert_eq!(&buf.split_to(2)[..], b"42");
+        assert_eq!(added.entry(b"", key.as_bytes()), Some(b"42".to_vec()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_reaches_the_added_owner() {
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+        stream.write_all(&set_request(&key, "v")).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        added
+            .store
+            .lock()
+            .unwrap()
+            .insert((Vec::new(), key.as_bytes().to_vec()), b"stale".to_vec());
+
+        stream
+            .write_all(format!("D {}\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "D");
+        assert_eq!(
+            added.entry(b"", key.as_bytes()),
+            None,
+            "the added owner kept the deleted key"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_conditional_writes_result_reaches_the_added_owner() {
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream
+            .write_all(format!("k 0 {} 1 A\n{key}v", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        assert_eq!(added.entry(b"", key.as_bytes()), Some(b"v".to_vec()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_batched_set_reaches_the_added_owner_in_one_frame() {
+        let cluster = FollowUpCluster::start(20).await;
+        cluster
+            .replica
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream
+            .write_all(&follow_up_set_request(&cluster.keys))
+            .await
+            .unwrap();
+        let reply = read_line(&mut stream, &mut buf).await.unwrap();
+        assert_eq!(reply, format!("O 20{}", " S".repeat(20)));
+        for key in &cluster.keys {
+            assert_eq!(
+                added.entry(b"", key.as_bytes()),
+                Some(b"v".to_vec()),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            added.multi_set_sizes(),
+            vec![20],
+            "one frame with every key"
+        );
+        assert!(added.set_ttls().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_batched_touch_reaches_the_added_owner() {
+        let cluster = FollowUpCluster::start(20).await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+        stream
+            .write_all(&follow_up_set_request(&cluster.keys))
+            .await
+            .unwrap();
+        read_line(&mut stream, &mut buf).await.unwrap();
+        cluster
+            .replica
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        for key in &cluster.keys {
+            added
+                .store
+                .lock()
+                .unwrap()
+                .insert((Vec::new(), key.as_bytes().to_vec()), b"v".to_vec());
+        }
+
+        stream
+            .write_all(&follow_up_touch_request(&cluster.keys, 30))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_line(&mut stream, &mut buf).await.unwrap(),
+            format!("Y 20{}", " S".repeat(20))
+        );
+        assert_eq!(added.touches(), vec![(Some(30), false); 20]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_expiring_batched_touch_expires_the_keys_on_the_added_owner() {
+        let cluster = FollowUpCluster::start(20).await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+        stream
+            .write_all(&follow_up_set_request(&cluster.keys))
+            .await
+            .unwrap();
+        read_line(&mut stream, &mut buf).await.unwrap();
+        cluster
+            .replica
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        for key in &cluster.keys {
+            added
+                .store
+                .lock()
+                .unwrap()
+                .insert((Vec::new(), key.as_bytes().to_vec()), b"v".to_vec());
+        }
+
+        stream
+            .write_all(&follow_up_touch_request(&cluster.keys, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_line(&mut stream, &mut buf).await.unwrap(),
+            format!("Y 20{}", " S".repeat(20))
+        );
+        assert_eq!(added.touches(), vec![(Some(0), false); 20]);
+        for key in &cluster.keys {
+            assert_eq!(added.entry(b"", key.as_bytes()), None, "{key} not expired");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once() {
+        // The primary's `W` re-fans the write over the refreshed ring, which
+        // reaches the new owners itself: the replica's refusal must not send
+        // it to them as well.
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        cluster
+            .primary
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        let new_owners = cluster.swap_in_two_new().await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream.write_all(&set_request(&key, "v")).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        for node in &new_owners {
+            assert_eq!(node.entry(b"", key.as_bytes()), Some(b"v".to_vec()));
+            assert_eq!(node.set_ttls().len(), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_batched_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once() {
+        let cluster = FollowUpCluster::start(20).await;
+        cluster
+            .primary
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+        cluster
+            .replica
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+        let new_owners = cluster.swap_in_two_new().await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream
+            .write_all(&follow_up_set_request(&cluster.keys))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_line(&mut stream, &mut buf).await.unwrap(),
+            format!("O 20{}", " S".repeat(20))
+        );
+        for node in &new_owners {
+            for key in &cluster.keys {
+                assert_eq!(
+                    node.entry(b"", key.as_bytes()),
+                    Some(b"v".to_vec()),
+                    "{key}"
+                );
+            }
+            assert_eq!(node.multi_set_sizes(), vec![20], "one frame");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -16,6 +16,19 @@ with its language's adapters.
 
 ### Changed
 
+- `nanocached-proxy`: a replica leg of a write that a node answered `W` (it no
+  longer owns the key by its own view of the membership) was only logged and
+  counted, so an owner the current roster names could be left without the
+  write until the next one. Before answering the client, the proxy now forces
+  one roster refresh and sends the same write to every owner of the refreshed
+  roster it has not sent it to: `S`/`D`, `t`, the replicated result of `i`,
+  `k` and `x`, the other owners' delete or expiring touch after a primary
+  that failed, and each key of `o` and `y` (grouped per added owner into one
+  frame, once the batch's passes are over). Only after the primary has
+  answered: a primary `W` or failure re-fans over the refreshed ring, which
+  reaches those owners itself. One round; a follow-up leg that fails or is
+  refused is logged and counted like any replica leg. (#2308)
+
 - `ci`: `tools/release-all.sh` takes an optional list of languages after the
   version (`server`, `rust`, `python`, `go`, `java`, `typescript`, `dotnet`)
   and then pushes only those tags, each SDK with its language's adapters. A
