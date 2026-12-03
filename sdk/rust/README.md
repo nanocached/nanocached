@@ -110,6 +110,21 @@ that were waiting on a refresh that began before their failure share one
 follow-up refresh that starts when the window has passed. The 30-second
 staleness refresh is not delayed.
 
+A replica that answers `W` does not own the key by its own view of the
+membership, so the node list the write was routed by is out of date and an
+owner the current list names may never have been sent the write. The write
+still succeeds on the primary's answer, and the refusal counts in
+`stats().replica_write_failures`, but before the call returns the SDK forces
+a refresh and sends the same write to every owner of the refreshed list it
+has not sent it to yet. This covers every replica write: `set`, `delete`,
+`touch`, the replicated result of `incr`/`decr` and of the CAS methods, and
+each key of `set_many` and `touch_many`. With fire-and-forget replica writes
+the follow-up runs in the detached leg, after the call has returned; it still
+waits for the primary's answer (for a batch, for the passes) before it sends
+anything. It is one round: if the refreshed list names no owner beyond those already sent
+to, nothing more is sent, and a follow-up that fails only counts in
+`stats().replica_write_failures`.
+
 A `delete` is sent to the other owners only once the primary has
 answered, so a primary that was unreachable or answered `W` is retried
 with no copy removed yet. If the primary is still unreachable after the
@@ -265,8 +280,9 @@ Within one `set_many`/`set_many_bytes` batch, the same node can be one
 key's primary and another key's replica at once; it receives exactly
 one `o` sub-frame either way, and only its answer for the keys it is
 primary for decides those keys' outcome — a replica-held key's failure
-is logged-and-swallowed into `stats().replica_write_failures`, exactly
-like a plain `set`'s own replica legs.
+is counted in `stats().replica_write_failures` and never fails the batch,
+and a replica's `W` is followed up per key as for a plain `set` (see
+[Replication](#replication)).
 
 Very large batches are transparently split into more than one `m`/`o`
 sub-frame per owner — callers never need to think about this. Hedged reads and read repair do not apply to batches. In
@@ -393,7 +409,8 @@ decides. `get_many_and_touch` asks only a key's primary for the value, so a
 node that is the primary of some keys in the batch and a replica of others
 receives two frames, one with `G` and one without. A replica's failure is
 counted in `stats().replica_write_failures` (once per key) and never fails
-the batch. A value that did not fit in the node's reply (16 MiB per frame)
+the batch; a replica's `W` is followed up per key as for a plain `set` (see
+[Replication](#replication)). A value that did not fit in the node's reply (16 MiB per frame)
 is left untouched and reads as a miss.
 
 Failures follow `get_many`: `get_many_and_touch` returns
