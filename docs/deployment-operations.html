@@ -78,7 +78,11 @@ give request and error rates. <code>…_replica_refusals_total</code>
 counts replica legs of a write a node answered <code>W</code> or
 <code>E</code>: the client saw success, but that replica's copy is
 missing or stale until the next write — a rise after a membership
-change is the proxy-side trace of a stale owner. The log is not
+change is the proxy-side trace of a stale owner. After a <code>W</code>
+the proxy refreshes its roster once and, before it answers the client,
+sends the write to the owners the refreshed roster adds, so the key
+still reaches its current owners; the refusing node itself keeps no
+copy. The log is not
 that record: a multi-key write logs one <code>WARN</code> line for its
 failed replica legs and one for its refused ones, and the proxy writes at
 most five replica-leg warnings a second, reporting how many it dropped, so
