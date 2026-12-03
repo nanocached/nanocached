@@ -250,18 +250,30 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   still undecided, a drain or a re-replication sends it as before, since an
   abandoned join would make it live again).</li>
   <li>A replica write refused by a live node (<code>WrongNodeError</code>, while the
-  client's node list and the nodes' views of the ring disagree) is swallowed by
-  the SDK, so the key sits on one copy until its next write. If the node holding
-  that copy is decommissioned or killed first, the newest value is lost and the
-  surviving owners serve the older one. The cause was a node whose own ring
-  lagged the list discovery had published — by up to a heartbeat after a leave
-  or an eviction, and for as long as a join was pending on it — refusing a key
-  it was about to own; earlier runs (Python SDK, Docker) saw about
-  15&ndash;17&nbsp;% of writes with a replica leg refused, a later run about
-  1.5&nbsp;%. A node now asks discovery for the current list before refusing
-  such a key, so the refusal is left only for the ask failing or taking over a
-  second (discovery unreachable), and for a client whose list is older than
-  the node's.</li>
+  client's node list and the nodes' views of the ring disagree) used to be
+  swallowed by the SDK, so the key sat on one copy until its next write; if the
+  node holding that copy was decommissioned or killed first, the newest value
+  was lost and the surviving owners served the older one. The cause was a node
+  whose own ring lagged the list discovery had published — by up to a heartbeat
+  after a leave or an eviction, and for as long as a join was pending on it —
+  refusing a key it was about to own; earlier runs (Python SDK, Docker) saw
+  about 15&ndash;17&nbsp;% of writes with a replica leg refused, a later run
+  about 1.5&nbsp;%. A node now asks discovery for the current list before
+  refusing such a key, and the SDKs and the proxy follow a refusal up: once
+  the primary has answered, and only if it succeeded (a failed primary is
+  retried over the refreshed list, which reaches the new owners itself; a
+  delete or an expiring touch whose primary was lost still goes to the other
+  owners, and is followed up the same way), they force one node-list refresh and send the same write to every owner of the
+  refreshed list they have not sent it to yet — for a batch, per key once its
+  passes are over; with fire-and-forget replicas, in the background leg. What
+  remains is a refusal the refresh does not resolve, after which the key sits
+  on one copy until its next write: the refreshed list names no owner beyond
+  those already sent to (the node's ask failed or took over a second, or
+  discovery has not published the change yet), a follow-up leg that fails or
+  is refused again (there is one round), and a fire-and-forget follow-up still
+  pending when the client is closed, which sends nothing because a closed
+  client does not refresh. How often these still happen has not been
+  measured.</li>
 </ul>
 <p>Both are repaired by the next write to the key; a key that is only read is
 not. Spreading the membership changes out does not remove the leftover copies
@@ -846,17 +858,20 @@ here.</p>
   sweep lets it go whenever another current owner saw the writes it
   missed, and that owner's re-replication decides whether the key still
   exists.</li>
-  <li>A replica leg refused with <code>W</code> by a live node is
-  swallowed by the SDK; the key sits on one copy until its next write, and
-  if that node dies first the newest value is lost. Seen on
+  <li>A replica leg refused with <code>W</code> by a live node was
+  swallowed by the SDK; the key sat on one copy until its next write, and
+  if that node died first the newest value was lost. Seen on
   1.5&ndash;17&nbsp;% of writes in chaos runs that join, decommission and
-  kill nodes back to back. The cause found on 2026-10-20 — a node's own
-  ring lagging the published list by up to a heartbeat, longer while a
-  join is pending on it — is closed by the node asking discovery before
-  it refuses; what remains accepted is the refusal when that ask fails or
-  takes over a second, and when the client's list is the older one.
+  kill nodes back to back, before the two changes below. The cause found on
+  2026-10-20 — a node's own ring lagging the published list by up to a
+  heartbeat, longer while a join is pending on it — is closed by the node
+  asking discovery before it refuses, and a client whose list is the older
+  one now refreshes it and sends the write to the owners it adds (see the
+  replica-write item under Replication above). What
+  remains accepted is a refusal that the refreshed list does not resolve.
   Multi-set takes the same path: the answer of a key's primary decides its
-  outcome and a replica leg's failure is only counted. In chaos runs that
+  outcome, a replica leg's failure is only counted, and a replica's
+  <code>W</code> is followed up per key after the passes. In chaos runs that
   write 2,000 keys per class in batches of ten, 5&ndash;25 keys per class
   ended with an owner one generation behind, the same as when the batches
   were sent as single sets (almost all on the replica).</li>

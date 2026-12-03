@@ -235,7 +235,13 @@ existed, err := client.Delete("greeting")</code></pre>
   discovery replica, and connect and refresh try them in order, skipping
   busy or unreachable replicas.</li>
   <li><b>Replication</b> — R rides along with the node list, so there is
-  nothing to configure; each client exposes the factor in use.</li>
+  nothing to configure; each client exposes the factor in use. A replica
+  that answers <code>W</code> (the client's list is out of date) does not
+  fail the write: once the primary has answered and succeeded, the client
+  forces one node-list refresh and sends the same write to every owner of
+  the refreshed list it has not sent it to yet. One round; a batch does it
+  per key once its passes are over, and a fire-and-forget leg in the
+  background.</li>
   <li><b>Namespaces</b> — <code>client.namespace("users")</code>
   (<code>Namespace(...)</code> in .NET) returns a handle with the same
   <code>get</code>/<code>set</code>/<code>delete</code> operations scoped to

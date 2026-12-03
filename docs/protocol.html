@@ -726,8 +726,10 @@ plain <code>G</code>; a <code>o</code> sub-frame reaches every owner a
 sub-batch's keys have (primary or replica — the same node can be primary
 for one key and a replica for another within one batch), and only the
 primary's outcome decides a key's client-facing status, replica outcomes
-being logged and swallowed exactly like a plain <code>S</code>'s
-replication already is.</p>
+being logged and counted exactly like a plain <code>S</code>'s
+replication already is — including the follow-up to a replica's
+<code>W</code>, which sends the key to the owners a refreshed roster
+adds.</p>
 
 <p>Two keys set in one frame, then three read — the third is missing:</p>
 <pre class="session"><code>&gt; o 0 2 1 1 1 1\nkalb
