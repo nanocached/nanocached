@@ -2132,19 +2132,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // at once and awaited, before the error is rethrown; the caller
             // still gets the error, so the bool keeps meaning what the
             // primary answered. A W or any other error leaves them alone.
-            await Task.WhenAll(OwnerNames(namespaceBytes, key).Skip(1).Select(async name =>
-            {
-                try
-                {
-                    await ApplyReconnectingAsync(name, connection => connection.DeleteAsync(namespaceBytes, key))
-                        .ConfigureAwait(false);
-                }
-                catch (Exception error) when (error is NanocachedException or IOException
-                    or System.Net.Sockets.SocketException or ObjectDisposedException)
-                {
-                    Interlocked.Increment(ref _replicaWriteFailures);
-                }
-            })).ConfigureAwait(false);
+            await ApplyOnOtherOwnersAsync(
+                namespaceBytes, key, connection => connection.DeleteAsync(namespaceBytes, key))
+                .ConfigureAwait(false);
             throw;
         }
     }
@@ -2252,19 +2242,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     private async Task ExpireOnOtherOwnersAsync(byte[] namespaceBytes, byte[] key)
     {
         if (_ring is null) return;
-        await Task.WhenAll(OwnerNames(namespaceBytes, key).Skip(1).Select(async name =>
-        {
-            try
-            {
-                await ApplyReconnectingAsync(name, connection => connection.TouchAsync(namespaceBytes, key, 0))
-                    .ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is NanocachedException or IOException
-                or System.Net.Sockets.SocketException or ObjectDisposedException)
-            {
-                Interlocked.Increment(ref _replicaWriteFailures);
-            }
-        })).ConfigureAwait(false);
+        await ApplyOnOtherOwnersAsync(
+            namespaceBytes, key, connection => connection.TouchAsync(namespaceBytes, key, 0))
+            .ConfigureAwait(false);
     }
 
     /// <summary>Reads a value and replaces its TTL in one step (issue
@@ -2383,7 +2363,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// other key having been touched. In a cluster it goes to every owner
     /// of a key, the primary's answer being the key's. A replica's failure
     /// or <c>W</c> is counted in <c>Stats().ReplicaWriteFailures</c> and
-    /// never fails the batch. Larger batches are transparently split into
+    /// never fails the batch; a <c>W</c> is followed up on the owners a
+    /// refreshed node list adds (issue #2308). Larger batches are transparently split into
     /// more than one <c>y</c> sub-frame per node (see
     /// <see cref="MaxBatchKeys"/>). If some keys' primaries are still
     /// wrong-node after one bounded refresh-and-retry this throws a plain
@@ -2626,10 +2607,112 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         Connection.MultiEntry?[] Answers, List<int> Unresolved, bool WrongNode, Exception? Cause,
         ServerTooOldException? Rejected);
 
+    /// <summary>One key's replica fan-out (issue #2308): what a follow-up
+    /// to a replica leg that answered <c>W</c> needs. Its sent set is
+    /// every owner the call has sent the write to, shared by all its legs
+    /// (detached ones included): a follow-up claims an added owner by adding
+    /// it, so two replicas that both answered <c>W</c> do not both send to
+    /// it. <see cref="Refused"/> is set by an awaited leg; the caller follows
+    /// up once the primary has answered. A detached leg awaits
+    /// <see cref="PrimaryOk"/> and follows up only if it is true: a failed
+    /// primary is retried over the refreshed list, which reaches the added
+    /// owners itself. The caller settles it on every path, or a detached leg
+    /// would wait for ever.</summary>
+    private sealed class ReplicaFanout
+    {
+        private readonly HashSet<string> _sent;
+        private readonly TaskCompletionSource<bool> _primaryOk =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private volatile bool _refused;
+
+        public ReplicaFanout(IEnumerable<string> sent, bool? primaryOk = null)
+        {
+            _sent = new HashSet<string>(sent);
+            if (primaryOk is bool ok) Settle(ok);
+        }
+
+        public bool Refused
+        {
+            get => _refused;
+            set => _refused = value;
+        }
+
+        public Task<bool> PrimaryOk => _primaryOk.Task;
+
+        public bool PrimarySucceeded => _primaryOk.Task.IsCompletedSuccessfully && _primaryOk.Task.Result;
+
+        public void Settle(bool ok) => _primaryOk.TrySetResult(ok);
+
+        public void AddSent(IEnumerable<string> names)
+        {
+            lock (_sent)
+            {
+                foreach (string name in names) _sent.Add(name);
+            }
+        }
+
+        /// <summary>Claims <paramref name="name"/>: true if no leg of the
+        /// call has sent the write to it yet.</summary>
+        public bool Claim(string name)
+        {
+            lock (_sent) return _sent.Add(name);
+        }
+    }
+
+    /// <summary>What a batched write needs for issue #2308's follow-up:
+    /// the owners each position has been sent to (detached legs included;
+    /// a follow-up claims an added owner by adding it), and the positions
+    /// an awaited replica leg answered <c>W</c> for, followed up once the
+    /// passes are over. <see cref="PassesDone"/> completes then, on every
+    /// way out: a detached leg that a replica refused waits for it, so its
+    /// claim sees what the retry pass sent and does not send it
+    /// again.</summary>
+    private class BatchFollowUp
+    {
+        private readonly Dictionary<int, HashSet<string>> _sent = new();
+        private readonly HashSet<int> _replicaRefused = new();
+        private readonly TaskCompletionSource _passesDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task PassesDone => _passesDone.Task;
+
+        public void EndPasses() => _passesDone.TrySetResult();
+
+        public void MarkSent(int idx, string owner) => Claim(idx, owner);
+
+        /// <summary>Claims <paramref name="owner"/> for position
+        /// <paramref name="idx"/>: true if the call has not sent it that key
+        /// yet.</summary>
+        public bool Claim(int idx, string owner)
+        {
+            lock (_sent)
+            {
+                if (!_sent.TryGetValue(idx, out HashSet<string>? owners))
+                {
+                    owners = new HashSet<string>();
+                    _sent[idx] = owners;
+                }
+                return owners.Add(owner);
+            }
+        }
+
+        public void AddRefused(IEnumerable<int> positions)
+        {
+            lock (_replicaRefused)
+            {
+                foreach (int idx in positions) _replicaRefused.Add(idx);
+            }
+        }
+
+        public List<int> Refused()
+        {
+            lock (_replicaRefused) return _replicaRefused.OrderBy(idx => idx).ToList();
+        }
+    }
+
     /// <summary>What a batched touch's legs learn across its two passes;
     /// legs run concurrently, so every member is used under
     /// <c>lock (this)</c>.</summary>
-    private sealed class MultiTouchState
+    private sealed class MultiTouchState : BatchFollowUp
     {
         public readonly Dictionary<int, Connection.MultiEntry> Results = new();
         /// <summary>issue #934: for a <c>ttl == 0</c> call, the owner whose
@@ -2727,21 +2810,31 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
 
         var state = new MultiTouchState();
-        List<int> retry = await MultiTouchPassAsync(namespaceBytes, keyBytes, ttlSeconds, get, null, state)
-            .ConfigureAwait(false);
-        // An `En` is a final answer from that node (a server that predates
-        // `y`): a refresh and a second pass would only ask it again, so the
-        // outcome is returned as it stands (issue #902).
-        if (retry.Count > 0 && state.Rejected is null)
+        List<int> retry;
+        // A detached leg's follow-up waits for the passes to end (issue
+        // #2308): they end on every way out, so none waits for ever.
+        try
         {
-            // One bounded refresh-and-retry over everything a primary left
-            // unresolved: a `W` is stale routing the refresh fixes, a
-            // primary that could not be reached gets a fresh view of who
-            // the owners are. A touch is idempotent, so the keys go to
-            // every owner of the fresh ring again.
-            await MaybeRefreshAsync(force: true).ConfigureAwait(false);
-            retry = await MultiTouchPassAsync(namespaceBytes, keyBytes, ttlSeconds, get, retry, state)
+            retry = await MultiTouchPassAsync(namespaceBytes, keyBytes, ttlSeconds, get, null, state)
                 .ConfigureAwait(false);
+            // An `En` is a final answer from that node (a server that predates
+            // `y`): a refresh and a second pass would only ask it again, so the
+            // outcome is returned as it stands (issue #902).
+            if (retry.Count > 0 && state.Rejected is null)
+            {
+                // One bounded refresh-and-retry over everything a primary left
+                // unresolved: a `W` is stale routing the refresh fixes, a
+                // primary that could not be reached gets a fresh view of who
+                // the owners are. A touch is idempotent, so the keys go to
+                // every owner of the fresh ring again.
+                await MaybeRefreshAsync(force: true).ConfigureAwait(false);
+                retry = await MultiTouchPassAsync(namespaceBytes, keyBytes, ttlSeconds, get, retry, state)
+                    .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            state.EndPasses();
         }
         // issue #934: with a TTL of 0 the two passes sent the primary's
         // sub-frames only. Now that every primary has answered or been
@@ -2753,6 +2846,10 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             await MultiTouchReplicaFanOutAsync(namespaceBytes, keyBytes, state).ConfigureAwait(false);
         }
+        // Issue #2308: what an awaited replica leg refused goes to the
+        // owners the refreshed list adds, before any outcome is reported.
+        await SendTouchKeysToAddedOwnersAsync(namespaceBytes, state.Refused(), keyBytes, ttlSeconds, state)
+            .ConfigureAwait(false);
         lock (state)
         {
             foreach ((int idx, Connection.MultiEntry entry) in state.Results) answers[idx] = entry;
@@ -2819,6 +2916,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 }
                 leg.Indices.Add(idx);
                 leg.IsPrimary.Add(false);
+                state.MarkSent(idx, name);
             }
         }
         await Task.WhenAll(
@@ -2895,6 +2993,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 }
                 leg.Indices.Add(idx);
                 leg.IsPrimary.Add(rank == 0);
+                state.MarkSent(idx, names[rank]);
             }
         }
 
@@ -2917,7 +3016,22 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             bool pureReplica = !leg.IsPrimary.Contains(true);
             bool background = allowBackground && _fireAndForgetReplicas && pureReplica
                 && _backgroundReplicaPermits.Wait(0);
-            Task RunLegAsync() => RunMultiTouchLegAsync(namespaceBytes, leg, keyBytes, ttlSeconds, retry, state);
+            async Task RunLegAsync()
+            {
+                List<int> refused = await RunMultiTouchLegAsync(namespaceBytes, leg, keyBytes, ttlSeconds, retry, state)
+                    .ConfigureAwait(false);
+                if (!background)
+                {
+                    state.AddRefused(refused);
+                    return;
+                }
+                // Issue #2308: as a detached multi-set leg, once the passes
+                // are over.
+                if (refused.Count == 0) return;
+                await state.PassesDone.ConfigureAwait(false);
+                await SendTouchKeysToAddedOwnersAsync(namespaceBytes, refused, keyBytes, ttlSeconds, state)
+                    .ConfigureAwait(false);
+            }
 
             // Fire-and-forget replica writes: mirrors MultiSetPassAsync's
             // own branch. A pure-replica leg holds no primary key, so it
@@ -2970,8 +3084,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// chunk after the first failed (issue #411) only the positions from
     /// it onward are unresolved. <paramref name="retry"/> is shared by
     /// every concurrently-running leg, so every access is under
-    /// <c>lock (retry)</c>.</summary>
-    private async Task RunMultiTouchLegAsync(
+    /// <c>lock (retry)</c>. Returns the replica-held positions this owner
+    /// answered <c>W</c> for (issue #2308).</summary>
+    private async Task<List<int>> RunMultiTouchLegAsync(
         byte[] namespaceBytes, TouchLeg leg, byte[][] keyBytes, long? ttlSeconds, List<int> retry,
         MultiTouchState state)
     {
@@ -3015,6 +3130,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             }
         }
 
+        var refused = new List<int>();
         for (int i = 0; i < leg.Indices.Count; i++)
         {
             int idx = leg.Indices[i];
@@ -3023,6 +3139,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             if (!leg.IsPrimary[i])
             {
                 if (!answered) Interlocked.Increment(ref _replicaWriteFailures);
+                if (entry is not null && entry.Value.WrongNode) refused.Add(idx);
             }
             else if (answered)
             {
@@ -3050,6 +3167,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 lock (retry) retry.Add(idx);
             }
         }
+        return refused;
     }
 
     public Task SetManyAsync(IReadOnlyDictionary<string, string> values, long ttlSeconds = 0, CancellationToken cancellationToken = default) =>
@@ -3085,10 +3203,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// another key's replica at once — it receives exactly one <c>o</c>
     /// sub-frame either way, and only its answer for the keys it is
     /// primary for decides that key's outcome; a replica-held key's
-    /// failure or <c>W</c> is logged-and-swallowed into
+    /// failure or <c>W</c> is counted in
     /// <c>Stats().ReplicaWriteFailures</c>, exactly like
     /// <see cref="SetAsync(byte[], byte[], long, CancellationToken)"/>'s own replica legs
-    /// (<see cref="WriteAsync{T}"/>). A batch never fails as a whole: if
+    /// (<see cref="WriteAsync{T}"/>), and a <c>W</c> is followed up on the
+    /// owners a refreshed node list adds (issue #2308). A batch never fails as a whole: if
     /// some keys' primaries are still wrong-node after one bounded
     /// refresh-and-retry, this throws <see cref="WrongNodeException"/> —
     /// every other key in the batch was still stored. In
@@ -3170,6 +3289,30 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
 
         var tracker = new MultiSetTracker();
+        try
+        {
+            await SetManyPassesAsync(namespaceBytes, keys, keyBytes, valueBytes, ttlSeconds, tracker)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            // Issue #2308: what a replica refused goes to the owners the
+            // refreshed list adds once the passes are over, whichever way
+            // they ended, before the call returns or throws; detached legs
+            // follow up on their own once they see the passes end.
+            tracker.EndPasses();
+            await SendSetKeysToAddedOwnersAsync(
+                namespaceBytes, tracker.Refused(), keyBytes, valueBytes, ttlSeconds, tracker).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The passes of a cluster SetMany: the first over every key,
+    /// a forced refresh and a second over the keys whose primary did not
+    /// store them, then the error for what is still unresolved.</summary>
+    private async Task SetManyPassesAsync(
+        byte[] namespaceBytes, List<string> keys, byte[][] keyBytes, byte[][] valueBytes, long ttlSeconds,
+        MultiSetTracker tracker)
+    {
         List<int> retry = await MultiSetPassAsync(namespaceBytes, keys, keyBytes, valueBytes, ttlSeconds, null, tracker)
             .ConfigureAwait(false);
         if (retry.Count == 0) return;
@@ -3209,7 +3352,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// stored them; <see cref="LastCause"/> the most recent leg-level
     /// connection failure. Legs run concurrently, so every member is
     /// used under <c>lock (this)</c>.</summary>
-    private sealed class MultiSetTracker
+    private sealed class MultiSetTracker : BatchFollowUp
     {
         public readonly Dictionary<int, HashSet<string>> Acknowledged = new();
         public readonly HashSet<int> PrimaryUnreachable = new();
@@ -3360,6 +3503,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 }
                 batch.Indices.Add(idx);
                 batch.IsPrimary.Add(rank == 0);
+                tracker.MarkSent(idx, names[rank]);
             }
         }
 
@@ -3371,8 +3515,24 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // sends that owner its positions again, as before.
             bool pureReplica = !batch.IsPrimary.Contains(true);
             bool background = _fireAndForgetReplicas && pureReplica && _backgroundReplicaPermits.Wait(0);
-            Task RunLegAsync() => RunMultiSetLegAsync(
-                namespaceBytes, name, batch, keyBytes, valueBytes, ttlSeconds, retry, background ? null : tracker);
+            async Task RunLegAsync()
+            {
+                List<int> refused = await RunMultiSetLegAsync(
+                    namespaceBytes, name, batch, keyBytes, valueBytes, ttlSeconds, retry, background ? null : tracker)
+                    .ConfigureAwait(false);
+                if (!background)
+                {
+                    tracker.AddRefused(refused);
+                    return;
+                }
+                // Issue #2308: a detached leg follows up what it refused
+                // itself, once the passes are over, so its claim sees what
+                // the retry pass sent.
+                if (refused.Count == 0) return;
+                await tracker.PassesDone.ConfigureAwait(false);
+                await SendSetKeysToAddedOwnersAsync(namespaceBytes, refused, keyBytes, valueBytes, ttlSeconds, tracker)
+                    .ConfigureAwait(false);
+            }
 
             // Fire-and-forget replica writes: with FireAndForgetReplicas,
             // up to MaxInFlightBackgroundReplicaWrites legs run in the
@@ -3429,7 +3589,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// between them. <paramref name="retry"/> is shared by every
     /// concurrently-running owner leg, so every access is under
     /// <c>lock (retry)</c>.</summary>
-    private async Task RunMultiSetLegAsync(
+    private async Task<List<int>> RunMultiSetLegAsync(
         byte[] namespaceBytes, string name, OwnerBatch batch, byte[][] keyBytes, byte[][] valueBytes,
         long ttlSeconds, List<int> retry, MultiSetTracker? tracker)
     {
@@ -3460,8 +3620,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // chunk that failed, or a later one still queued behind it).
             var outcomes = new Connection.MultiEntry?[batch.Indices.Count];
             for (int i = 0; i < partial.CompletedEntries.Count; i++) outcomes[i] = partial.CompletedEntries[i];
-            ApplyLegOutcome(name, batch, outcomes, retry, tracker, partial.InnerException!);
-            return;
+            return ApplyLegOutcome(name, batch, outcomes, retry, tracker, partial.InnerException!);
         }
         catch (Exception error) when (error is NanocachedException or IOException
             or System.Net.Sockets.SocketException or ObjectDisposedException)
@@ -3472,13 +3631,12 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // to the connection layer's own failure types, so a genuine
             // programming bug propagates instead of being treated like a
             // dead owner.
-            ApplyLegOutcome(name, batch, new Connection.MultiEntry?[batch.Indices.Count], retry, tracker, error);
-            return;
+            return ApplyLegOutcome(name, batch, new Connection.MultiEntry?[batch.Indices.Count], retry, tracker, error);
         }
 
         var resolved = new Connection.MultiEntry?[batch.Indices.Count];
         for (int i = 0; i < entries.Count; i++) resolved[i] = entries[i];
-        ApplyLegOutcome(name, batch, resolved, retry, tracker, null);
+        return ApplyLegOutcome(name, batch, resolved, retry, tracker, null);
     }
 
     /// <summary>Shared by <see cref="RunMultiSetLegAsync"/>'s three
@@ -3491,8 +3649,10 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="_replicaWriteFailures"/> instead. A position with a real
     /// <c>S</c> answer is recorded as acknowledged by this owner in
     /// <paramref name="tracker"/> (when there is one — a fire-and-forget
-    /// leg passes <c>null</c>) so the retry pass skips it.</summary>
-    private void ApplyLegOutcome(
+    /// leg passes <c>null</c>) so the retry pass skips it. Returns the
+    /// replica-held positions this owner answered <c>W</c> for (issue
+    /// #2308); a connection failure is not a refusal.</summary>
+    private List<int> ApplyLegOutcome(
         string owner, OwnerBatch batch, Connection.MultiEntry?[] entries, List<int> retry,
         MultiSetTracker? tracker, Exception? cause)
     {
@@ -3500,6 +3660,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             lock (tracker) tracker.LastCause = cause;
         }
+        var refused = new List<int>();
         lock (retry)
         {
             for (int i = 0; i < batch.Indices.Count; i++)
@@ -3535,9 +3696,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 else
                 {
                     Interlocked.Increment(ref _replicaWriteFailures);
+                    if (entry is not null) refused.Add(idx);
                 }
             }
         }
+        return refused;
     }
 
     // ── incr / decr (issue #129) ─────────────────────────────────
@@ -3743,7 +3906,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // every failure ReplicateToOwnersAsync can produce is already
         // swallowed and counted inside it.
         await ReplicateToOwnersAsync(
-            names.Skip(1), connection => connection.SetAsync(namespaceBytes, key, valueBytes, ttlSeconds))
+            namespaceBytes, key, names, connection => connection.SetAsync(namespaceBytes, key, valueBytes, ttlSeconds))
             .ConfigureAwait(false);
 
         return value;
@@ -3754,10 +3917,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// (issue #129) and <see cref="CasPrimaryThenReplicateAsync"/>/
     /// <see cref="RemoveIfMatchesPrimaryThenReplicateAsync"/> (issue #141):
     /// runs <paramref name="replicate"/> against each of <paramref
-    /// name="names"/> (already excluding the primary, which the caller ran
+    /// name="names"/> but the first (the primary, which the caller ran
     /// separately and successfully). Every expected failure (a dead
     /// replica, a lost socket) is swallowed and counted via
-    /// <see cref="Stats"/>'s <c>ReplicaWriteFailures</c> — the same
+    /// <see cref="Stats"/>'s <c>ReplicaWriteFailures</c> (a <c>W</c> also
+    /// gets a follow-up, issue #2308) — the same
     /// counter <see cref="WriteAsync{T}"/>'s own replica legs use, not a
     /// new one — since the primary already succeeded and a replica gap is
     /// healed by the next node-list refresh, not by failing an already-
@@ -3766,27 +3930,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// the background instead of being awaited here, sharing the one pool
     /// <see cref="WriteAsync{T}"/>'s own replica legs and read-repair
     /// draw from.</summary>
-    private async Task ReplicateToOwnersAsync(IEnumerable<string> names, Func<Connection, Task> replicate)
+    private async Task ReplicateToOwnersAsync(
+        byte[] namespaceBytes, byte[] key, IReadOnlyList<string> names, Func<Connection, Task> replicate)
     {
-        async Task RunOneAsync(string name)
-        {
-            try
-            {
-                await ApplyReconnectingAsync<object?>(name, async connection =>
-                {
-                    await replicate(connection).ConfigureAwait(false);
-                    return null;
-                }).ConfigureAwait(false);
-            }
-            catch (Exception error) when (error is NanocachedException or IOException
-                or System.Net.Sockets.SocketException or ObjectDisposedException)
-            {
-                Interlocked.Increment(ref _replicaWriteFailures);
-            }
-        }
-
+        // The primary has already succeeded, so a replica's W is followed
+        // up whatever happens next (issue #2308).
+        var fan = new ReplicaFanout(names, primaryOk: true);
         var replicaWrites = new List<Task>();
-        foreach (string name in names)
+        foreach (string name in names.Skip(1))
         {
             // Fire-and-forget replica writes: mirrors WriteAsync's own
             // background-pool logic exactly, sharing the same permit pool
@@ -3794,7 +3945,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // the synchronous path below instead.
             if (_fireAndForgetReplicas && _backgroundReplicaPermits.Wait(0))
             {
-                Task background = Task.Run(() => RunOneAsync(name));
+                Task background = Task.Run(
+                    () => ReplicaLegAsync(name, replicate, fan, background: true, namespaceBytes, key));
                 _ = background.ContinueWith(
                     completed =>
                     {
@@ -3810,13 +3962,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 continue;
             }
 
-            replicaWrites.Add(RunOneAsync(name));
+            replicaWrites.Add(ReplicaLegAsync(name, replicate, fan, background: false, namespaceBytes, key));
         }
 
         foreach (Task replicaWrite in replicaWrites)
         {
             await replicaWrite.ConfigureAwait(false);
         }
+        await FinishReplicaWritesAsync(fan, namespaceBytes, key, replicate).ConfigureAwait(false);
     }
 
     // ── compare-and-set (issue #141) ─────────────────────────────
@@ -4106,7 +4259,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         if (!stored) return false;
 
         await ReplicateToOwnersAsync(
-            names.Skip(1), connection => connection.SetAsync(namespaceBytes, key, value, ttlSeconds))
+            namespaceBytes, key, names, connection => connection.SetAsync(namespaceBytes, key, value, ttlSeconds))
             .ConfigureAwait(false);
         return true;
     }
@@ -4136,7 +4289,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             .ConfigureAwait(false);
         if (!removed) return false;
 
-        await ReplicateToOwnersAsync(names.Skip(1), connection => connection.DeleteAsync(namespaceBytes, key))
+        await ReplicateToOwnersAsync(namespaceBytes, key, names, connection => connection.DeleteAsync(namespaceBytes, key))
             .ConfigureAwait(false);
         return true;
     }
@@ -5054,47 +5207,28 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             throw new ConnectionLostException("nanocached: no owner is reachable for this key");
         }
 
+        // What every non-primary owner is sent; a follow-up (issue #2308)
+        // sends the same to an owner the refreshed list adds.
+        Func<Connection, Task> replicaSend = replicaOp ?? (connection => op(connection));
+
+        // The owners are added as their legs launch (issue #2308).
+        var fan = new ReplicaFanout(new[] { names[0] });
+
         // Fan out to the replicas concurrently with the primary write. The
         // primary's outcome decides; replica failures are swallowed by
         // design (client-side replication) — a dead or disagreeing replica leaves the key
         // under-replicated until the next node-list refresh, never fails
-        // the write. Now counted via Stats().ReplicaWriteFailures.
-        async Task ReplicaWriteAsync(string name)
-        {
-            try
-            {
-                if (replicaOp is null)
-                {
-                    await ApplyReconnectingAsync(name, op).ConfigureAwait(false);
-                }
-                else
-                {
-                    await ApplyReconnectingAsync<object?>(name, async connection =>
-                    {
-                        await replicaOp(connection).ConfigureAwait(false);
-                        return null;
-                    }).ConfigureAwait(false);
-                }
-            }
-            catch (Exception error) when (error is NanocachedException or IOException
-                or System.Net.Sockets.SocketException or ObjectDisposedException)
-            {
-                // Swallowed by design — see above; counted via
-                // Stats().ReplicaWriteFailures. Narrowed to the
-                // connection layer's own failure types (a dead replica, a
-                // lost socket), covering both the fire-and-forget and
-                // synchronous-fallback callers of this local function, so
-                // a programming bug doesn't get treated the same way as a
-                // dead replica. OperationCanceledException is
-                // deliberately not caught here either — it propagates.
-                Interlocked.Increment(ref _replicaWriteFailures);
-            }
-        }
+        // the write. Now counted via Stats().ReplicaWriteFailures. A
+        // replica's W gets a follow-up instead (issue #2308).
+        Task ReplicaWriteAsync(string name, bool background) =>
+            ReplicaLegAsync(name, replicaSend, fan, background, namespaceBytes, key);
 
         List<Task> StartReplicaWrites(IEnumerable<string> replicaNames)
         {
             var started = new List<Task>();
-            foreach (string name in replicaNames)
+            List<string> launching = replicaNames.ToList();
+            fan.AddSent(launching);
+            foreach (string name in launching)
             {
                 // Fire-and-forget replica writes: with FireAndForgetReplicas, up to
                 // MaxInFlightBackgroundReplicaWrites legs run in the
@@ -5103,7 +5237,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // as with the option off.
                 if (_fireAndForgetReplicas && _backgroundReplicaPermits.Wait(0))
                 {
-                    Task background = Task.Run(() => ReplicaWriteAsync(name));
+                    Task background = Task.Run(() => ReplicaWriteAsync(name, background: true));
                     _ = background.ContinueWith(
                         completed =>
                         {
@@ -5123,7 +5257,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     continue;
                 }
 
-                started.Add(ReplicaWriteAsync(name));
+                started.Add(ReplicaWriteAsync(name, background: false));
             }
             return started;
         }
@@ -5133,9 +5267,19 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // Throws (no replica touched) on W or a failure the primary's
             // retry policy does not resend: the caller's reroute / failure
             // rules apply.
-            T answer = replaySafe
-                ? await ApplyReconnectingAsync(names[0], op).ConfigureAwait(false)
-                : await ApplyReconnectingUnlessSentAsync(names[0], op).ConfigureAwait(false);
+            T answer;
+            try
+            {
+                answer = replaySafe
+                    ? await ApplyReconnectingAsync(names[0], op).ConfigureAwait(false)
+                    : await ApplyReconnectingUnlessSentAsync(names[0], op).ConfigureAwait(false);
+            }
+            catch
+            {
+                fan.Settle(false);
+                throw;
+            }
+            fan.Settle(true);
 
             // The primary answered: send the other owners theirs, on the
             // ring in force now. The node that answered is not sent the
@@ -5155,10 +5299,22 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                         $"nanocached: a replica write raised an unexpected error: {outcome}");
                 }
             }
+            await FinishReplicaWritesAsync(fan, namespaceBytes, key, replicaSend).ConfigureAwait(false);
             return answer;
         }
 
-        List<Task> replicaWrites = StartReplicaWrites(names.Skip(1));
+        // The fan-out is settled on every way out (issue #2308): a detached
+        // leg that a replica refused waits for it.
+        List<Task> replicaWrites;
+        try
+        {
+            replicaWrites = StartReplicaWrites(names.Skip(1));
+        }
+        catch
+        {
+            fan.Settle(false);
+            throw;
+        }
 
         // Run the primary and capture its outcome instead of just
         // `await`-ing it — a `finally { await Task.WhenAll(replicaWrites); }`
@@ -5181,6 +5337,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             primaryError = error;
         }
+        fan.Settle(primaryError is null);
 
         // Always drain every replica leg — for Close()'s tracking (issue
         // #12/#14) and so a genuine replica-leg bug doesn't linger
@@ -5220,7 +5377,270 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // exception's origin instead of where it actually happened.
             ExceptionDispatchInfo.Capture(replicaBug ?? primaryError).Throw();
         }
+        await FinishReplicaWritesAsync(fan, namespaceBytes, key, replicaSend).ConfigureAwait(false);
         return result;
+    }
+
+    /// <summary>One replica leg of a single-key write: sends
+    /// <paramref name="send"/> to <paramref name="name"/>. A failure is
+    /// swallowed by design (client-side replication) and counted via
+    /// Stats().ReplicaWriteFailures, narrowed to the connection layer's own
+    /// failure types so a programming bug is not treated like a dead
+    /// replica; OperationCanceledException is deliberately not caught. A
+    /// <c>W</c> also gets <see cref="FollowUpRefusedLegAsync"/> (issue
+    /// #2308).</summary>
+    private async Task ReplicaLegAsync(
+        string name, Func<Connection, Task> send, ReplicaFanout fan, bool background, byte[] namespaceBytes,
+        byte[] key)
+    {
+        bool refused = false;
+        try
+        {
+            await ApplyReconnectingAsync<object?>(name, async connection =>
+            {
+                await send(connection).ConfigureAwait(false);
+                return null;
+            }).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is NanocachedException or IOException
+            or System.Net.Sockets.SocketException or ObjectDisposedException)
+        {
+            Interlocked.Increment(ref _replicaWriteFailures);
+            refused = error is WrongNodeException;
+        }
+        if (refused) await FollowUpRefusedLegAsync(fan, background, namespaceBytes, key, send).ConfigureAwait(false);
+    }
+
+    /// <summary>A replica leg of <paramref name="fan"/> answered <c>W</c>
+    /// (issue #2308). An awaited leg only records it, for
+    /// <see cref="FinishReplicaWritesAsync"/> once the primary has answered;
+    /// a detached one waits for the primary here and follows up itself,
+    /// unless the primary failed. The key and namespace are the call's own
+    /// copies when legs can be detached (see
+    /// <see cref="OwnedForBackgroundLegs"/>).</summary>
+    private async Task FollowUpRefusedLegAsync(
+        ReplicaFanout fan, bool background, byte[] namespaceBytes, byte[] key, Func<Connection, Task> send)
+    {
+        if (!background)
+        {
+            fan.Refused = true;
+            return;
+        }
+        if (await fan.PrimaryOk.ConfigureAwait(false))
+        {
+            await SendToAddedOwnersAsync(namespaceBytes, key, fan, send).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Issue #2308's follow-up to the awaited replica legs of
+    /// <paramref name="fan"/>, once the primary has answered: if one of them
+    /// answered <c>W</c> and the primary succeeded, the write goes to the
+    /// owners the refreshed list adds. Not run when the primary failed: the
+    /// retry over the refreshed list reaches those owners itself, and
+    /// following up as well would send them the write twice, the second copy
+    /// possibly over a newer concurrent write.</summary>
+    private Task FinishReplicaWritesAsync(
+        ReplicaFanout fan, byte[] namespaceBytes, byte[] key, Func<Connection, Task> send) =>
+        fan.Refused && fan.PrimarySucceeded
+            ? SendToAddedOwnersAsync(namespaceBytes, key, fan, send)
+            : Task.CompletedTask;
+
+    /// <summary>Issue #2308: a replica leg answered <c>W</c>: the node no
+    /// longer owns the key by its own view, so the list the call routed by
+    /// is stale and an owner the current list has may never have been sent
+    /// the write. Refreshes once (forced, with the usual single flight and
+    /// minimum interval) and sends <paramref name="send"/> to every owner of
+    /// the refreshed list <paramref name="fan"/> has not sent it to,
+    /// claiming each. One round: a follow-up leg that fails, <c>W</c>
+    /// included, only counts in ReplicaWriteFailures. Never throws: an
+    /// unexpected error is logged, like a replica leg's.</summary>
+    private async Task SendToAddedOwnersAsync(
+        byte[] namespaceBytes, byte[] key, ReplicaFanout fan, Func<Connection, Task> send)
+    {
+        try
+        {
+            await MaybeRefreshAsync(force: true).ConfigureAwait(false);
+            List<string> added = OwnerNames(namespaceBytes, key).Where(fan.Claim).ToList();
+            List<Task> legs = added.Select(async name =>
+            {
+                try
+                {
+                    await ApplyReconnectingAsync<object?>(name, async connection =>
+                    {
+                        await send(connection).ConfigureAwait(false);
+                        return null;
+                    }).ConfigureAwait(false);
+                }
+                catch (Exception error) when (error is NanocachedException or IOException
+                    or System.Net.Sockets.SocketException or ObjectDisposedException)
+                {
+                    Interlocked.Increment(ref _replicaWriteFailures);
+                }
+            }).ToList();
+            await AwaitFollowUpLegsAsync(legs).ConfigureAwait(false);
+        }
+        catch (Exception bug)
+        {
+            ReportFollowUpBug(bug);
+        }
+    }
+
+    /// <summary>Waits for every leg of a follow-up (issue #2308); a bug on
+    /// one is logged, never thrown.</summary>
+    private static async Task AwaitFollowUpLegsAsync(List<Task> legs)
+    {
+        foreach (Task leg in legs)
+        {
+            try
+            {
+                await leg.ConfigureAwait(false);
+            }
+            catch (Exception bug)
+            {
+                ReportFollowUpBug(bug);
+            }
+        }
+    }
+
+    /// <summary>A follow-up to a refused replica write (issue #2308) never
+    /// fails the call: an unexpected error in one is logged, like a replica
+    /// leg's.</summary>
+    private static void ReportFollowUpBug(Exception bug) =>
+        Console.Error.WriteLine($"nanocached: a replica write raised an unexpected error: {bug}");
+
+    /// <summary>Sends <paramref name="send"/> to every owner of the key but
+    /// the first, concurrently and awaited (even with
+    /// <c>FireAndForgetReplicas</c>), counting a failure in
+    /// ReplicaWriteFailures: the other-owners write a delete's (issue
+    /// #2007) or an expiring touch's (issue #2056) caller needs before its
+    /// error is thrown. The primary failed, but the write goes to these
+    /// owners whatever it answered, so a refusal is followed up regardless
+    /// (issue #2308).</summary>
+    private async Task ApplyOnOtherOwnersAsync(byte[] namespaceBytes, byte[] key, Func<Connection, Task> send)
+    {
+        IReadOnlyList<string> names = OwnerNames(namespaceBytes, key);
+        var fan = new ReplicaFanout(names, primaryOk: true);
+        await Task.WhenAll(names.Skip(1).Select(
+            name => ReplicaLegAsync(name, send, fan, background: false, namespaceBytes, key)))
+            .ConfigureAwait(false);
+        await FinishReplicaWritesAsync(fan, namespaceBytes, key, send).ConfigureAwait(false);
+    }
+
+    /// <summary><see cref="SendToAddedOwnersAsync"/> for the positions of a
+    /// batched set a replica refused: one forced refresh for all of them,
+    /// then each key to the owners of the refreshed list not yet sent it,
+    /// grouped per added owner into <c>o</c> frames (chunked as usual),
+    /// since a displaced replica refuses its whole share of a batch. Every
+    /// key an owner does not store counts in ReplicaWriteFailures. Never
+    /// throws.</summary>
+    private async Task SendSetKeysToAddedOwnersAsync(
+        byte[] namespaceBytes, List<int> refused, byte[][] keyBytes, byte[][] valueBytes,
+        long ttlSeconds, BatchFollowUp batch)
+    {
+        if (refused.Count == 0) return;
+        try
+        {
+            Dictionary<string, List<int>> byOwner =
+                await ClaimAddedOwnersAsync(namespaceBytes, refused, keyBytes, batch).ConfigureAwait(false);
+            List<Task> legs = byOwner.Select(async group =>
+            {
+                byte[][] groupKeys = group.Value.Select(idx => keyBytes[idx]).ToArray();
+                byte[][] groupValues = group.Value.Select(idx => valueBytes[idx]).ToArray();
+                IReadOnlyList<Connection.MultiEntry> entries;
+                try
+                {
+                    entries = await MultiSetChunkedAsync(group.Key, namespaceBytes, groupKeys, groupValues, ttlSeconds)
+                        .ConfigureAwait(false);
+                }
+                catch (ChunkedBatchInterruptedException partial)
+                {
+                    entries = partial.CompletedEntries;
+                }
+                catch (Exception error) when (error is NanocachedException or IOException
+                    or System.Net.Sockets.SocketException or ObjectDisposedException)
+                {
+                    entries = Array.Empty<Connection.MultiEntry>();
+                }
+                for (int i = 0; i < groupKeys.Length; i++)
+                {
+                    if (!(i < entries.Count && entries[i].Ok)) Interlocked.Increment(ref _replicaWriteFailures);
+                }
+            }).ToList();
+            await AwaitFollowUpLegsAsync(legs).ConfigureAwait(false);
+        }
+        catch (Exception bug)
+        {
+            ReportFollowUpBug(bug);
+        }
+    }
+
+    /// <summary><see cref="SendSetKeysToAddedOwnersAsync"/> for a batched
+    /// touch: <c>y</c> frames, in the plain form, per added owner. Never
+    /// throws.</summary>
+    private async Task SendTouchKeysToAddedOwnersAsync(
+        byte[] namespaceBytes, List<int> refused, byte[][] keyBytes, long? ttlSeconds,
+        BatchFollowUp batch)
+    {
+        if (refused.Count == 0) return;
+        try
+        {
+            Dictionary<string, List<int>> byOwner =
+                await ClaimAddedOwnersAsync(namespaceBytes, refused, keyBytes, batch).ConfigureAwait(false);
+            List<Task> legs = byOwner.Select(async group =>
+            {
+                byte[][] groupKeys = group.Value.Select(idx => keyBytes[idx]).ToArray();
+                IReadOnlyList<Connection.MultiEntry> entries;
+                try
+                {
+                    entries = await MultiTouchChunkedAsync(group.Key, namespaceBytes, groupKeys, ttlSeconds, false)
+                        .ConfigureAwait(false);
+                }
+                catch (ChunkedBatchInterruptedException partial)
+                {
+                    entries = partial.CompletedEntries;
+                }
+                catch (Exception error) when (error is NanocachedException or IOException
+                    or System.Net.Sockets.SocketException or ObjectDisposedException)
+                {
+                    entries = Array.Empty<Connection.MultiEntry>();
+                }
+                for (int i = 0; i < groupKeys.Length; i++)
+                {
+                    if (!(i < entries.Count && !entries[i].WrongNode)) Interlocked.Increment(ref _replicaWriteFailures);
+                }
+            }).ToList();
+            await AwaitFollowUpLegsAsync(legs).ConfigureAwait(false);
+        }
+        catch (Exception bug)
+        {
+            ReportFollowUpBug(bug);
+        }
+    }
+
+    /// <summary>The batch follow-up's refresh and claim (issue #2308):
+    /// refreshes once, then maps each added owner of the refreshed list to
+    /// the positions of <paramref name="refused"/> it gets, claiming each in
+    /// <paramref name="batch"/> so that no other follow-up of the call sends
+    /// it again.</summary>
+    private async Task<Dictionary<string, List<int>>> ClaimAddedOwnersAsync(
+        byte[] namespaceBytes, List<int> refused, byte[][] keyBytes, BatchFollowUp batch)
+    {
+        await MaybeRefreshAsync(force: true).ConfigureAwait(false);
+        var byOwner = new Dictionary<string, List<int>>();
+        foreach (int idx in refused.OrderBy(idx => idx))
+        {
+            foreach (string owner in OwnerNames(namespaceBytes, keyBytes[idx]))
+            {
+                if (!batch.Claim(idx, owner)) continue;
+                if (!byOwner.TryGetValue(owner, out List<int>? group))
+                {
+                    group = new List<int>();
+                    byOwner[owner] = group;
+                }
+                group.Add(idx);
+            }
+        }
+        return byOwner;
     }
 
     // ── 遅延再接続 ────────────────────────────────────────────────
