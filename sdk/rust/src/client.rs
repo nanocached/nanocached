@@ -864,6 +864,52 @@ struct MultiSetLegOutcome {
 /// write do not both send it to the same owner.
 type SentOwners = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 
+/// The primary's outcome for a detached replica leg's follow-up (issue
+/// #2308): `Some(ok)` once the primary has answered. A sender dropped
+/// before that (the call was cancelled) counts as a failed primary.
+type PrimaryOutcome = tokio::sync::watch::Receiver<Option<bool>>;
+
+/// A [`PrimaryOutcome`] for a fan-out that starts after its primary
+/// answered.
+fn primary_known(ok: bool) -> PrimaryOutcome {
+    tokio::sync::watch::channel(Some(ok)).1
+}
+
+/// Waits for a [`PrimaryOutcome`]: true only if the primary succeeded.
+/// Bounded by the call itself: its future answers or is dropped.
+async fn primary_succeeded(mut outcome: PrimaryOutcome) -> bool {
+    match outcome.wait_for(Option::is_some).await {
+        Ok(known) => known.unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Marked once a batched write's passes are over (issue #2308): a
+/// detached replica leg that a node refused waits for it before following
+/// up, so its claim on an added owner sees what the retry pass sent and
+/// does not send it again. Dropping it (the call ended, cancellation
+/// included) releases the waiters as well, so none waits for ever.
+struct PassesDone(tokio::sync::watch::Sender<bool>);
+
+impl Default for PassesDone {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+}
+
+impl PassesDone {
+    fn mark(&self) {
+        self.0.send_replace(true);
+    }
+
+    fn waiter(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut done = self.0.subscribe();
+        async move {
+            let _ = done.wait_for(|done| *done).await;
+        }
+    }
+}
+
 /// One key of a batched write a replica refused (issue #2308): what to
 /// send and the owners the call already sent it to.
 struct AddedOwnersItem {
@@ -920,6 +966,7 @@ struct MultiSetOwnerBatch {
 #[derive(Default)]
 struct MultiSetTracker {
     inner: std::sync::Mutex<MultiSetTrackerInner>,
+    passes_done: PassesDone,
 }
 
 #[derive(Default)]
@@ -975,6 +1022,7 @@ struct MultiTouchChunkFailure {
 #[derive(Default)]
 struct MultiTouchState {
     inner: std::sync::Mutex<MultiTouchStateInner>,
+    passes_done: PassesDone,
 }
 
 #[derive(Default)]
@@ -3192,6 +3240,7 @@ impl NanocachedClient {
                 .multi_touch_pass(namespace, key_bytes, ttl_seconds, get, retry, &state)
                 .await;
         }
+        state.passes_done.mark();
         if ttl_seconds == Some(0) {
             self.multi_touch_replica_fanout(namespace, key_bytes, &state)
                 .await;
@@ -3411,6 +3460,7 @@ impl NanocachedClient {
                                 .map(|idx| (*idx, Arc::clone(inner.sent.entry(*idx).or_default())))
                                 .collect()
                         };
+                        let passes_done = state.passes_done.waiter();
                         tokio::spawn(async move {
                             let _permit = permit; // held until this task finishes
                             let own = MultiTouchState::default();
@@ -3418,9 +3468,14 @@ impl NanocachedClient {
                                 .run_multi_touch_leg(&owned_namespace, &leg, ttl_seconds, &own)
                                 .await;
                             // Issue #2308: the follow-up runs in this
-                            // detached task, as unordered as the leg.
+                            // detached task, as unordered as the leg, once
+                            // the batch's passes are over.
                             let refused =
                                 std::mem::take(&mut own.inner.lock().unwrap().replica_refused);
+                            if refused.is_empty() {
+                                return;
+                            }
+                            passes_done.await;
                             let items = leg
                                 .indices
                                 .iter()
@@ -4237,6 +4292,7 @@ impl NanocachedClient {
         let result = self
             .set_many_passes(namespace, &key_bytes, &value_bytes, ttl_seconds, &tracker)
             .await;
+        tracker.passes_done.mark();
         // Issue #2308: once the passes are done, the keys a replica
         // refused go to the owners the refreshed list adds — awaited, as
         // the legs were.
@@ -4479,6 +4535,7 @@ impl NanocachedClient {
                                 .map(|idx| (*idx, Arc::clone(inner.sent.entry(*idx).or_default())))
                                 .collect()
                         };
+                        let passes_done = tracker.passes_done.waiter();
                         tokio::spawn(async move {
                             let _permit = permit; // held until this task finishes
                             let refused = client
@@ -4491,7 +4548,12 @@ impl NanocachedClient {
                                 )
                                 .await;
                             // Issue #2308: the follow-up runs in this
-                            // detached task, as unordered as the leg.
+                            // detached task, as unordered as the leg, once
+                            // the batch's passes are over.
+                            if refused.refused.is_empty() {
+                                return;
+                            }
+                            passes_done.await;
                             let refused: std::collections::HashSet<usize> =
                                 refused.refused.into_iter().collect();
                             let items = batch
@@ -4792,7 +4854,7 @@ impl NanocachedClient {
             ttl_seconds: ttl_seconds.unwrap_or(0),
         };
         let refused = self
-            .replicate_writes(namespace, key, primary, replicas, body)
+            .replicate_writes(namespace, key, primary, replicas, body, primary_known(true))
             .await;
         self.finish_replica_writes(namespace, key, refused, true, body)
             .await;
@@ -4991,7 +5053,7 @@ impl NanocachedClient {
 
         let body = WriteBody::Set { value, ttl_seconds };
         let refused = self
-            .replicate_writes(namespace, key, primary, replicas, body)
+            .replicate_writes(namespace, key, primary, replicas, body, primary_known(true))
             .await;
         self.finish_replica_writes(namespace, key, refused, true, body)
             .await;
@@ -5075,7 +5137,14 @@ impl NanocachedClient {
         }
 
         let refused = self
-            .replicate_writes(namespace, key, primary, replicas, WriteBody::Delete)
+            .replicate_writes(
+                namespace,
+                key,
+                primary,
+                replicas,
+                WriteBody::Delete,
+                primary_known(true),
+            )
             .await;
         self.finish_replica_writes(namespace, key, refused, true, WriteBody::Delete)
             .await;
@@ -5666,7 +5735,7 @@ impl NanocachedClient {
                         .collect()
                 };
                 let refused = self
-                    .replicate_writes(namespace, key, primary, &others, body)
+                    .replicate_writes(namespace, key, primary, &others, body, primary_known(true))
                     .await;
                 self.finish_replica_writes(namespace, key, refused, true, body)
                     .await;
@@ -5689,7 +5758,14 @@ impl NanocachedClient {
                 self.apply_reconnecting_no_replay(Some(primary), &op).await
             }
         };
-        let replica_writes = self.replicate_writes(namespace, key, primary, replicas, body);
+        let (primary_settled, primary_outcome) = tokio::sync::watch::channel(None);
+        let primary_write = async {
+            let result = primary_write.await;
+            primary_settled.send_replace(Some(result.is_ok()));
+            result
+        };
+        let replica_writes =
+            self.replicate_writes(namespace, key, primary, replicas, body, primary_outcome);
 
         let (primary_result, refused) = tokio::join!(primary_write, replica_writes);
         self.finish_replica_writes(namespace, key, refused, primary_result.is_ok(), body)
@@ -5735,6 +5811,7 @@ impl NanocachedClient {
         primary: &str,
         replicas: &[String],
         body: WriteBody<'_>,
+        primary_outcome: PrimaryOutcome,
     ) -> Option<SentOwners> {
         // Every owner this call sends the write to, for the follow-up
         // after a refused leg (issue #2308).
@@ -5773,18 +5850,25 @@ impl NanocachedClient {
                         let key = key.to_vec();
                         let body = body.to_owned();
                         let sent = Arc::clone(&sent);
+                        let primary_outcome = primary_outcome.clone();
                         tokio::spawn(async move {
                             let _permit = permit; // held until this task finishes
                             let body = body.as_body();
                             match client.apply_body(&name, &namespace, &key, &body).await {
                                 Ok(()) => {}
                                 // The follow-up runs in this detached task,
-                                // as unordered as the leg itself.
+                                // as unordered as the leg itself, once the
+                                // primary has answered, and not when it
+                                // failed: as for an awaited leg
+                                // (`finish_replica_writes`), the retry
+                                // reaches the added owners itself.
                                 Err(Error::WrongNode) => {
                                     client.count_replica_failure();
-                                    client
-                                        .send_to_added_owners(&namespace, &key, &sent, &body)
-                                        .await;
+                                    if primary_succeeded(primary_outcome).await {
+                                        client
+                                            .send_to_added_owners(&namespace, &key, &sent, &body)
+                                            .await;
+                                    }
                                 }
                                 Err(_) => client.count_replica_failure(),
                             }

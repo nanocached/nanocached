@@ -129,6 +129,9 @@ struct NodeState {
     /// How many `o` (multi-set, issue #151) requests this node has ever
     /// received.
     multi_sets: AtomicUsize,
+    /// Holds every `o` reply this long, persistently — lets a replica's
+    /// refusal of a batch be answered well before its primary's.
+    multi_set_delay_ms: AtomicUsize,
     /// How many `S` frames this node has read, answered or not.
     sets: AtomicUsize,
     /// The total on-wire size (header line + newline + namespace + every
@@ -1107,6 +1110,10 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 }
                 if state.silent.load(Ordering::SeqCst) {
                     continue;
+                }
+                let delay = state.multi_set_delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
                 }
                 let this_multi_set = state.multi_sets.fetch_add(1, Ordering::SeqCst) + 1;
                 state.multi_set_keys.fetch_add(n, Ordering::SeqCst);
@@ -12675,6 +12682,114 @@ async fn a_batched_set_whose_primary_and_replica_both_refuse_reaches_each_new_ow
     discovery.stop();
     first.stop();
     second.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_fire_and_forget_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once() {
+    // The detached replica leg waits for the primary's outcome: the
+    // primary's `W` reruns the write over the refreshed list, so the leg
+    // must not follow up as well.
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    for (_, node) in &nodes {
+        node.state.set_wrong_node_replies.store(1, Ordering::SeqCst);
+    }
+    let (first, second) = swap_in_two_new(&discovery).await;
+
+    client.set(key, "v", 0).await.unwrap();
+    // close() drains the detached legs, follow-ups included.
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close() drains within 5 s");
+    for node in [&first, &second] {
+        assert!(stored(node, key));
+        assert_eq!(node.state.sets.load(Ordering::SeqCst), 1);
+    }
+
+    discovery.stop();
+    first.stop();
+    second.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_fire_and_forget_batched_set_whose_primary_and_replica_both_refuse_reaches_each_new_owner_once(
+) {
+    // The detached replica leg follows up only after the batch's passes,
+    // so its claim sees what the retry pass sent.
+    let keys = keys_with_primary_zero(20);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    for (_, node) in &nodes {
+        node.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    }
+    // The replica's refusal arrives first, so a leg that did not wait
+    // would claim the new owners before the retry pass.
+    node_named(&nodes, NAMES[0])
+        .state
+        .multi_set_delay_ms
+        .store(300, Ordering::SeqCst);
+    let (first, second) = swap_in_two_new(&discovery).await;
+
+    let values: HashMap<String, String> = keys
+        .iter()
+        .map(|key| (key.clone(), "v".to_string()))
+        .collect();
+    client.set_many(&values, 0).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close() drains within 5 s");
+    for node in [&first, &second] {
+        for key in &keys {
+            assert!(stored(node, key), "{key}");
+        }
+        assert_eq!(node.state.multi_sets.load(Ordering::SeqCst), 1);
+    }
+
+    discovery.stop();
+    first.stop();
+    second.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_fire_and_forget_write_does_not_leave_its_follow_up_waiting() {
+    // The primary never answers and the call is dropped: the detached
+    // leg that the replica refused must not wait for the primary for
+    // ever, or close() would never drain it.
+    let key = &keys_with_primary_zero(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let primary = node_named(&nodes, NAMES[0]);
+    primary.state.silent.store(true, Ordering::SeqCst);
+    node_named(&nodes, NAMES[1])
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let _ = tokio::time::timeout(Duration::from_millis(300), client.set(key, "v", 0)).await;
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close() drains within 5 s");
+    assert!(!stored(&added, key), "a cancelled write was followed up");
+
+    discovery.stop();
+    added.stop();
     for (_, node) in nodes {
         node.stop();
     }
