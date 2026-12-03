@@ -5745,9 +5745,8 @@ describe("NanocachedClient touchMany/getManyAndTouch in a cluster (issue #871)",
 
   it("getManyAndTouch does not fall back to a replica on a miss", async () => {
     await withCluster(async (client, cluster) => {
-      const [primaryName, replicaName] = cluster.owners("k");
+      const [, replicaName] = cluster.owners("k");
       const replica = cluster.nodes.find((node) => node.name === replicaName)!;
-      void primaryName;
       replica.mock.store.set("k", Buffer.from("v"));
       assert.deepEqual(await client.getManyAndTouch(["k"], 40), new Map());
       assert.deepEqual(await client.touchMany(["k"], 40), new Map([["k", false]]));
