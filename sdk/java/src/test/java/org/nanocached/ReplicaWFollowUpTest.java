@@ -2,10 +2,12 @@ package org.nanocached;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -379,6 +381,46 @@ class ReplicaWFollowUpTest {
             for (String key : keys) assertTrue(holds(node, key), key + " missing on a new owner");
             assertEquals(1, node.multiSetCount.get());
         }
+    }
+
+    /**
+     * Shuts the client's background-leg pool down, as a concurrent close() does: a fire-and-forget
+     * leg is then rejected and runs inline on the calling thread.
+     */
+    private static void shutDownBackgroundLegs(NanocachedClient client) throws Exception {
+        Field field = NanocachedClient.class.getDeclaredField("backgroundLegs");
+        field.setAccessible(true);
+        ((ExecutorService) field.get(client)).shutdown();
+    }
+
+    @Test
+    void aFireAndForgetLegRunInlineAfterARejectionFollowsUpWithoutWaitingOnItself() throws Exception {
+        // Inline, the leg runs before the primary is sent: waiting for the
+        // primary's outcome there would wait for ever.
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(true);
+        shutDownBackgroundLegs(client);
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        // Preemptive: a leg that waited would block in a join no interrupt
+        // ends, so only a separate thread can turn that into a failure.
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> client.set(key, "v"));
+        assertEquals("v", valueOn(added, key));
+    }
+
+    @Test
+    void aFireAndForgetBatchLegRunInlineAfterARejectionFollowsUpWithoutWaitingOnItself() throws Exception {
+        // Inline, the leg runs inside the first pass: waiting for the passes
+        // to end there would wait for ever.
+        List<String> keys = keysWithPrimaryZero(20);
+        NanocachedClient client = connect(true);
+        shutDownBackgroundLegs(client);
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> client.setMany(valuesFor(keys)));
+        for (String key : keys) assertTrue(holds(added, key), key + " missing on the added owner");
     }
 
     @Test
