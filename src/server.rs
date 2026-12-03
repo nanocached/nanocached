@@ -2095,6 +2095,10 @@ pub(crate) struct SimGates {
     /// `run_rereplication`: the put-if-absent copies a membership change
     /// sends to the owners it promoted.
     pub(crate) pass: Gate,
+    /// `run_decommission`: the leave, once the handoff is over. Held, the
+    /// leaver stays listed and keeps serving and forwarding the keys it
+    /// has handed off.
+    pub(crate) leave: Gate,
     /// `register_with_discovery`: the heartbeat to the primary. Held, the
     /// node goes silent the way a stopped or partitioned process does — its
     /// connection stays open and it serves what it holds — until released.
@@ -9572,6 +9576,8 @@ async fn run_decommission(
     println!("INFO decommission: handed off {sent} entr(ies)");
 
     // 4. Leave.
+    #[cfg(test)]
+    node_context.gates.leave.wait().await;
     leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
 
     // 5. Grace: keep forwarding concurrent writes while clients refresh

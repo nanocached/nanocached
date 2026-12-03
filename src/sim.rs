@@ -3329,6 +3329,137 @@ async fn a_lagging_forward_from_a_leaving_node_does_not_replace_a_newer_write_on
     );
 }
 
+/// The decommission race from before the leave: a write the leaver takes
+/// while it is still listed (its handoff over, its leave not yet sent) is
+/// forwarded to the entrant, and that forward can still be on its way once
+/// the leave is published and a client with the new list writes the
+/// entrant directly. The leaver's forward is held from before the write
+/// until the leave is published, or for a second if the leave waits for
+/// it; then a client with the new list writes `v3`, and the forward is let
+/// through. Every entrant must answer the last acknowledged write, `v3`.
+async fn scenario_decommission_pre_leave_forward() -> WindowOverwriteOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let keys: Vec<String> = (0..200).map(|i| format!("p{i}")).collect();
+    let Trio {
+        dport,
+        disc,
+        a,
+        b,
+        names,
+        nodes: [na, nb, nc],
+        mut client,
+    } = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+    let c = pc.number;
+    let [name_a, name_b, name_c] = names;
+    let ring3 = HashRing::new(vec![name_a.clone(), name_b.clone(), name_c.clone()]);
+    let port_of = |name: &str| {
+        [
+            (name_a.as_str(), a),
+            (name_b.as_str(), b),
+            (name_c.as_str(), c),
+        ]
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+        .unwrap()
+    };
+    let moved: Vec<(String, Vec<u16>, u16)> = keys
+        .iter()
+        .filter_map(|key| {
+            let owners = ring3.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2);
+            if !owners.contains(&name_c.as_str()) {
+                return None;
+            }
+            let old: Vec<u16> = owners.iter().map(|n| port_of(n)).collect();
+            let entrant = [a, b].into_iter().find(|p| !old.contains(p)).unwrap();
+            Some((key.clone(), old, entrant))
+        })
+        .collect();
+
+    nc.gates.leave.hold();
+    nc.leave.notify_one();
+    // The handoff runs; C is still listed and still owns its keys.
+    run_for(Duration::from_secs(3)).await;
+    assert_eq!(roster(dport).await.len(), 3, "C left before the writes");
+    assert!(!nc.handle.is_finished(), "C exited before the writes");
+
+    nc.gates.forward.hold();
+    let mut written_v2 = Vec::new();
+    for (key, old_owners, entrant) in &moved {
+        // A client with the current list writes v2 to C and the other
+        // owner; C forwards it to the entrant (held).
+        let mut acked = true;
+        for &port in old_owners {
+            acked &= client.set(port, key, "v2").await == "S";
+        }
+        if acked {
+            written_v2.push((key.clone(), *entrant));
+        }
+    }
+
+    nc.gates.leave.release();
+    let mut waited = Duration::ZERO;
+    while roster(dport).await.len() != 2 && waited < Duration::from_secs(1) {
+        run_for(Duration::from_millis(100)).await;
+        waited += Duration::from_millis(100);
+    }
+    // A leave that waits for C's forwards to land is let through after a
+    // second: the forward lags, it is not lost.
+    if roster(dport).await.len() != 2 {
+        nc.gates.forward.release();
+    }
+    run_until_members(dport, 2).await;
+
+    // A client with the new list writes v3 to A and B.
+    let mut written = Vec::new();
+    for (key, entrant) in &written_v2 {
+        let mut acked = true;
+        for port in [a, b] {
+            acked &= set_until_accepted(&mut client, port, key, "v3").await == "S";
+        }
+        if acked {
+            written.push((key.clone(), *entrant));
+        }
+    }
+    nc.gates.forward.release();
+    run_for(Duration::from_secs(3)).await;
+
+    let mut out = WindowOverwriteOutcome {
+        keys: written.len(),
+        rewound: 0,
+        other: 0,
+    };
+    for (key, entrant) in &written {
+        match client.value(*entrant, key).await.as_deref() {
+            Some("v3") => {}
+            Some("v2") => out.rewound += 1,
+            _ => out.other += 1,
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_forward_taken_before_the_leave_does_not_replace_a_newer_write_on_the_entrant() {
+    let _spin = spin();
+    let out = scenario_decommission_pre_leave_forward().await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        out.rewound + out.other,
+        0,
+        "the entrant holds an older write than the last one acknowledged: {out:?}"
+    );
+}
+
 /// `incr` as a client with a current node list sends it: a `W` makes it
 /// wait and try again, as an SDK refreshes and retries.
 async fn incr_until_accepted(client: &mut Client, port: u16, key: &str) -> i64 {
