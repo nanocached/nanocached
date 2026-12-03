@@ -88,6 +88,15 @@ public sealed class MockNode : IDisposable
     public int MultiSetRequestCount => _multiSetRequestCount;
     private int _multiSetRequestCount;
 
+    /// <summary>How many <c>S</c> (default-namespace set) requests this
+    /// server has received, answered or not.</summary>
+    public int SetRequestCount => _setRequestCount;
+    private int _setRequestCount;
+
+    /// <summary>How long every <c>o</c> reply is held back; 0 is no
+    /// delay.</summary>
+    private volatile int _multiSetDelayMillis;
+
     /// <summary>The total number of key/value pairs carried by every
     /// <c>o</c> frame received — lets a test prove a batched set sent
     /// each key to a node exactly once, where a frame count alone
@@ -285,6 +294,10 @@ public sealed class MockNode : IDisposable
     /// first — for tests proving a caller isn't blocked on a slow replica
     /// leg (fire-and-forget replica writes).</summary>
     public void DelaySets(int millis) => _setDelayMillis = millis;
+
+    /// <summary>Holds every future <c>o</c> reply for
+    /// <paramref name="millis"/> first.</summary>
+    public void DelayMultiSets(int millis) => _multiSetDelayMillis = millis;
 
     /// <summary>issue #125: the next <paramref name="count"/> data requests
     /// this node receives (any of G/S/D/g/s/d/c/F, in arrival order, across
@@ -671,6 +684,7 @@ public sealed class MockNode : IDisposable
                         // sits after it as the last field.
                         int ttlFieldCount = parts.Length - (tagged ? 4 : 3);
                         _lastSetTtl = ttlFieldCount > 0 ? long.Parse(parts[3]) : 0;
+                        Interlocked.Increment(ref _setRequestCount);
                         if (_silent)
                         {
                             break; // half-open: frame consumed, never answered
@@ -1159,6 +1173,10 @@ public sealed class MockNode : IDisposable
                             break;
                         }
 
+                        if (_multiSetDelayMillis > 0)
+                        {
+                            await Task.Delay(_multiSetDelayMillis);
+                        }
                         bool wrongNode = TakeWrongNode();
                         var header = new StringBuilder("O ").Append(n);
                         for (int i = 0; i < n; i++)
