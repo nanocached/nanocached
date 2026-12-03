@@ -3402,13 +3402,13 @@ async fn scenario_decommission_pre_leave_forward() -> WindowOverwriteOutcome {
     }
 
     nc.gates.leave.release();
-    let mut waited = Duration::ZERO;
-    while roster(dport).await.len() != 2 && waited < Duration::from_secs(1) {
-        run_for(Duration::from_millis(100)).await;
-        waited += Duration::from_millis(100);
+    // A leave that waits for C's forwards to land is let through within
+    // half a second (`roster` itself takes simulated time): the forward
+    // lags, it is not lost.
+    let until = tokio::time::Instant::now() + Duration::from_millis(500);
+    while roster(dport).await.len() != 2 && tokio::time::Instant::now() < until {
+        run_for(Duration::from_millis(50)).await;
     }
-    // A leave that waits for C's forwards to land is let through after a
-    // second: the forward lags, it is not lost.
     if roster(dport).await.len() != 2 {
         nc.gates.forward.release();
     }

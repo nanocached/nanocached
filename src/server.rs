@@ -1133,6 +1133,14 @@ const ROSTER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// bounds instead, since it already retries per `KEY_TRANSFER_ATTEMPTS`
 /// and stalling it doesn't hold a client's connection open.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Issue #2289: the longest a leaving node holds client writes while it
+/// flushes its forwards to the entrants before the leave (see
+/// `LeaveFence`). Well inside the SDKs' 30 s request timeout and the
+/// proxy's 5 s upstream I/O timeout, which a held write on its shared
+/// backend connection counts against; a flush that takes longer lets the
+/// leave go out with forwards still queued, as before the fence.
+const LEAVE_FENCE_HOLD: Duration = Duration::from_secs(2);
 /// Capacity of `ConnectionConfig::forward_tx`, the channel the per-target
 /// forward drainers (`drain_forward_queue`) are handed to `run` through
 /// (issue #219). A drainer is only handed over when a target's queue goes
@@ -1748,6 +1756,8 @@ struct NodeContext {
     /// instead of answered `W` and dropped by the SDK — the entrant used
     /// to keep the re-replicated older copy for the key's lifetime.
     latest_published: KnownRing,
+    /// Issue #2289: the decommission's write fence — see `LeaveFence`.
+    leave_fence: Arc<LeaveFence>,
     /// The on-demand refresh of `latest_published` — see
     /// `refresh_published_roster`.
     roster_refresh: Arc<RosterRefresh>,
@@ -1860,6 +1870,125 @@ impl DrainState {
     fn begun(&self) -> bool {
         self.0.load(Ordering::SeqCst) != 0
     }
+}
+
+/// Issue #2289: the decommission's write fence. While the leaver is
+/// listed it takes client writes and forwards them to its entrants; once
+/// the leave is published a client with the new list writes the entrants
+/// directly, and a forward still on its way would replace that newer
+/// write. So, before the leave, the fence holds every new client write
+/// (`Holding`), waits for the ones already past it to queue their
+/// forwards, and flushes the entrants' queues; after the leave
+/// (`Left`) this node refuses every keyed client request with `W`, so it
+/// takes no client write to forward any more (a survivor's relay still
+/// goes on to the entrant), and a client refreshes onto the list without
+/// it. A held write is not refused while the node is still listed: the
+/// client's one refresh would return the same list and send it back here.
+///
+/// Holding is bounded by `LEAVE_FENCE_HOLD`; a flush that takes longer
+/// lets the leave go out with forwards still queued, as before the fence.
+struct LeaveFence {
+    /// `LEAVE_FENCE_OPEN`, `LEAVE_FENCE_HOLDING` or `LEAVE_FENCE_LEFT`.
+    state: AtomicU8,
+    /// Client writes past the fence that have not finished queueing their
+    /// forwards (see `LeaveFenceGuard`).
+    in_flight: AtomicUsize,
+    /// Woken when `state` changes, for the writes it holds.
+    state_changed: tokio::sync::Notify,
+    /// Woken when `in_flight` drops to zero, for `wait_idle`. Apart from
+    /// `state_changed`: a held write drops its own count on the way to
+    /// waiting, and must not be woken by that.
+    idle: tokio::sync::Notify,
+}
+
+const LEAVE_FENCE_OPEN: u8 = 0;
+const LEAVE_FENCE_HOLDING: u8 = 1;
+const LEAVE_FENCE_LEFT: u8 = 2;
+
+impl Default for LeaveFence {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(LEAVE_FENCE_OPEN),
+            in_flight: AtomicUsize::new(0),
+            state_changed: tokio::sync::Notify::new(),
+            idle: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+/// A client write past the fence: counted in `LeaveFence::in_flight`
+/// until dropped, which the connection loop does once the write's arm
+/// (its local apply and its forwards' queueing) is over.
+struct LeaveFenceGuard(Arc<LeaveFence>);
+
+impl Drop for LeaveFenceGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl LeaveFence {
+    /// Lets a client write through, waiting while the fence holds. The
+    /// count is taken before the state is read, so a write that saw the
+    /// fence open is one `fence_and_leave` waits for.
+    async fn enter(self: &Arc<Self>) -> LeaveFenceGuard {
+        loop {
+            let changed = self.state_changed.notified();
+            let mut changed = std::pin::pin!(changed);
+            changed.as_mut().enable();
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let guard = LeaveFenceGuard(Arc::clone(self));
+            if self.state.load(Ordering::SeqCst) != LEAVE_FENCE_HOLDING {
+                return guard;
+            }
+            drop(guard);
+            changed.await;
+        }
+    }
+
+    fn has_left(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == LEAVE_FENCE_LEFT
+    }
+
+    fn set(&self, state: u8) {
+        self.state.store(state, Ordering::SeqCst);
+        self.state_changed.notify_waiters();
+    }
+
+    /// Returns once no client write is past the fence (the caller holds
+    /// it, so none can enter).
+    async fn wait_idle(&self) {
+        loop {
+            let idle = self.idle.notified();
+            let mut idle = std::pin::pin!(idle);
+            idle.as_mut().enable();
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+}
+
+/// Whether `command` is a client write the leave fence holds: the ones
+/// a leaving node forwards to an entrant (`forward_result`, the batch
+/// arms' `enqueue_forwards`, a clear's `leave_clear_targets`).
+fn fenced_by_leave(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Set { .. }
+            | Command::Delete { .. }
+            | Command::MultiSet { .. }
+            | Command::Incr { .. }
+            | Command::CasSet { .. }
+            | Command::CasDelete { .. }
+            | Command::Touch { .. }
+            | Command::MultiTouch { .. }
+            | Command::Clear { .. }
+            | Command::ClearAll
+    )
 }
 
 /// Issue #124: a decommission in progress. The mirror of
@@ -2241,6 +2370,7 @@ pub(crate) async fn run_with_hooks(
         active_migration: Arc::clone(&active_migration),
         known_ring: Arc::clone(&known_ring),
         latest_published: Arc::new(Mutex::new(None)),
+        leave_fence: Arc::default(),
         roster_refresh: Arc::default(),
         promoted: Arc::new(AtomicBool::new(false)),
         auth_secret: config.auth_secret.clone(),
@@ -2498,12 +2628,14 @@ pub(crate) async fn run_with_hooks(
                     let node_context = node_context.clone();
                     let discovery_addrs = discovery_addrs.clone();
                     let done = decommission_done_tx.clone();
+                    let forward_queues = Arc::clone(&connection_config.forward_queues);
                     decommission_task = Some(tokio::spawn(async move {
                         run_decommission(
                             node_context,
                             discovery_addrs,
                             drain_timeout,
                             heartbeat_stop,
+                            forward_queues,
                         )
                         .await;
                         let _ = done.send(true);
@@ -3618,8 +3750,16 @@ async fn handle_clear(
         // A decommission in flight: a write this node acknowledged and
         // queued for an entrant must not outlive a clear the client then
         // sent to every node it knows, so the clear rides the same
-        // per-entrant queue, behind that write.
-        for target in leave_clear_targets(node_context) {
+        // per-entrant queue, behind that write. Issue #2289: not once the
+        // leave is out — the fence flushed those writes before it, and every
+        // survivor gets the client's clear itself, where a forwarded copy
+        // landing later would drop the writes made after it.
+        let leave_targets = if node_context.leave_fence.has_left() {
+            Vec::new()
+        } else {
+            leave_clear_targets(node_context)
+        };
+        for target in leave_targets {
             spawn_forward(
                 config,
                 node_context.clone(),
@@ -3887,6 +4027,21 @@ async fn serve_connection(
         {
             stream.flush().await?;
         }
+
+        // Issue #2289: a leaving node holds client writes while it flushes
+        // its forwards before the leave (see `LeaveFence`). The guard is
+        // dropped when this iteration ends, after the arm has queued the
+        // write's forwards.
+        let _leave_fence = match (&parsed, &config.node_context) {
+            (Ok((command, _)), Some(node_context)) if fenced_by_leave(command) => {
+                let (flushed, guard) = stream
+                    .wait_for(REPLY_QUEUE_HOLD, node_context.leave_fence.enter())
+                    .await;
+                flushed?;
+                Some(guard)
+            }
+            _ => None,
+        };
 
         match parsed {
             Ok((
@@ -9151,6 +9306,7 @@ async fn run_decommission(
     discovery_addrs: Vec<String>,
     drain_budget: Duration,
     mut heartbeat: Option<HeartbeatStop>,
+    forward_queues: Arc<ForwardQueues>,
 ) {
     let deadline = Instant::now() + drain_budget;
     // Tenth-pass audit (2026-09-02), issue #407 follow-up: this node's own
@@ -9578,10 +9734,25 @@ async fn run_decommission(
     // 4. Leave.
     #[cfg(test)]
     node_context.gates.leave.wait().await;
-    leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
+    // The heartbeats are stopped first, so the fence below holds client
+    // writes only for the flush and the leave itself.
+    if let Some(mut heartbeat) = heartbeat.take() {
+        heartbeat.stop_and_wait().await;
+    }
+    fence_and_leave(
+        &node_context,
+        &discovery_addrs,
+        &forward_queues,
+        deadline,
+        &mut shutdown_rx,
+    )
+    .await;
 
-    // 5. Grace: keep forwarding concurrent writes while clients refresh
-    // onto the post-leave roster.
+    // 5. Grace: stay up while clients refresh onto the post-leave roster.
+    // Behind the fence this node answers their keyed requests `W` (or,
+    // if the fence fell back, still takes and forwards them) and relays
+    // on what a survivor's window sends it. The log line keeps its words:
+    // tests/e2e/chaos.sh reads it.
     let grace = forwarding_grace(sent).min(deadline.saturating_duration_since(Instant::now()));
     println!(
         "INFO decommission: forwarding window open for {}s",
@@ -9604,6 +9775,80 @@ async fn run_decommission(
         }
         _ = sleep(grace) => {}
     }
+}
+
+/// Issue #2289: the leave behind the write fence (see `LeaveFence`).
+/// Holds new client writes, waits for the ones already taken to queue
+/// their forwards and for the entrants' queues to drain, sends the leave,
+/// and from then on refuses every keyed client request. Holding lasts at
+/// most `LEAVE_FENCE_HOLD` (less if the drain budget has less left), and
+/// a second shutdown signal ends it at once: either way the writes are let
+/// through and forwarded until the leave has gone out, as before the
+/// fence.
+async fn fence_and_leave(
+    node_context: &NodeContext,
+    discovery_addrs: &[String],
+    forward_queues: &ForwardQueues,
+    deadline: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let fence = &node_context.leave_fence;
+    let hold_until = (Instant::now() + LEAVE_FENCE_HOLD).min(deadline.max(Instant::now()));
+    fence.set(LEAVE_FENCE_HOLDING);
+    let flushed = tokio::select! {
+        biased;
+        _ = shutdown_requested(shutdown_rx) => false,
+        flushed = tokio::time::timeout_at(hold_until, async {
+            fence.wait_idle().await;
+            // Read after the writes past the fence are done: the first
+            // write for an entrant is what opens its connection.
+            let entrant_queues: Vec<usize> = node_context
+                .leaving
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .map(|leave| {
+                    leave
+                        .connections
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .values()
+                        .map(|connection| Arc::as_ptr(connection) as usize)
+                        .collect()
+                })
+                .unwrap_or_default();
+            forward_queues.wait_drained(&entrant_queues).await;
+        }) => flushed.is_ok(),
+    };
+    if !flushed {
+        fence.set(LEAVE_FENCE_OPEN);
+        eprintln!(
+            "WARN decommission: the forwards to the entrants were not drained (hold bound, \
+             drain budget or a second shutdown signal); leaving with them still queued, and \
+             forwarding the writes taken until the leave is out"
+        );
+    }
+    let mut heartbeat_already_stopped = None;
+    let leave = leave_membership(
+        node_context,
+        discovery_addrs,
+        &mut heartbeat_already_stopped,
+        deadline,
+    );
+    let mut leave = std::pin::pin!(leave);
+    if flushed {
+        tokio::select! {
+            () = &mut leave => {}
+            () = tokio::time::sleep_until(hold_until) => {
+                // The leave is slow to be acknowledged: stop holding.
+                fence.set(LEAVE_FENCE_OPEN);
+                leave.await;
+            }
+        }
+    } else {
+        leave.await;
+    }
+    fence.set(LEAVE_FENCE_LEFT);
 }
 
 /// `V <name-len> <token-len>` to every discovery replica — membership
@@ -12650,6 +12895,27 @@ impl ForwardQueues {
         next
     }
 
+    /// Issue #2289: returns once none of `ids` has a queue: every write
+    /// queued for them has been sent (or given up on), since a queue is
+    /// removed only by the `next` that follows its last send.
+    async fn wait_drained(&self, ids: &[usize]) {
+        loop {
+            let room = self.room.notified();
+            let mut room = std::pin::pin!(room);
+            room.as_mut().enable();
+            {
+                let targets = self
+                    .targets
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ids.iter().all(|id| !targets.contains_key(id)) {
+                    return;
+                }
+            }
+            room.await;
+        }
+    }
+
     /// Marks queue `id` as having no drainer, so the next `push` starts
     /// one. Used when a drainer could not be handed over or died.
     fn deactivate(&self, id: usize) {
@@ -13066,7 +13332,7 @@ async fn wrong_node_refreshed(node_context: &NodeContext, key: &Key) -> bool {
     if !wrong_node_hashed(node_context, key_hash) {
         return false;
     }
-    if !node_context.promoted.load(Ordering::SeqCst) {
+    if !node_context.promoted.load(Ordering::SeqCst) || node_context.leave_fence.has_left() {
         return true;
     }
     refresh_published_roster(node_context).await;
@@ -13080,7 +13346,10 @@ async fn wrong_nodes_refreshed(node_context: &NodeContext, hashes: &[KeyHash]) -
         .iter()
         .map(|hash| wrong_node_hashed(node_context, *hash))
         .collect();
-    if wrong.iter().any(|wrong| *wrong) && node_context.promoted.load(Ordering::SeqCst) {
+    if wrong.iter().any(|wrong| *wrong)
+        && node_context.promoted.load(Ordering::SeqCst)
+        && !node_context.leave_fence.has_left()
+    {
         refresh_published_roster(node_context).await;
         for (wrong, hash) in wrong.iter_mut().zip(hashes) {
             if *wrong {
@@ -13170,7 +13439,7 @@ async fn not_the_primary_refreshed(node_context: &NodeContext, key: &Key) -> boo
     if !not_the_primary(node_context, key) {
         return false;
     }
-    if !node_context.promoted.load(Ordering::SeqCst) {
+    if !node_context.promoted.load(Ordering::SeqCst) || node_context.leave_fence.has_left() {
         return true;
     }
     refresh_published_roster(node_context).await;
@@ -13202,7 +13471,8 @@ fn owns_under_known_ring(node_context: &NodeContext, key: &Key) -> bool {
 /// multi-key arms use so a frame's (potentially huge) shared namespace is
 /// hashed once, not once per key.
 fn wrong_node_hashed(node_context: &NodeContext, key_hash: KeyHash) -> bool {
-    if !node_context.promoted.load(Ordering::SeqCst) {
+    // Issue #2289: a node that has left serves nothing (see `LeaveFence`).
+    if !node_context.promoted.load(Ordering::SeqCst) || node_context.leave_fence.has_left() {
         return true;
     }
     let displaced = node_context
@@ -13482,7 +13752,10 @@ fn lingering_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
 /// key's top-R once this node is gone — a concurrent client write must
 /// reach it, or the copy handed over by the drain-out transfer goes
 /// stale the moment discovery publishes the post-leave roster (the
-/// exact mirror of `migration_target_for`'s join-side reasoning). Takes
+/// exact mirror of `migration_target_for`'s join-side reasoning). Behind
+/// the leave fence (issue #2289) a client write is only forwarded through
+/// this before the leave; afterwards it is answered `W`, and what still
+/// comes through is a survivor's relay. Takes
 /// the key's hash — see `wrong_node_hashed`; reached through
 /// `handoff_targets_for`.
 fn leave_target_for_hashed(node_context: &NodeContext, key_hash: KeyHash) -> Option<ForwardTarget> {
@@ -14526,6 +14799,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: Some(Bytes::from_static(b"shared-secret")),
@@ -17191,6 +17465,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: Some(Bytes::from_static(b"shared-secret")),
@@ -17287,6 +17562,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17375,6 +17651,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17459,6 +17736,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17537,6 +17815,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17644,6 +17923,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17944,6 +18224,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18076,6 +18357,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18232,6 +18514,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18386,6 +18669,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -21478,6 +21762,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -21590,6 +21875,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -21862,6 +22148,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -21977,6 +22264,7 @@ mod tests {
                 replication: 1,
             })))),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22053,6 +22341,7 @@ mod tests {
                 replication: 1,
             })))),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22160,6 +22449,7 @@ mod tests {
                 replication: 1,
             })))),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22252,6 +22542,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(Some(active_migration))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22438,6 +22729,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -23513,6 +23805,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -23649,6 +23942,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -23720,6 +24014,130 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_leaving_node_holds_a_write_until_its_leave_and_then_refuses_it() {
+        // Issue #2289: while the leave fence holds, a client write is
+        // neither answered, applied nor forwarded; once the leave is out it
+        // is answered `W`, and the client takes it to the entrant itself.
+        let (request_tx, request_rx) = mpsc::channel(4);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let (frames, peer_task) = spawn_recording_peer(peer_listener);
+
+        let before_ring = Arc::new(HashRing::new(vec![
+            "leaver".to_string(),
+            "peer".to_string(),
+        ]));
+        let after_ring = Arc::new(HashRing::new(vec!["peer".to_string()]));
+        let owned = (0u32..1000)
+            .map(|index| format!("key-{index}"))
+            .find(|name| before_ring.is_owner(&key(name.as_bytes()), "leaver", 1))
+            .expect("a key the leaver owns");
+
+        let node_context = NodeContext {
+            gates: Default::default(),
+            name: "leaver".to_string(),
+            token: "tk-leaver".to_string(),
+            discovery_addr: "127.0.0.1:0".to_string(),
+            active_migration: Arc::new(Mutex::new(None)),
+            known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
+                ring: Arc::clone(&before_ring),
+                replication: 1,
+            })))),
+            latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
+            roster_refresh: Arc::default(),
+            promoted: Arc::new(AtomicBool::new(true)),
+            auth_secret: None,
+            tls_connector: None,
+            request_tx: request_tx.clone(),
+            leaving: Arc::new(Mutex::new(Some(LeaveState {
+                before_ring,
+                after_ring,
+                replication: 1,
+                addresses: HashMap::from([("peer".to_string(), peer_addr)]),
+                tokens: HashMap::from([("peer".to_string(), "tok-peer".to_string())]),
+                connections: Mutex::new(HashMap::new()),
+            }))),
+            active_rereplication: Arc::new(Mutex::new(None)),
+            ring_history: RingHistory::default(),
+            rereplication_tx: mpsc::channel(1).0,
+            rereplication_forward: Arc::new(Mutex::new(None)),
+            shutdown_rx: watch::channel(false).1,
+            drain: DrainState::default(),
+        };
+        let fence = Arc::clone(&node_context.leave_fence);
+        fence.set(LEAVE_FENCE_HOLDING);
+
+        let (mut client, server) = tcp_pair().await;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (forward_tx, mut forward_rx) = mpsc::channel::<MigrationTask>(4);
+        let forward_relay = tokio::spawn(async move {
+            while let Some(task) = forward_rx.recv().await {
+                task.await;
+            }
+        });
+        let connection_task = tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx.clone(),
+            ConnectionConfig {
+                idle_timeout: IDLE_TIMEOUT,
+                auth_secret: None,
+                tls_acceptor: None,
+                node_context: Some(node_context),
+                migration_tx: mpsc::channel(1).0,
+                forward_tx,
+                forward_queues: Arc::new(ForwardQueues::default()),
+                in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
+            },
+            shutdown_rx,
+        ));
+
+        client
+            .write_all(format!("S {} 2\n{owned}v1", owned.len()).as_bytes())
+            .await
+            .unwrap();
+        let mut reply = [0u8; 2];
+        assert!(
+            timeout(Duration::from_millis(300), client.read_exact(&mut reply))
+                .await
+                .is_err(),
+            "a write was answered while the fence held it"
+        );
+        assert_eq!(fence.in_flight.load(Ordering::SeqCst), 0);
+
+        fence.set(LEAVE_FENCE_LEFT);
+        timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+            .await
+            .expect("the held write is answered once the leave is out")
+            .unwrap();
+        assert_eq!(&reply, b"W\n");
+        assert!(matches!(
+            execute_command(
+                &request_tx,
+                Command::Get {
+                    key: key(owned.as_bytes())
+                }
+            )
+            .await
+            .unwrap(),
+            Response::NotFound
+        ));
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            frames.lock().unwrap().is_empty(),
+            "a refused write was forwarded"
+        );
+
+        drop(client);
+        let _ = connection_task.await;
+        forward_relay.abort();
+        peer_task.abort();
+        cache_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn decommission_multi_set_forwards_owned_keys_to_the_entrant() {
         // Issue #176: the decommission-drain mirror of the test above —
         // `leave_target_for` must see a `MultiSet`'s owned keys too, or a
@@ -23768,6 +24186,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24132,6 +24551,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24248,6 +24668,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24327,6 +24748,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24459,6 +24881,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24578,6 +25001,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24655,6 +25079,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24729,6 +25154,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24794,6 +25220,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24899,6 +25326,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25015,6 +25443,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25555,6 +25984,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25658,6 +26088,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25812,6 +26243,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             drain: DrainState::default(),
         };
@@ -25984,6 +26416,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             drain: DrainState::default(),
         };
@@ -26168,6 +26601,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26460,6 +26894,7 @@ mod tests {
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26759,6 +27194,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26918,6 +27354,7 @@ mod tests {
             active_migration: Arc::clone(&active_migration),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27074,6 +27511,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27413,6 +27851,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27585,6 +28024,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27612,6 +28052,7 @@ mod tests {
             vec![discovery_addr.clone()],
             Duration::from_secs(5),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -28243,6 +28684,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28265,6 +28707,7 @@ mod tests {
                 vec![discovery_addr.clone()],
                 Duration::from_secs(120),
                 None,
+                Arc::default(),
             ),
         )
         .await
@@ -28344,6 +28787,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28364,6 +28808,7 @@ mod tests {
             vec![discovery_addr.clone()],
             Duration::from_secs(120),
             None,
+            Arc::default(),
         ));
         // Let it get as far as the stalled handshake, then override.
         sleep(Duration::from_millis(300)).await;
@@ -28447,6 +28892,7 @@ mod tests {
             active_migration: Arc::clone(&active_migration),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28514,6 +28960,7 @@ mod tests {
                 vec![discovery_addr.clone()],
                 Duration::from_secs(1),
                 None,
+                Arc::default(),
             ),
         )
         .await;
@@ -28594,6 +29041,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28633,6 +29081,7 @@ mod tests {
             vec![discovery_addr.clone()],
             Duration::from_secs(30),
             None,
+            Arc::default(),
         ));
 
         // Bounded wait (not a fixed sleep) for all three attempts to land.
@@ -28803,6 +29252,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28848,6 +29298,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(5),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -28876,6 +29327,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28940,6 +29392,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(12),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -29081,6 +29534,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(12),
             None,
+            Arc::default(),
         ));
 
         // The drain's first attempt (v1) was refused; during its backoff a
@@ -29200,6 +29654,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(3),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -29276,6 +29731,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(3),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -29351,6 +29807,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(30),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -29432,6 +29889,7 @@ mod tests {
             vec![discovery_addr],
             Duration::from_secs(12),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -29761,6 +30219,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(promoted)),
             auth_secret: None,
@@ -29855,6 +30314,7 @@ mod tests {
             vec![addr.clone()],
             Duration::from_secs(60),
             None,
+            Arc::default(),
         ));
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(
@@ -29936,6 +30396,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: Some(Bytes::from_static(b"shared-secret")),
@@ -29961,6 +30422,7 @@ mod tests {
             vec![discovery_addr.clone()],
             Duration::from_secs(5),
             None,
+            Arc::default(),
         )
         .await;
 
@@ -30181,6 +30643,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -30488,6 +30951,7 @@ mod tests {
                 replication,
             })))),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -30729,6 +31193,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -31295,6 +31760,7 @@ mod tests {
                 replication: 2,
             })))),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -31334,6 +31800,170 @@ mod tests {
         node_context.promoted.store(true, Ordering::SeqCst);
         assert!(!wrong_node(&node_context, &key(b"key-0")));
         assert!(!wrong_node(&node_context, &key(b"key-3")));
+    }
+
+    #[test]
+    fn every_key_is_the_wrong_nodes_once_this_node_has_left() {
+        // Issue #2289: after its leave a node refuses every key, the ones
+        // its ring still gives it included, so a client with the older list
+        // refreshes onto the entrants instead of writing through it.
+        let (node_context, _after_ring, _pre_completion_ring) =
+            completed_unconfirmed_context(&["key-3"]);
+        *node_context.known_ring.lock().unwrap() = Some(Arc::new(Membership {
+            ring: Arc::new(HashRing::new(vec![node_context.name.clone()])),
+            replication: 1,
+        }));
+        assert!(!wrong_node(&node_context, &key(b"key-0")));
+        assert!(!not_the_primary(&node_context, &key(b"key-0")));
+
+        node_context.leave_fence.set(LEAVE_FENCE_LEFT);
+        assert!(wrong_node(&node_context, &key(b"key-0")));
+        assert!(wrong_node(&node_context, &key(b"key-3")));
+        assert!(not_the_primary(&node_context, &key(b"key-0")));
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_leave_fence_holds_new_writes_and_waits_for_the_ones_past_it() {
+        let fence = Arc::new(LeaveFence::default());
+        let past = fence.enter().await;
+        fence.set(LEAVE_FENCE_HOLDING);
+
+        let idle = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move { fence.wait_idle().await }
+        });
+        let held = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move { drop(fence.enter().await) }
+        });
+        sleep(Duration::from_millis(10)).await;
+        assert!(!idle.is_finished(), "a write past the fence is not done");
+        assert!(
+            !held.is_finished(),
+            "a write is let through a holding fence"
+        );
+
+        drop(past);
+        idle.await.unwrap();
+        sleep(Duration::from_millis(10)).await;
+        assert!(!held.is_finished(), "the fence still holds");
+
+        fence.set(LEAVE_FENCE_LEFT);
+        timeout(Duration::from_secs(1), held)
+            .await
+            .expect("a held write goes on once the leave is out")
+            .unwrap();
+        assert_eq!(fence.in_flight.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_leave_waits_for_a_write_already_past_the_fence() {
+        let (node_context, _after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
+        let past = node_context.leave_fence.enter().await;
+        let fence = Arc::clone(&node_context.leave_fence);
+        let leaving = tokio::spawn({
+            let node_context = node_context.clone();
+            async move {
+                let mut shutdown_rx = watch::channel(false).1;
+                fence_and_leave(
+                    &node_context,
+                    &[],
+                    &ForwardQueues::default(),
+                    Instant::now() + Duration::from_secs(60),
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+        });
+        sleep(Duration::from_millis(500)).await;
+        assert!(
+            !leaving.is_finished(),
+            "left with a write still past the fence"
+        );
+        assert_eq!(fence.state.load(Ordering::SeqCst), LEAVE_FENCE_HOLDING);
+        drop(past);
+        timeout(Duration::from_secs(1), leaving)
+            .await
+            .expect("the leave goes out once the write is done")
+            .unwrap();
+        assert!(fence.has_left());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_leave_fence_whose_forwards_do_not_drain_lets_writes_through_after_its_bound() {
+        // A queue for the entrant with no drainer never empties: the fence
+        // holds for `LEAVE_FENCE_HOLD`, then lets writes through (and
+        // forward, as before the fence) until the leave is out.
+        let (node_context, _after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
+        let me = node_context.name.clone();
+        let entrant = "entrant".to_string();
+        let leave = LeaveState {
+            before_ring: Arc::new(HashRing::new(vec![me.clone(), entrant.clone()])),
+            after_ring: Arc::new(HashRing::new(vec![entrant.clone()])),
+            replication: 1,
+            addresses: HashMap::from([(entrant.clone(), "127.0.0.1:1".to_string())]),
+            tokens: HashMap::from([(entrant.clone(), "token".to_string())]),
+            connections: Mutex::new(HashMap::new()),
+        };
+        let target = leave.forward_target(&entrant).unwrap();
+        *node_context.leaving.lock().unwrap() = Some(leave);
+        let queues = Arc::new(ForwardQueues::default());
+        let started = queues
+            .push(
+                &node_context,
+                target,
+                [OwnedForwardedWrite::Delete { key: key(b"k") }],
+            )
+            .await;
+        assert!(
+            started.is_some(),
+            "a drainer is left to the caller, and none runs"
+        );
+
+        // A discovery that takes the leave and never answers it, so the
+        // leave outlasts the hold and the fence is seen open in between.
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery.local_addr().unwrap().to_string();
+        let silent_discovery = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = discovery.accept().await {
+                held.push(connection);
+            }
+        });
+        let fence = Arc::clone(&node_context.leave_fence);
+        let leaving = tokio::spawn({
+            let node_context = node_context.clone();
+            let queues = Arc::clone(&queues);
+            async move {
+                let mut shutdown_rx = watch::channel(false).1;
+                fence_and_leave(
+                    &node_context,
+                    &[discovery_addr],
+                    &queues,
+                    Instant::now() + Duration::from_secs(60),
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+        });
+        sleep(LEAVE_FENCE_HOLD - Duration::from_millis(100)).await;
+        assert_eq!(fence.state.load(Ordering::SeqCst), LEAVE_FENCE_HOLDING);
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            fence.state.load(Ordering::SeqCst),
+            LEAVE_FENCE_OPEN,
+            "writes are let through once the bound has passed"
+        );
+        assert!(
+            !leaving.is_finished(),
+            "the silent discovery holds the leave"
+        );
+        timeout(Duration::from_secs(60), leaving)
+            .await
+            .expect("the leave is bounded")
+            .unwrap();
+        assert!(fence.has_left());
+        silent_discovery.abort();
     }
 
     #[test]
@@ -31783,6 +32413,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -32296,6 +32927,7 @@ mod tests {
             active_migration: slot,
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -32801,6 +33433,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -32952,6 +33585,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33091,6 +33725,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33223,6 +33858,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33413,6 +34049,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -33538,6 +34175,7 @@ mod tests {
                     active_migration: Arc::clone(&active_migration),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33723,6 +34361,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33927,6 +34566,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -34075,6 +34715,7 @@ mod tests {
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
+                    leave_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -35771,6 +36412,7 @@ mod tests {
             active_migration,
             known_ring,
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -36053,6 +36695,7 @@ mod tests {
                 active_migration: Arc::new(Mutex::new(None)),
                 known_ring: Arc::new(Mutex::new(None)),
                 latest_published: Arc::new(Mutex::new(None)),
+                leave_fence: Arc::default(),
                 roster_refresh: Arc::default(),
                 promoted: Arc::new(AtomicBool::new(true)),
                 auth_secret: None,
@@ -37000,6 +37643,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -38143,6 +38787,7 @@ mod tests {
                 replication: 2,
             })))),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(false)),
             auth_secret: None,
@@ -38421,6 +39066,7 @@ mod tests {
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
