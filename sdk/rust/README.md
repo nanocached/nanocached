@@ -119,8 +119,9 @@ a refresh and sends the same write to every owner of the refreshed list it
 has not sent it to yet. This covers every replica write: `set`, `delete`,
 `touch`, the replicated result of `incr`/`decr` and of the CAS methods, and
 each key of `set_many` and `touch_many`. With fire-and-forget replica writes
-the follow-up runs in the detached leg, after the call has returned. It is
-one round: if the refreshed list names no owner beyond those already sent
+the follow-up runs in the detached leg, after the call has returned; it still
+waits for the primary's answer (for a batch, for the passes) before it sends
+anything. It is one round: if the refreshed list names no owner beyond those already sent
 to, nothing more is sent, and a follow-up that fails only counts in
 `stats().replica_write_failures`.
 
