@@ -963,7 +963,9 @@ registers with discovery and how SDKs in proxy mode find one),
 store, handoff delete, handoff clear, and node leave — the frames a
 node uses to move its entries to another node, replay a client's clear
 there, and exit membership; see
-<a href="deployment.html">Deployment</a>), and <code>T</code> (node
+<a href="deployment.html">Deployment</a>), <code>K</code> (a joiner
+asking a member to close its forwarding window for it once discovery has
+promoted it; see <a href="architecture.html">Architecture</a>), and <code>T</code> (node
 roster: a registered node fetching the member list <em>with</em> every
 member's membership token, self-identifying the way a heartbeat does —
 the frames below need those tokens, and discovery hands them only to

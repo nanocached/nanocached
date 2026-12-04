@@ -334,16 +334,9 @@ are orchestrated by discovery in stages:</p>
   that has stopped answering has that much waiting, a client write for
   it is held before its ack until the queue drains, so the backlog
   waits in the clients, not in the node's memory. The
-  forward is unconditional and may lag, so during the forwarding window
-  a key rewritten or invalidated within a few seconds of a previous
-  write via an old owner can keep the previous value until the next
-  write or TTL expiry; frequently updated keys (counters via
-  <code>INCR</code>, last-seen timestamps) are the realistic exposure.
-  This is accepted rather than fixed: removing it would need versioned
-  writes across the server and every SDK, or an extra joiner round trip
-  on every forwarded write, for a stale that is bounded by TTL and needs
-  a join, a double write with changed content and a lagging forward to
-  coincide.</li>
+  forward is unconditional and may lag, so a forward that landed on the
+  joiner after a newer write made there directly would replace it; the
+  join fence (next step) keeps that from happening.</li>
   <li>When every node reports completion, discovery promotes the joiner
   into the served node list; clients pick it up on their next
   refresh. A node whose report fails (discovery unreachable, or no
@@ -355,6 +348,21 @@ are orchestrated by discovery in stages:</p>
   address can land on it — so the client refreshes and retries on an
   owner that has the key, instead of reading a miss from a node still
   being filled.</li>
+  <li>From its promotion the joiner holds client writes, without
+  answering them, and asks every other member to close its forwarding
+  window for it (<code>K</code>). A member confirms the join from the
+  node list discovery publishes &mdash; from then on it answers
+  <code>W</code> for the keys the join took from it, so a client with the
+  older list refreshes and writes the joiner itself &mdash;, waits for the
+  client writes already past it, sends what is queued for the joiner, and
+  answers. The joiner lets its writes through once every member has
+  answered, or after 2&nbsp;s. A member that does not know <code>K</code>
+  (an older version) is not waited for. After the join is confirmed a member
+  forwards no client write to the joiner, unless the join displaced no
+  owner: when the ring had at most R nodes before it, every old owner of a
+  key stays one, so a client with the older list writes only to nodes that
+  accept the write, and the forward is the only way the write reaches the
+  joiner.</li>
   <li>A source keeps the copies it handed off, marked dead, until
   discovery confirms the join (the joiner shows up in its heartbeat
   acknowledgment, or in the roster of the next join's migrate request);
@@ -422,7 +430,9 @@ the frames that skip a node's wrong-node check — a join's
 <code>M</code>, a decommission's or re-replication's
 <code>U</code>/<code>u</code> — must present the <em>receiver's</em>
 token, so holding the cluster-wide shared secret alone doesn't let a
-client forge them. The flip side is deliberate: any registered node can
+client forge them. A joiner's <code>K</code>, which asks a member to
+close its forwarding window, presents the joiner's own token, the one the
+member's handoff to it carries. The flip side is deliberate: any registered node can
 fetch every member's token from discovery (the <code>T</code> frame),
 because a draining node must authorize handoffs to every peer, and a
 survivor re-replicating after an eviction must authorize them to owners
@@ -494,10 +504,11 @@ An <code>i</code>, <code>k</code> or <code>x</code> behind another one is
 not held: its frame is sent to the primary at once, so a burst of
 increments of one key on one connection stays pipelined at the primary, and
 only the write of its result to the replicas waits for the earlier
-result&rsquo;s. That order does not cover a join&rsquo;s or a
-decommission&rsquo;s forwarding window: an old owner forwards each result
-it is sent back to the primary, where it lands behind later increments of
-the burst and rewinds the counter (see the accepted behaviour below).
+result&rsquo;s. That order does not cover the forwarding window of a join
+that displaced no owner, or of a join or decommission whose fence ran out
+(see the accepted behaviour below): an old owner forwards each result it is
+sent back to the primary, where it lands behind later increments of the
+burst and rewinds the counter.
 The wait ends when the primary has answered or the proxy has given up on
 it, so a dead primary does not hold the connection longer than the
 proxy&rsquo;s backend timeouts. What stays outside the order is a retry: a
@@ -582,23 +593,41 @@ connection caps, idle timeout) are in the per-page limits sections, not
 here.</p>
 <p><strong>Consistency and membership changes</strong></p>
 <ul>
-  <li>During a join&rsquo;s forwarding window, a key rewritten or
-  invalidated within seconds of a write via an old owner may keep the
-  previous value until the next write or TTL expiry (a lagging
-  unconditional forward; relay coalescing). A decommission no longer
-  opens this window after its leave: the leaving node holds client writes
-  until those it took have reached the new owners, leaves, and then answers
-  <code>W</code> instead of taking and forwarding a write, so a client
-  with the older node list writes the new owners itself. It remains open in
-  three cases: the writes taken before the leave do not reach the new
-  owners within 2&nbsp;s, or a discovery server is slow to acknowledge the
-  leave or does not acknowledge it (the node then takes and forwards writes
-  until one has, or for the rest of its drain budget), and a
-  client whose SDK drops a <code>W</code> from a replica instead of
-  writing the owners the refreshed list adds (SDK versions up to 0.7.0):
-  for the keys the leaving node held as a replica, that client&rsquo;s
-  write reaches the other owner but not the new one, which keeps the
-  previous value until the next write or TTL expiry. Measured on
+  <li>A key rewritten or invalidated within seconds of a write via an old
+  owner may keep the previous value on its new owner until the next write
+  or TTL expiry, when a forward from that old owner lags and lands after
+  the newer write (relay coalescing). Joins and decommissions are fenced
+  against this. A joiner holds client writes from its promotion until
+  every member has confirmed the join and sent what it had queued for it,
+  and the members forward no client write to it afterwards. A leaving node
+  holds client writes until those it took have reached the new owners,
+  leaves, and then answers <code>W</code> instead of taking and forwarding
+  a write. Either way a client with the older node list writes the new
+  owners itself. The window remains open in five cases:
+  <ul>
+    <li>A member has not sent the joiner what it had queued within 2&nbsp;s,
+    or the writes a leaving node took do not reach the new owners within
+    2&nbsp;s.</li>
+    <li>A discovery server is slow to acknowledge a leave, or does not
+    acknowledge it. The node then takes and forwards writes until one has,
+    or for the rest of its drain budget.</li>
+    <li>A member runs a version without the join fence. Rolling an upgrade
+    out from 0.7.0, joins are not fenced against the members not upgraded
+    yet.</li>
+    <li>A join into a ring of at most R nodes displaces no owner, so its
+    members keep forwarding to the joiner for its whole window. The same
+    holds for an earlier joiner&rsquo;s window that is still open: a write
+    taken for its keys before the next join is confirmed can land on it
+    after a newer write made there directly, since nothing holds that
+    node&rsquo;s writes.</li>
+    <li>A client&rsquo;s SDK drops a <code>W</code> from a replica instead
+    of writing the owners the refreshed list adds (SDK versions up to
+    0.7.0). For the keys the displaced or leaving node held as a replica,
+    that client&rsquo;s write reaches the other owner but not the new one,
+    which keeps the previous value until the next write or TTL expiry.
+    Before the join fence, a member that stayed an owner forwarded such a
+    write to the joiner for its whole window.</li>
+  </ul> Measured on
   2026-11-01 over 21 chaos cells (join, decommission and kill rounds under
   load): 2 cells showed it, each on keys acknowledged within seconds of a
   decommissioning node completing its handoff &mdash; one deleted key was

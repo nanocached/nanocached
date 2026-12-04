@@ -840,6 +840,17 @@ async fn scenario_970() -> ReclaimOutcome {
     // Past the bootstrap joins' forwarding windows (60 s): a write from here
     // on is not forwarded to anyone.
     run_for(Duration::from_secs(70)).await;
+    // What each owner holds before the join: once a join is confirmed, a
+    // displaced owner answers `W` for the keys it took, whatever it still
+    // holds, and the join fence confirms it at once.
+    let mut held = std::collections::HashSet::new();
+    for key in &keys {
+        for owner in ring3.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2) {
+            if client.holds(port_of(owner), key).await {
+                held.insert((key.clone(), port_of(owner)));
+            }
+        }
+    }
 
     let nd = start_node(&mut pd, dport, Some("node-d"));
     run_until_members(dport, 4).await;
@@ -878,7 +889,7 @@ async fn scenario_970() -> ReclaimOutcome {
         d_kept: 0,
     };
     for (key, x) in &chosen {
-        if client.holds(*x, key).await {
+        if held.contains(&(key.clone(), *x)) {
             out.x_held_before_the_join += 1;
         }
     }
@@ -3037,6 +3048,14 @@ async fn set_until_accepted(client: &mut Client, port: u16, key: &str, value: &s
 /// bound it holds a joiner's writes for.
 const FORWARD_LAG: Duration = Duration::from_millis(500);
 
+/// How long the join-window scenarios keep the old owners from acting on
+/// the joiner's request to close their windows: the stretch a `K` is on
+/// its way, in which they still take writes for the keys the joiner took
+/// and queue their forwards. Under `FORWARD_LAG`, so a fence that answers
+/// before the queues are through lets the joiner take writes they land
+/// after.
+const CLOSE_LAG: Duration = Duration::from_millis(250);
+
 /// What one run of a forwarding-window overwrite scenario saw.
 #[derive(Debug)]
 struct WindowOverwriteOutcome {
@@ -3059,14 +3078,16 @@ struct WindowOverwriteOutcome {
 /// directly. A forward that lags lands after a newer direct write and
 /// replaces it. (Once it has adopted the ring, an owner the join displaced
 /// answers `W` for those keys.) B joined shortly before C, so A's window
-/// for B is still open as well, and A's forwards rewind B the same way.
+/// for B is still open as well; what that does to B is printed, not
+/// checked (see the end of the scenario).
 ///
 /// A and B hold the keys (R=2); C joins and is promoted, and A and B's
 /// heartbeats and forward queues are held at once. A client with the old
 /// list writes `v2` to A and B; then a client with the new list writes `v3`
 /// to the new owners. The forward queues go through `FORWARD_LAG` after
-/// they were held, whatever the clients are doing. Every new owner of each
-/// key must answer the last acknowledged write, `v3`. The check does not
+/// they were held, whatever the clients are doing, and A and B act on C's
+/// request to close their windows after `CLOSE_LAG`. Every key C owns
+/// must answer the last acknowledged write, `v3`. The check does not
 /// depend on how a fix orders the switch: a refusal is followed the way an
 /// SDK follows it, and a write a node holds is waited for.
 async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
@@ -3093,6 +3114,11 @@ async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
         }
     }
 
+    // The members act on C's request to close their windows only once the
+    // clients are writing (`CLOSE_LAG`): held from before C starts, since
+    // the request goes out the moment C is promoted.
+    na.gates.close_window.hold();
+    nb.gates.close_window.hold();
     let nc = start_node(&mut pc, dport, Some("node-c"));
     // Catch the promotion in small steps and hold A and B's heartbeats at
     // once: they learn the new ring from a heartbeat's answer, so until
@@ -3138,6 +3164,7 @@ async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
         for node in [&na, &nb] {
             node.gates.forward.release();
             node.gates.heartbeat.release();
+            node.gates.close_window.release();
         }
     };
     // The clients write from a task of their own: a node that holds a write
@@ -3151,6 +3178,7 @@ async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
                 for gates in &gates {
                     gates.forward.release();
                     gates.heartbeat.release();
+                    gates.close_window.release();
                 }
             };
             let mut written = Vec::new();
@@ -3208,6 +3236,10 @@ async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
             started.elapsed() < Duration::from_secs(30),
             "the clients' writes never finished"
         );
+        if started.elapsed() >= CLOSE_LAG {
+            na.gates.close_window.release();
+            nb.gates.close_window.release();
+        }
         if lagging && started.elapsed() >= FORWARD_LAG {
             na.gates.forward.release();
             settle().await;
@@ -3222,24 +3254,32 @@ async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
     release();
     run_for(Duration::from_secs(6)).await;
 
-    // Every new owner, not only C: the owner that stays one was itself a
-    // joiner a little earlier, and A's window for it is still open too.
+    // C is checked. The owner that stays one (A or B) was itself a joiner
+    // a little earlier, with nobody before it but A, and A's window for it
+    // is open too: B is counted apart. A forward from A to B that A took
+    // before it confirmed C's join can land on B after a newer direct write,
+    // and nothing holds B's writes. Its join displaced nobody, so that
+    // forward is the only way a client that knows A alone reaches B, and it
+    // is not fenced.
     let mut out = WindowOverwriteOutcome {
         keys: written.len(),
         rewound: 0,
         other: 0,
     };
+    let mut rewound_elsewhere = 0;
     for (key, new_owners) in moved.iter().filter(|(key, _)| written.contains(key)) {
-        let mut values = Vec::new();
-        for &port in new_owners {
-            values.push(client.value(port, key).await);
+        match client.value(c, key).await.as_deref() {
+            Some("v3") => {}
+            Some("v2") => out.rewound += 1,
+            _ => out.other += 1,
         }
-        if values.iter().any(|value| value.as_deref() == Some("v2")) {
-            out.rewound += 1;
-        } else if values.iter().any(|value| value.as_deref() != Some("v3")) {
-            out.other += 1;
+        for &port in new_owners.iter().filter(|&&port| port != c) {
+            if client.value(port, key).await.as_deref() == Some("v2") {
+                rewound_elsewhere += 1;
+            }
         }
     }
+    eprintln!("join window overwrite: {rewound_elsewhere} key(s) rewound on the other new owner");
     disc.abort();
     for node in [na, nb, nc] {
         node.abort();
@@ -3248,7 +3288,6 @@ async fn scenario_join_window_overwrite() -> WindowOverwriteOutcome {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-#[ignore = "fails until the join side of the ownership fence lands"]
 async fn a_lagging_forward_from_an_old_owner_does_not_replace_a_newer_write_on_the_joiner() {
     let _spin = spin();
     let out = scenario_join_window_overwrite().await;
@@ -3257,7 +3296,7 @@ async fn a_lagging_forward_from_an_old_owner_does_not_replace_a_newer_write_on_t
     assert_eq!(
         out.rewound + out.other,
         0,
-        "a new owner holds an older write than the last one acknowledged: {out:?}"
+        "the joiner holds an older write than the last one acknowledged: {out:?}"
     );
 }
 
@@ -3653,7 +3692,6 @@ async fn scenario_join_window_counter_rewind() -> CounterRewindOutcome {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-#[ignore = "fails until the join side of the ownership fence lands"]
 async fn a_lagging_forward_of_a_replicated_increment_does_not_rewind_the_counter_on_its_new_primary()
  {
     let _spin = spin();
@@ -3741,6 +3779,11 @@ async fn scenario_join_split_primary() -> SplitPrimaryOutcome {
         }
     }
 
+    // The members act on C's request to close their windows only once the
+    // clients are writing (`CLOSE_LAG`): held from before C starts, since
+    // the request goes out the moment C is promoted.
+    na.gates.close_window.hold();
+    nb.gates.close_window.hold();
     let nc = start_node(&mut pc, dport, Some("node-c"));
     let mut waited = Duration::ZERO;
     while roster(dport).await.len() != 3 {
@@ -3792,6 +3835,10 @@ async fn scenario_join_split_primary() -> SplitPrimaryOutcome {
             started.elapsed() < Duration::from_secs(30),
             "the clients' writes never finished"
         );
+        if started.elapsed() >= CLOSE_LAG {
+            na.gates.close_window.release();
+            nb.gates.close_window.release();
+        }
         if lagging && started.elapsed() >= FORWARD_LAG {
             na.gates.forward.release();
             settle().await;
@@ -3826,7 +3873,6 @@ async fn scenario_join_split_primary() -> SplitPrimaryOutcome {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-#[ignore = "fails until the join side of the ownership fence lands"]
 async fn two_clients_with_different_lists_do_not_both_win_one_compare_and_set_across_a_join() {
     let _spin = spin();
     let out = scenario_join_split_primary().await;

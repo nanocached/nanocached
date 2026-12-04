@@ -565,6 +565,20 @@ pub enum Command {
         token: String,
         joining_name: String,
     },
+    /// Issue #2289: `K <name-len> <token-len>\n<token><name>`, sent by a
+    /// joiner discovery has just promoted to each member it joined, asking
+    /// it to close its forwarding window for the joiner: confirm the join
+    /// from discovery's published roster, wait for the client writes that
+    /// may still queue a forward, flush the queue, and answer `A`. Until
+    /// every member has (or a bound passes) the joiner holds client writes.
+    ///
+    /// `token` is the joiner's own membership token, the one its handoff
+    /// frames carry, so the receiver can tell it is the joiner its window
+    /// is for and not a client holding the shared secret.
+    CloseJoinWindow {
+        token: String,
+        joining_name: String,
+    },
 }
 
 impl Command {
@@ -577,7 +591,10 @@ impl Command {
     /// appear here.
     pub fn execute(self, cache: &mut Cache) -> Response {
         match self {
-            Self::Auth { .. } | Self::Migrate { .. } | Self::CancelMigration { .. } => {
+            Self::Auth { .. }
+            | Self::Migrate { .. }
+            | Self::CancelMigration { .. }
+            | Self::CloseJoinWindow { .. } => {
                 unreachable!(
                     "Auth, Migrate, and CancelMigration are handled by the connection handler, \
                      not the cache actor"
@@ -1737,6 +1754,38 @@ fn parse_with_mode(
 
             Ok((
                 Command::CancelMigration {
+                    token,
+                    joining_name,
+                },
+                None,
+            ))
+        }
+
+        b"K" => {
+            let joining_name_length = parts.next().ok_or(ParseError::InvalidLength)?;
+            let token_length = parts.next().ok_or(ParseError::InvalidLength)?;
+
+            if parts.next().is_some() {
+                return Err(ParseError::InvalidLength);
+            }
+
+            let joining_name_length = parse_length(joining_name_length)?;
+            let token_length = parse_length(token_length)?;
+
+            if joining_name_length == 0 || token_length == 0 {
+                return Err(ParseError::EmptyField);
+            }
+
+            // Body layout: `<token><joining_name>`, as `X` lays it out.
+            let token_start = header_end + 1;
+            let [joining_name_start, joining_name_end] =
+                field_ends(token_start, [token_length, joining_name_length])?;
+            let frame = take_frame(input, joining_name_end)?;
+            let token = decode_field(&frame, token_start, token_length)?;
+            let joining_name = decode_field(&frame, joining_name_start, joining_name_length)?;
+
+            Ok((
+                Command::CloseJoinWindow {
                     token,
                     joining_name,
                 },
@@ -4741,6 +4790,40 @@ mod tests {
 
         assert_eq!(Command::ClearAll.execute(&mut cache), Response::Cleared(1));
         assert_eq!(cache.get(&key(b"a")), None);
+    }
+
+    #[test]
+    fn parses_a_close_join_window_command() {
+        let mut input = buf(b"K 6 5\ntok-cnode-cS 1\nk");
+
+        assert_eq!(
+            parse(&mut input),
+            Ok(Command::CloseJoinWindow {
+                token: "tok-c".to_string(),
+                joining_name: "node-c".to_string(),
+            })
+        );
+        assert_eq!(&input[..], b"S 1\nk");
+    }
+
+    #[test]
+    fn rejects_a_close_join_window_command_with_an_empty_field_or_extra_fields() {
+        assert_eq!(
+            parse(&mut buf(b"K 0 5\ntok-c")),
+            Err(ParseError::EmptyField)
+        );
+        assert_eq!(
+            parse(&mut buf(b"K 6 0\nnode-c")),
+            Err(ParseError::EmptyField)
+        );
+        assert_eq!(
+            parse(&mut buf(b"K 6 5 1\ntok-cnode-c")),
+            Err(ParseError::InvalidLength)
+        );
+        let original = b"K 6 5\ntok-cnod".to_vec();
+        let mut input = buf(&original);
+        assert_eq!(parse(&mut input), Err(ParseError::Incomplete));
+        assert_eq!(&input[..], &original[..]);
     }
 
     #[test]

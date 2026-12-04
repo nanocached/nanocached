@@ -1141,6 +1141,17 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// backend connection counts against; a flush that takes longer lets the
 /// leave go out with forwards still queued, as before the fence.
 const LEAVE_FENCE_HOLD: Duration = Duration::from_secs(2);
+
+/// Issue #2289: the longest a joiner holds client writes after its
+/// promotion while the members it joined close their forwarding windows
+/// for it (`K`), and the longest a member spends closing one. The same
+/// reasoning as `LEAVE_FENCE_HOLD`: past it the joiner takes the writes,
+/// and a forward still queued somewhere may land after one of them.
+const JOIN_FENCE_HOLD: Duration = Duration::from_secs(2);
+
+/// How soon a joiner asks again, or a member looks at the published roster
+/// again, while the join is not published yet.
+const JOIN_FENCE_RETRY: Duration = Duration::from_millis(100);
 /// Capacity of `ConnectionConfig::forward_tx`, the channel the per-target
 /// forward drainers (`drain_forward_queue`) are handed to `run` through
 /// (issue #219). A drainer is only handed over when a target's queue goes
@@ -1758,6 +1769,10 @@ struct NodeContext {
     latest_published: KnownRing,
     /// Issue #2289: the decommission's write fence — see `LeaveFence`.
     leave_fence: Arc<LeaveFence>,
+    /// Issue #2289: the join's write fence. Holding from this node's
+    /// promotion until the old owners have closed their forwarding windows
+    /// for it, or `JOIN_FENCE_HOLD` — see `hold_writes_until_old_owners_close`.
+    join_fence: Arc<LeaveFence>,
     /// The on-demand refresh of `latest_published` — see
     /// `refresh_published_roster`.
     roster_refresh: Arc<RosterRefresh>,
@@ -1887,6 +1902,14 @@ impl DrainState {
 ///
 /// Holding is bounded by `LEAVE_FENCE_HOLD`; a flush that takes longer
 /// lets the leave go out with forwards still queued, as before the fence.
+///
+/// The same type is the join fence (`NodeContext::join_fence`): a joiner
+/// holds client writes from its promotion until the old owners have closed
+/// their forwarding windows for it (see `hold_writes_until_old_owners_close`),
+/// using only `Open` and `Holding`. And since every client write that may
+/// forward passes the leave fence, its write epochs
+/// (`wait_for_writes_past`) are what an old owner closing its window waits
+/// on: the writes that may still queue a forward to the joiner.
 struct LeaveFence {
     /// `LEAVE_FENCE_OPEN`, `LEAVE_FENCE_HOLDING` or `LEAVE_FENCE_LEFT`.
     state: AtomicU8,
@@ -1899,6 +1922,18 @@ struct LeaveFence {
     /// `state_changed`: a held write drops its own count on the way to
     /// waiting, and must not be woken by that.
     idle: tokio::sync::Notify,
+    /// The write epoch a client write past the fence is counted in, and
+    /// the count per epoch's parity (see `wait_for_writes_past`). Unlike
+    /// `in_flight`, a waiter needs only the writes that entered before it
+    /// began to finish, so a steady stream of new ones does not keep it
+    /// waiting.
+    epoch: AtomicUsize,
+    in_epoch: [AtomicUsize; 2],
+    /// Woken when an epoch's count drops to zero.
+    epoch_idle: tokio::sync::Notify,
+    /// One `wait_for_writes_past` at a time: each waits for the parity the
+    /// next one will count new writes in.
+    epoch_turn: tokio::sync::Mutex<()>,
 }
 
 const LEAVE_FENCE_OPEN: u8 = 0;
@@ -1912,19 +1947,32 @@ impl Default for LeaveFence {
             in_flight: AtomicUsize::new(0),
             state_changed: tokio::sync::Notify::new(),
             idle: tokio::sync::Notify::new(),
+            epoch: AtomicUsize::new(0),
+            in_epoch: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            epoch_idle: tokio::sync::Notify::new(),
+            epoch_turn: tokio::sync::Mutex::new(()),
         }
     }
 }
 
 /// A client write past the fence: counted in `LeaveFence::in_flight`
 /// until dropped, which the connection loop does once the write's arm
-/// (its local apply and its forwards' queueing) is over.
-struct LeaveFenceGuard(Arc<LeaveFence>);
+/// (its local apply and its forwards' queueing) is over; and, once let
+/// through, in the epoch parity it entered in.
+struct LeaveFenceGuard {
+    fence: Arc<LeaveFence>,
+    parity: Option<usize>,
+}
 
 impl Drop for LeaveFenceGuard {
     fn drop(&mut self) {
-        if self.0.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.idle.notify_waiters();
+        if let Some(parity) = self.parity
+            && self.fence.in_epoch[parity].fetch_sub(1, Ordering::SeqCst) == 1
+        {
+            self.fence.epoch_idle.notify_waiters();
+        }
+        if self.fence.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.fence.idle.notify_waiters();
         }
     }
 }
@@ -1939,12 +1987,39 @@ impl LeaveFence {
             let mut changed = std::pin::pin!(changed);
             changed.as_mut().enable();
             self.in_flight.fetch_add(1, Ordering::SeqCst);
-            let guard = LeaveFenceGuard(Arc::clone(self));
+            let mut guard = LeaveFenceGuard {
+                fence: Arc::clone(self),
+                parity: None,
+            };
             if self.state.load(Ordering::SeqCst) != LEAVE_FENCE_HOLDING {
+                // Counted before the write reads anything it forwards by: a
+                // write that could still see a window open is one
+                // `wait_for_writes_past` waits for.
+                let parity = self.epoch.load(Ordering::SeqCst) & 1;
+                self.in_epoch[parity].fetch_add(1, Ordering::SeqCst);
+                guard.parity = Some(parity);
                 return guard;
             }
             drop(guard);
             changed.await;
+        }
+    }
+
+    /// Issue #2289: returns once every client write let through before
+    /// this call has finished its arm (its local apply and the queueing of
+    /// its forwards). Writes let through after it began are not waited
+    /// for: whatever the caller changed before calling is what they read.
+    async fn wait_for_writes_past(&self) {
+        let _turn = self.epoch_turn.lock().await;
+        let parity = self.epoch.fetch_add(1, Ordering::SeqCst) & 1;
+        loop {
+            let idle = self.epoch_idle.notified();
+            let mut idle = std::pin::pin!(idle);
+            idle.as_mut().enable();
+            if self.in_epoch[parity].load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
         }
     }
 
@@ -2224,6 +2299,10 @@ pub(crate) struct SimGates {
     /// `run_rereplication`: the put-if-absent copies a membership change
     /// sends to the owners it promoted.
     pub(crate) pass: Gate,
+    /// `close_join_window`: a member's handling of a joiner's `K`. Held,
+    /// the member goes on serving and forwarding for the unconfirmed join
+    /// the way it does while the `K` is on its way.
+    pub(crate) close_window: Gate,
     /// `run_decommission`: the leave, once the handoff is over. Held, the
     /// leaver stays listed and keeps serving and forwarding the keys it
     /// has handed off.
@@ -2235,6 +2314,11 @@ pub(crate) struct SimGates {
     /// `run_decommission`: how many entries the drain counted as left
     /// behind, stored when the transfer loop ends.
     pub(crate) drain_left_behind: AtomicUsize,
+    /// Set by unit tests whose fake discovery answers one scripted
+    /// connection after another: a promoted joiner does not start its join
+    /// fence (`hold_writes_until_old_owners_close`), whose roster fetch
+    /// would take one of them.
+    pub(crate) no_join_fence: AtomicBool,
     /// `report_complete`: how many of the next `C` reports fail without
     /// reaching discovery, as a dial error would.
     pub(crate) failed_reports: AtomicUsize,
@@ -2371,6 +2455,7 @@ pub(crate) async fn run_with_hooks(
         known_ring: Arc::clone(&known_ring),
         latest_published: Arc::new(Mutex::new(None)),
         leave_fence: Arc::default(),
+        join_fence: Arc::default(),
         roster_refresh: Arc::default(),
         promoted: Arc::new(AtomicBool::new(false)),
         auth_secret: config.auth_secret.clone(),
@@ -4029,16 +4114,20 @@ async fn serve_connection(
         }
 
         // Issue #2289: a leaving node holds client writes while it flushes
-        // its forwards before the leave (see `LeaveFence`). The guard is
+        // its forwards before the leave, and a joiner holds them until the
+        // old owners have flushed theirs (see `LeaveFence`). The guards are
         // dropped when this iteration ends, after the arm has queued the
         // write's forwards.
-        let _leave_fence = match (&parsed, &config.node_context) {
+        let _fences = match (&parsed, &config.node_context) {
             (Ok((command, _)), Some(node_context)) if fenced_by_leave(command) => {
-                let (flushed, guard) = stream
-                    .wait_for(REPLY_QUEUE_HOLD, node_context.leave_fence.enter())
+                let (flushed, guards) = stream
+                    .wait_for(REPLY_QUEUE_HOLD, async {
+                        let join = node_context.join_fence.enter().await;
+                        (join, node_context.leave_fence.enter().await)
+                    })
                     .await;
                 flushed?;
-                Some(guard)
+                Some(guards)
             }
             _ => None,
         };
@@ -4344,6 +4433,51 @@ async fn serve_connection(
                 }
 
                 write_response(&mut *stream, &Response::MigrationCancelled.encode()).await?;
+
+                continue;
+            }
+            Ok((
+                Command::CloseJoinWindow {
+                    token,
+                    joining_name,
+                },
+                _,
+            )) => {
+                let Some(node_context) = config.node_context.clone() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "received K but this node isn't configured with a discovery server",
+                    ));
+                };
+                let (flushed, outcome) = stream
+                    .wait_for(
+                        REPLY_QUEUE_HOLD,
+                        close_join_window(
+                            &node_context,
+                            &config.forward_queues,
+                            &joining_name,
+                            &token,
+                        ),
+                    )
+                    .await;
+                flushed?;
+                match outcome {
+                    JoinWindowClose::Closed | JoinWindowClose::NotMine => {
+                        write_response(&mut *stream, b"A\n").await?;
+                    }
+                    JoinWindowClose::NotYet => write_response(&mut *stream, b"N\n").await?,
+                    JoinWindowClose::WrongToken => {
+                        eprintln!(
+                            "WARN rejected K from {address}: not the membership token of \
+                             joiner {joining_name}"
+                        );
+                        write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "K carried the wrong membership token",
+                        ));
+                    }
+                }
 
                 continue;
             }
@@ -6665,6 +6799,20 @@ async fn register_with_discovery(
                         }
 
                         if let DiscoveryRole::Primary(promoted_tx) = &role {
+                            // Issue #2289: a staged join's writes wait
+                            // for the members it joined to close their
+                            // forwarding windows — see
+                            // `hold_writes_until_old_owners_close`.
+                            #[cfg(test)]
+                            let sending_join = sending_join
+                                && !node_context.gates.no_join_fence.load(Ordering::SeqCst);
+                            if sending_join {
+                                node_context.join_fence.set(LEAVE_FENCE_HOLDING);
+                                tokio::spawn(hold_writes_until_old_owners_close(
+                                    node_context.clone(),
+                                    discovery_addr.clone(),
+                                ));
+                            }
                             promoted_tx.send_replace(true);
                             // From here on client key requests are served
                             // (`wrong_node`); the membership view that
@@ -7926,6 +8074,10 @@ struct LingeringForward {
     /// over unchanged so forwards already queued against it keep working.
     forward_connection: Arc<AsyncMutex<Option<ClientStream>>>,
     forward_revoked: Arc<AtomicBool>,
+    /// Issue #2289: whether this joiner's join displaced no owner (see
+    /// `join_displaced_nobody`): the only case a confirmed joiner is still
+    /// forwarded client writes.
+    displaced_nobody: bool,
 }
 
 impl LingeringForward {
@@ -8310,6 +8462,10 @@ impl MigrationGuard {
                     forwarding_grace: existing.forwarding_grace,
                     forward_connection: Arc::clone(&existing.forward_connection),
                     forward_revoked: Arc::clone(&existing.forward_revoked),
+                    displaced_nobody: join_displaced_nobody(
+                        &existing.after_ring,
+                        existing.replication,
+                    ),
                 }),
                 _ => existing.forward_revoked.store(true, Ordering::SeqCst),
             }
@@ -9776,6 +9932,207 @@ async fn run_decommission(
             );
         }
         _ = sleep(grace) => {}
+    }
+}
+
+/// What a member made of a joiner's `K` (see `close_join_window`).
+#[derive(Debug, PartialEq)]
+enum JoinWindowClose {
+    /// Confirmed, and every forward queued for the joiner has been sent.
+    Closed,
+    /// This node runs no window for that joiner: nothing to close.
+    NotMine,
+    /// The token is not the joiner's.
+    WrongToken,
+    /// Not done within `JOIN_FENCE_HOLD`: the published roster does not
+    /// name the joiner yet, or the queue did not drain.
+    NotYet,
+}
+
+/// Issue #2289: closes this node's forwarding window for `joining_name` at
+/// the joiner's request (`K`). Once discovery publishes the join, clients
+/// with the new list write the joiner directly, and a forward from here
+/// that lands after one of those writes replaces it; so the joiner holds
+/// its writes until each member it joined has:
+///
+/// 1. confirmed the join from the published roster (`L`) — what its next
+///    heartbeat would do, up to an interval later. From then on it
+///    answers `W` for the keys the join took from it (it stops serving them
+///    for the unconfirmed join) and forwards no client write to the joiner
+///    unless the join displaced nobody (`migration_targets_for_hashed`);
+/// 2. waited for the client writes let through before that, which may
+///    still queue a forward (`LeaveFence::wait_for_writes_past`);
+/// 3. flushed the joiner's forward queue.
+///
+/// Bounded by `JOIN_FENCE_HOLD`. Relays of handoff frames are not
+/// affected: they stop at confirmation already (`unconfirmed_join_target_for`).
+async fn close_join_window(
+    node_context: &NodeContext,
+    forward_queues: &ForwardQueues,
+    joining_name: &str,
+    token: &str,
+) -> JoinWindowClose {
+    #[cfg(test)]
+    node_context.gates.close_window.wait().await;
+    let queue = {
+        let slot = node_context
+            .active_migration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_ref() {
+            Some(active) if active.joining_name == joining_name => {
+                if !constant_time_eq(token.as_bytes(), active.joining_token.as_bytes()) {
+                    return JoinWindowClose::WrongToken;
+                }
+                // The earlier joiners' queues too: a write this node took
+                // for a key it is giving up may be queued for one of them,
+                // and the joiner's new-list clients write there directly.
+                std::iter::once(&active.forward_connection)
+                    .chain(
+                        active
+                            .lingering
+                            .iter()
+                            .map(|lingering| &lingering.forward_connection),
+                    )
+                    .map(|connection| Arc::as_ptr(connection) as usize)
+                    .collect::<Vec<usize>>()
+            }
+            _ => return JoinWindowClose::NotMine,
+        }
+    };
+    let deadline = Instant::now() + JOIN_FENCE_HOLD;
+    loop {
+        let fetched = tokio::time::timeout_at(
+            deadline,
+            fetch_published_roster_once(node_context, &node_context.discovery_addr),
+        )
+        .await;
+        if let Ok(Ok(Some((names, replication)))) = &fetched
+            && names.iter().any(|name| name == joining_name)
+        {
+            note_published_roster(&node_context.latest_published, names, *replication);
+            break;
+        }
+        if Instant::now() + JOIN_FENCE_RETRY >= deadline {
+            return JoinWindowClose::NotYet;
+        }
+        sleep(JOIN_FENCE_RETRY).await;
+    }
+    let confirmed = {
+        let mut slot = node_context
+            .active_migration
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slot.as_mut() {
+            Some(active) if active.joining_name == joining_name => {
+                // A handoff that has not completed cannot have been
+                // published: every member's `C` comes first.
+                if active.completed_at.is_none() {
+                    return JoinWindowClose::NotYet;
+                }
+                (!active.confirmed).then(|| {
+                    active.confirmed = true;
+                    active.marked_keys.len()
+                })
+            }
+            _ => return JoinWindowClose::NotMine,
+        }
+    };
+    if let Some(marked_len) = confirmed {
+        println!(
+            "INFO join of {joining_name} confirmed by its fence (published by discovery at {}); \
+             {marked_len} dead copies released to the sweep",
+            node_context.discovery_addr
+        );
+    }
+    let drained = tokio::time::timeout_at(deadline, async {
+        node_context.leave_fence.wait_for_writes_past().await;
+        forward_queues.wait_drained(&queue).await;
+    })
+    .await;
+    if drained.is_ok() {
+        JoinWindowClose::Closed
+    } else {
+        JoinWindowClose::NotYet
+    }
+}
+
+/// Issue #2289: run by a joiner discovery has just promoted, which holds
+/// client writes from the promotion on (`NodeContext::join_fence`): asks
+/// every other published member to close its forwarding window for it
+/// (`K`, see `close_join_window`) and lets the writes through once all of
+/// them have, or after `JOIN_FENCE_HOLD`. A member that answers anything
+/// but `A` or `N` (a version without `K` answers `E` and closes) is not
+/// waited for; one that cannot be reached is asked again until the bound.
+async fn hold_writes_until_old_owners_close(node_context: NodeContext, discovery_addr: String) {
+    let outcome = tokio::time::timeout(JOIN_FENCE_HOLD, async {
+        let members = loop {
+            match fetch_joined_roster(&node_context, &discovery_addr).await {
+                Ok((members, _)) => break members,
+                Err(_) => sleep(JOIN_FENCE_RETRY).await,
+            }
+        };
+        let mut asks = tokio::task::JoinSet::new();
+        for (name, addr, _) in members {
+            if name == node_context.name {
+                continue;
+            }
+            let node_context = node_context.clone();
+            asks.spawn(async move { ask_to_close_join_window(&node_context, &addr).await });
+        }
+        let (mut closed, mut asked) = (0, 0);
+        while let Some(answer) = asks.join_next().await {
+            asked += 1;
+            closed += usize::from(matches!(answer, Ok(true)));
+        }
+        (closed, asked)
+    })
+    .await;
+    node_context.join_fence.set(LEAVE_FENCE_OPEN);
+    match outcome {
+        Ok((closed, asked)) if closed == asked => {}
+        Ok((closed, asked)) => eprintln!(
+            "WARN join: {} of {asked} member(s) did not close their forwarding window (a \
+             version without the join fence); taking writes anyway, and a forward from them \
+             may still replace a newer write",
+            asked - closed
+        ),
+        Err(_) => eprintln!(
+            "WARN join: the members did not all close their forwarding windows within {}s; \
+             taking writes anyway, and a forward still queued may replace a newer write",
+            JOIN_FENCE_HOLD.as_secs()
+        ),
+    }
+}
+
+/// One member's part of `hold_writes_until_old_owners_close`: `true` once
+/// it answers `A`, `false` for an answer that means it never will.
+async fn ask_to_close_join_window(node_context: &NodeContext, addr: &str) -> bool {
+    let mut frame = format!(
+        "K {} {}\n",
+        node_context.name.len(),
+        node_context.token.len()
+    )
+    .into_bytes();
+    frame.extend_from_slice(node_context.token.as_bytes());
+    frame.extend_from_slice(node_context.name.as_bytes());
+    loop {
+        let answer = async {
+            let mut stream = connect_and_authenticate(node_context, addr, AuthPeer::Node).await?;
+            stream.write_all(&frame).await?;
+            stream.flush().await?;
+            let mut answer = [0u8; 2];
+            stream.read_exact(&mut answer).await?;
+            io::Result::Ok(answer)
+        }
+        .await;
+        match answer {
+            Ok(answer) if &answer == b"A\n" => return true,
+            Ok(answer) if &answer == b"N\n" => {}
+            Ok(_) => return false,
+            Err(_) => {}
+        }
+        sleep(JOIN_FENCE_RETRY).await;
     }
 }
 
@@ -13693,10 +14050,18 @@ fn join_took(node_context: &NodeContext, key: &Key, mark: impl FnOnce(Key)) -> b
 /// `wrong_node_hashed`.
 ///
 /// Every join this node still owes a forwarding window: the slot's own
-/// joiner, and (issue #564) each earlier confirmed joiner a later `M`
-/// pushed into `ActiveMigration::lingering`. A joiner is a destination
-/// whenever it is in the key's top-R under the *slot's* ring — the ring
-/// that contains every confirmed joiner — not only as its new primary.
+/// joiner, and (issue #564) each earlier joiner a later `M` pushed into
+/// `ActiveMigration::lingering`. A joiner is a destination whenever it is
+/// in the key's top-R under the *slot's* ring — the ring that contains
+/// every confirmed joiner — not only as its new primary.
+///
+/// Issue #2289: a confirmed joiner only if its join displaced no owner
+/// (`join_displaced_nobody`). Otherwise, once the join is confirmed,
+/// clients with the new list write the joiner directly, and one with an
+/// older list also writes an owner the join displaced, which answers `W`
+/// and sends it to the joiner. A forward from here would only arrive after
+/// those direct writes and replace them: an owner that stays one would
+/// forward a replica's copy of a counter over the joiner's newer count.
 fn migration_targets_for_hashed(
     node_context: &NodeContext,
     key_hash: KeyHash,
@@ -13720,11 +14085,12 @@ fn migration_targets_for_hashed(
         .lingering
         .retain(|lingering| lingering.forwarding_open());
 
-    let mut targets = Vec::new();
     // Issue #62: an unconfirmed completed slot outlives its grace (it
     // is still holding its marks back from the sweep), but forwarding
     // ends with the grace regardless.
-    if active.forwarding_open()
+    let mut targets = Vec::new();
+    if (!active.confirmed || join_displaced_nobody(&active.after_ring, active.replication))
+        && active.forwarding_open()
         && active
             .after_ring
             .is_owner_hashed(key_hash, &active.joining_name, active.replication)
@@ -13740,14 +14106,30 @@ fn migration_targets_for_hashed(
         });
     }
     for lingering in &active.lingering {
-        if active
-            .after_ring
-            .is_owner_hashed(key_hash, &lingering.joining_name, active.replication)
+        if lingering.displaced_nobody
+            && active.after_ring.is_owner_hashed(
+                key_hash,
+                &lingering.joining_name,
+                active.replication,
+            )
         {
             targets.push(lingering.target());
         }
     }
     targets
+}
+
+/// Issue #2289: whether the join that made `after_ring` displaced no
+/// owner: the ring before it (one node fewer) had no more than
+/// `replication` nodes, so every old owner of every key stays one. Then a
+/// client with the list from before the join writes only to owners that
+/// accept the write, none answers `W`, and the forward is the only way the
+/// write reaches the joiner — so it goes on after the join is confirmed,
+/// at the cost of the rewinds the join fence closes everywhere else. In a
+/// bigger ring every key the joiner took had an owner that is displaced,
+/// and once the join is confirmed that owner sends such a client on.
+fn join_displaced_nobody(after_ring: &HashRing, replication: usize) -> bool {
+    after_ring.nodes().len() <= replication
 }
 
 /// Issue #564: where a clear must also go for the earlier joiners that are
@@ -14824,6 +15206,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: Some(Bytes::from_static(b"shared-secret")),
@@ -17490,6 +17873,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: Some(Bytes::from_static(b"shared-secret")),
@@ -17587,6 +17971,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17676,6 +18061,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17761,6 +18147,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17840,6 +18227,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -17948,6 +18336,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18249,6 +18638,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18382,6 +18772,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18539,6 +18930,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -18694,6 +19086,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -21787,6 +22180,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -21900,6 +22294,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22173,6 +22568,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22289,6 +22685,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22366,6 +22763,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22474,6 +22872,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22567,6 +22966,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -22754,6 +23154,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -23830,6 +24231,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -23967,6 +24369,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24070,6 +24473,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24211,6 +24615,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24576,6 +24981,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24693,6 +25099,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24773,6 +25180,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -24906,6 +25314,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25026,6 +25435,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25104,6 +25514,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25179,6 +25590,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25245,6 +25657,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25351,6 +25764,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -25468,6 +25882,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26009,6 +26424,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26113,6 +26529,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26268,6 +26685,7 @@ mod tests {
             shutdown_rx: watch::channel(false).1,
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             drain: DrainState::default(),
         };
@@ -26441,6 +26859,7 @@ mod tests {
             shutdown_rx: watch::channel(false).1,
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             drain: DrainState::default(),
         };
@@ -26626,6 +27045,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -26919,6 +27339,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27219,6 +27640,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27379,6 +27801,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27536,6 +27959,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -27876,6 +28300,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28049,6 +28474,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28709,6 +29135,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28812,6 +29239,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -28917,6 +29345,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -29066,6 +29495,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -29277,6 +29707,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -29352,6 +29783,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -30244,6 +30676,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(promoted)),
             auth_secret: None,
@@ -30421,6 +30854,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: Some(Bytes::from_static(b"shared-secret")),
@@ -30668,6 +31102,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -30775,22 +31210,6 @@ mod tests {
         assert!(!wrong_node(&node_context, &key(b"key-3")));
         assert!(!wrong_node(&node_context, &key(b"key-0")));
 
-        // Join confirmed by discovery, window still open (issue #66): the
-        // displaced key is now rejected — `L` lists the joiner, so a
-        // stale client's refresh-and-retry lands there instead of on
-        // this node's dead copy — while the kept one is still served and
-        // write forwarding (`migration_target_for`) continues.
-        node_context
-            .active_migration
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .confirmed = true;
-        assert!(wrong_node(&node_context, &key(b"key-3")));
-        assert!(!wrong_node(&node_context, &key(b"key-0")));
-        assert!(!migration_targets_for(&node_context, &key(b"key-3")).is_empty());
-
         // Issue #3: this node's own share being done must NOT close the
         // write-forwarding window — discovery hasn't published the joiner
         // yet (other ready nodes may still be transferring), so a
@@ -30803,6 +31222,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![joining_addr.clone()],
         );
+
+        // Join confirmed by discovery, window still open (issue #66): the
+        // displaced key is now rejected — `L` lists the joiner, so a
+        // stale client's refresh-and-retry lands there instead of on
+        // this node's dead copy — while the kept one is still served.
+        // Issue #2289: and no write is forwarded any more, the kept key's
+        // included: the join displaced an owner of every key it took, so a
+        // client with the older list is sent on by that owner, and a
+        // forward would land after its direct write.
+        node_context
+            .active_migration
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .confirmed = true;
+        assert!(wrong_node(&node_context, &key(b"key-3")));
+        assert!(!wrong_node(&node_context, &key(b"key-0")));
+        assert!(migration_targets_for(&node_context, &key(b"key-3")).is_empty());
+        assert!(migration_targets_for(&node_context, &key(b"key-0")).is_empty());
         // ...but sweeping must no longer be paused by the lingering entry
         // (only a *running* transfer pauses it).
         assert!(
@@ -30976,6 +31415,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -31218,6 +31658,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -31785,6 +32226,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -31911,6 +32353,317 @@ mod tests {
             .expect("the leave goes out once the write is done")
             .unwrap();
         assert!(fence.has_left());
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_writes_past_the_fence_does_not_wait_for_later_ones() {
+        let fence = Arc::new(LeaveFence::default());
+        let earlier = fence.enter().await;
+        let waiting = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move { fence.wait_for_writes_past().await }
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiting.is_finished(),
+            "a write let through earlier is still in its arm"
+        );
+        // Let through after the wait began: not waited for.
+        let later = fence.enter().await;
+        drop(earlier);
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("only the earlier write is waited for")
+            .unwrap();
+        // The next wait is for `later`, now in the earlier epoch.
+        let next = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move { fence.wait_for_writes_past().await }
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(!next.is_finished());
+        drop(later);
+        timeout(Duration::from_secs(1), next)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A discovery whose `L` names this node, other-node and joiner-0 (or
+    /// leaves joiner-0 out, for a join it has not published yet).
+    fn spawn_join_publishing_discovery(
+        listener: TcpListener,
+        published: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut request = [0u8; 2];
+                    if stream.read_exact(&mut request).await.is_err() || &request != b"L\n" {
+                        return;
+                    }
+                    let response: &[u8] = if published {
+                        b"N 3 2\n10 11\nready-node127.0.0.1:1\n10 11\nother-node127.0.0.1:2\n8 11\njoiner-0127.0.0.1:9\n"
+                    } else {
+                        b"N 2 2\n10 11\nready-node127.0.0.1:1\n10 11\nother-node127.0.0.1:2\n"
+                    };
+                    let _ = stream.write_all(response).await;
+                });
+            }
+        })
+    }
+
+    fn joiner_confirmed(node_context: &NodeContext) -> bool {
+        node_context
+            .active_migration
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .confirmed
+    }
+
+    #[tokio::test]
+    async fn closing_a_join_window_confirms_the_join_and_waits_for_the_writes_past_the_fence() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut node_context, _after_ring, _pre_completion_ring) =
+            completed_unconfirmed_context(&[]);
+        node_context.discovery_addr = listener.local_addr().unwrap().to_string();
+        let _discovery = spawn_join_publishing_discovery(listener, true);
+        let queues = ForwardQueues::default();
+
+        // Not this node's window, and not the joiner's token.
+        assert_eq!(
+            close_join_window(&node_context, &queues, "joiner-1", "tok-joiner-1").await,
+            JoinWindowClose::NotMine
+        );
+        assert_eq!(
+            close_join_window(&node_context, &queues, "joiner-0", "tok-forged").await,
+            JoinWindowClose::WrongToken
+        );
+        assert!(!joiner_confirmed(&node_context));
+
+        let past = node_context.leave_fence.enter().await;
+        let closing = tokio::spawn({
+            let node_context = node_context.clone();
+            async move {
+                close_join_window(
+                    &node_context,
+                    &ForwardQueues::default(),
+                    "joiner-0",
+                    "tok-joiner-0",
+                )
+                .await
+            }
+        });
+        sleep(Duration::from_millis(300)).await;
+        assert!(
+            joiner_confirmed(&node_context),
+            "confirmed before waiting, so no later write forwards"
+        );
+        assert!(
+            !closing.is_finished(),
+            "closed with a write still in its arm"
+        );
+        drop(past);
+        assert_eq!(
+            timeout(Duration::from_secs(1), closing)
+                .await
+                .unwrap()
+                .unwrap(),
+            JoinWindowClose::Closed
+        );
+    }
+
+    /// A discovery for `name` (this joiner) and one other member at
+    /// `member_addr`: `T` and `L` both list the two.
+    fn spawn_two_member_discovery(
+        listener: TcpListener,
+        name: &'static str,
+        member_addr: String,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let member_addr = member_addr.clone();
+                tokio::spawn(async move {
+                    let mut first = [0u8; 1];
+                    if stream.read_exact(&mut first).await.is_err() {
+                        return;
+                    }
+                    let entry = |with_token: bool| {
+                        let mut entries = Vec::new();
+                        for (member, addr) in [(name, "127.0.0.1:1"), ("old-node", &*member_addr)] {
+                            let token = format!("tok-{member}");
+                            if with_token {
+                                entries.extend(
+                                    format!(
+                                        "{} {} {}\n{member}{addr}{token}\n",
+                                        member.len(),
+                                        addr.len(),
+                                        token.len()
+                                    )
+                                    .bytes(),
+                                );
+                            } else {
+                                entries.extend(
+                                    format!("{} {}\n{member}{addr}\n", member.len(), addr.len())
+                                        .bytes(),
+                                );
+                            }
+                        }
+                        let mut response = b"N 2 2\n".to_vec();
+                        response.extend(entries);
+                        response
+                    };
+                    let response = if first[0] == b'T' {
+                        entry(true)
+                    } else {
+                        entry(false)
+                    };
+                    let _ = stream.write_all(&response).await;
+                    // Hold the connection until the node has read it all.
+                    let mut rest = [0u8; 64];
+                    let _ = stream.read(&mut rest).await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_joiner_does_not_wait_for_a_member_without_the_join_fence() {
+        // A member of a version without `K` answers it with an error and
+        // closes: the joiner lets its writes through at once, not after
+        // `JOIN_FENCE_HOLD`.
+        let old_member = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let old_addr = old_member.local_addr().unwrap().to_string();
+        let _old_member = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = old_member.accept().await {
+                let mut request = [0u8; 64];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(b"E InvalidCommand\n").await;
+            }
+        });
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery.local_addr().unwrap().to_string();
+        let _discovery = spawn_two_member_discovery(discovery, "joiner-0", old_addr);
+        let node_context = test_node_context(
+            "joiner-0",
+            "tok-joiner-0",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.join_fence.set(LEAVE_FENCE_HOLDING);
+        let started = Instant::now();
+        timeout(
+            JOIN_FENCE_HOLD + Duration::from_secs(1),
+            hold_writes_until_old_owners_close(node_context.clone(), discovery_addr),
+        )
+        .await
+        .expect("the join fence is bounded");
+        assert!(
+            started.elapsed() < JOIN_FENCE_HOLD,
+            "waited for a member that never closes"
+        );
+        assert_eq!(
+            node_context.join_fence.state.load(Ordering::SeqCst),
+            LEAVE_FENCE_OPEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_joiner_lets_its_writes_through_after_the_bound_when_a_member_never_answers() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap().to_string();
+        let _silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery.local_addr().unwrap().to_string();
+        let _discovery = spawn_two_member_discovery(discovery, "joiner-0", silent_addr);
+        let node_context = test_node_context(
+            "joiner-0",
+            "tok-joiner-0",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.join_fence.set(LEAVE_FENCE_HOLDING);
+        let holding = tokio::spawn(hold_writes_until_old_owners_close(
+            node_context.clone(),
+            discovery_addr,
+        ));
+        sleep(JOIN_FENCE_HOLD - Duration::from_millis(500)).await;
+        assert_eq!(
+            node_context.join_fence.state.load(Ordering::SeqCst),
+            LEAVE_FENCE_HOLDING
+        );
+        timeout(Duration::from_secs(2), holding)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            node_context.join_fence.state.load(Ordering::SeqCst),
+            LEAVE_FENCE_OPEN
+        );
+    }
+
+    // Real time: the roster fetch is real I/O, which a paused clock would
+    // jump past to the bound.
+    #[tokio::test]
+    async fn a_join_window_is_not_closed_while_the_join_is_unpublished_or_its_queue_is_full() {
+        let unpublished = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut node_context, _after_ring, _pre_completion_ring) =
+            completed_unconfirmed_context(&[]);
+        node_context.discovery_addr = unpublished.local_addr().unwrap().to_string();
+        let _discovery = spawn_join_publishing_discovery(unpublished, false);
+        assert_eq!(
+            close_join_window(
+                &node_context,
+                &ForwardQueues::default(),
+                "joiner-0",
+                "tok-joiner-0"
+            )
+            .await,
+            JoinWindowClose::NotYet
+        );
+        assert!(
+            !joiner_confirmed(&node_context),
+            "a join discovery has not published"
+        );
+
+        // Published, but the joiner's queue has no drainer: it never empties.
+        let published = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        node_context.discovery_addr = published.local_addr().unwrap().to_string();
+        let _discovery = spawn_join_publishing_discovery(published, true);
+        let queues = ForwardQueues::default();
+        let owned = (0..2000)
+            .map(|i| key(format!("key-{i}").as_bytes()))
+            .find(|candidate| !migration_targets_for(&node_context, candidate).is_empty())
+            .expect("a key joiner-0 owns");
+        let target = migration_targets_for(&node_context, &owned).remove(0);
+        queues
+            .push(
+                &node_context,
+                target,
+                [OwnedForwardedWrite::Delete { key: owned.clone() }],
+            )
+            .await;
+        let started = Instant::now();
+        assert_eq!(
+            close_join_window(&node_context, &queues, "joiner-0", "tok-joiner-0").await,
+            JoinWindowClose::NotYet
+        );
+        assert!(started.elapsed() >= JOIN_FENCE_HOLD);
+        assert!(joiner_confirmed(&node_context));
+        assert!(migration_targets_for(&node_context, &owned).is_empty());
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -32440,6 +33193,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -32954,6 +33708,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -32983,15 +33738,16 @@ mod tests {
         // Issue #564: the next join's `M` replaces the slot, but the earlier
         // joiner is confirmed and its forwarding grace is still open, so a
         // client that still writes to the old owners must keep reaching it
-        // — for the keys it owns now, and only those.
+        // — for the keys it owns now, and only those. Issue #2289: only
+        // because its join displaced nobody (one node before it, R=2), so a
+        // client with the list from before it writes to no node that would
+        // send it on.
         let ring_one = Arc::new(HashRing::new(vec![
             "ready-node".to_string(),
-            "other-node".to_string(),
             "joiner-0".to_string(),
         ]));
         let ring_two = Arc::new(HashRing::new(vec![
             "ready-node".to_string(),
-            "other-node".to_string(),
             "joiner-0".to_string(),
             "joiner-1".to_string(),
         ]));
@@ -33062,6 +33818,72 @@ mod tests {
         let active = slot_guard.as_ref().unwrap();
         assert_eq!(active.lingering.len(), 1);
         assert!(!active.lingering[0].forward_revoked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_confirmed_joiner_whose_join_displaced_an_owner_is_forwarded_nothing() {
+        // Issue #2289: three nodes before joiner-0 with R=2, so every key it
+        // took had an owner the join displaced, which sends a client with
+        // the older list on with `W`; a forward would only land after that
+        // client's direct write. The same holds once it lingers behind the
+        // next join, while that join's own unconfirmed joiner still gets
+        // every write for its keys.
+        let ring_one = Arc::new(HashRing::new(vec![
+            "ready-node".to_string(),
+            "other-node".to_string(),
+            "third-node".to_string(),
+            "joiner-0".to_string(),
+        ]));
+        let slot = Arc::new(Mutex::new(Some(completed_slot_for(
+            "joiner-0",
+            "127.0.0.1:9",
+            Arc::clone(&ring_one),
+            Duration::from_secs(60),
+            true,
+        ))));
+        let node_context = node_context_over(Arc::clone(&slot));
+        let owned = keys_owned_by(&ring_one, "joiner-0");
+        assert!(!owned.is_empty());
+        for candidate in &owned {
+            assert!(migration_targets_for(&node_context, candidate).is_empty());
+        }
+        // Unconfirmed, the same slot forwards them.
+        slot.lock().unwrap().as_mut().unwrap().confirmed = false;
+        assert_eq!(migration_targets_for(&node_context, &owned[0]).len(), 1);
+        slot.lock().unwrap().as_mut().unwrap().confirmed = true;
+
+        let mut ring_two_nodes = ring_one.nodes().to_vec();
+        ring_two_nodes.push("joiner-1".to_string());
+        let ring_two = Arc::new(HashRing::new(ring_two_nodes));
+        let joined = vec![
+            ("ready-node".to_string(), "127.0.0.1:1".to_string()),
+            ("joiner-0".to_string(), "127.0.0.1:9".to_string()),
+        ];
+        let _guard = match MigrationGuard::new(
+            Arc::clone(&slot),
+            "joiner-1".to_string(),
+            "127.0.0.1:11".to_string(),
+            "tok-joiner-1".to_string(),
+            Arc::clone(&ring_two),
+            2,
+            Some(1),
+            &joined,
+            &Arc::new(Mutex::new(None)),
+            &RingHistory::default(),
+        ) {
+            MigrationOutcome::New { guard, .. } => guard,
+            _ => panic!("a completed handoff must not block the next join"),
+        };
+        assert!(!slot.lock().unwrap().as_ref().unwrap().lingering[0].displaced_nobody);
+        let both = keys_owned_by(&ring_two, "joiner-0")
+            .into_iter()
+            .find(|candidate| ring_two.is_owner_hashed(KeyHash::of(candidate), "joiner-1", 2))
+            .expect("a key owned by both joiners");
+        let targets: Vec<String> = migration_targets_for(&node_context, &both)
+            .into_iter()
+            .map(|target| target.addr)
+            .collect();
+        assert_eq!(targets, vec!["127.0.0.1:11".to_string()]);
     }
 
     #[test]
@@ -33151,6 +33973,7 @@ mod tests {
             forwarding_grace: Duration::from_secs(60),
             forward_connection: Arc::new(AsyncMutex::new(None)),
             forward_revoked: Arc::clone(&lingering_revoked),
+            displaced_nobody: true,
         });
         let slot = Arc::new(Mutex::new(Some(current)));
         let known_ring: KnownRing = Arc::new(Mutex::new(None));
@@ -33206,6 +34029,7 @@ mod tests {
             forwarding_grace: Duration::from_secs(60),
             forward_connection: Arc::new(AsyncMutex::new(None)),
             forward_revoked: Arc::new(AtomicBool::new(false)),
+            displaced_nobody: true,
         });
         assert!(
             !current.expired(),
@@ -33460,6 +34284,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33612,6 +34437,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33752,6 +34578,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -33885,6 +34712,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -34076,6 +34904,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -34202,6 +35031,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -34388,6 +35218,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -34593,6 +35424,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -34742,6 +35574,7 @@ mod tests {
                     known_ring: Arc::new(Mutex::new(None)),
                     latest_published: Arc::new(Mutex::new(None)),
                     leave_fence: Arc::default(),
+                    join_fence: Arc::default(),
                     roster_refresh: Arc::default(),
                     promoted: Arc::new(AtomicBool::new(true)),
                     auth_secret: None,
@@ -36430,8 +37263,10 @@ mod tests {
         known_ring: KnownRing,
         active_migration: Arc<Mutex<Option<ActiveMigration>>>,
     ) -> NodeContext {
+        let gates = SimGates::default();
+        gates.no_join_fence.store(true, Ordering::SeqCst);
         NodeContext {
-            gates: Default::default(),
+            gates: Arc::new(gates),
             name: name.to_string(),
             token: token.to_string(),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -36439,6 +37274,7 @@ mod tests {
             known_ring,
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -36722,6 +37558,7 @@ mod tests {
                 known_ring: Arc::new(Mutex::new(None)),
                 latest_published: Arc::new(Mutex::new(None)),
                 leave_fence: Arc::default(),
+                join_fence: Arc::default(),
                 roster_refresh: Arc::default(),
                 promoted: Arc::new(AtomicBool::new(true)),
                 auth_secret: None,
@@ -37670,6 +38507,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -38814,6 +39652,7 @@ mod tests {
             })))),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(false)),
             auth_secret: None,
@@ -39093,6 +39932,7 @@ mod tests {
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
             leave_fence: Arc::default(),
+            join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             promoted: Arc::new(AtomicBool::new(true)),
             auth_secret: None,
@@ -39604,6 +40444,7 @@ mod tests {
                 forwarding_grace: Duration::from_secs(60),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
                 forward_revoked: Arc::clone(&lingering_revoked),
+                displaced_nobody: true,
             });
             Arc::clone(&active.forward_revoked)
         };

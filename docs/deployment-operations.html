@@ -346,6 +346,13 @@ older discovery rejects, so a node upgraded ahead of its discovery
 servers could lose its heartbeats and be evicted. A mixed-version
 cluster is only ever the transient state of such a roll-out; each
 release's changelog notes any exception to this order.</p>
+<p>Upgrade the SDKs before relying on the write fences of joins and
+decommissions. An SDK up to 0.7.0 drops a <code>W</code> from a
+replica, so for the keys a displaced or leaving node held as a replica its
+write misses the new owner. A join is fenced only against the members
+already on a version with the join fence. While a cluster is rolled out
+from 0.7.0, a node that joins one that is not upgraded yet gets that
+member&rsquo;s forwards as before.</p>
 
 <h2 id="repoint-latest">Re-pointing <code>:latest</code> by hand</h2>
 <p>Each release moves <code>:latest</code> of the node, discovery and
