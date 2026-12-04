@@ -10025,49 +10025,67 @@ async fn close_join_window(
 ) -> JoinWindowClose {
     #[cfg(test)]
     node_context.gates.close_window.wait().await;
-    let queue = {
+    // The joiner is the slot's, or (the next join's `M` came first) a
+    // lingering one: discovery published it, and a lingering joiner is
+    // treated as confirmed, but what was queued for it before still has to
+    // go out before it takes writes.
+    let (queue, in_slot) = {
         let slot = node_context
             .active_migration
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match slot.as_ref() {
-            Some(active) if active.joining_name == joining_name => {
-                if !constant_time_eq(token.as_bytes(), active.joining_token.as_bytes()) {
-                    return JoinWindowClose::WrongToken;
-                }
-                // The earlier joiners' queues too: a write this node took
-                // for a key it is giving up may be queued for one of them,
-                // and the joiner's new-list clients write there directly.
-                std::iter::once(&active.forward_connection)
-                    .chain(
-                        active
-                            .lingering
-                            .iter()
-                            .map(|lingering| &lingering.forward_connection),
-                    )
-                    .map(|connection| Arc::as_ptr(connection) as usize)
-                    .collect::<Vec<usize>>()
-            }
-            _ => return JoinWindowClose::NotMine,
+        let Some(active) = slot.as_ref() else {
+            return JoinWindowClose::NotMine;
+        };
+        let joiner_token = if active.joining_name == joining_name && !active.remnant {
+            Some((&active.joining_token, true))
+        } else {
+            active
+                .lingering
+                .iter()
+                .find(|lingering| lingering.joining_name == joining_name)
+                .map(|lingering| (&lingering.joining_token, false))
+        };
+        let Some((joiner_token, in_slot)) = joiner_token else {
+            return JoinWindowClose::NotMine;
+        };
+        if !constant_time_eq(token.as_bytes(), joiner_token.as_bytes()) {
+            return JoinWindowClose::WrongToken;
         }
+        // Every joiner's queue: a write this node took for a key it is
+        // giving up may be queued for an earlier joiner too, and the
+        // joiner's new-list clients write there directly. Kept across the
+        // awaits below, so a slot replaced meanwhile does not drop them.
+        let queue = std::iter::once(&active.forward_connection)
+            .chain(
+                active
+                    .lingering
+                    .iter()
+                    .map(|lingering| &lingering.forward_connection),
+            )
+            .map(|connection| Arc::as_ptr(connection) as usize)
+            .collect::<Vec<usize>>();
+        (queue, in_slot)
     };
     let deadline = Instant::now() + JOIN_FENCE_HOLD;
-    loop {
-        let fetched = tokio::time::timeout_at(
-            deadline,
-            fetch_published_roster_once(node_context, &node_context.discovery_addr),
-        )
-        .await;
-        if let Ok(Ok(Some((names, replication)))) = &fetched
-            && names.iter().any(|name| name == joining_name)
-        {
-            note_published_roster(&node_context.latest_published, names, *replication);
-            break;
+    if in_slot {
+        loop {
+            let fetched = tokio::time::timeout_at(
+                deadline,
+                fetch_published_roster_once(node_context, &node_context.discovery_addr),
+            )
+            .await;
+            if let Ok(Ok(Some((names, replication)))) = &fetched
+                && names.iter().any(|name| name == joining_name)
+            {
+                note_published_roster(&node_context.latest_published, names, *replication);
+                break;
+            }
+            if Instant::now() + JOIN_FENCE_RETRY >= deadline {
+                return JoinWindowClose::NotYet;
+            }
+            sleep(JOIN_FENCE_RETRY).await;
         }
-        if Instant::now() + JOIN_FENCE_RETRY >= deadline {
-            return JoinWindowClose::NotYet;
-        }
-        sleep(JOIN_FENCE_RETRY).await;
     }
     let confirmed = {
         let mut slot = node_context
@@ -10075,7 +10093,7 @@ async fn close_join_window(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match slot.as_mut() {
-            Some(active) if active.joining_name == joining_name => {
+            Some(active) if in_slot && active.joining_name == joining_name && !active.remnant => {
                 // A handoff that has not completed cannot have been
                 // published: every member's `C` comes first.
                 if active.completed_at.is_none() {
@@ -10087,7 +10105,9 @@ async fn close_join_window(
                     active.marked_keys.len()
                 })
             }
-            _ => return JoinWindowClose::NotMine,
+            // Lingering now, or gone (evicted or abandoned): nothing to
+            // confirm, and the queues are still drained below.
+            _ => None,
         }
     };
     if let Some(marked_len) = confirmed {
@@ -32711,6 +32731,82 @@ mod tests {
         assert_eq!(
             node_context.join_fence.state.load(Ordering::SeqCst),
             LEAVE_FENCE_OPEN
+        );
+    }
+
+    // Real time, for the same reason as the test below.
+    #[tokio::test]
+    async fn a_joiner_the_next_join_made_lingering_still_has_its_queue_drained_before_its_k_is_answered()
+     {
+        // The next join's `M` reached this node before joiner-prev's `K`:
+        // joiner-prev lingers, and what was queued for it must still go out
+        // before it is told this node's window is closed.
+        let (node_context, _after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
+        let lingering_connection: Arc<AsyncMutex<Option<ClientStream>>> =
+            Arc::new(AsyncMutex::new(None));
+        node_context
+            .active_migration
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .lingering
+            .push(LingeringForward {
+                joining_name: "joiner-prev".to_string(),
+                joining_addr: "127.0.0.1:8".to_string(),
+                joining_token: "tok-joiner-prev".to_string(),
+                completed_at: Instant::now(),
+                forwarding_grace: Duration::from_secs(60),
+                forward_connection: Arc::clone(&lingering_connection),
+                forward_revoked: Arc::new(AtomicBool::new(false)),
+                displaced_nobody: false,
+            });
+        assert_eq!(
+            close_join_window(
+                &node_context,
+                &ForwardQueues::default(),
+                "joiner-prev",
+                "tok-x"
+            )
+            .await,
+            JoinWindowClose::WrongToken
+        );
+        assert_eq!(
+            close_join_window(
+                &node_context,
+                &ForwardQueues::default(),
+                "joiner-prev",
+                "tok-joiner-prev"
+            )
+            .await,
+            JoinWindowClose::Closed
+        );
+
+        // A queue for it with no drainer never empties: not answered `A`.
+        let queues = ForwardQueues::default();
+        let target = ForwardTarget {
+            addr: "127.0.0.1:8".to_string(),
+            connection: Arc::clone(&lingering_connection),
+            token: "tok-joiner-prev".to_string(),
+            revoked: Arc::new(AtomicBool::new(false)),
+            as_handoff: true,
+        };
+        queues
+            .push(
+                &node_context,
+                target,
+                [OwnedForwardedWrite::Delete {
+                    key: key(b"queued"),
+                }],
+            )
+            .await;
+        assert_eq!(
+            close_join_window(&node_context, &queues, "joiner-prev", "tok-joiner-prev").await,
+            JoinWindowClose::NotYet
+        );
+        assert!(
+            !joiner_confirmed(&node_context),
+            "the slot's own join is not confirmed by another joiner's K"
         );
     }
 
