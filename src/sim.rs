@@ -852,8 +852,16 @@ async fn scenario_970() -> ReclaimOutcome {
         }
     }
 
+    // B and C learn of D's join from their heartbeats, as before the join
+    // fence: confirmed by D's `K` at its promotion, they would sweep their
+    // dead copies before A's leave, and the scenario would not reach the
+    // leave that gives the keys back. D lets its writes through after the
+    // fence's bound.
+    nb.gates.close_window.hold();
+    nc.gates.close_window.hold();
     let nd = start_node(&mut pd, dport, Some("node-d"));
     run_until_members(dport, 4).await;
+    run_for(Duration::from_millis(2100)).await;
     let roster4 = roster(dport).await;
     let name_d = name_at(&roster4, d);
     let ring4 = HashRing::new(vec![

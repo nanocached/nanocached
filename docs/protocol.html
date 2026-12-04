@@ -611,7 +611,7 @@ as neither and is not protected from eviction.</p>
 every owner of a key accepts it, and a client sends it to each owner of the
 keys in the batch. A client that wants the values sends the
 <code>G</code> form to a key's primary and the plain form to its other
-owners. During a join's or a decommission's forwarding window the old owner
+owners. While an old owner forwards a join's or a decommission's writes, it
 passes each key it touched on as the value it holds with the new TTL, written
 like an <code>S</code>, not as <code>y</code> itself. As for
 <code>m</code>/<code>o</code>, a batch never fails as a whole: a

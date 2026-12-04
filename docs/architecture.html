@@ -375,7 +375,8 @@ are orchestrated by discovery in stages:</p>
 </ol>
 <p>Migrated-away entries are swept only after the join is confirmed, and
 the forwarding window stays open past completion to cover clients still
-routing with the older node list. A put-if-absent handoff that reaches the
+routing with the older node list: until the join is confirmed, and after
+that only for a join that displaced no owner (see the join fence above). A put-if-absent handoff that reaches the
 source after its snapshot was taken (a survivor&rsquo;s re-replication
 promoting it under a ring the join has already superseded) is stored and
 relayed to the joiner like any concurrent write, and &mdash; while the
@@ -713,7 +714,9 @@ here.</p>
   sends the next request of that connection for the key (see the proxy
   tier above). Two connections behind one proxy are exposed like two
   clients.</li>
-  <li>During a join&rsquo;s or a decommission&rsquo;s forwarding window, a
+  <li>During a join&rsquo;s or a decommission&rsquo;s forwarding window
+  (for a join, until it is confirmed, or for its whole window when it
+  displaced no owner), a
   touch (<code>t</code>, or a key of a <code>y</code> batch) is forwarded as the value the old owner holds with
   the new TTL, written like a set, not as a touch: the joiner may not hold
   the key yet, and a touch it could not apply would be lost with the copy
@@ -827,7 +830,11 @@ here.</p>
   decommissioning node&rsquo;s drained value back to it through its
   entrant and overwrote the newer value it held, and the two-join
   case needs a list older than two membership changes within one
-  window. A clear still chains through every joiner.</li>
+  window. Since the join fence, a confirmed join keeps its window open
+  only when it displaced no owner, so the case also needs two such joins
+  (a ring of at most R nodes); after a join that displaced one, the owner
+  it displaced answers <code>W</code> and the client refreshes onto both
+  joiners. A clear still chains through every joiner.</li>
   <li>During a re-replication&rsquo;s forwarding window (the pass and
   60&nbsp;s after it), a second eviction replaces the window with its
   own snapshot, so a client still routing by the first eviction&rsquo;s

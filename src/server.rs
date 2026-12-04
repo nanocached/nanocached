@@ -6243,6 +6243,7 @@ fn take_slot_keeping_lingering(slot: &mut Option<ActiveMigration>) -> Option<Act
             forward_revoked: Arc::clone(&taken.forward_revoked),
             lingering,
             remnant: true,
+            confirmed_by_fence: false,
         });
     }
     Some(taken)
@@ -7305,6 +7306,19 @@ fn adopt_membership(
                     active.confirmed = true;
                     confirmed_msg = Some((active.joining_name.clone(), active.marked_keys.len()));
                 }
+                // Issue #2289: the first roster after a confirmation by the
+                // joiner's `K` may answer a heartbeat sent before the
+                // promotion; one that does not name the joiner is passed
+                // over like a pending join's, not read as its eviction.
+                let stale_after_fence = active.confirmed_by_fence && !joiner_listed;
+                active.confirmed_by_fence = false;
+                if stale_after_fence {
+                    println!(
+                        "INFO a roster without joiner {} arrived after its fence confirmed the \
+                         join; passed over as older than the promotion",
+                        active.joining_name
+                    );
+                }
                 // A joiner discovery already confirmed and later dropped
                 // from its roster was *evicted*, not "not yet joined": the
                 // forwarding window that outlives the join must not hide
@@ -7315,7 +7329,7 @@ fn adopt_membership(
                 // is open — a slot whose own window has ended (or a
                 // remnant left by `take_slot_keeping_lingering`) just
                 // waits for `expired()`.
-                let joiner_gone = active.confirmed && !joiner_listed;
+                let joiner_gone = active.confirmed && !joiner_listed && !stale_after_fence;
                 if joiner_gone {
                     // Issue #474: whatever is still queued for it must not
                     // reach whoever answers at its address next — queued
@@ -7324,7 +7338,8 @@ fn adopt_membership(
                     active.forward_revoked.store(true, Ordering::SeqCst);
                 }
                 (
-                    active.forwarding_open() && !joiner_listed && !active.confirmed,
+                    stale_after_fence
+                        || (active.forwarding_open() && !joiner_listed && !active.confirmed),
                     joiner_gone && active.forwarding_open(),
                 )
             }
@@ -8043,6 +8058,13 @@ struct ActiveMigration {
     /// running — so `MigrationGuard::new` skips its duplicate check for
     /// one and replaces it like any superseded slot.
     remnant: bool,
+    /// Issue #2289: `confirmed` was set by the joiner's `K`, from the list
+    /// discovery publishes, and no heartbeat roster naming the joiner has
+    /// been adopted since. A heartbeat answered before the promotion can
+    /// still be on its way then, and its roster, which does not name the
+    /// joiner, must not be taken for the joiner's eviction: one roster
+    /// without it is passed over while this is set (`adopt_membership`).
+    confirmed_by_fence: bool,
 }
 
 /// Issue #564: the forwarding half of an `ActiveMigration` that a later `M`
@@ -8492,6 +8514,7 @@ impl MigrationGuard {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering,
             remnant: false,
+            confirmed_by_fence: false,
         });
         drop(guard);
 
@@ -10032,6 +10055,7 @@ async fn close_join_window(
                 }
                 (!active.confirmed).then(|| {
                     active.confirmed = true;
+                    active.confirmed_by_fence = true;
                     active.marked_keys.len()
                 })
             }
@@ -10040,8 +10064,8 @@ async fn close_join_window(
     };
     if let Some(marked_len) = confirmed {
         println!(
-            "INFO join of {joining_name} confirmed by its fence (published by discovery at {}); \
-             {marked_len} dead copies released to the sweep",
+            "INFO join of {joining_name} confirmed by discovery at {} (asked by the joiner's \
+             fence); {marked_len} dead copies released to the sweep",
             node_context.discovery_addr
         );
     }
@@ -15060,6 +15084,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         }
     }
 
@@ -18926,6 +18951,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -19082,6 +19108,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -22176,6 +22203,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -22290,6 +22318,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -24227,6 +24256,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -24365,6 +24395,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -25878,6 +25909,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -27041,6 +27073,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -27335,6 +27368,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(None)),
             latest_published: Arc::new(Mutex::new(None)),
@@ -27698,6 +27732,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         });
         let mut addresses = HashMap::new();
         addresses.insert("s".to_string(), s_addr.clone());
@@ -27849,6 +27884,7 @@ mod tests {
                         forward_revoked: Arc::new(AtomicBool::new(false)),
                         lingering: Vec::new(),
                         remnant: false,
+                        confirmed_by_fence: false,
                     });
                 }
                 if real_tx.send(request).await.is_err() {
@@ -29394,6 +29430,7 @@ mod tests {
                     forward_revoked: Arc::new(AtomicBool::new(false)),
                     lingering: Vec::new(),
                     remnant: false,
+                    confirmed_by_fence: false,
                 });
                 sleep(Duration::from_millis(10)).await;
             }
@@ -32219,6 +32256,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
                 ring: Arc::clone(&after_ring),
@@ -32546,7 +32584,8 @@ mod tests {
             while let Ok((mut stream, _)) = old_member.accept().await {
                 let mut request = [0u8; 64];
                 let _ = stream.read(&mut request).await;
-                let _ = stream.write_all(b"E InvalidCommand\n").await;
+                // `reject_request`'s answer to a command it cannot parse.
+                let _ = stream.write_all(&Response::Malformed.encode()).await;
             }
         });
         let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -32612,6 +32651,70 @@ mod tests {
         assert_eq!(
             node_context.join_fence.state.load(Ordering::SeqCst),
             LEAVE_FENCE_OPEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_roster_older_than_the_promotion_does_not_evict_a_joiner_its_fence_confirmed() {
+        // The heartbeat sent before the promotion is answered after the
+        // joiner's `K` has confirmed the join: its roster does not name the
+        // joiner, and must not be read as the joiner's eviction. The next
+        // one that does not name it is.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut node_context, _after_ring, _pre_completion_ring) =
+            completed_unconfirmed_context(&[]);
+        node_context.discovery_addr = listener.local_addr().unwrap().to_string();
+        let _discovery = spawn_join_publishing_discovery(listener, true);
+        assert_eq!(
+            close_join_window(
+                &node_context,
+                &ForwardQueues::default(),
+                "joiner-0",
+                "tok-joiner-0"
+            )
+            .await,
+            JoinWindowClose::Closed
+        );
+        let known_before = node_context.known_ring.lock().unwrap().clone();
+        let pre_join = || vec!["ready-node".to_string(), "other-node".to_string()];
+        let stale = adopt_membership(
+            &node_context.known_ring,
+            &node_context.active_migration,
+            "d",
+            pre_join(),
+            2,
+        );
+        assert!(stale.is_none(), "the pre-join roster was adopted");
+        {
+            let slot = node_context.active_migration.lock().unwrap();
+            let active = slot
+                .as_ref()
+                .expect("the slot was taken as for an eviction");
+            assert!(active.confirmed);
+            assert!(!active.forward_revoked.load(Ordering::SeqCst));
+        }
+        assert_eq!(
+            node_context
+                .known_ring
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|m| m.ring.nodes().to_vec()),
+            known_before.as_ref().map(|m| m.ring.nodes().to_vec())
+        );
+
+        // A second roster without the joiner is an eviction.
+        adopt_membership(
+            &node_context.known_ring,
+            &node_context.active_migration,
+            "d",
+            pre_join(),
+            2,
+        );
+        let slot = node_context.active_migration.lock().unwrap();
+        assert!(
+            slot.as_ref().is_none_or(|active| active.remnant),
+            "the evicted joiner's window is still open"
         );
     }
 
@@ -33230,6 +33333,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         });
 
         assert!(migration_targets_for(&node_context, &key(b"key-0")).is_empty());
@@ -33268,6 +33372,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         })));
 
         let after_ring = Arc::new(HashRing::new(vec![
@@ -33322,6 +33427,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         })));
 
         let after_ring = Arc::new(HashRing::new(vec![
@@ -33382,6 +33488,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         })));
 
         let after_ring = Arc::new(HashRing::new(vec![
@@ -33449,6 +33556,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         })));
 
         let after_ring = Arc::new(HashRing::new(vec![
@@ -33528,6 +33636,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             })));
 
             // Generation 1's `M`, built before joiner-0 was a member.
@@ -33619,6 +33728,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         })));
 
         // `M` for joiner-0 again at generation 2 (a fresh join after a
@@ -33695,6 +33805,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         }
     }
 
@@ -34083,6 +34194,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         })));
 
         let after_ring = Arc::new(HashRing::new(vec![
@@ -34815,6 +34927,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         }
     }
 
@@ -36144,6 +36257,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             };
             let mut node_context = test_node_context(
                 "node-a",
@@ -37180,6 +37294,7 @@ mod tests {
             forward_revoked: Arc::new(AtomicBool::new(false)),
             lingering: Vec::new(),
             remnant: false,
+            confirmed_by_fence: false,
         }
     }
 
@@ -39645,6 +39760,7 @@ mod tests {
                 forward_revoked: Arc::new(AtomicBool::new(false)),
                 lingering: Vec::new(),
                 remnant: false,
+                confirmed_by_fence: false,
             }))),
             known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
                 ring: Arc::clone(&after_ring),
