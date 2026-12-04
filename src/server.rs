@@ -1962,6 +1962,9 @@ impl Default for LeaveFence {
 struct LeaveFenceGuard {
     fence: Arc<LeaveFence>,
     parity: Option<usize>,
+    /// Counted in `in_flight` too: a client write, not a relay
+    /// (`LeaveFence::count_relay`).
+    in_flight: bool,
 }
 
 impl Drop for LeaveFenceGuard {
@@ -1971,7 +1974,7 @@ impl Drop for LeaveFenceGuard {
         {
             self.fence.epoch_idle.notify_waiters();
         }
-        if self.fence.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+        if self.in_flight && self.fence.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.fence.idle.notify_waiters();
         }
     }
@@ -1990,6 +1993,7 @@ impl LeaveFence {
             let mut guard = LeaveFenceGuard {
                 fence: Arc::clone(self),
                 parity: None,
+                in_flight: true,
             };
             if self.state.load(Ordering::SeqCst) != LEAVE_FENCE_HOLDING {
                 // Counted before the write reads anything it forwards by: a
@@ -2005,9 +2009,26 @@ impl LeaveFence {
         }
     }
 
+    /// Issue #2289: counts a handoff frame (`U`, `u`) this node received
+    /// in the current write epoch, without holding it: one that resolves a
+    /// relay to an unconfirmed joiner can wait for room in that joiner's
+    /// queue before it queues the relay, and closing the joiner's window
+    /// (`close_join_window`) must wait for it like a client write. Not in
+    /// `in_flight`: the leave fence holds and waits for client writes only.
+    fn count_relay(self: &Arc<Self>) -> LeaveFenceGuard {
+        let parity = self.epoch.load(Ordering::SeqCst) & 1;
+        self.in_epoch[parity].fetch_add(1, Ordering::SeqCst);
+        LeaveFenceGuard {
+            fence: Arc::clone(self),
+            parity: Some(parity),
+            in_flight: false,
+        }
+    }
+
     /// Issue #2289: returns once every client write let through before
-    /// this call has finished its arm (its local apply and the queueing of
-    /// its forwards). Writes let through after it began are not waited
+    /// this call, and every handoff frame counted before it
+    /// (`count_relay`), has finished its arm (its local apply and the
+    /// queueing of its forwards). Writes let through after it began are not waited
     /// for: whatever the caller changed before calling is what they read.
     async fn wait_for_writes_past(&self) {
         let _turn = self.epoch_turn.lock().await;
@@ -4129,6 +4150,13 @@ async fn serve_connection(
                 flushed?;
                 Some(guards)
             }
+            _ => None,
+        };
+        let _relay = match (&parsed, &config.node_context) {
+            (
+                Ok((Command::HandoffSet { .. } | Command::HandoffDelete { .. }, _)),
+                Some(node_context),
+            ) => Some(node_context.leave_fence.count_relay()),
             _ => None,
         };
 
@@ -32424,6 +32452,38 @@ mod tests {
         timeout(Duration::from_secs(1), next)
             .await
             .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_handoff_relay_is_waited_for_like_a_client_write_but_not_held() {
+        // A `U` relayed to an unconfirmed joiner can wait for room in its
+        // queue after choosing the target: closing the window waits for it.
+        let fence = Arc::new(LeaveFence::default());
+        fence.set(LEAVE_FENCE_HOLDING);
+        let relay = fence.count_relay();
+        assert_eq!(
+            fence.in_flight.load(Ordering::SeqCst),
+            0,
+            "not a client write"
+        );
+        let waiting = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move { fence.wait_for_writes_past().await }
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !waiting.is_finished(),
+            "closed with a relay still on its way"
+        );
+        drop(relay);
+        timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        // The leave fence's own wait is for client writes only.
+        timeout(Duration::from_secs(1), fence.wait_idle())
+            .await
             .unwrap();
     }
 
