@@ -582,10 +582,23 @@ connection caps, idle timeout) are in the per-page limits sections, not
 here.</p>
 <p><strong>Consistency and membership changes</strong></p>
 <ul>
-  <li>During a join&rsquo;s or a decommission&rsquo;s forwarding window,
-  a key rewritten or invalidated within seconds of a write via an old
-  owner may keep the previous value until the next write or TTL expiry
-  (a lagging unconditional forward; relay coalescing). Measured on
+  <li>During a join&rsquo;s forwarding window, a key rewritten or
+  invalidated within seconds of a write via an old owner may keep the
+  previous value until the next write or TTL expiry (a lagging
+  unconditional forward; relay coalescing). A decommission no longer
+  opens this window after its leave: the leaving node holds client writes
+  until those it took have reached the new owners, leaves, and then answers
+  <code>W</code> instead of taking and forwarding a write, so a client
+  with the older node list writes the new owners itself. It remains open in
+  three cases: the writes taken before the leave do not reach the new
+  owners within 2&nbsp;s, or a discovery server is slow to acknowledge the
+  leave or does not acknowledge it (the node then takes and forwards writes
+  until one has, or for the rest of its drain budget), and a
+  client whose SDK drops a <code>W</code> from a replica instead of
+  writing the owners the refreshed list adds (SDK versions up to 0.7.0):
+  for the keys the leaving node held as a replica, that client&rsquo;s
+  write reaches the other owner but not the new one, which keeps the
+  previous value until the next write or TTL expiry. Measured on
   2026-11-01 over 21 chaos cells (join, decommission and kill rounds under
   load): 2 cells showed it, each on keys acknowledged within seconds of a
   decommissioning node completing its handoff &mdash; one deleted key was

@@ -16,6 +16,22 @@ with its language's adapters.
 
 ### Changed
 
+- `nanocached-node`: a decommissioning node no longer takes and forwards
+  client writes after its leave. A write it forwarded to a new owner could
+  land there after a newer write a client with the post-leave node list had
+  made directly, and replace it (every such key, in a simulated run). Once
+  the handoff is done the node now holds new client writes (unanswered, for
+  at most 2 s) until the ones it already took have reached the new owners,
+  sends the leave, and from then on answers every key request `W`, so a
+  client with the older list refreshes and writes the new owners itself. A
+  clear it receives after the leave is applied but no longer forwarded. If
+  the writes do not drain in time, or the leave is slow to be acknowledged,
+  the held writes are let through and forwarded until the leave is out, as
+  before; if no discovery replica acknowledges the leave, for the rest of the
+  budget. A client whose SDK drops a replica leg's `W` (SDKs up to 0.7.0)
+  does not reach the new owner of a key the leaving node held as a
+  replica; upgrade the SDKs before relying on it. (#2289)
+
 - `nanocached-proxy`: a replica leg of a write that a node answered `W` (it no
   longer owns the key by its own view of the membership) was only logged and
   counted, so an owner the current roster names could be left without the

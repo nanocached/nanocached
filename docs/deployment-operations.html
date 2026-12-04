@@ -224,9 +224,19 @@ reclaim all get the graceful path with no extra hooks.</p>
   done (no liveness timeout to wait out), so clients refresh onto the
   surviving nodes. Until then it stays a member and keeps heartbeating, so
   a handoff longer than the discovery's liveness timeout does not get the
-  node evicted halfway through.</li>
-  <li>It keeps serving and forwards writes it no longer owns for the
-  rest of the budget while clients catch up, then exits 0.</li>
+  node evicted halfway through. Writes it takes during the handoff are
+  passed on to the new owners. Before leaving it holds new client writes
+  (without answering them) until the ones it already took have reached the
+  new owners, for at most 2&nbsp;s, so that none of them can land on a new
+  owner after a newer write made there directly.</li>
+  <li>For the rest of the budget it answers every key request with
+  <code>W</code>, so a client still routing by the older node list
+  refreshes onto the surviving nodes, then exits 0. If the writes it took
+  have not reached the new owners within those 2&nbsp;s, or a discovery
+  server is slow to acknowledge the leave, it lets the held writes through
+  and keeps taking and passing on writes until the leave is acknowledged;
+  if no discovery server acknowledges it, it keeps doing so for the rest of
+  the budget, since clients still find it on their node list.</li>
 </ol>
 <p>The budget is checked between keys and between the attempts on one
 key, so it is a soft limit. An attempt that is under way when the budget
