@@ -604,7 +604,7 @@ here.</p>
   holds client writes until those it took have reached the new owners,
   leaves, and then answers <code>W</code> instead of taking and forwarding
   a write. Either way a client with the older node list writes the new
-  owners itself. The window remains open in five cases:
+  owners itself. The window remains open in six cases:
   <ul>
     <li>A member has not sent the joiner what it had queued within 2&nbsp;s,
     or the writes a leaving node took do not reach the new owners within
@@ -628,6 +628,16 @@ here.</p>
     which keeps the previous value until the next write or TTL expiry.
     Before the join fence, a member that stayed an owner forwarded such a
     write to the joiner for its whole window.</li>
+    <li>A node that stays runs a re-replication pass after a leave or an
+    eviction, and for the pass and 60&nbsp;s after it mirrors the writes it
+    takes, handoffs included, to the owners the pass newly promoted. No
+    fence covers that window. When a later join makes one of those owners
+    a key&rsquo;s primary while the window is still open, a mirrored copy
+    can land on it after a newer write. In a rolling replacement that
+    stopped the next node as soon as the new one was ready, counters were
+    rewound about nine times per run this way (21 runs, every node
+    replaced twice under load); with 75&nbsp;s between replacements, not
+    once (measured 2026-12-05).</li>
   </ul> Measured on
   2026-11-01 over 21 chaos cells (join, decommission and kill rounds under
   load): 2 cells showed it, each on keys acknowledged within seconds of a
