@@ -3886,7 +3886,9 @@ async fn handle_clear(
             )
             .await;
         }
-        if let ClearRoute::Forward(target) = route_clear(node_context, &scope) {
+        if let ClearRoute::Forward(target) | ClearRoute::Queued(target) =
+            route_clear(node_context, &scope)
+        {
             spawn_forward(
                 config,
                 node_context.clone(),
@@ -3906,8 +3908,13 @@ enum ClearRoute {
     /// No handoff is forwarding: nothing to replay.
     None,
     /// Queued on the slot for the transfer loop to replay in order — see
-    /// `ActiveMigration::pending_clears`.
-    Queued,
+    /// `ActiveMigration::pending_clears` — and forwarded on the shared
+    /// connection as well (issue #2320). The client writes this node took
+    /// before the clear and forwarded to the joiner wait on that
+    /// connection's queue, which the transfer stream has no order with: the
+    /// replay alone can reach the joiner before them, and they would
+    /// survive the clear there. The forwarded copy lands behind them.
+    Queued(ForwardTarget),
     /// This node's own transfer is done; forward on the shared
     /// connection like a concurrent `S`/`D`.
     Forward(ForwardTarget),
@@ -3930,7 +3937,17 @@ fn route_clear(node_context: &NodeContext, scope: &ClearScope) -> ClearRoute {
 
     if active.completed_at.is_none() {
         active.pending_clears.push(scope.clone());
-        return ClearRoute::Queued;
+        return ClearRoute::Queued(ForwardTarget {
+            addr: active.joining_addr.clone(),
+            connection: Arc::clone(&active.forward_connection),
+            token: active.joining_token.clone(),
+            revoked: Arc::clone(&active.forward_revoked),
+            // The queue the client writes' forwards wait on: the joiner
+            // refuses plain frames until it is promoted (see
+            // `migration_targets_for_hashed`). A clear is a handoff frame
+            // either way.
+            as_handoff: true,
+        });
     }
 
     if !active.forwarding_open() {
@@ -5695,7 +5712,9 @@ async fn serve_connection(
                     )
                     .await;
                 }
-                if let ClearRoute::Forward(target) = route_clear(&node_context, &scope) {
+                if let ClearRoute::Forward(target) | ClearRoute::Queued(target) =
+                    route_clear(&node_context, &scope)
+                {
                     spawn_forward(
                         &config,
                         node_context.clone(),
@@ -22276,7 +22295,7 @@ mod tests {
         // Unconfirmed, transfer running: a clear is queued.
         assert!(matches!(
             route_clear(&node_context, &scope),
-            ClearRoute::Queued
+            ClearRoute::Queued(_)
         ));
         node_context
             .active_migration
@@ -22387,14 +22406,23 @@ mod tests {
         };
         let scope = ClearScope::Namespace(Bytes::from_static(b"users"));
 
-        // Transfer running: queued on the slot, in order.
-        assert!(matches!(
-            route_clear(&node_context, &scope),
-            ClearRoute::Queued
-        ));
+        // Transfer running: queued on the slot, in order, and forwarded
+        // on the queue the client writes' forwards to the joiner wait on
+        // (issue #2320), as a handoff frame like theirs.
+        let ClearRoute::Queued(target) = route_clear(&node_context, &scope) else {
+            panic!("a clear during the transfer is queued on the slot");
+        };
+        {
+            let slot = node_context.active_migration.lock().unwrap();
+            let active = slot.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&target.connection, &active.forward_connection));
+        }
+        assert!(target.as_handoff);
+        assert_eq!(target.addr, "127.0.0.1:9");
+        assert_eq!(target.token, "tok-joiner-0");
         assert!(matches!(
             route_clear(&node_context, &ClearScope::All),
-            ClearRoute::Queued
+            ClearRoute::Queued(_)
         ));
         {
             // Tenth-pass audit: the `F` collapses the namespace clear
@@ -22688,7 +22716,7 @@ mod tests {
                 &node_context,
                 &ClearScope::Namespace(Bytes::from_static(b"users"))
             ),
-            ClearRoute::Queued
+            ClearRoute::Queued(_)
         ));
 
         run_migration(
@@ -40277,7 +40305,7 @@ mod tests {
                         RollbackVia::ClearBeforeNextKey | RollbackVia::ClearAfterLastKey => {
                             assert!(matches!(
                                 route_clear(&joiner_context, &ClearScope::All),
-                                ClearRoute::Queued
+                                ClearRoute::Queued(_)
                             ));
                         }
                     }
@@ -40482,7 +40510,7 @@ mod tests {
                         // flight: it is queued for the post-loop replay.
                         assert!(matches!(
                             route_clear(&joiner_context, &ClearScope::All),
-                            ClearRoute::Queued
+                            ClearRoute::Queued(_)
                         ));
                     }
                 } else {

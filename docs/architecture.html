@@ -774,8 +774,11 @@ here.</p>
   on both owners: a delete, an expiry, a rewrite and a TTL removal left
   nothing behind; a clear left that one key with its old value (the pass;
   the drain reads and sends the same way and was not measured). A join&rsquo;s
-  transfer is not exposed, because a clear that arrives during it is
-  replayed on the transfer&rsquo;s own stream, in order. Accepted
+  transfer is not exposed. A clear that arrives during it is replayed on
+  the transfer&rsquo;s own stream, in order with the keys sent there, and
+  forwarded as well behind the client writes the node forwarded to the
+  joiner before it, so neither a transferred copy nor a forwarded write
+  comes back. Accepted
   2026-10-28: the exposure is the one key in flight per clear during a
   membership change, and closing it would need each copy to carry when it
   was read, or the receiver to refuse every put-if-absent of the
