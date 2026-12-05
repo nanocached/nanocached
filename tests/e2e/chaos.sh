@@ -137,6 +137,24 @@ ROUND_BUDGET=${ROUND_BUDGET:-150}
 # nothing about that round (checked after the loop).
 HEAL_BUDGET=${HEAL_BUDGET:-90}
 HEAL_ROUNDS=$(( (ROUNDS + 1) / 3 ))
+# SCHEDULE=roll: a rolling upgrade instead of the join/decommission/kill
+# cycle. Every round REPLACEs the oldest node, as an orchestrator does with
+# a stop-then-start rollout (a StatefulSet's): SIGTERM it (docker stop -t 40,
+# exit code must be 0), start a new node, and go on to the next round as soon
+# as the new node's /readyz answers 200, then ROLL_SETTLE seconds more (0 by
+# default). No wait for the membership or for the survivors' re-replication
+# pass: an orchestrator gated on readiness does not wait for them either.
+# ROUNDS=3 replaces every starting node once. Compare ROLL_SETTLE=0 with a
+# settle longer than the windows the survivors keep open after a change (the
+# re-replication forwarding window is the pass plus 60 s) to see what
+# overlapping them costs.
+SCHEDULE=${SCHEDULE:-cycle}
+ROLL_SETTLE=${ROLL_SETTLE:-0}
+case $SCHEDULE in
+  cycle) ;;
+  roll) HEAL_ROUNDS=0 ;;
+  *) echo "SCHEDULE must be cycle or roll, got '$SCHEDULE'" >&2; exit 2 ;;
+esac
 LOAD_SECS=$(( ROUNDS * ROUND_BUDGET + HEAL_ROUNDS * HEAL_BUDGET + 30 ))
 T(){ echo "### $(date +%T.%N | cut -c1-12) [$P] $*"; }
 # Portable `timeout` (macOS has none): kill the command after N seconds.
@@ -208,8 +226,9 @@ load_t0=$(date +%s)
 docker run -d --name $P-load --network $NET -v "$E:/w" -w /w $CLIENT python ${LOADER:-load.py} --addr $D --conns 8 --duration $LOAD_SECS --keyspace 20000 --value-size 256 --label chaos --reconnect-on-error --hedge 0.01 --report-every 30 >/dev/null
 sleep 5
 actions=(join decommission kill)
+[ "$SCHEDULE" = roll ] && actions=(replace)
 for r in $(seq 1 $ROUNDS); do
-  a=${actions[$(( (r-1) % 3 ))]}
+  a=${actions[$(( (r-1) % ${#actions[@]} ))]}
   t0=$(date +%s)
   docker kill -s USR1 $P-touch >/dev/null 2>&1   # this round's share of the touch loader's shorten/remove/expire turns
   [ "${DELETE_ORACLE:-0}" = 1 ] && docker kill -s USR1 $P-del >/dev/null 2>&1   # and of the delete loader's turns
@@ -276,6 +295,23 @@ PY
         pending=("${still[@]}"); [ ${#pending[@]} -eq 0 ] || sleep 1
       done
       if [ ${#pending[@]} -eq 0 ]; then T "re-replication after the leave of $n reported by every survivor $(( $(date +%s)-hb ))s after the leave"; else T "WARN: re-replication after the leave of $n not reported by ${pending[*]} within ${HEAL_BUDGET:-90}s; continuing"; fi
+      ;;
+    replace)
+      n=${live[0]}; live=("${live[@]:1}"); T "round $r REPLACE $n (docker stop -t 40, then a new node; ROLL_SETTLE=${ROLL_SETTLE}s)"
+      docker stop -t 40 $n >/dev/null
+      rc=$(docker inspect -f '{{.State.ExitCode}}' $n)
+      T "leaver $n exited rc=$rc after $(( $(date +%s)-t0 ))s"
+      [ "$rc" = 0 ] || { T "FAIL: leaver $n exit code $rc"; fail=1; }
+      docker logs -t $n > "$L/$n.log" 2>&1; docker rm $n >/dev/null
+      spawn; n=$spawned; t1=$(date +%s)
+      # The new node's readiness, as an orchestrator's probe sees it (one
+      # probe per second, bounded by ROUND_BUDGET).
+      until [ "$(docker run --rm --network $NET $CLIENT python -c "import urllib.request;print(urllib.request.urlopen('http://$n:9100/readyz',timeout=2).status)" 2>/dev/null)" = 200 ]; do
+        [ $(( $(date +%s)-t1 )) -lt $ROUND_BUDGET ] || { T "FAIL: $n not ready within ${ROUND_BUDGET}s"; fail=1; break; }
+        sleep 1
+      done
+      T "new node $n ready $(( $(date +%s)-t1 ))s after its start"
+      [ "$ROLL_SETTLE" -gt 0 ] && sleep "$ROLL_SETTLE"
       ;;
     kill)
       # Kill the newest node (a join just completed, so the oldest ones hold
