@@ -1702,28 +1702,28 @@ async fn run_waiting_join(
         wait_until_connectable(&third.addr).await?;
 
         let poll_start = Instant::now();
-        let (roster_after_first, replication_after_first, first_new, first_duration) =
+        let (_, _, first_new, first_duration) =
             wait_for_new_joined_node(&discovery.addr, &known_before, poll_start).await?;
-        verify_handoff(
-            &roster_after_first,
-            replication_after_first,
-            &first_new,
-            args.keys,
-        )
-        .await?;
 
         let mut known_after_first = known_before.clone();
         known_after_first.insert(first_new.clone());
 
+        // Both handoffs are checked against the roster after the second
+        // join. The second joiner's fence has the first one confirm that
+        // join as soon as it is promoted, and from then on the first
+        // answers `W` for the keys it gave up, so a check against the
+        // roster after the first join can find keys it no longer owns.
         let (roster_after_second, replication_after_second, second_new, second_duration) =
             wait_for_new_joined_node(&discovery.addr, &known_after_first, poll_start).await?;
-        verify_handoff(
-            &roster_after_second,
-            replication_after_second,
-            &second_new,
-            args.keys,
-        )
-        .await?;
+        for new_node in [&first_new, &second_new] {
+            verify_handoff(
+                &roster_after_second,
+                replication_after_second,
+                new_node,
+                args.keys,
+            )
+            .await?;
+        }
 
         println!("  first new node ({first_new}) joined in {first_duration:?}");
         println!("  second new node ({second_new}) joined in {second_duration:?}");
