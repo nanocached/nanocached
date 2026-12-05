@@ -195,8 +195,10 @@ async def sdk_check(c):
                cp_ok=0, cp_unturned=0, cp_unknown=0, cp_double_win=0, cp_lost=0, cp_corrupt=0, cp_winner_overwritten=0,
                cc_unfinished=sum(1 for x in cc_unfinished if x), read_err=0, examples=[])
     sem = asyncio.Semaphore(64)
+    ex_seen = {}   # per kind, so one common kind cannot crowd out a rarer one
     def ex(*row):
-        if len(out["examples"]) < a.max_examples: out["examples"].append(row)
+        ex_seen[row[0]] = ex_seen.get(row[0], 0) + 1
+        if ex_seen[row[0]] <= a.max_examples: out["examples"].append(row)
     async def one_c(i):
         async with sem:
             if not acked[i] and not maybe[i] and not cc_unfinished[i]: out["cc_unturned"] += 1; return

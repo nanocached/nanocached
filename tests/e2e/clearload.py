@@ -144,8 +144,10 @@ async def sdk_check(c):
                new_ok=0, new_miss=0, new_corrupt=0, cycles_new_miss=0, cycles_checked=0, cycles_unknown=0,
                read_err=0, examples=[])
     sem = asyncio.Semaphore(64)
+    ex_seen = {}   # per kind, so one common kind cannot crowd out a rarer one
     def ex(*row):
-        if len(out["examples"]) < a.max_examples: out["examples"].append(row)
+        ex_seen[row[0]] = ex_seen.get(row[0], 0) + 1
+        if ex_seen[row[0]] <= a.max_examples: out["examples"].append(row)
     async def control(ns, key, want):
         async with sem:
             try: v = await (ns.get_bytes(key) if ns else c.get_bytes(key))
