@@ -70,6 +70,16 @@ with its language's adapters.
   list is accepted only for a patch version (`X.Y.Z` with `Z` above 0); a minor
   or major release names none and ships all fourteen components, as before.
 
+### Fixed
+
+- `nanocached-node`: a `clear()` of a namespace taken by an old owner while
+  its transfer to a joining node was still running could leave on the
+  joiner keys of that namespace written before the clear. The clear was
+  replayed on the transfer's connection, while the writes the old owner had
+  acknowledged before it were forwarded to the joiner on another, and a
+  write that lagged landed after the clear and survived it. The clear is now
+  forwarded behind those writes as well. (#2320)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
