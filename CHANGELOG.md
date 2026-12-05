@@ -69,6 +69,11 @@ with its language's adapters.
   and then pushes only those tags, each SDK with its language's adapters. A
   list is accepted only for a patch version (`X.Y.Z` with `Z` above 0); a minor
   or major release names none and ships all fourteen components, as before.
+- `nanocached-node`: `/readyz` answers `503` while a node that has just
+  joined holds client writes for its join (at most 2 s after its promotion),
+  so a rollout gated on readiness moves on only once the new node takes
+  writes. `docs/deployment-operations.html` (Upgrading a cluster) describes a
+  rolling replacement gated on `/readyz`. (#2289)
 
 ### Fixed
 

@@ -2048,6 +2048,10 @@ impl LeaveFence {
         self.state.load(Ordering::SeqCst) == LEAVE_FENCE_LEFT
     }
 
+    fn holding(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == LEAVE_FENCE_HOLDING
+    }
+
     fn set(&self, state: u8) {
         self.state.store(state, Ordering::SeqCst);
         self.state_changed.notify_waiters();
@@ -2538,7 +2542,9 @@ pub(crate) async fn run_with_hooks(
                 Arc::clone(&connection_limit),
                 limits.max_connections,
                 Arc::clone(&known_ring),
-                node_context.is_some(),
+                node_context
+                    .as_ref()
+                    .map(|node_context| Arc::clone(&node_context.join_fence)),
                 shutdown_rx.clone(),
                 metrics_connection_limit,
             )))
@@ -3400,8 +3406,10 @@ async fn reject_oversized_request(stream: &mut ConnStream, reason: String) -> io
 /// - `GET /healthz` — liveness: `200` while the process serves at all.
 /// - `GET /readyz` — readiness: `200` once this node can serve clients —
 ///   standalone immediately, a cluster node once it has adopted a
-///   membership view (`known_ring`); `503` before that, so an
-///   orchestrator keeps it out of rotation while it is still joining.
+///   membership view (`known_ring`) and is not holding client writes
+///   for its join (`join_fence`, at most `JOIN_FENCE_HOLD`); `503`
+///   before that, so an orchestrator keeps it out of rotation, and a
+///   rollout does not move on, while it is still joining.
 ///
 /// Runs on its own listener (`--metrics-port`): scrapes never compete
 /// for, or count against, client connection permits, and the port can
@@ -3414,7 +3422,7 @@ async fn run_metrics_server(
     connection_limit: Arc<Semaphore>,
     max_connections: usize,
     known_ring: KnownRing,
-    is_cluster: bool,
+    join_fence: Option<Arc<LeaveFence>>,
     mut shutdown_rx: watch::Receiver<bool>,
     metrics_connection_limit: Arc<Semaphore>,
 ) {
@@ -3478,6 +3486,7 @@ async fn run_metrics_server(
         let request_tx = request_tx.clone();
         let connection_limit = Arc::clone(&connection_limit);
         let known_ring = Arc::clone(&known_ring);
+        let join_fence = join_fence.clone();
         connection_tasks.spawn(async move {
             let _metrics_permit = metrics_permit;
             let _ = timeout(
@@ -3488,7 +3497,7 @@ async fn run_metrics_server(
                     connection_limit,
                     max_connections,
                     known_ring,
-                    is_cluster,
+                    join_fence,
                 ),
             )
             .await;
@@ -3502,7 +3511,7 @@ async fn serve_metrics_connection(
     connection_limit: Arc<Semaphore>,
     max_connections: usize,
     known_ring: KnownRing,
-    is_cluster: bool,
+    join_fence: Option<Arc<LeaveFence>>,
 ) -> io::Result<()> {
     let path = read_http_request_path(&mut stream).await?;
 
@@ -3530,11 +3539,15 @@ async fn serve_metrics_connection(
         },
         "/healthz" => ("200 OK", "ok\n".to_string()),
         "/readyz" => {
-            let ready = !is_cluster
-                || known_ring
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_some();
+            // A cluster node (it has a join fence) is ready once it has a
+            // membership view and its join's write hold is over.
+            let ready = join_fence.is_none_or(|join_fence| {
+                !join_fence.holding()
+                    && known_ring
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_some()
+            });
             if ready {
                 ("200 OK", "ok\n".to_string())
             } else {
@@ -19518,7 +19531,7 @@ mod tests {
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
             Arc::new(Mutex::new(None)),
-            false,
+            None,
             shutdown_rx,
             Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS)),
         ));
@@ -19583,10 +19596,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn readyz_gates_on_membership_for_cluster_nodes() {
+    async fn readyz_gates_on_membership_and_the_join_fence_for_cluster_nodes() {
         let (request_tx, _request_rx) = mpsc::channel(16);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let known_ring: KnownRing = Arc::new(Mutex::new(None));
+        let join_fence: Arc<LeaveFence> = Arc::default();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -19596,7 +19610,7 @@ mod tests {
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
             Arc::clone(&known_ring),
-            true,
+            Some(Arc::clone(&join_fence)),
             shutdown_rx,
             Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS)),
         ));
@@ -19610,6 +19624,15 @@ mod tests {
             ring: Arc::new(HashRing::new(vec!["self".to_string()])),
             replication: 1,
         }));
+        let (status, _) = http_get(&addr, "/readyz").await;
+        assert_eq!(status, "HTTP/1.1 200 OK");
+
+        // A joiner holding client writes for its join: not ready, even
+        // with a membership view; ready again once the hold is over.
+        join_fence.set(LEAVE_FENCE_HOLDING);
+        let (status, _) = http_get(&addr, "/readyz").await;
+        assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+        join_fence.set(LEAVE_FENCE_OPEN);
         let (status, _) = http_get(&addr, "/readyz").await;
         assert_eq!(status, "HTTP/1.1 200 OK");
 
@@ -19642,7 +19665,7 @@ mod tests {
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
             Arc::new(Mutex::new(None)),
-            false,
+            None,
             shutdown_rx,
             metrics_connection_limit,
         ));
@@ -19700,7 +19723,7 @@ mod tests {
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
             Arc::new(Mutex::new(None)),
-            false,
+            None,
             shutdown_rx,
             Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS)),
         ));
