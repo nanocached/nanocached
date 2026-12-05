@@ -20,12 +20,15 @@ name: Chaos nightly
 # is printed in the job summary so its size can be followed from run to run.
 #
 # The node image is built with the `trace` cargo feature (src/trace.rs) and
-# traces the serial INCR keys only (`NANOCACHED_TRACE_PREFIX=is`): chaos.sh
-# counts the increments the nodes applied against the ones the loader saw
-# acknowledged (tests/e2e/incrtrace.py), so an INCR answer the oracle cannot
-# explain comes with the node-side evidence in the run's logs. Tracing more
-# prefixes made cells fail on untraced keys (the output volume slows the
-# membership changes); `is` alone ran clean. See tests/e2e/README.md.
+# traces two key sets (`NANOCACHED_TRACE_PREFIX=is,cp`):
+# - the serial INCR keys `is`: chaos.sh counts the increments the nodes
+#   applied against the ones the loader saw acknowledged
+#   (tests/e2e/incrtrace.py), so an INCR answer the oracle cannot explain
+#   comes with the node-side evidence in the run's logs;
+# - the put-if-absent keys `cp`, so a copy missing on an owner can be
+#   followed in the logs. They add about 15 % to the `is` lines.
+# Tracing broad prefixes made cells fail on untraced keys (the output volume
+# slows the membership changes); these two ran clean. See tests/e2e/README.md.
 #
 # It reports; it does not gate release tagging.
 
@@ -114,8 +117,9 @@ jobs:
           NODE: nanocached-node:chaos
           DISC: nanocached-discovery:chaos
           CLIENT: e2e-client:chaos
-          # Trace the serial INCR keys for incrtrace.py (see the header).
-          NENV: "-e NANOCACHED_TRACE_PREFIX=is"
+          # Trace the serial INCR keys for incrtrace.py and the put-if-absent
+          # keys (see the header).
+          NENV: "-e NANOCACHED_TRACE_PREFIX=is,cp"
           ROUNDS: "6"
           RUN: ci${{ matrix.run }}
           DELETE_ORACLE: "1"

@@ -113,7 +113,9 @@ The node image of these runs is built with the `trace` cargo feature
 line to stderr for each request, apply and forward of the keys whose names
 start with one of the prefixes, with the values involved, so a key can be
 followed through the cache and the forward paths. The nightly traces the
-serial INCR keys only (`is`). Once every node's log is saved, `chaos.sh` runs
+serial INCR keys (`is`) and the put-if-absent keys of the CAS oracle (`cp`),
+whose lines are there to read when a copy goes missing on an owner; no check
+runs over them. Once every node's log is saved, `chaos.sh` runs
 `incrtrace.py` over them: per key, the increments the nodes applied against
 the ones the loader saw acknowledged or left in doubt, and whether any
 increment started from a value no increment had produced. Both are asserted,
