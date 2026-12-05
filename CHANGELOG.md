@@ -32,6 +32,25 @@ with its language's adapters.
   does not reach the new owner of a key the leaving node held as a
   replica; upgrade the SDKs before relying on it. (#2289)
 
+- `nanocached-node`: a join's forwarding window is fenced the same way. A
+  write an old owner forwarded to the joiner could land after a newer write
+  that a client with the new node list had made there directly, and replace
+  it; an owner that stays one kept forwarding for the whole window (a minute
+  or more), so a replica's copy of a counter rewound the joiner's newer
+  count; and right after the promotion the old primary and the joiner could
+  both win one compare-and-set. A promoted joiner now holds client writes
+  (unanswered, for at most 2 s) and asks every member to close its window
+  for it with a new node-to-node frame `K`. Each member confirms the join from
+  discovery's published list, so it answers `W` for the keys it gave up; it
+  waits for the writes already past it and sends what it had queued for the
+  joiner, then answers. After a join is confirmed a member forwards no client
+  write to the joiner, unless the join displaced no owner (a ring of at most
+  R nodes before it), where the forward is the only way a client with the
+  older list reaches the joiner. A member that does not answer in time, or
+  runs an earlier version (it answers `K` with an error), is not waited for:
+  joins are fenced only against members already upgraded. The SDK caveat
+  above applies to the owner a join displaces. (#2289)
+
 - `nanocached-proxy`: a replica leg of a write that a node answered `W` (it no
   longer owns the key by its own view of the membership) was only logged and
   counted, so an owner the current roster names could be left without the
