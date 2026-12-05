@@ -45,7 +45,7 @@ three paths on it (plain HTTP, on <code>--host</code>):</p>
   <tbody>
     <tr><td><code>GET /metrics</code></td><td>Prometheus text format.</td></tr>
     <tr><td><code>GET /healthz</code></td><td><code>200</code> while the process is serving — a liveness probe.</td></tr>
-    <tr><td><code>GET /readyz</code></td><td><code>200</code> only when the instance can do useful work — a readiness probe. A node is ready once it has adopted cluster membership; a proxy once it has a node roster, and it stops being ready as soon as it starts draining; a discovery server once its startup grace period is over.</td></tr>
+    <tr><td><code>GET /readyz</code></td><td><code>200</code> only when the instance can do useful work — a readiness probe. A node is ready once it has adopted cluster membership and, when it has just joined, no longer holds client writes for its join (at most 2 s after its promotion); a proxy once it has a node roster, and it stops being ready as soon as it starts draining; a discovery server once its startup grace period is over.</td></tr>
   </tbody>
 </table>
 </div>
@@ -353,6 +353,22 @@ write misses the new owner. A join is fenced only against the members
 already on a version with the join fence. While a cluster is rolled out
 from 0.7.0, a node that joins one that is not upgraded yet gets that
 member&rsquo;s forwards as before.</p>
+
+<p>Replace nodes one at a time and move on once the new node&rsquo;s
+<code>/readyz</code> answers <code>200</code>: stop a node with
+<code>SIGTERM</code>, wait for it to exit (it drains first), start its
+replacement, and wait for that one to be ready before stopping the next. A
+joining node is ready only once its join is complete and it takes client
+writes. The nodes that stay keep a re-replication pass and its forwarding
+window going for a minute or more after each change, and readiness does
+not wait for them. In tests that replaced every node twice under load,
+stopping the next node inside that window showed nothing beyond the
+<a href="architecture.html#accepted-behaviour">accepted behaviours</a>.
+One of them grew: writes made right after <code>clear()</code> went
+missing about twice as often as with a 75-second pause between
+replacements. A fixed pause on the orchestrator side
+(<code>minReadySeconds</code> or an instance warmup of 75&nbsp;s) avoids
+the overlap, at the cost of a slower rollout.</p>
 
 <h2 id="repoint-latest">Re-pointing <code>:latest</code> by hand</h2>
 <p>Each release moves <code>:latest</code> of the node, discovery and

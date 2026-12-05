@@ -181,7 +181,8 @@ rules are built on it:</p>
   the instance is healthy or ready, <code>503</code> when a ready check
   fails. What makes <code>/readyz</code> fail is the one given in
   <a href="deployment-operations.html#ops">What every
-  deployment needs</a>: a clustered node before it has adopted membership, a
+  deployment needs</a>: a clustered node before it has adopted membership or while it holds client
+  writes for its join, a
   proxy before it has a node roster or once it is draining, a discovery
   server during its startup grace period;</li>
   <li>the Prometheus text format (version 0.0.4) of <code>/metrics</code>;</li>
