@@ -243,8 +243,10 @@ async def sdk_check(c):
     out = dict(k_ok=0, k_miss=0, k_corrupt=0, k_touch_false=0, n_ok=0, n_miss=0, n_corrupt=0, n_unknown=0,
                x_absent=0, x_present=0, x_not_yet=0, x_unknown=0, read_err=0, examples=[])
     sem = asyncio.Semaphore(64); now = time.time()
+    ex_seen = {}   # per kind, so one common kind cannot crowd out a rarer one
     def ex(*row):
-        if len(out["examples"]) < a.max_examples: out["examples"].append(row)
+        ex_seen[row[0]] = ex_seen.get(row[0], 0) + 1
+        if ex_seen[row[0]] <= a.max_examples: out["examples"].append(row)
     async def one_k(i):
         async with sem:
             try:

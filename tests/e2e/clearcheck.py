@@ -15,8 +15,8 @@ themselves):
   ctl  the control keys (never cleared): every owner holds the written
        value; `N` is ctl_missing_on_owner, no owner at all ctl_no_owner.
 
-Prints one JSON summary line (counts, first examples) and exits 0; the
-caller decides what to assert. Every socket has a 5 s timeout.
+Prints one JSON summary line (counts, the first examples of each kind) and
+exits 0; the caller decides what to assert. Every socket has a 5 s timeout.
 """
 import argparse, json, socket
 
@@ -52,8 +52,10 @@ class Conn:
 
 conns = {f"{h}:{p}": Conn(h, p) for h, p in nodes}
 out = dict(nodes=list(conns), cycles=st["cycles"], owner_counts={}, examples=[])
+ex_seen = {}   # per kind, so one common kind cannot crowd out a rarer one
 def ex(*row):
-    if len(out["examples"]) < a.max_examples: out["examples"].append(row)
+    ex_seen[row[0]] = ex_seen.get(row[0], 0) + 1
+    if ex_seen[row[0]] <= a.max_examples: out["examples"].append(row)
 def bump(k, by=1): out[k] = out.get(k, 0) + by
 
 def read_all(ns, key):

@@ -152,8 +152,10 @@ async def sdk_check(c):
     for cls in CLASSES:
         for k in ("ok", "stale", "future", "corrupt", "miss"): out[f"m{cls}_{k}"] = 0
     sem = asyncio.Semaphore(64)
+    ex_seen = {}   # per kind, so one common kind cannot crowd out a rarer one
     def ex(*row):
-        if len(out["examples"]) < a.max_examples: out["examples"].append(row)
+        ex_seen[row[0]] = ex_seen.get(row[0], 0) + 1
+        if ex_seen[row[0]] <= a.max_examples: out["examples"].append(row)
     async def one(cls, i):
         async with sem:
             try: v = await handle(c, cls).get_bytes(key(cls, i))

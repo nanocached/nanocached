@@ -202,8 +202,10 @@ async def sdk_check(c):
         for k in ("ok", "unturned", "vanished", "corrupt", "over", "ret_over", "short", "lost_min", "dup_returns"):
             out[f"i{cls}_{k}"] = 0
     sem = asyncio.Semaphore(64)
+    ex_seen = {}   # per kind, so one common kind cannot crowd out a rarer one
     def ex(*row):
-        if len(out["examples"]) < a.max_examples: out["examples"].append(row)
+        ex_seen[row[0]] = ex_seen.get(row[0], 0) + 1
+        if ex_seen[row[0]] <= a.max_examples: out["examples"].append(row)
     async def one(cls, i):
         p = f"i{cls}_"
         async with sem:
