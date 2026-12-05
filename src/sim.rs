@@ -716,6 +716,31 @@ impl Client {
         self.request(port, req.as_bytes()).await.0
     }
 
+    /// `s` in namespace `ns`.
+    async fn set_in(&mut self, port: u16, ns: &str, key: &str, value: &str) -> String {
+        let req = format!(
+            "s {} {} {}\n{ns}{key}{value}",
+            ns.len(),
+            key.len(),
+            value.len()
+        );
+        self.request(port, req.as_bytes()).await.0
+    }
+
+    /// The value `port` answers `key` in namespace `ns` with, if any.
+    async fn value_in(&mut self, port: u16, ns: &str, key: &str) -> Option<String> {
+        let req = format!("g {} {}\n{ns}{key}", ns.len(), key.len());
+        let (line, body) = self.request(port, req.as_bytes()).await;
+        line.starts_with('V')
+            .then(|| String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// `c`: clears namespace `ns` on `port`.
+    async fn clear(&mut self, port: u16, ns: &str) -> String {
+        let req = format!("c {}\n{ns}", ns.len());
+        self.request(port, req.as_bytes()).await.0
+    }
+
     async fn delete(&mut self, port: u16, key: &str) -> String {
         let req = format!("D {}\n{key}", key.len());
         self.request(port, req.as_bytes()).await.0
@@ -3890,5 +3915,95 @@ async fn two_clients_with_different_lists_do_not_both_win_one_compare_and_set_ac
         (out.both_won, out.neither_won),
         (0, 0),
         "a compare-and-set condition had other than one winner: {out:?}"
+    );
+}
+
+/// What one run of the clear-during-transfer scenario saw.
+#[derive(Debug)]
+struct ClearDuringTransferOutcome {
+    /// Keys written to the old owner, acknowledged, before a clear of their
+    /// namespace that returned.
+    keys: usize,
+    /// Of those, keys the joiner still answers once every forward has
+    /// landed: a write the clear should have removed.
+    survived: usize,
+}
+
+/// A clear an old owner takes while its own transfer to a joiner is still
+/// running goes to the joiner on the transfer stream, replayed by the
+/// transfer loop (`pending_clears`). The client writes it acknowledged
+/// before the clear go to the joiner on the forwarding connection. Nothing
+/// orders the two, so a forward that lags lands after the clear and the
+/// write survives it on the joiner.
+///
+/// A holds the keys alone (R=2); C joins, and A's transfer and forward
+/// queue are held at once. A client writes `o<m>` in namespace `cn` to A,
+/// then clears `cn` on A. A's transfer is let through, and its forward
+/// queue `FORWARD_LAG` later, as a forward in a real cluster lags. Once C
+/// is promoted it owns every key, and none of the cleared ones may be on
+/// it.
+async fn scenario_clear_during_transfer() -> ClearDuringTransferOutcome {
+    let mut dp = Port::reserve();
+    let (mut pa, mut pc) = (Port::reserve(), Port::reserve());
+    let (dport, a, c) = (dp.number, pa.number, pc.number);
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    assert_eq!(roster(dport).await.len(), 1, "A is the only member");
+    // Something for the transfer to send, so it is still running when the
+    // clear comes.
+    for i in 0..20 {
+        assert_eq!(client.set(a, &format!("k{i}"), "v").await, "S");
+    }
+
+    na.gates.transfer.hold();
+    na.gates.forward.hold();
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_for(Duration::from_secs(5)).await;
+    assert_eq!(
+        roster(dport).await.len(),
+        1,
+        "C was promoted with A's transfer held"
+    );
+
+    let keys: Vec<String> = (0..20).map(|m| format!("o{m}")).collect();
+    for key in &keys {
+        assert_eq!(client.set_in(a, "cn", key, "old").await, "S", "{key}");
+    }
+    assert_eq!(client.clear(a, "cn").await, "C", "the clear on A");
+
+    na.gates.transfer.release();
+    run_for(FORWARD_LAG).await;
+    na.gates.forward.release();
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(3)).await;
+
+    let mut out = ClearDuringTransferOutcome {
+        keys: keys.len(),
+        survived: 0,
+    };
+    for key in &keys {
+        if client.value_in(c, "cn", key).await.is_some() {
+            out.survived += 1;
+        }
+    }
+    disc.abort();
+    for node in [na, nc] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_clear_taken_during_a_transfer_is_not_overtaken_by_the_writes_acknowledged_before_it() {
+    let _spin = spin();
+    let out = scenario_clear_during_transfer().await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        out.survived, 0,
+        "the joiner holds writes a clear acknowledged after them removed: {out:?}"
     );
 }
