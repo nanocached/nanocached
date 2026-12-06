@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from mock_servers import MockDiscovery, MockNode
-from nanocached import NanocachedClient
+from nanocached import NanocachedClient, ServerTooOldError, WrongNodeError
 from nanocached._client import _FORCED_REFRESH_MIN_INTERVAL
 from nanocached._hashring import HashRing
 
@@ -355,7 +355,9 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_a_batched_set_whose_replica_is_dropped_mid_leg_reaches_the_added_owner(self):
-        keys = keys_with_primary_zero(50)
+        # More than one `o` chunk (400 keys): the chunks after the one in
+        # flight never leave, and are followed up too.
+        keys = keys_with_primary_zero(500)
         client = await self.connect()
         self.replica.go_silent_after_handshake()
         added = await self.swap_in_added()
@@ -466,6 +468,123 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
                     (NAMES[0], self.primary.address),
                     (NAMES[1], self.replica.address),
                 ]
+
+    # Issue #2343: a batch follows up only the keys whose primary answered,
+    # and nothing once the call was cancelled.
+
+    async def test_a_cancelled_batch_does_not_follow_up_from_its_detached_legs(self):
+        keys = keys_with_primary_zero(5)
+        for op in ["set_many", "touch_many"]:
+            with self.subTest(op):
+                client = await self.connect(fire_and_forget_replicas=True)
+                for key in keys:
+                    for node in [self.primary, self.replica]:
+                        node.store[key.encode()] = b"v"
+                self.primary.go_silent_after_handshake()
+                self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
+                added = await self.swap_in_added()
+
+                if op == "set_many":
+                    call = asyncio.ensure_future(client.set_many(dict.fromkeys(keys, "v")))
+                    arrived = lambda: self.replica.multi_set_count >= 1  # noqa: E731
+                else:
+                    call = asyncio.ensure_future(client.touch_many(keys, 30))
+                    arrived = lambda: len(self.replica.multi_touch_frames) >= 1  # noqa: E731
+                await self.wait_for(arrived, "the replica leg never arrived")
+                await asyncio.sleep(0.05)
+                call.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await call
+                # Past the forced refresh a follow-up would run first.
+                await asyncio.sleep(_FORCED_REFRESH_MIN_INTERVAL + 0.3)
+                self.assertEqual(
+                    added.multi_set_count + len(added.multi_touch_frames),
+                    0,
+                    "a cancelled batch followed up",
+                )
+                await asyncio.wait_for(client.close(), 5)
+                self.client = None
+                self.primary._silent = False
+                self.discovery.nodes = [
+                    (NAMES[0], self.primary.address),
+                    (NAMES[1], self.replica.address),
+                ]
+
+    async def test_a_batch_follows_up_only_the_keys_whose_primary_stored_them(self):
+        # Keys whose primary stays NAMES[0] after the swap, so the retry
+        # pass asks the same refusing primary.
+        after = HashRing([NAMES[0], ADDED])
+        keys = [
+            key
+            for key in keys_with_primary_zero(40)
+            if after.owners(key.encode(), 2)[0] == NAMES[0]
+        ][:6]
+        self.assertEqual(len(keys), 6)
+        failed = {key.encode() for key in keys[:3]}
+        client = await self.connect()
+        # The primary refuses half the keys on both passes; the replica
+        # refuses every key.
+        self.primary.answer_wrong_node_for_keys(failed, times=2)
+        self.replica.answer_wrong_node_for_keys({key.encode() for key in keys}, times=100)
+        await self.swap_in_added()
+        followed: list[set[bytes]] = []
+        send = client._send_set_keys_to_added_owners
+
+        async def record(namespace, refused, key_bytes_list, *rest):
+            followed.append({key_bytes_list[idx] for idx in refused})
+            await send(namespace, refused, key_bytes_list, *rest)
+
+        with (
+            mock.patch.object(client, "_send_set_keys_to_added_owners", record),
+            self.assertRaises(WrongNodeError),
+        ):
+            await client.set_many(dict.fromkeys(keys, "v"))
+        sent = set().union(*followed) if followed else set()
+        self.assertFalse(sent & failed, "a key whose primary failed was followed up")
+        self.assertEqual(sent, {key.encode() for key in keys[3:]})
+
+    async def test_a_batched_touch_whose_primary_answered_en_is_not_followed_up(self):
+        keys = keys_with_primary_zero(3)
+        for node in [self.primary, self.replica]:
+            for key in keys:
+                node.store[key.encode()] = b"v"
+        client = await self.connect()
+        self.primary.legacy_without_multi_touch = True
+        self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
+        added = await self.swap_in_added()
+        followed: list[list[int]] = []
+        send = client._send_touch_keys_to_added_owners
+
+        async def record(namespace, refused, *rest):
+            followed.append(list(refused))
+            await send(namespace, refused, *rest)
+
+        with (
+            mock.patch.object(client, "_send_touch_keys_to_added_owners", record),
+            self.assertRaises(ServerTooOldError),
+        ):
+            await client.touch_many(keys, 30)
+        self.assertEqual([idx for call in followed for idx in call], [])
+        self.assertEqual(added.multi_touch_frames, [])
+
+    async def test_an_expiring_batched_touch_whose_primary_reply_was_lost_is_followed_up(self):
+        # The primary may have expired the keys, so the other owners are
+        # expired too; a refusing replica's share goes to the added owner.
+        keys = keys_with_primary_zero(3)
+        for node in [self.primary, self.replica]:
+            for key in keys:
+                node.store[key.encode()] = b"v"
+        client = await self.connect()
+        self.primary.fail_multi_touch_after(0)
+        self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
+        added = await self.swap_in_added()
+
+        with self.assertRaises(ConnectionError):
+            await client.touch_many(keys, 0)
+        frames = added.multi_touch_frames
+        self.assertEqual(len(frames), 1, frames)
+        self.assertEqual(sorted(frames[0][1]), sorted(key.encode() for key in keys))
+        self.assertEqual(frames[0][2], 0)
 
 
 class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):

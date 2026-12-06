@@ -130,6 +130,7 @@ class _MultiSetTracker:
 
     __slots__ = (
         "acknowledged",
+        "cancelled",
         "last_cause",
         "passes_done",
         "primary_acknowledged",
@@ -151,6 +152,18 @@ class _MultiSetTracker:
         self.sent: dict[int, set[str]] = {}
         self.replica_refused: list[int] = []
         self.passes_done = asyncio.Event()
+        # Issue #2343: a cancelled call follows nothing up, detached legs
+        # included, as a cancelled single-key write does not.
+        self.cancelled = False
+
+    def followed_up(self, refused: list[int]) -> list[int]:
+        """Issue #2343: of the keys a replica refused, those to follow up:
+        only a key whose primary stored it, and none once the call was
+        cancelled. A key whose primary failed both passes was not written,
+        and following it up could land after the caller's own retry."""
+        if self.cancelled:
+            return []
+        return [idx for idx in refused if idx in self.primary_acknowledged]
 
 
 # Per key of a batched write, the owners it was sent to (issue #2308). A
@@ -218,6 +231,7 @@ class _MultiTouchState:
 
     __slots__ = (
         "answered_by",
+        "cancelled",
         "last_cause",
         "lost",
         "lost_cause",
@@ -243,6 +257,20 @@ class _MultiTouchState:
         self.replica_refused: list[int] = []
         self.passes_done = asyncio.Event()
         self.lost: dict[int, str] = {}
+        # Issue #2343, as on _MultiSetTracker.
+        self.cancelled = False
+
+    def followed_up(self, refused: list[int]) -> list[int]:
+        """Issue #2343, as on _MultiSetTracker: only a key whose primary
+        answered it (touched or missing; not `W`, not `En`, not a
+        failure that left the frame unsent), and none once the call was
+        cancelled. A ``ttl_seconds == 0`` key whose primary lost its reply
+        after the frame was written (``lost``) counts as answered: the
+        other owners are expired for it all the same (issue #2055), and an
+        added owner must not keep the value either."""
+        if self.cancelled:
+            return []
+        return [idx for idx in refused if idx in self.answered_by or idx in self.lost]
 
 
 @dataclass(frozen=True)
@@ -2343,6 +2371,7 @@ class NanocachedClient:
                 namespace, key_bytes_list, value_bytes_list, ttl_seconds, originals, tracker
             )
         except asyncio.CancelledError:
+            tracker.cancelled = True
             tracker.passes_done.set()
             raise
         except BaseException:
@@ -2367,10 +2396,11 @@ class NanocachedClient:
         """Issue #2308: once both passes are over, the keys an awaited
         replica leg refused go to the owners the refreshed list adds,
         before set_many returns or raises."""
-        if tracker.replica_refused:
+        refused = tracker.followed_up(tracker.replica_refused)
+        if refused:
             await self._send_set_keys_to_added_owners(
                 namespace,
-                tracker.replica_refused,
+                refused,
                 key_bytes_list,
                 value_bytes_list,
                 ttl_seconds,
@@ -2584,7 +2614,7 @@ class NanocachedClient:
                 if await self._settled_unless_closed(tracker.passes_done):
                     await self._send_set_keys_to_added_owners(
                         namespace,
-                        refused,
+                        tracker.followed_up(refused),
                         key_bytes_list,
                         value_bytes_list,
                         ttl_seconds,
@@ -2843,7 +2873,11 @@ class NanocachedClient:
                 if ttl_seconds == 0:
                     await self._multi_touch_replica_fan_out(namespace, key_bytes_list, state)
                 await self._send_touch_keys_to_added_owners(
-                    namespace, state.replica_refused, key_bytes_list, ttl_seconds, state.sent
+                    namespace,
+                    state.followed_up(state.replica_refused),
+                    key_bytes_list,
+                    ttl_seconds,
+                    state.sent,
                 )
                 raise self._too_old("y", get, collect, state)
             if retry:
@@ -2863,7 +2897,11 @@ class NanocachedClient:
                 await self._multi_touch_replica_fan_out(namespace, key_bytes_list, state)
             # Issue #2308: what an awaited replica leg refused, after the passes.
             await self._send_touch_keys_to_added_owners(
-                namespace, state.replica_refused, key_bytes_list, ttl_seconds, state.sent
+                namespace,
+                state.followed_up(state.replica_refused),
+                key_bytes_list,
+                ttl_seconds,
+                state.sent,
             )
             if not retry and not state.lost:
                 return collect(state.results)
@@ -2891,6 +2929,9 @@ class NanocachedClient:
                     f"{len(retry) + len(state.lost)} of {len(key_bytes_list)} keys: {cause}",
                 ) from cause
             raise cause
+        except asyncio.CancelledError:
+            state.cancelled = True
+            raise
         finally:
             state.passes_done.set()
 
@@ -3071,7 +3112,11 @@ class NanocachedClient:
             if detached:
                 if await self._settled_unless_closed(state.passes_done):
                     await self._send_touch_keys_to_added_owners(
-                        namespace, refused, key_bytes_list, ttl_seconds, state.sent
+                        namespace,
+                        state.followed_up(refused),
+                        key_bytes_list,
+                        ttl_seconds,
+                        state.sent,
                     )
             else:
                 state.replica_refused.extend(refused)
@@ -3160,7 +3205,7 @@ class NanocachedClient:
             # Issues #2308 and #2332, as in _multi_touch_pass().
             if detached:
                 await self._send_touch_keys_to_added_owners(
-                    namespace, refused, key_bytes_list, 0, state.sent
+                    namespace, state.followed_up(refused), key_bytes_list, 0, state.sent
                 )
             else:
                 state.replica_refused.extend(refused)
