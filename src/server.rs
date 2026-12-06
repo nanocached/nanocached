@@ -9541,7 +9541,7 @@ async fn leave_membership(
     discovery_addrs: &[String],
     heartbeat: &mut Option<HeartbeatStop>,
     deadline: Instant,
-) -> bool {
+) -> LeaveOutcome {
     if let Some(heartbeat) = heartbeat.as_mut() {
         heartbeat.stop_and_wait().await;
     }
@@ -9550,9 +9550,36 @@ async fn leave_membership(
     let bound = deadline
         .saturating_duration_since(Instant::now())
         .max(LEAVE_MIN_WAIT);
-    // Whether any discovery replica took the leave (none to tell counts as
-    // taken: there is no list for this node to stay on).
-    discovery_addrs.is_empty() || send_leave(node_context, discovery_addrs, bound).await > 0
+    send_leave(node_context, discovery_addrs, bound).await
+}
+
+/// What the discovery replicas made of a leave (`send_leave`).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LeaveOutcome {
+    /// Replicas told.
+    replicas: usize,
+    /// Replicas that acknowledged it.
+    acknowledged: usize,
+    /// Replicas that took the connection but did not acknowledge it in
+    /// time (or refused it): they may still list this node, to clients
+    /// that reach them, until their liveness timeout.
+    unacknowledged: usize,
+}
+
+impl LeaveOutcome {
+    /// Issue #2344: whether no discovery replica a client can reach still
+    /// lists this node, so a `W` sends the client to a list without it.
+    /// A replica that could not be connected to at all is taken to be out
+    /// of the clients' reach too, so one discovery replica down does not
+    /// turn the fence off; but at least one must have acknowledged, as a
+    /// client that can reach none keeps its list. No replica to tell counts
+    /// as delisted: there is no list for this node to stay on. One that
+    /// took the connection and did not acknowledge may still hand clients a
+    /// list with this node, and their one refresh on a `W` would bring them
+    /// straight back.
+    fn delisted(&self) -> bool {
+        self.unacknowledged == 0 && (self.acknowledged > 0 || self.replicas == 0)
+    }
 }
 
 async fn run_decommission(
@@ -10324,16 +10351,19 @@ async fn fence_and_leave(
     } else {
         leave.await
     };
-    if taken {
+    if taken.delisted() {
         fence.set(LEAVE_FENCE_LEFT);
     } else {
-        // No discovery replica took the leave: clients keep this node on
-        // their list until the liveness timeout, and a `W` would only send
-        // them back here. Serve and forward as before the fence.
+        // A discovery replica clients can reach may still list this node
+        // (none took the leave, or one took the connection and did not
+        // acknowledge it, issue #2344): until its liveness timeout a `W`
+        // would send those clients back here with the same list. Serve
+        // and forward as before the fence.
         fence.set(LEAVE_FENCE_OPEN);
         eprintln!(
-            "WARN decommission: no discovery replica acknowledged the leave; serving and \
-             forwarding writes for the rest of the budget"
+            "WARN decommission: {} discovery replica(s) acknowledged the leave and {} took \
+             it without acknowledging; serving and forwarding writes for the rest of the budget",
+            taken.acknowledged, taken.unacknowledged
         );
     }
 }
@@ -10350,20 +10380,33 @@ async fn fence_and_leave(
 /// being told at all until its turn was over. What was not delivered in
 /// time is logged and left to the liveness timeout.
 ///
-/// Returns how many replicas acknowledged the leave.
+/// Returns how many replicas acknowledged the leave, and how many took the
+/// connection without acknowledging it (`LeaveOutcome`).
 async fn send_leave(
     node_context: &NodeContext,
     discovery_addrs: &[String],
     bound: Duration,
-) -> usize {
+) -> LeaveOutcome {
     let mut leaves = JoinSet::new();
-    for addr in discovery_addrs {
+    // Per replica, whether its connection was established: one that was
+    // and did not acknowledge may still list this node (issue #2344).
+    let connected: Vec<Arc<AtomicBool>> = discovery_addrs
+        .iter()
+        .map(|_| Arc::new(AtomicBool::new(false)))
+        .collect();
+    for (index, (addr, connected)) in discovery_addrs.iter().zip(&connected).enumerate() {
         let node_context = node_context.clone();
         let addr = addr.clone();
+        let connected = Arc::clone(connected);
         leaves.spawn(async move {
             let result = timeout(OUTBOUND_IO_TIMEOUT, async {
-                let mut stream =
-                    connect_and_authenticate(&node_context, &addr, AuthPeer::Discovery).await?;
+                let mut stream = connect_and_authenticate_noting(
+                    &node_context,
+                    &addr,
+                    AuthPeer::Discovery,
+                    Some(&connected),
+                )
+                .await?;
                 let mut frame = format!(
                     "V {} {}\n",
                     node_context.name.len(),
@@ -10386,22 +10429,22 @@ async fn send_leave(
             })
             .await
             .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "leave timed out")));
-            (addr, result)
+            (index, addr, result)
         });
     }
 
     let mut unanswered: Vec<String> = discovery_addrs.to_vec();
-    let mut acknowledged = 0;
+    let mut acknowledged = vec![false; discovery_addrs.len()];
     let all_answered = timeout(bound, async {
         while let Some(joined) = leaves.join_next().await {
-            let Ok((addr, result)) = joined else {
+            let Ok((index, addr, result)) = joined else {
                 continue;
             };
             if let Some(position) = unanswered.iter().position(|pending| *pending == addr) {
                 unanswered.swap_remove(position);
             }
             match result {
-                Ok(()) => acknowledged += 1,
+                Ok(()) => acknowledged[index] = true,
                 Err(error) => {
                     eprintln!("WARN decommission: leave notification to {addr} failed: {error}");
                 }
@@ -10418,7 +10461,18 @@ async fn send_leave(
             bound.as_secs_f32()
         );
     }
-    acknowledged
+    let mut outcome = LeaveOutcome {
+        replicas: discovery_addrs.len(),
+        ..LeaveOutcome::default()
+    };
+    for (acknowledged, connected) in acknowledged.iter().zip(&connected) {
+        if *acknowledged {
+            outcome.acknowledged += 1;
+        } else if connected.load(Ordering::SeqCst) {
+            outcome.unacknowledged += 1;
+        }
+    }
+    outcome
 }
 
 /// The `U` frame (issue #124) — `set_message`'s shape with the handoff
@@ -12354,7 +12408,30 @@ async fn connect_and_authenticate(
     addr: &str,
     peer: AuthPeer,
 ) -> io::Result<ClientStream> {
-    let mut stream = connect_client_stream(addr, node_context.tls_connector.as_ref()).await?;
+    connect_and_authenticate_noting(node_context, addr, peer, None).await
+}
+
+/// `connect_and_authenticate`, setting `connected` as soon as the TCP
+/// connection is up, before the TLS handshake and the auth exchange: a
+/// peer that took the connection and stalled after it is reachable
+/// (issue #2344).
+async fn connect_and_authenticate_noting(
+    node_context: &NodeContext,
+    addr: &str,
+    peer: AuthPeer,
+    connected: Option<&AtomicBool>,
+) -> io::Result<ClientStream> {
+    let tcp = infra::connect_tcp(addr, OUTBOUND_IO_TIMEOUT).await?;
+    if let Some(connected) = connected {
+        connected.store(true, Ordering::SeqCst);
+    }
+    let mut stream = infra::wrap_client_stream(
+        addr,
+        tcp,
+        node_context.tls_connector.as_ref(),
+        TLS_HANDSHAKE_TIMEOUT,
+    )
+    .await?;
 
     if let Some(secret) = &node_context.auth_secret {
         timeout(OUTBOUND_IO_TIMEOUT, async {
@@ -42280,6 +42357,19 @@ mod tests {
             send_leave(&node_context, &addrs, Duration::from_millis(300)),
         )
         .await
+        .map(|outcome| {
+            // Issue #2344: the two silent replicas took the connection and
+            // may still list the node.
+            assert_eq!(
+                outcome,
+                LeaveOutcome {
+                    replicas: 3,
+                    acknowledged: 1,
+                    unacknowledged: 2,
+                }
+            );
+            assert!(!outcome.delisted());
+        })
         .expect("send_leave must stop at its bound, not wait out each silent replica's 10 s");
         assert!(
             started.elapsed() < Duration::from_secs(3),
@@ -42292,6 +42382,153 @@ mod tests {
         for task in silent_tasks {
             task.abort();
         }
+    }
+
+    // Issue #2344: a replica that cannot be connected to is taken to be out
+    // of the clients' reach too, and does not keep the node from leaving.
+    #[tokio::test]
+    async fn a_leave_counts_an_unreachable_replica_apart_from_a_silent_one() {
+        let closed = {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().to_string()
+        };
+        let answering = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_addr = answering.local_addr().unwrap().to_string();
+        let (_left, answering_task) =
+            spawn_mock_discovery(answering, "127.0.0.1:1".to_string(), None);
+        let node_context = test_node_context(
+            "leaver",
+            "tk-leaver",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        let outcome = timeout(
+            Duration::from_secs(5),
+            send_leave(
+                &node_context,
+                &[closed, answering_addr],
+                Duration::from_secs(2),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            LeaveOutcome {
+                replicas: 2,
+                acknowledged: 1,
+                unacknowledged: 0,
+            }
+        );
+        assert!(outcome.delisted());
+        answering_task.abort();
+    }
+
+    // Issue #2344: a discovery replica that took the leave without
+    // acknowledging it may hand clients a list with this node until its
+    // liveness timeout, so the node keeps serving and forwarding instead of
+    // answering `W` that would send them straight back.
+    #[tokio::test]
+    async fn a_leave_one_replica_took_without_acknowledging_keeps_the_fence_open() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap().to_string();
+        let silent_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = silent.accept().await {
+                held.push(connection);
+            }
+        });
+        let answering = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_addr = answering.local_addr().unwrap().to_string();
+        let (left, answering_task) =
+            spawn_mock_discovery(answering, "127.0.0.1:1".to_string(), None);
+        let (node_context, _after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
+        let mut shutdown_rx = watch::channel(false).1;
+        timeout(
+            Duration::from_secs(10),
+            fence_and_leave(
+                &node_context,
+                &[silent_addr, answering_addr],
+                &ForwardQueues::default(),
+                Instant::now() + Duration::from_millis(500),
+                &mut shutdown_rx,
+            ),
+        )
+        .await
+        .expect("the leave is bounded");
+        assert_eq!(
+            left.lock().unwrap().len(),
+            1,
+            "the answering replica took it"
+        );
+        assert_eq!(
+            node_context.leave_fence.state.load(Ordering::SeqCst),
+            LEAVE_FENCE_OPEN,
+            "answers W while a reachable replica may still list the node"
+        );
+        silent_task.abort();
+        answering_task.abort();
+    }
+
+    // A replica that takes the connection and stalls in the auth exchange
+    // was reached: it may still list the node.
+    #[tokio::test]
+    async fn a_leave_counts_a_replica_stalled_in_auth_as_reached() {
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap().to_string();
+        let stalled_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = stalled.accept().await {
+                held.push(connection);
+            }
+        });
+        let answering = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_addr = answering.local_addr().unwrap().to_string();
+        let (_left, answering_task) =
+            spawn_mock_discovery(answering, "127.0.0.1:1".to_string(), Some(b"shared-secret"));
+        let mut node_context = test_node_context(
+            "leaver",
+            "tk-leaver",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.auth_secret = Some(Bytes::from_static(b"shared-secret"));
+        let outcome = timeout(
+            Duration::from_secs(5),
+            send_leave(
+                &node_context,
+                &[stalled_addr, answering_addr],
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            LeaveOutcome {
+                replicas: 2,
+                acknowledged: 1,
+                unacknowledged: 1,
+            }
+        );
+        assert!(!outcome.delisted());
+        stalled_task.abort();
+        answering_task.abort();
+    }
+
+    #[test]
+    fn a_node_is_delisted_only_when_no_reachable_replica_may_still_list_it() {
+        let outcome = |replicas, acknowledged, unacknowledged| LeaveOutcome {
+            replicas,
+            acknowledged,
+            unacknowledged,
+        };
+        assert!(outcome(0, 0, 0).delisted(), "no discovery to tell");
+        assert!(outcome(2, 2, 0).delisted());
+        assert!(outcome(2, 1, 0).delisted(), "the other one is unreachable");
+        assert!(!outcome(2, 1, 1).delisted(), "one took it without an ack");
+        assert!(!outcome(2, 0, 0).delisted(), "none could be reached");
+        assert!(!outcome(1, 0, 1).delisted());
     }
 
     /// The header line of the frame `write` goes out as to a forward target

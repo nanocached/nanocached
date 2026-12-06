@@ -350,11 +350,28 @@ pub async fn connect_client_stream(
     connect_timeout: Duration,
     tls_handshake_timeout: Duration,
 ) -> io::Result<MaybeTls<TcpStream, tokio_rustls::client::TlsStream<TcpStream>>> {
+    let stream = connect_tcp(addr, connect_timeout).await?;
+    wrap_client_stream(addr, stream, tls_connector, tls_handshake_timeout).await
+}
+
+/// The TCP half of `connect_client_stream`: a caller that has to tell a
+/// peer it could not reach from one that took the connection and then
+/// stalled (in the TLS handshake or later) calls the two halves itself.
+pub async fn connect_tcp(addr: &str, connect_timeout: Duration) -> io::Result<TcpStream> {
     let stream = timeout(connect_timeout, TcpStream::connect(addr))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connect timed out"))??;
     let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
 
+/// The TLS half of `connect_client_stream`, over a connected `stream`.
+pub async fn wrap_client_stream(
+    addr: &str,
+    stream: TcpStream,
+    tls_connector: Option<&TlsConnector>,
+    tls_handshake_timeout: Duration,
+) -> io::Result<MaybeTls<TcpStream, tokio_rustls::client::TlsStream<TcpStream>>> {
     match tls_connector {
         Some(connector) => {
             let server_name = server_name_from_addr(addr)?;

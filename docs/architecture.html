@@ -620,7 +620,12 @@ here.</p>
     2&nbsp;s.</li>
     <li>A discovery server is slow to acknowledge a leave, or does not
     acknowledge it. The node then takes and forwards writes until one has,
-    or for the rest of its drain budget.</li>
+    or for the rest of its drain budget. So it does when a discovery server
+    took the leave&rsquo;s connection and did not acknowledge it while
+    another did: that one may still hand clients a list with the node until
+    its liveness timeout, and a <code>W</code> would send them straight
+    back. A discovery server that could not be reached at all does not
+    count.</li>
     <li>A member runs a version without the join fence. Rolling an upgrade
     out from 0.7.0, joins are not fenced against the members not upgraded
     yet.</li>
