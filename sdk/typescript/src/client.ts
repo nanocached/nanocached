@@ -1214,6 +1214,14 @@ export class NanocachedClient {
    * background (fireAndForgetReplicas) — close() drains these before
    * tearing down connections instead of abandoning them. */
   private readonly backgroundReplicaWrites = new Set<Promise<void>>();
+  /** Resolves `closing`; called by close(). Declared first: a field
+   * initializer below assigns it. */
+  private signalClosing!: () => void;
+  /** Resolved by close() (issue #2342): a detached replica follow-up still
+   * waiting for its primary's answer stops waiting and sends nothing. */
+  private readonly closing = new Promise<void>((resolve) => {
+    this.signalClosing = resolve;
+  });
 
   /** Hedged reads (issue #64): legs still in flight after a read has
    * already returned (the losers) — never cancelled, just left to finish
@@ -1588,6 +1596,7 @@ export class NanocachedClient {
       return;
     }
     this.closed = true;
+    this.signalClosing();
 
     if (this.keepAliveTimer !== null) {
       clearInterval(this.keepAliveTimer);
@@ -4289,8 +4298,22 @@ export class NanocachedClient {
       fan.refused = true;
       return;
     }
-    await fan.settled;
-    if (fan.primaryOk) await this.sendToAddedOwners(key, namespace, fan.sent, send);
+    if ((await this.settledUnlessClosed(fan.settled)) && fan.primaryOk) {
+      await this.sendToAddedOwners(key, namespace, fan.sent, send);
+    }
+  }
+
+  /** Issue #2342: what a detached replica follow-up waits on before it
+   * sends (its primary's answer, or a batch's passes), cut short by
+   * close(). close() drains the detached legs before it closes any
+   * connection, and closing them is what would fail a primary that has not
+   * answered, so a leg left waiting would hold close() for the primary's
+   * whole request timeout. Resolves to whether to go on: only if `settled`
+   * resolved and close() has not started — a closing client does not
+   * refresh, so the follow-up would send nothing anyway. */
+  private async settledUnlessClosed(settled: Promise<void>): Promise<boolean> {
+    const done = await Promise.race([settled.then(() => true), this.closing.then(() => false)]);
+    return done && !this.closed;
   }
 
   /** Issue #2308's follow-up to the awaited replica legs of `fan`, once the
@@ -4429,7 +4452,8 @@ export class NanocachedClient {
 
   /** A detached batch leg's follow-up (issue #2308): once the leg has
    * answered and the call's passes are over, the keys the owner refused go
-   * to the owners the refreshed list adds. */
+   * to the owners the refreshed list adds — unless close() starts first
+   * (issue #2342). */
   private async detachedBatchFollowUp(
     leg: Promise<number[]>,
     batch: BatchFollowUp,
@@ -4437,8 +4461,7 @@ export class NanocachedClient {
   ): Promise<void> {
     const refused = await leg;
     if (refused.length === 0) return;
-    await batch.passesDone;
-    await followUp(refused);
+    if (await this.settledUnlessClosed(batch.passesDone)) await followUp(refused);
   }
 
   /** The forced refresh of a batched follow-up (issue #2308) and its

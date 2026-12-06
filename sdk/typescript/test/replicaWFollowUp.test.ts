@@ -444,6 +444,65 @@ describe("a replica's W sends the write to the owner the refreshed list adds (is
     assert.equal(discovery.listCount(), fetches, "a still-listed member was followed up");
   });
 
+  // Issue #2342: close() does not wait out the primary's request timeout
+  // for a detached follow-up still waiting on the primary's answer.
+
+  async function assertCloseIsPrompt(client: NanocachedClient, call: Promise<unknown>): Promise<void> {
+    const started = performance.now();
+    await closeBounded(client);
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 2000, `close() took ${Math.round(elapsed)} ms`);
+    await within(
+      call.then(
+        () => {},
+        () => {},
+      ),
+      "the call in flight",
+    );
+  }
+
+  it("close() does not wait for a silent primary behind a refused fire-and-forget leg", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect(true);
+    primary.goSilentAfterHandshake();
+    replica.answerWrongNodeOnSetOnce();
+    const added = await swapInAdded();
+
+    const call = client.set(key, "v");
+    await waitFor(() => replica.setCount() >= 1, "the replica leg to reach the replica");
+    // The refused leg has had its answer before close() starts.
+    await delay(50);
+    await assertCloseIsPrompt(client, call);
+    assert.ok(!added.store.has(key), "a closing client followed up");
+    assert.equal(added.setCount(), 0);
+  });
+
+  for (const op of ["setMany", "touchMany"] as const) {
+    it(`close() does not wait for a silent primary behind a refused fire-and-forget ${op} leg`, async () => {
+      const keys = keysWithPrimaryZero(5);
+      const client = await connect(true);
+      for (const node of [primary, replica]) for (const key of keys) node.store.set(key, Buffer.from("v"));
+      primary.goSilentAfterHandshake();
+      replica.answerMultiWrongNodeFrames(1);
+      const added = await swapInAdded();
+
+      let call: Promise<unknown>;
+      let arrived: () => boolean;
+      if (op === "setMany") {
+        call = client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+        arrived = () => replica.multiSetCount() >= 1;
+      } else {
+        call = client.touchMany(keys, 30);
+        arrived = () => replica.multiTouchFrames().length >= 1;
+      }
+      await waitFor(arrived, "the replica leg to reach the replica");
+      // The refused leg has had its answer before close() starts.
+      await delay(50);
+      await assertCloseIsPrompt(client, call);
+      assert.equal(added.multiSetCount() + added.multiTouchFrames().length + added.setCount(), 0, "a closing client followed up");
+    });
+  }
+
   it("an unexpected error in a follow-up is warned, not thrown", async () => {
     const [key] = keysWithPrimaryZero(1);
     const client = await connect();
