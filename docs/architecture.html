@@ -278,8 +278,9 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   those already sent to (the node's ask failed or took over a second, or
   discovery has not published the change yet), a follow-up leg that fails or
   is refused again (there is one round), and a fire-and-forget follow-up still
-  pending when the client is closed, which sends nothing because a closed
-  client does not refresh. How often these still happen has not been
+  waiting for its primary when the client is closed, which is dropped (one
+  already under way at that point may still reach some of the added
+  owners). How often these still happen has not been
   measured.</li>
 </ul>
 <p>Both are repaired by the next write to the key; a key that is only read is
@@ -366,8 +367,8 @@ are orchestrated by discovery in stages:</p>
   answered, or after 2&nbsp;s. A member that does not know <code>K</code>
   (an older version) is not waited for. After the join is confirmed a member
   forwards no client write to the joiner, unless the join displaced no
-  owner: when the ring had at most R nodes before it, every old owner of a
-  key stays one, so a client with the older list writes only to nodes that
+  owner: when the ring had fewer than R nodes before it (at most R after),
+  every old owner of a key stays one, so a client with the older list writes only to nodes that
   accept the write, and the forward is the only way the write reaches the
   joiner.</li>
   <li>A source keeps the copies it handed off, marked dead, until
@@ -622,7 +623,7 @@ here.</p>
     <li>A member runs a version without the join fence. Rolling an upgrade
     out from 0.7.0, joins are not fenced against the members not upgraded
     yet.</li>
-    <li>A join into a ring of at most R nodes displaces no owner, so its
+    <li>A join into a ring of fewer than R nodes displaces no owner, so its
     members keep forwarding to the joiner for its whole window. The same
     holds for an earlier joiner&rsquo;s window that is still open: a write
     taken for its keys before the next join is confirmed can land on it
@@ -867,8 +868,8 @@ here.</p>
   case needs a list older than two membership changes within one
   window. Since the join fence, a confirmed join keeps its window open
   only when it displaced no owner, so the case also needs two such joins
-  (a ring of at most R nodes); after a join that displaced one, the owner
-  it displaced answers <code>W</code> and the client refreshes onto both
+  (each into a ring of fewer than R nodes); after a join that displaced
+  one, the owner it displaced answers <code>W</code> and the client refreshes onto both
   joiners. A clear still chains through every joiner.</li>
   <li>During a re-replication&rsquo;s forwarding window (the pass and
   60&nbsp;s after it), a second eviction replaces the window with its
@@ -965,7 +966,12 @@ here.</p>
   <code>S</code>. The same outcome an SDK&rsquo;s own <code>W</code> retry
   produces in cluster-direct mode; serialising same-key requests per
   connection was judged not worth it. A client that needs the order
-  awaits the <code>G</code> reply first. The replica write of an
+  awaits the <code>G</code> reply first. Two writes behave the same way:
+  a pipelined <code>S</code> then <code>S</code> on one key can end with
+  the first value on an owner when the first is re-sent there (after a
+  primary&rsquo;s <code>W</code>, on every owner of the refreshed list; after a
+  replica&rsquo;s, on the owners that list adds). A client that needs the
+  second value to win awaits the first reply. The replica write of an
   <code>i</code>, <code>k</code> or <code>x</code> result is in the
   order (a later request on the same key waits for it to be enqueued), as
   are the replica legs of an expiring touch (<code>t</code> or <code>y</code>
