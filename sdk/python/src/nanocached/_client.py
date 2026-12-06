@@ -854,6 +854,9 @@ def _retrieve_outcome(task: asyncio.Task[Any]) -> None:
 class NanocachedClient:
     def __init__(self) -> None:  # use `await NanocachedClient.connect(...)`
         self._closed = False
+        # Set by close() (issue #2342): a detached replica follow-up still
+        # waiting for its primary's answer stops waiting and sends nothing.
+        self._closing = asyncio.Event()
         self._single: Connection | None = None
         self._single_address: str | None = None
         self._members: dict[str, _Member] = {}
@@ -2578,10 +2581,15 @@ class NanocachedClient:
             if detached:
                 # After the passes, so the claim sees what the retry pass
                 # sent and does not send it again.
-                await tracker.passes_done.wait()
-                await self._send_set_keys_to_added_owners(
-                    namespace, refused, key_bytes_list, value_bytes_list, ttl_seconds, tracker.sent
-                )
+                if await self._settled_unless_closed(tracker.passes_done):
+                    await self._send_set_keys_to_added_owners(
+                        namespace,
+                        refused,
+                        key_bytes_list,
+                        value_bytes_list,
+                        ttl_seconds,
+                        tracker.sent,
+                    )
             else:
                 tracker.replica_refused.extend(refused)
             return leg_retry
@@ -3061,10 +3069,10 @@ class NanocachedClient:
             # Issue #2308, as in _multi_set_pass(): awaited legs leave their
             # refusals for _touch_many, detached ones follow up themselves.
             if detached:
-                await state.passes_done.wait()
-                await self._send_touch_keys_to_added_owners(
-                    namespace, refused, key_bytes_list, ttl_seconds, state.sent
-                )
+                if await self._settled_unless_closed(state.passes_done):
+                    await self._send_touch_keys_to_added_owners(
+                        namespace, refused, key_bytes_list, ttl_seconds, state.sent
+                    )
             else:
                 state.replica_refused.extend(refused)
             return leg_retry
@@ -3626,6 +3634,7 @@ class NanocachedClient:
             _warn("nanocached: close() called again on an already-closed client")
             return
         self._closed = True
+        self._closing.set()
         if self._keepalive_task is not None:
             self._keepalive_task.cancel()
 
@@ -4139,8 +4148,7 @@ class NanocachedClient:
             if fan is None:
                 return
             if detached:
-                await fan.settled.wait()
-                if fan.primary_ok:
+                if await self._settled_unless_closed(fan.settled) and fan.primary_ok:
                     await self._send_to_added_owners(fan)
             else:
                 fan.refused = True
@@ -4231,6 +4239,28 @@ class NanocachedClient:
         self._warn_unexpected(
             await asyncio.gather(*(leg(name) for name in added), return_exceptions=True)
         )
+
+    async def _settled_unless_closed(self, settled: asyncio.Event) -> bool:
+        """Issue #2342: what a detached replica follow-up waits on before it
+        sends (its primary's answer, or a batch's passes), cut short by
+        close(). close() drains the detached legs before it closes any
+        connection, and closing them is what would fail a primary that has
+        not answered, so a leg left waiting would hold close() for the
+        primary's whole request timeout. Returns whether to go on: only if
+        ``settled`` was set and close() has not started — a closing client
+        does not refresh, so the follow-up would send nothing anyway."""
+        if not settled.is_set() and not self._closed:
+            waits = [
+                asyncio.ensure_future(settled.wait()),
+                asyncio.ensure_future(self._closing.wait()),
+            ]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for wait in waits:
+                    wait.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
+        return settled.is_set() and not self._closed
 
     def _left_the_list(self, name: str, error: BaseException | None) -> bool:
         """Issue #2332: whether a replica leg to ``name`` that failed with

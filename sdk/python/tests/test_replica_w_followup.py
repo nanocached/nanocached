@@ -411,6 +411,62 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
             self.discovery.list_count, fetches, "a still-listed member was followed up"
         )
 
+    # Issue #2342: close() does not wait out the primary's request timeout
+    # for a detached follow-up still waiting on the primary's answer.
+
+    async def assert_close_is_prompt(self, client, call) -> None:
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(client.close(), 5)
+        self.client = None
+        self.assertLess(asyncio.get_running_loop().time() - started, 2)
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(call, 5)
+
+    async def test_close_does_not_wait_for_a_silent_primary_behind_a_refused_detached_leg(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect(fire_and_forget_replicas=True)
+        self.primary.go_silent_after_handshake()
+        self.replica.answer_wrong_node_on_set_once()
+        added = await self.swap_in_added()
+
+        call = asyncio.ensure_future(client.set(key, "v"))
+        await self.wait_for(lambda: self.replica.set_count >= 1, "the replica leg never arrived")
+        # The refused leg has had its answer before close() starts.
+        await asyncio.sleep(0.05)
+        await self.assert_close_is_prompt(client, call)
+        self.assertNotIn(key.encode(), added.store, "a closing client followed up")
+
+    async def test_close_does_not_wait_for_a_silent_primary_behind_a_refused_detached_batch_leg(
+        self,
+    ):
+        keys = keys_with_primary_zero(5)
+        for op in ["set_many", "touch_many"]:
+            with self.subTest(op):
+                client = await self.connect(fire_and_forget_replicas=True)
+                for key in keys:
+                    for node in [self.primary, self.replica]:
+                        node.store[key.encode()] = b"v"
+                self.primary.go_silent_after_handshake()
+                self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
+                added = await self.swap_in_added()
+
+                if op == "set_many":
+                    call = asyncio.ensure_future(client.set_many(dict.fromkeys(keys, "v")))
+                    arrived = lambda: self.replica.multi_set_count >= 1  # noqa: E731
+                else:
+                    call = asyncio.ensure_future(client.touch_many(keys, 30))
+                    arrived = lambda: len(self.replica.multi_touch_frames) >= 1  # noqa: E731
+                await self.wait_for(arrived, "the replica leg never arrived")
+                # The refused leg has had its answer before close() starts.
+                await asyncio.sleep(0.05)
+                await self.assert_close_is_prompt(client, call)
+                self.assertEqual(added.multi_set_count + len(added.multi_touch_frames), 0)
+                self.primary._silent = False
+                self.discovery.nodes = [
+                    (NAMES[0], self.primary.address),
+                    (NAMES[1], self.replica.address),
+                ]
+
 
 class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):
     async def test_two_refusing_fire_and_forget_replicas_send_to_the_added_owner_once(self):
