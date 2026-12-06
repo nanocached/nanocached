@@ -8505,7 +8505,13 @@ impl FollowUpGate {
 }
 
 /// Whether `request` writes the keys it touches, for `FollowUpGate`: every
-/// request but a read and a touch that does not expire.
+/// request but a read and a touch that does not expire. Decided at
+/// admission, so an `i`/`k`/`x` that turns out to write nothing (a failed
+/// condition, a missing key) counts too: the follow-up it kept a key out of
+/// cannot wait for its verdict without every later registration carrying
+/// the gates before it, which a pipelined run of increments would pile up.
+/// The key is then left without the earlier request's copy on the added
+/// owner, as before issue #2308.
 fn writes_its_keys(request: &Request) -> bool {
     match request {
         Request::Get { .. } | Request::MultiGet { .. } => false,
