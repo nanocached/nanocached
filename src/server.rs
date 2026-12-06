@@ -41642,16 +41642,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn send_heartbeats_retries_after_the_discovery_server_is_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let discovery_addr = listener.local_addr().unwrap().to_string();
-        // Close the listener immediately so the first connect attempt fails,
-        // then bind a fresh listener on the same address for the retry.
-        drop(listener);
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let discovery_addr = socket.local_addr().unwrap().to_string();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let heartbeat_task = tokio::spawn(send_heartbeats(
             HeartbeatConfig {
-                discovery_addrs: vec![discovery_addr.clone()],
+                discovery_addrs: vec![discovery_addr],
                 port: 8356,
                 interval: Duration::from_millis(20),
                 auth_secret: None,
@@ -41670,7 +41668,7 @@ mod tests {
 
         sleep(Duration::from_millis(50)).await;
 
-        let listener = TcpListener::bind(&discovery_addr).await.unwrap();
+        let listener = socket.listen(1).unwrap();
         let accepted = timeout(Duration::from_secs(2), listener.accept()).await;
 
         shutdown_tx.send_replace(true);
