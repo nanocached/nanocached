@@ -2561,7 +2561,9 @@ class NanocachedClient:
                 # which it was for the primary.
                 if not primary:
                     self._replica_write_failures += 1
-                    if entry is WRONG_NODE:
+                    # Issue #2332: a leg that failed on a member the list
+                    # has since dropped is followed up like a refusal.
+                    if entry is WRONG_NODE or self._left_the_list(name, error):
                         refused.append(idx)
                 else:
                     if entry is WRONG_NODE:
@@ -3035,7 +3037,9 @@ class NanocachedClient:
                 if not primary:
                     if not answered:
                         self._replica_write_failures += 1
-                    if pos < resolved and entries[pos] is WRONG_NODE:
+                    if (pos < resolved and entries[pos] is WRONG_NODE) or (
+                        pos >= resolved and self._left_the_list(name, error)
+                    ):
                         refused.append(idx)
                     continue
                 if answered:
@@ -3141,9 +3145,11 @@ class NanocachedClient:
             for pos, idx in enumerate(leg_indices):
                 if pos >= resolved or entries[pos] is WRONG_NODE:
                     self._replica_write_failures += 1
-                if pos < resolved and entries[pos] is WRONG_NODE:
+                if (pos < resolved and entries[pos] is WRONG_NODE) or (
+                    pos >= resolved and self._left_the_list(name, error)
+                ):
                     refused.append(idx)
-            # Issue #2308, as in _multi_touch_pass().
+            # Issues #2308 and #2332, as in _multi_touch_pass().
             if detached:
                 await self._send_touch_keys_to_added_owners(
                     namespace, refused, key_bytes_list, 0, state.sent
@@ -4123,24 +4129,29 @@ class NanocachedClient:
         in a returned task's result. ``synchronous`` returns every leg to be
         awaited, even with fire_and_forget_replicas.
 
-        A leg that answers ``W`` (issue #2308) is followed up through
-        ``fan``: a detached leg runs _send_to_added_owners itself, an
-        awaited one sets ``fan.refused`` for the caller's
-        _finish_replica_writes."""
+        A leg that answers ``W`` (issue #2308), or fails with a connection
+        error on a member the list no longer names (issue #2332), is
+        followed up through ``fan``: a detached leg runs
+        _send_to_added_owners itself, an awaited one sets ``fan.refused``
+        for the caller's _finish_replica_writes."""
+
+        async def follow_up(detached: bool) -> None:
+            if fan is None:
+                return
+            if detached:
+                await fan.settled.wait()
+                if fan.primary_ok:
+                    await self._send_to_added_owners(fan)
+            else:
+                fan.refused = True
 
         async def replica_write(name: str, detached: bool) -> None:
             try:
                 await op(await self._member_connection(name))
             except WrongNodeError:
                 self._replica_write_failures += 1
-                if fan is not None:
-                    if detached:
-                        await fan.settled.wait()
-                        if fan.primary_ok:
-                            await self._send_to_added_owners(fan)
-                    else:
-                        fan.refused = True
-            except _SWALLOWABLE_ERRORS:
+                await follow_up(detached)
+            except _SWALLOWABLE_ERRORS as error:
                 # Swallowed by design (client-side replication): a dead or disagreeing
                 # replica leaves the key under-replicated until the next
                 # node-list refresh, never fails the write. Counted in
@@ -4149,8 +4160,11 @@ class NanocachedClient:
                 # background write — both paths share this function. A
                 # genuine programming error still escapes this except
                 # clause (see the callers' own handling of a returned
-                # task's outcome).
+                # task's outcome). A connection error on a member the list
+                # has since dropped is followed up like a `W` (issue #2332).
                 self._replica_write_failures += 1
+                if self._left_the_list(name, error):
+                    await follow_up(detached)
 
         replica_tasks: list[asyncio.Task[None]] = []
         for name in names:
@@ -4216,6 +4230,21 @@ class NanocachedClient:
 
         self._warn_unexpected(
             await asyncio.gather(*(leg(name) for name in added), return_exceptions=True)
+        )
+
+    def _left_the_list(self, name: str, error: BaseException | None) -> bool:
+        """Issue #2332: whether a replica leg to ``name`` that failed with
+        ``error`` is followed up like one answered ``W``. A refresh that
+        drops a member closes its connection, failing the legs in flight
+        on it; the member had left, so it would have answered ``W``. Only
+        a connection error counts (not a node's ``En``), and only once the
+        list no longer names the member: a leg to a member still listed
+        (a dead node discovery has not dropped yet) is left short, as
+        before."""
+        return (
+            isinstance(error, (ConnectionError, OSError))
+            and not _rejected_by_server(error)
+            and name not in self._members
         )
 
     @staticmethod
