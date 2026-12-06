@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -13,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -26,7 +28,8 @@ import org.nanocached.NanocachedClient.Address;
 
 /**
  * Issue #2308: a replica leg that answers {@code W} refreshes the node list once and sends the
- * write to the owners the refreshed list adds.
+ * write to the owners the refreshed list adds. Issue #2332: so does one that fails with a
+ * connection error because a refresh dropped its member (and closed that member's connection).
  */
 @Timeout(30)
 class ReplicaWFollowUpTest {
@@ -381,6 +384,141 @@ class ReplicaWFollowUpTest {
             for (String key : keys) assertTrue(holds(node, key), key + " missing on a new owner");
             assertEquals(1, node.multiSetCount.get());
         }
+    }
+
+    // Issue #2332: a leg failed by the refresh that dropped its member.
+
+    /**
+     * The replica has taken the leg's frame and does not answer; discovery has replaced it. A
+     * forced refresh installs the new list and closes the replica's connection, failing the leg.
+     */
+    private static void dropTheReplicaMidLeg(NanocachedClient client, java.util.function.BooleanSupplier arrived)
+            throws Exception {
+        waitFor(arrived, "the replica leg to reach the replica");
+        Method refresh = NanocachedClient.class.getDeclaredMethod("maybeRefresh", boolean.class);
+        refresh.setAccessible(true);
+        refresh.invoke(client, true);
+    }
+
+    /** Runs {@code call} on another thread, since it blocks until the test drops the replica. */
+    private static <T> CompletableFuture<T> inBackground(java.util.concurrent.Callable<T> call) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return call.call();
+            } catch (Exception error) {
+                throw new java.util.concurrent.CompletionException(error);
+            }
+        });
+    }
+
+    @Test
+    void aSetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        replica.goSilentAfterHandshake();
+        MockNode added = swapInAdded();
+
+        CompletableFuture<Void> call = inBackground(() -> {
+            client.set(key, "v");
+            return null;
+        });
+        dropTheReplicaMidLeg(client, () -> replica.setFrames.get() >= 1);
+        call.get(5, TimeUnit.SECONDS);
+        assertEquals("v", valueOn(added, key));
+        assertTrue(holds(primary, key));
+        assertEquals(1, client.stats().replicaWriteFailures());
+    }
+
+    @Test
+    void aDeleteWhoseReplicaIsDroppedMidLegReachesTheAddedOwner() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        client.set(key, "v");
+        replica.goSilentAfterHandshake();
+        MockNode added = swapInAdded();
+        added.store.put(key, "stale".getBytes(StandardCharsets.UTF_8));
+
+        CompletableFuture<Boolean> call = inBackground(() -> client.delete(key));
+        dropTheReplicaMidLeg(client, () -> replica.deleteFrames.get() >= 1);
+        assertTrue(call.get(5, TimeUnit.SECONDS));
+        assertFalse(holds(added, key), "the added owner kept the deleted key");
+        assertFalse(holds(primary, key));
+    }
+
+    @Test
+    void aFireAndForgetLegDroppedMidLegFollowsUpInTheBackground() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(true);
+        replica.goSilentAfterHandshake();
+        MockNode added = swapInAdded();
+
+        client.set(key, "v");
+        dropTheReplicaMidLeg(client, () -> replica.setFrames.get() >= 1);
+        waitFor(() -> holds(added, key), "the detached leg's follow-up");
+    }
+
+    @Test
+    void aBatchedSetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner() throws Exception {
+        // More keys than one o frame takes: the chunks after the held one
+        // are never sent, and their keys must reach the added owner too.
+        List<String> keys = keysWithPrimaryZero(1000);
+        NanocachedClient client = connect(false);
+        replica.goSilentAfterHandshake();
+        MockNode added = swapInAdded();
+
+        CompletableFuture<Void> call = inBackground(() -> {
+            client.setMany(valuesFor(keys));
+            return null;
+        });
+        dropTheReplicaMidLeg(client, () -> replica.multiSetCount.get() >= 1);
+        call.get(5, TimeUnit.SECONDS);
+        assertEquals(1, replica.multiSetCount.get(), "the replica was sent more than the held chunk");
+        for (String key : keys) assertTrue(holds(added, key), key + " missing on the added owner");
+    }
+
+    @Test
+    void aBatchedTouchWhoseReplicaIsDroppedMidLegReachesTheAddedOwner() throws Exception {
+        aBatchedTouchWhoseReplicaIsDroppedMidLeg(30);
+    }
+
+    @Test
+    void anExpiringBatchedTouchWhoseReplicaIsDroppedMidLegReachesTheAddedOwner() throws Exception {
+        aBatchedTouchWhoseReplicaIsDroppedMidLeg(0);
+    }
+
+    private void aBatchedTouchWhoseReplicaIsDroppedMidLeg(long ttl) throws Exception {
+        List<String> keys = keysWithPrimaryZero(20);
+        NanocachedClient client = connect(false);
+        client.setMany(valuesFor(keys));
+        replica.goSilentAfterHandshake();
+        MockNode added = swapInAdded();
+
+        CompletableFuture<Void> call = inBackground(() -> {
+            client.touchMany(keys, ttl);
+            return null;
+        });
+        dropTheReplicaMidLeg(client, () -> replica.multiTouchFrames.size() >= 1);
+        call.get(5, TimeUnit.SECONDS);
+        assertEquals(1, added.multiTouchFrames.size(), added.multiTouchFrames.toString());
+        MockNode.MultiTouchFrame frame = added.multiTouchFrames.get(0);
+        assertEquals(
+                keys.stream().sorted().toList(), frame.keys().stream().sorted().toList());
+        assertEquals(ttl, frame.ttl());
+    }
+
+    @Test
+    void aLegWhoseConnectionDropsWhileItsMemberStaysListedIsNotFollowedUp() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(false);
+        // Every S resets the connection: the leg and its one redial both
+        // fail with a connection error, and the replica stays listed.
+        replica.failSets();
+        int fetches = discovery.connectionCount.get();
+
+        client.set(key, "v");
+        assertTrue(replica.setFrames.get() >= 1, "the replica leg never arrived");
+        assertEquals(1, client.stats().replicaWriteFailures());
+        assertEquals(fetches, discovery.connectionCount.get(), "a still-listed member was followed up");
     }
 
     /**
