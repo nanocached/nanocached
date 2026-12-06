@@ -5878,16 +5878,32 @@ impl BatchFollowUp {
 /// since a displaced replica refuses its whole share of a batch. One round:
 /// a key a follow-up leg does not store is only logged and counted, like
 /// any replica leg.
+///
+/// `gate` as in `send_to_added_owners`, per key; the later requests it holds
+/// back wait until the follow-up's replies are in.
 async fn follow_up_refused_batch(
     context: &ProxyContext,
-    namespace: &[u8],
-    keys: &[Bytes],
+    (namespace, keys): (&[u8], &[Bytes]),
     follow_up: &mut BatchFollowUp,
     (frame, expect, what): (impl Fn(&[usize]) -> Bytes, Expect, &str),
+    gate: Option<&FollowUpGate>,
 ) {
     if follow_up.refused.is_empty() {
         return;
     }
+    let _turn = match gate {
+        Some(gate) => {
+            let (signal, superseded) = gate.begin();
+            follow_up
+                .refused
+                .retain(|&position| !superseded.covers(&keys[position]));
+            if follow_up.refused.is_empty() {
+                return;
+            }
+            Some(signal)
+        }
+        None => None,
+    };
     force_refresh(context).await;
     let Some(ring) = current_ring(context) else {
         return;
@@ -5941,12 +5957,26 @@ async fn follow_up_refused_batch(
 /// may never have been sent it. One forced refresh, then `frame` to every
 /// owner of the refreshed ring not in `sent`. One round: a follow-up leg
 /// that fails or answers `W` is only logged and counted.
+///
+/// `gate` is the request's `FollowUpGate` when its replica legs are in the
+/// connection's order (issue #2341): the follow-up is then dropped if a
+/// later request on the connection has written the key since, and a later
+/// request waits for its frames to be enqueued otherwise.
 async fn send_to_added_owners(
     context: &ProxyContext,
     (namespace, key): (&[u8], &[u8]),
     (frame, expect, what): (Bytes, Expect, &str),
     sent: &[String],
+    gate: Option<&FollowUpGate>,
 ) {
+    let mut turn = None;
+    if let Some(gate) = gate {
+        let (signal, superseded) = gate.begin();
+        if superseded.covers(key) {
+            return;
+        }
+        turn = Some(signal);
+    }
     force_refresh(context).await;
     let Some(ring) = current_ring(context) else {
         return;
@@ -5960,7 +5990,7 @@ async fn send_to_added_owners(
     if added.is_empty() {
         return;
     }
-    fan_out_to_replicas(context, &added, frame, expect, what, None).await;
+    fan_out_to_replicas(context, &added, frame, expect, what, turn).await;
 }
 
 async fn finish_multi_set(
@@ -6040,8 +6070,7 @@ async fn finish_multi_set(
     // answered.
     follow_up_refused_batch(
         context,
-        namespace,
-        keys,
+        (namespace, keys),
         &mut follow_up,
         (
             |positions: &[usize]| {
@@ -6053,6 +6082,7 @@ async fn finish_multi_set(
             Expect::MultiAck,
             "multi-set (follow-up)",
         ),
+        None,
     )
     .await;
 
@@ -6356,6 +6386,7 @@ async fn finish_multi_touch(
     let mut unknown = false;
     let mut replica_legs = ReplicaLegTally::default();
     let mut follow_up = BatchFollowUp::new(batch.keys.len());
+    let gate = follow_up_gate(signal.as_ref());
     for (group, reply) in groups.into_iter().zip(pending) {
         unknown |= settle_multi_touch_group(
             &group,
@@ -6407,8 +6438,7 @@ async fn finish_multi_touch(
     // before the client is answered.
     follow_up_refused_batch(
         context,
-        batch.namespace,
-        batch.keys,
+        (batch.namespace, batch.keys),
         &mut follow_up,
         (
             |positions: &[usize]| {
@@ -6419,6 +6449,7 @@ async fn finish_multi_touch(
             Expect::MultiTouch,
             "multi-touch (follow-up)",
         ),
+        gate.as_deref(),
     )
     .await;
     if unknown {
@@ -6802,8 +6833,14 @@ async fn finish_write(
                 // primary `W` or failure re-fans over the refreshed ring
                 // instead, which reaches the added owners itself.
                 let (frame, expect) = write_frame(namespace, key, write_ref);
-                send_to_added_owners(context, (namespace, key), (frame, expect, "write"), &owners)
-                    .await;
+                send_to_added_owners(
+                    context,
+                    (namespace, key),
+                    (frame, expect, "write"),
+                    &owners,
+                    None,
+                )
+                .await;
             }
             Ok(answer)
         }
@@ -6843,8 +6880,14 @@ async fn refan_write(
             if write.is_none() {
                 delete_on_other_owners(context, namespace, key, primary, signal).await;
             } else if refused {
-                send_to_added_owners(context, (namespace, key), (frame, expect, "write"), &owners)
-                    .await;
+                send_to_added_owners(
+                    context,
+                    (namespace, key),
+                    (frame, expect, "write"),
+                    &owners,
+                    None,
+                )
+                .await;
             }
             Ok(answer)
         }
@@ -6877,6 +6920,7 @@ async fn delete_on_other_owners(
         return;
     }
     let frame = frame_delete(namespace, key);
+    let gate = follow_up_gate(signal.as_ref());
     if fan_out_to_replicas(
         context,
         &others,
@@ -6896,6 +6940,7 @@ async fn delete_on_other_owners(
             (namespace, key),
             (frame, Expect::Deleted, "delete"),
             &sent,
+            gate.as_deref(),
         )
         .await;
     }
@@ -7000,6 +7045,7 @@ async fn expire_on_other_owners(
         return;
     }
     let plain = frame_touch(namespace, key, Some(0), false);
+    let gate = follow_up_gate(signal.as_ref());
     if fan_out_to_replicas(
         context,
         &others,
@@ -7018,6 +7064,7 @@ async fn expire_on_other_owners(
             (namespace, key),
             (plain, Expect::Touch, "touch"),
             &sent,
+            gate.as_deref(),
         )
         .await;
     }
@@ -7150,6 +7197,7 @@ async fn finish_touch(
                     (namespace, key),
                     (plain, Expect::Touch, "touch"),
                     &owners,
+                    None,
                 )
                 .await;
             }
@@ -7231,6 +7279,7 @@ async fn refan_touch(
                     (namespace, key),
                     (plain, Expect::Touch, "touch"),
                     &owners,
+                    None,
                 )
                 .await;
             }
@@ -7383,6 +7432,7 @@ async fn answer_after_fan_out(
     (replicate, enqueued): (Option<ReplicaResult>, Option<OrderSignal>),
 ) -> Vec<u8> {
     if let Some(result) = replicate {
+        let gate = follow_up_gate(enqueued.as_ref());
         let replicas = replica_addresses(owners);
         let refused = fan_out_to_replicas(
             context,
@@ -7400,6 +7450,7 @@ async fn answer_after_fan_out(
                 (namespace, key),
                 (result.frame, result.expect, result.what),
                 owners,
+                gate.as_deref(),
             )
             .await;
         }
@@ -8325,6 +8376,9 @@ type OrderWait = watch::Receiver<()>;
 /// failure, timeout, cancellation — can leave a waiter behind.
 struct OrderSignal {
     _released: watch::Sender<()>,
+    /// The request's `FollowUpGate`, for a request whose replica legs are in
+    /// the order (`ConnectionOrder::admit`).
+    gate: Option<Arc<FollowUpGate>>,
 }
 
 fn order_signal() -> (OrderSignal, OrderWait) {
@@ -8332,9 +8386,138 @@ fn order_signal() -> (OrderSignal, OrderWait) {
     (
         OrderSignal {
             _released: released,
+            gate: None,
         },
         wait,
     )
+}
+
+/// The gate of the request `signal` releases, if it has one. Taken before
+/// the signal is handed to the legs that drop it.
+fn follow_up_gate(signal: Option<&OrderSignal>) -> Option<Arc<FollowUpGate>> {
+    signal.and_then(|signal| signal.gate.clone())
+}
+
+/// Issue #2341: keeps a replica-`W` follow-up (issue #2308) in a client
+/// connection's order. The replica legs of an `i`/`k`/`x` result, a delete
+/// or an expiring touch are in the order (`ConnectionOrder`), but whether
+/// one of them is refused is known only from its reply, after the order has
+/// let a later request on the key go. Sent then, the follow-up to the
+/// owners a refreshed ring adds could land on top of that later request,
+/// already routed by the new ring: a deleted key back, an older counter.
+///
+/// So each such request carries a gate, registered with it. A later request
+/// on the key that writes it (anything but a read or a touch that does not
+/// expire) records the key here while the gate is open: by the time the
+/// follow-up would go, the later write is already on its way to the owners
+/// (or follows up itself), and the follow-up leaves that key out. Once the
+/// follow-up has started, a later request on the key waits for its frames
+/// to be enqueued instead, as for any registration. Both happen under one
+/// lock, so a later request either is left out of the follow-up's keys or
+/// comes after its frames. A key left out has no copy on the added owner
+/// from this request, as before issue #2308, rather than an older one.
+struct FollowUpGate {
+    state: std::sync::Mutex<GateState>,
+}
+
+enum GateState {
+    /// No follow-up yet: the keys later requests have written since.
+    Open(Superseded),
+    /// The follow-up has started; released once its frames are enqueued.
+    FollowingUp(OrderWait),
+}
+
+/// The keys of a gated request that later requests have written.
+#[derive(Default)]
+enum Superseded {
+    #[default]
+    None,
+    /// `order_hash` of each key.
+    Keys(std::collections::HashSet<u64>),
+    /// A clear covered every key.
+    All,
+}
+
+impl Superseded {
+    fn add(&mut self, key: Option<u64>) {
+        match (key, &mut *self) {
+            (_, Superseded::All) => {}
+            (None, _) => *self = Superseded::All,
+            (Some(key), Superseded::Keys(keys)) => {
+                keys.insert(key);
+            }
+            (Some(key), Superseded::None) => {
+                *self = Superseded::Keys(std::iter::once(key).collect());
+            }
+        }
+    }
+
+    fn covers(&self, key: &[u8]) -> bool {
+        match self {
+            Superseded::None => false,
+            Superseded::Keys(keys) => keys.contains(&order_hash(key)),
+            Superseded::All => true,
+        }
+    }
+}
+
+impl FollowUpGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState::Open(Superseded::None)),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A later request on the connection touches `key` (`None`: every key
+    /// of the scope, a clear). Returns the follow-up's wait if it has
+    /// started and is still to be released; otherwise records `key` if the
+    /// request `writes` it.
+    fn later(&self, key: Option<u64>, writes: bool) -> Option<OrderWait> {
+        match &mut *self.lock() {
+            GateState::FollowingUp(wait) => order_pending(wait).then(|| wait.clone()),
+            GateState::Open(superseded) => {
+                if writes {
+                    superseded.add(key);
+                }
+                None
+            }
+        }
+    }
+
+    /// Starts the follow-up: later requests on the request's keys wait for
+    /// the returned signal from now on. Also returns the keys written since,
+    /// which the follow-up leaves out.
+    fn begin(&self) -> (OrderSignal, Superseded) {
+        let (signal, wait) = order_signal();
+        let previous = std::mem::replace(&mut *self.lock(), GateState::FollowingUp(wait));
+        let superseded = match previous {
+            GateState::Open(superseded) => superseded,
+            GateState::FollowingUp(_) => Superseded::None,
+        };
+        (signal, superseded)
+    }
+}
+
+/// Whether `request` writes the keys it touches, for `FollowUpGate`: every
+/// request but a read and a touch that does not expire. Decided at
+/// admission, so an `i`/`k`/`x` that turns out to write nothing (a failed
+/// condition, a missing key) counts too: the follow-up it kept a key out of
+/// cannot wait for its verdict without every later registration carrying
+/// the gates before it, which a pipelined run of increments would pile up.
+/// The key is then left without the earlier request's copy on the added
+/// owner, as before issue #2308.
+fn writes_its_keys(request: &Request) -> bool {
+    match request {
+        Request::Get { .. } | Request::MultiGet { .. } => false,
+        Request::Touch { ttl, .. } | Request::MultiTouch { ttl, .. } => expires_at_once(*ttl),
+        _ => true,
+    }
 }
 
 /// Whether `wait` is still to be released.
@@ -8420,7 +8603,7 @@ struct NamespaceOrder {
     /// `ORDER_MULTI_KEYS_MAX` keys: registered for the namespace as a whole
     /// instead of per key, so what a connection keeps of it does not grow
     /// with the request. A request on any key of the namespace waits for it.
-    wide: Option<OrderWait>,
+    wide: Option<Registration>,
     /// Keyed by `order_hash` of the key.
     keys: HashMap<u64, Registration>,
 }
@@ -8431,6 +8614,60 @@ struct Registration {
     /// Registered by an `i`/`k`/`x` whose primary frame was enqueued inline,
     /// in request order: another `i`/`k`/`x` may follow it inline.
     inline_primary: bool,
+    /// The `FollowUpGate`s a later request on the key has to reach (issue
+    /// #2341): the registering request's own, and those of the registration
+    /// it replaced that are still held, unless it wrote the key. A request
+    /// that writes the key has recorded it on those gates, or waits for
+    /// their follow-up, so a later one need not reach them again; one that
+    /// only reads it has not, and they stay reachable through it.
+    ///
+    /// Weak: only the request's driver holds its gate, so a gate is gone
+    /// once its follow-up can no longer start, however many registrations
+    /// (one per key of a batch) name it.
+    gates: Vec<Weak<FollowUpGate>>,
+}
+
+impl Registration {
+    /// What a later request touching `key` (`None`: the whole scope) has
+    /// to wait for here.
+    fn push_into(&self, pending: &mut Pending, key: Option<u64>, writes: bool) {
+        pending.push(&self.wait, self.inline_primary);
+        self.push_gates(pending, key, writes);
+    }
+
+    /// The gates' part of `push_into`.
+    fn push_gates(&self, pending: &mut Pending, key: Option<u64>, writes: bool) {
+        for gate in self.gates.iter().filter_map(Weak::upgrade) {
+            if let Some(wait) = gate.later(key, writes) {
+                pending.push(&wait, false);
+            }
+        }
+    }
+
+    /// Whether the registration still matters to a later request.
+    fn live(&self) -> bool {
+        order_pending(&self.wait) || self.gates.iter().any(|gate| gate.strong_count() > 0)
+    }
+
+    /// The gates a new registration has: `own`, and those of `replaced`
+    /// still held when `carry`.
+    fn carried_gates(
+        own: Option<&Arc<FollowUpGate>>,
+        replaced: Option<&Registration>,
+        carry: bool,
+    ) -> Vec<Weak<FollowUpGate>> {
+        let mut gates: Vec<Weak<FollowUpGate>> = own.map(Arc::downgrade).into_iter().collect();
+        if let Some(replaced) = replaced.filter(|_| carry) {
+            gates.extend(
+                replaced
+                    .gates
+                    .iter()
+                    .filter(|gate| gate.strong_count() > 0)
+                    .cloned(),
+            );
+        }
+        gates
+    }
 }
 
 /// What `ConnectionOrder::admit` collected for a request.
@@ -8566,8 +8803,13 @@ impl ConnectionOrder {
             };
         }
         let inline_primary = primary_evaluated && pending.only_inline_primary;
-        let (signal, wait) = order_signal();
-        self.register(request, wait, inline_primary);
+        let (mut signal, wait) = order_signal();
+        // Issue #2341: the requests whose replica legs are in the order keep
+        // a follow-up of them in it too.
+        if primary_evaluated || replicas_after_primary(request) {
+            signal.gate = Some(Arc::new(FollowUpGate::new()));
+        }
+        self.register_gated(request, wait, inline_primary, signal.gate.as_ref());
         OrderTicket {
             defer: !pending.waits.is_empty() && !inline_primary,
             waits: pending.waits,
@@ -8580,6 +8822,7 @@ impl ConnectionOrder {
         if self.namespaces.is_empty() && self.everything.is_none() {
             return pending;
         }
+        let writes = writes_its_keys(request);
         if let Some(wait) = &self.everything {
             pending.push(wait, false);
         }
@@ -8591,7 +8834,7 @@ impl ConnectionOrder {
             | Request::CasSet { namespace, key, .. }
             | Request::CasDelete { namespace, key, .. }
             | Request::Touch { namespace, key, .. } => {
-                self.push_keys(&mut pending, namespace, std::slice::from_ref(key));
+                self.push_keys(&mut pending, namespace, std::slice::from_ref(key), writes);
             }
             Request::MultiGet { namespace, keys }
             | Request::MultiSet {
@@ -8599,39 +8842,54 @@ impl ConnectionOrder {
             }
             | Request::MultiTouch {
                 namespace, keys, ..
-            } => self.push_keys(&mut pending, namespace, keys),
+            } => self.push_keys(&mut pending, namespace, keys, writes),
             Request::Clear { namespace } => {
                 if let Some(order) = self.namespaces.get(&order_hash(namespace)) {
-                    order.push_all(&mut pending);
+                    order.push_all(&mut pending, writes);
                 }
             }
             Request::ClearAll => {
                 for order in self.namespaces.values() {
-                    order.push_all(&mut pending);
+                    order.push_all(&mut pending, writes);
                 }
             }
         }
         pending
     }
 
-    fn push_keys(&self, pending: &mut Pending, namespace: &Bytes, keys: &[Bytes]) {
+    fn push_keys(&self, pending: &mut Pending, namespace: &Bytes, keys: &[Bytes], writes: bool) {
         let Some(order) = self.namespaces.get(&order_hash(namespace)) else {
             return;
         };
         if let Some(wait) = &order.clear {
             pending.push(wait, false);
         }
-        if let Some(wait) = &order.wide {
-            pending.push(wait, false);
+        if let Some(wide) = &order.wide {
+            pending.push(&wide.wait, false);
         }
         for key in keys {
-            if let Some(registration) = order.keys.get(&order_hash(key)) {
-                pending.push(&registration.wait, registration.inline_primary);
+            let key = order_hash(key);
+            if let Some(wide) = &order.wide {
+                wide.push_gates(pending, Some(key), writes);
+            }
+            if let Some(registration) = order.keys.get(&key) {
+                registration.push_into(pending, Some(key), writes);
             }
         }
     }
 
+    #[cfg(test)]
     fn register(&mut self, request: &Request, wait: OrderWait, inline_primary: bool) {
+        self.register_gated(request, wait, inline_primary, None);
+    }
+
+    fn register_gated(
+        &mut self,
+        request: &Request,
+        wait: OrderWait,
+        inline_primary: bool,
+        gate: Option<&Arc<FollowUpGate>>,
+    ) {
         self.registered += 1;
         match request {
             Request::Get { namespace, key }
@@ -8641,17 +8899,22 @@ impl ConnectionOrder {
             | Request::CasSet { namespace, key, .. }
             | Request::CasDelete { namespace, key, .. }
             | Request::Touch { namespace, key, .. } => {
-                self.namespaces
+                let keys = &mut self
+                    .namespaces
                     .entry(order_hash(namespace))
                     .or_default()
-                    .keys
-                    .insert(
-                        order_hash(key),
-                        Registration {
-                            wait,
-                            inline_primary,
-                        },
-                    );
+                    .keys;
+                let key = order_hash(key);
+                let gates =
+                    Registration::carried_gates(gate, keys.get(&key), !writes_its_keys(request));
+                keys.insert(
+                    key,
+                    Registration {
+                        wait,
+                        inline_primary,
+                        gates,
+                    },
+                );
             }
             Request::MultiGet { namespace, keys }
             | Request::MultiSet {
@@ -8664,23 +8927,40 @@ impl ConnectionOrder {
                 if keys.len() > ORDER_MULTI_KEYS_MAX {
                     // Whatever this request waited for is behind `wide`
                     // too: it waited for every earlier registration it
-                    // touched, and later requests wait for this one.
-                    order.wide = Some(wait);
+                    // touched, and later requests wait for this one. The
+                    // gates of the replaced `wide` are kept (issue #2341):
+                    // this request wrote only its own keys of the
+                    // namespace. Those of per-key registrations stay where
+                    // they are.
+                    let gates = Registration::carried_gates(gate, order.wide.as_ref(), true);
+                    order.wide = Some(Registration {
+                        wait,
+                        inline_primary: false,
+                        gates,
+                    });
                 } else {
                     self.registered += keys.len();
                     for key in keys {
+                        let key = order_hash(key);
+                        let gates = Registration::carried_gates(
+                            gate,
+                            order.keys.get(&key),
+                            !writes_its_keys(request),
+                        );
                         order.keys.insert(
-                            order_hash(key),
+                            key,
                             Registration {
                                 wait: wait.clone(),
                                 inline_primary: false,
+                                gates,
                             },
                         );
                     }
                 }
             }
             // The clear waited for everything in its scope, so waiting for
-            // the clear is waiting for all of it.
+            // the clear is waiting for all of it. It also wrote every key of
+            // the scope, which every gate there recorded (issue #2341).
             Request::Clear { namespace } => {
                 let order = self.namespaces.entry(order_hash(namespace)).or_default();
                 order.keys.clear();
@@ -8702,9 +8982,7 @@ impl ConnectionOrder {
     fn sweep(&mut self) {
         let mut live = 0;
         self.namespaces.retain(|_, order| {
-            order
-                .keys
-                .retain(|_, registration| order_pending(&registration.wait));
+            order.keys.retain(|_, registration| registration.live());
             if order
                 .clear
                 .as_ref()
@@ -8712,7 +8990,7 @@ impl ConnectionOrder {
             {
                 order.clear = None;
             }
-            if order.wide.as_ref().is_some_and(|wait| !order_pending(wait)) {
+            if order.wide.as_ref().is_some_and(|wide| !wide.live()) {
                 order.wide = None;
             }
             live += order.keys.len();
@@ -8731,15 +9009,15 @@ impl ConnectionOrder {
 }
 
 impl NamespaceOrder {
-    fn push_all(&self, pending: &mut Pending) {
+    fn push_all(&self, pending: &mut Pending, writes: bool) {
         if let Some(wait) = &self.clear {
             pending.push(wait, false);
         }
-        if let Some(wait) = &self.wide {
-            pending.push(wait, false);
+        if let Some(wide) = &self.wide {
+            wide.push_into(pending, None, writes);
         }
         for registration in self.keys.values() {
-            pending.push(&registration.wait, registration.inline_primary);
+            registration.push_into(pending, None, writes);
         }
     }
 }
@@ -12751,6 +13029,10 @@ mod tests {
         /// reply is held back — the primary being slow to answer an
         /// increment, which keeps the result off the replicas.
         hold_incr_reply: Arc<AtomicBool>,
+        /// Issue #2341: how long an `S`/`k` refused by `wrong_node_once`
+        /// waits before its `W` goes out — a replica slow to refuse, so a
+        /// request pipelined behind the write is dispatched first.
+        wrong_node_delay: Arc<StdMutex<Duration>>,
         /// Issue #1659: how many `G`/`g` frames (other than keep-alive
         /// probes) this node received.
         gets: Arc<AtomicUsize>,
@@ -12791,6 +13073,7 @@ mod tests {
                 close_when_idle_for: Arc::new(StdMutex::new(None)),
                 close_now: Arc::new(tokio::sync::Notify::new()),
                 hold_incr_reply: Arc::new(AtomicBool::new(false)),
+                wrong_node_delay: Arc::new(StdMutex::new(Duration::ZERO)),
                 gets: Arc::new(AtomicUsize::new(0)),
             };
             let store = Arc::clone(&node.store);
@@ -12823,6 +13106,7 @@ mod tests {
             let close_when_idle_for = Arc::clone(&node.close_when_idle_for);
             let close_now = Arc::clone(&node.close_now);
             let hold_incr_reply = Arc::clone(&node.hold_incr_reply);
+            let wrong_node_delay = Arc::clone(&node.wrong_node_delay);
             let gets = Arc::clone(&node.gets);
             tokio::spawn(async move {
                 loop {
@@ -12867,6 +13151,7 @@ mod tests {
                             close_when_idle_for: Arc::clone(&close_when_idle_for),
                             close_now: Arc::clone(&close_now),
                             hold_incr_reply: Arc::clone(&hold_incr_reply),
+                            wrong_node_delay: Arc::clone(&wrong_node_delay),
                             gets: Arc::clone(&gets),
                         },
                     ));
@@ -12956,6 +13241,7 @@ mod tests {
         close_when_idle_for: Arc<StdMutex<Option<Duration>>>,
         close_now: Arc<tokio::sync::Notify>,
         hold_incr_reply: Arc<AtomicBool>,
+        wrong_node_delay: Arc<StdMutex<Duration>>,
         gets: Arc<AtomicUsize>,
     }
 
@@ -13024,6 +13310,7 @@ mod tests {
             close_when_idle_for,
             close_now,
             hold_incr_reply,
+            wrong_node_delay,
             gets,
         } = state;
         let mut buf = BytesMut::new();
@@ -13274,6 +13561,10 @@ mod tests {
                         let key = body[ns_length..ns_length + key_length].to_vec();
                         let value = body[ns_length + key_length..].to_vec();
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            let pause = *wrong_node_delay.lock().unwrap();
+                            if !pause.is_zero() {
+                                sleep(pause).await;
+                            }
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -13406,6 +13697,10 @@ mod tests {
                         let key = body[ns_length..ns_length + key_length].to_vec();
                         let value = body[ns_length + key_length..].to_vec();
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            let pause = *wrong_node_delay.lock().unwrap();
+                            if !pause.is_zero() {
+                                sleep(pause).await;
+                            }
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -15799,6 +16094,58 @@ mod tests {
             added.entry(b"", key.as_bytes()),
             None,
             "the added owner kept the deleted key"
+        );
+    }
+
+    /// Issue #2341: the increment's result is refused by the old replica
+    /// after a delete pipelined behind it was already routed by the
+    /// refreshed ring. The follow-up to the added owner must not land on
+    /// top of that delete.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delete_pipelined_behind_a_refused_increment_is_not_undone_by_its_follow_up() {
+        let cluster = FollowUpCluster::start(1).await;
+        let key = cluster.keys[0].clone();
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+        stream.write_all(&set_request(&key, "41")).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        cluster
+            .replica
+            .wrong_node_once
+            .store(true, Ordering::SeqCst);
+        *cluster.replica.wrong_node_delay.lock().unwrap() = Duration::from_millis(400);
+        let added = cluster.swap_in_added().await;
+
+        stream
+            .write_all(format!("i 0 {} 1\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while cluster.primary.incrs.load(Ordering::SeqCst) == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the primary applies the increment");
+        // Another refresh (a periodic fetch, another connection's `W`)
+        // publishes the new ring while the old replica has yet to answer.
+        force_refresh(&cluster.context).await;
+        stream
+            .write_all(format!("D {}\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "I 2");
+        read_exact_into(&mut stream, &mut buf, 2).await.unwrap();
+        assert_eq!(&buf.split_to(2)[..], b"42");
+        // `N` when the refreshed ring ranks the added node first: it never
+        // had the key, and the delete reaches node-a as the other owner.
+        let deleted = read_line(&mut stream, &mut buf).await.unwrap();
+        assert!(deleted == "D" || deleted == "N", "{deleted}");
+        assert_eq!(cluster.primary.entry(b"", key.as_bytes()), None);
+        assert_eq!(
+            added.entry(b"", key.as_bytes()),
+            None,
+            "the increment's follow-up brought the deleted key back on the added owner"
         );
     }
 
@@ -18278,6 +18625,135 @@ mod tests {
             "clear-all" => Request::ClearAll,
             _ => unreachable!(),
         }
+    }
+
+    /// The `FollowUpGate` of a gated request's ticket.
+    fn ticket_gate(ticket: &OrderTicket) -> Arc<FollowUpGate> {
+        follow_up_gate(ticket.signal.as_ref()).expect("a gated request")
+    }
+
+    fn registration<'a>(order: &'a ConnectionOrder, key: &[u8]) -> &'a Registration {
+        &order.namespaces[&order_hash(b"")].keys[&order_hash(key)]
+    }
+
+    // Issue #2341: a write let go by the order before the follow-up starts
+    // keeps its key out of the follow-up.
+    #[test]
+    fn a_write_admitted_before_the_follow_up_leaves_its_key_out() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        let gate = ticket_gate(&incr);
+        // The replica legs are enqueued: the order lets later requests go.
+        drop(incr);
+        let set = order.admit(&order_request("set", "k"));
+        assert!(set.waits.is_empty() && !set.defer);
+
+        let (_turn, superseded) = gate.begin();
+        assert!(superseded.covers(b"k"));
+        assert!(!superseded.covers(b"other"));
+    }
+
+    #[test]
+    fn a_read_neither_leaves_the_key_out_nor_hides_the_gate_from_a_later_write() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        let gate = ticket_gate(&incr);
+        // Behind the incr, the get is registered in its place.
+        let get = order.admit(&order_request("get", "k"));
+        assert!(get.signal.is_some());
+        assert_eq!(registration(&order, b"k").gates.len(), 1);
+        drop((incr, get));
+        assert!(matches!(&*gate.lock(), GateState::Open(Superseded::None)));
+
+        let set = order.admit(&order_request("set", "k"));
+        assert!(set.waits.is_empty());
+        let (_turn, superseded) = gate.begin();
+        assert!(superseded.covers(b"k"));
+    }
+
+    #[test]
+    fn a_request_admitted_once_the_follow_up_has_started_waits_for_its_frames() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        let gate = ticket_gate(&incr);
+        drop(incr);
+        let (turn, superseded) = gate.begin();
+        assert!(!superseded.covers(b"k"));
+
+        let get = order.admit(&order_request("get", "k"));
+        assert!(get.defer);
+        assert_eq!(get.waits.len(), 1);
+        let other = order.admit(&order_request("get", "other"));
+        assert!(other.waits.is_empty());
+
+        drop(turn);
+        assert!(!order_pending(&get.waits[0]));
+    }
+
+    #[test]
+    fn a_clear_leaves_every_key_out_of_the_follow_up() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        let gate = ticket_gate(&incr);
+        drop(incr);
+        let _clear = order.admit(&order_request("clear", ""));
+        let (_turn, superseded) = gate.begin();
+        assert!(superseded.covers(b"k") && superseded.covers(b"any"));
+    }
+
+    #[test]
+    fn a_run_of_writes_on_one_key_does_not_pile_up_gates() {
+        let mut order = ConnectionOrder::new();
+        let tickets: Vec<OrderTicket> = (0..3)
+            .map(|_| order.admit(&order_request("incr", "k")))
+            .collect();
+        assert_eq!(registration(&order, b"k").gates.len(), 1);
+        drop(tickets);
+    }
+
+    #[test]
+    fn a_released_registration_is_kept_while_its_gate_is_held() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        let gate = ticket_gate(&incr);
+        drop(incr);
+        order.sweep();
+        assert!(!registration(&order, b"k").gates.is_empty());
+
+        drop(gate);
+        order.sweep();
+        assert!(order.namespaces.is_empty());
+    }
+
+    #[test]
+    fn the_registrations_of_an_expiring_batch_touch_are_swept_once_its_driver_is_done() {
+        let mut order = ConnectionOrder::new();
+        let touch = order.admit(&Request::MultiTouch {
+            namespace: Bytes::new(),
+            keys: vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+            ttl: Some(0),
+            get: false,
+        });
+        let gate = ticket_gate(&touch);
+        drop(touch);
+        order.sweep();
+        assert_eq!(order.namespaces[&order_hash(b"")].keys.len(), 2);
+
+        drop(gate);
+        order.sweep();
+        assert!(order.namespaces.is_empty());
+    }
+
+    #[test]
+    fn only_the_requests_whose_replica_legs_are_in_the_order_carry_a_gate() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        assert!(follow_up_gate(incr.signal.as_ref()).is_some());
+        // Behind it, a set is registered too, but its replica legs are
+        // enqueued with it, outside what the order keeps.
+        let set = order.admit(&order_request("set", "k"));
+        assert!(set.signal.is_some());
+        assert!(follow_up_gate(set.signal.as_ref()).is_none());
     }
 
     #[test]

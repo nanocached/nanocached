@@ -62,7 +62,13 @@ with its language's adapters.
   frame, once the batch's passes are over). Only after the primary has
   answered: a primary `W` or failure re-fans over the refreshed ring, which
   reaches those owners itself. One round; a follow-up leg that fails or is
-  refused is logged and counted like any replica leg. (#2308)
+  refused is logged and counted like any replica leg. (#2308) The follow-up
+  of a replica leg that is in the client connection's order (the result of
+  `i`, `k` and `x`, a delete, an expiring touch) stays in it: a later request
+  on the same connection that writes the key and was already let through
+  keeps that key out of the follow-up, which would otherwise land on top of
+  it (a deleted key back on an added owner), and a request that comes once
+  the follow-up has started waits for its frames. (#2341)
 
 - `ci`: `tools/release-all.sh` takes an optional list of languages after the
   version (`server`, `rust`, `python`, `go`, `java`, `typescript`, `dotnet`)
