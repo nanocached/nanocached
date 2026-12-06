@@ -27,8 +27,10 @@ with its language's adapters.
   clear it receives after the leave is applied but no longer forwarded. If
   the writes do not drain in time, or the leave is slow to be acknowledged,
   the held writes are let through and forwarded until the leave is out, as
-  before; if no discovery replica acknowledges the leave, for the rest of the
-  budget. A client whose SDK drops a replica leg's `W` (SDKs up to 0.7.0)
+  before; if no discovery replica acknowledges the leave, or one that took the
+  connection does not acknowledge it while another does, for the rest of the
+  budget (a replica that cannot be reached at all is not waited for). (#2344)
+  A client whose SDK drops a replica leg's `W` (SDKs up to 0.7.0)
   does not reach the new owner of a key the leaving node held as a
   replica; upgrade the SDKs before relying on it. (#2289)
 
