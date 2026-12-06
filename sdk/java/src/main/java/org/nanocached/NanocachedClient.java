@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -766,6 +767,9 @@ public final class NanocachedClient implements AutoCloseable {
     // check-then-set race Connection.poison() avoids via synchronized).
     private final java.util.concurrent.atomic.AtomicBoolean closeCalled =
             new java.util.concurrent.atomic.AtomicBoolean();
+    // Completed by close() (issue #2342): a detached replica follow-up still
+    // waiting for its primary's answer stops waiting and sends nothing.
+    private final CompletableFuture<Void> closing = new CompletableFuture<>();
     // volatile so a reader sees a redial's new Connection right away.
     // redialLocks (per-slot monitors) give mutual exclusion for the
     // redial itself, but a monitor only guarantees visibility to threads
@@ -3499,7 +3503,7 @@ public final class NanocachedClient implements AutoCloseable {
      * awaited leg; the caller follows up once the primary has answered. A detached leg waits for
      * {@code primaryOk} and follows up only if it is true: a failed primary is retried over the
      * refreshed list, which reaches the added owners itself. The caller must settle it on every
-     * path, or a detached leg would wait until close() gives up on it.
+     * path, or a detached leg would wait until close() starts (issue #2342).
      */
     private static final class ReplicaFanout {
         final Set<String> sent = ConcurrentHashMap.newKeySet();
@@ -3897,7 +3901,7 @@ public final class NanocachedClient implements AutoCloseable {
                     List<Integer> refused =
                             runMultiTouchLeg(backgroundNamespace, leg, backgroundKeys, wireTtl, retry, state);
                     if (refused.isEmpty()) return;
-                    state.passesDone.join();
+                    if (!settledUnlessClosing(state.passesDone)) return;
                     sendTouchKeysToAddedOwners(backgroundNamespace, refused, backgroundKeys, wireTtl, state.sent);
                 };
                 try {
@@ -4483,7 +4487,7 @@ public final class NanocachedClient implements AutoCloseable {
                             retry,
                             null);
                     if (refused.isEmpty()) return;
-                    tracker.passesDone.join();
+                    if (!settledUnlessClosing(tracker.passesDone)) return;
                     sendSetKeysToAddedOwners(
                             backgroundNamespace, refused, backgroundKeys, backgroundValues, ttlSeconds, tracker.sent);
                 };
@@ -5113,6 +5117,7 @@ public final class NanocachedClient implements AutoCloseable {
             return;
         }
         closed = true;
+        closing.complete(null);
         if (keepAlive != null) {
             keepAlive.shutdownNow();
             awaitTerminationQuietly(keepAlive);
@@ -6299,7 +6304,28 @@ public final class NanocachedClient implements AutoCloseable {
             fan.refused = true;
             return;
         }
-        if (fan.primaryOk.join()) sendToAddedOwners(namespace, key, fan.sent, op);
+        if (settledUnlessClosing(fan.primaryOk) && fan.primaryOk.join()) {
+            sendToAddedOwners(namespace, key, fan.sent, op);
+        }
+    }
+
+    /**
+     * Issue #2342: what a detached replica follow-up waits on before it sends (its primary's
+     * answer, or a batch's passes), cut short by close(). close() drains the detached legs before
+     * it closes any connection, and closing them is what would fail a primary that has not
+     * answered, so a leg left waiting would hold close() for the primary's whole request timeout.
+     * Returns whether to go on: only if {@code settled} completed normally and close() has not
+     * started — a closing client does not refresh, so the follow-up would send nothing anyway.
+     */
+    private boolean settledUnlessClosing(CompletableFuture<?> settled) {
+        if (!settled.isDone() && !closing.isDone()) {
+            try {
+                CompletableFuture.anyOf(settled, closing).join();
+            } catch (CompletionException | CancellationException ignored) {
+                // Settled exceptionally: checked below.
+            }
+        }
+        return settled.isDone() && !settled.isCompletedExceptionally() && !closing.isDone();
     }
 
     /**

@@ -594,6 +594,142 @@ class ReplicaWFollowUpTest {
         assertEquals(2, client.stats().replicaWriteFailures());
     }
 
+    // Issue #2342: close() does not wait out the primary's request timeout
+    // for a detached follow-up still waiting on the primary's answer (or on
+    // a batch's passes).
+
+    /** Runs {@code body} on a thread of its own, so it cannot queue behind the in-flight call. */
+    private static CompletableFuture<Void> onOwnThread(Runnable body) {
+        CompletableFuture<Void> done = new CompletableFuture<>();
+        Thread thread = new Thread(() -> {
+            try {
+                body.run();
+                done.complete(null);
+            } catch (Throwable error) {
+                done.completeExceptionally(error);
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
+        return done;
+    }
+
+    /** Starts close() on its own thread once the refused leg has had its answer. */
+    private CompletableFuture<Void> startClose(NanocachedClient client) throws InterruptedException {
+        Thread.sleep(50);
+        closeables.remove(client);
+        return onOwnThread(client::close);
+    }
+
+    private static void awaitBounded(CompletableFuture<?> future, String what) throws Exception {
+        try {
+            future.get(10, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException stuck) {
+            throw new AssertionError(what + " did not finish within 10 s");
+        } catch (java.util.concurrent.ExecutionException expected) {
+            // The silent primary's request fails once close() closes its connection.
+        }
+    }
+
+    @Test
+    void closeDoesNotWaitForASilentPrimaryBehindARefusedDetachedLeg() throws Exception {
+        String key = keysWithPrimaryZero(1).get(0);
+        NanocachedClient client = connect(true);
+        primary.goSilentAfterHandshake();
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        CompletableFuture<Void> call = inBackground(() -> {
+            client.set(key, "v");
+            return null;
+        });
+        waitFor(() -> replica.setFrames.get() >= 1, "the replica leg to arrive");
+        long started = System.nanoTime();
+        CompletableFuture<Void> closing = startClose(client);
+        try {
+            closing.get(5, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.TimeoutException stuck) {
+            throw new AssertionError("close() did not return within 5 s");
+        }
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+        assertTrue(elapsedMillis < 2_000, "close() took " + elapsedMillis + " ms");
+        awaitBounded(call, "the in-flight set");
+        assertEquals(0, added.setFrames.get(), "a closing client followed up");
+        assertFalse(holds(added, key));
+    }
+
+    /**
+     * A batch's primary leg runs on the replica-writer pool, which close() waits for (up to the
+     * request timeout, by design) after it has drained the detached legs. So the batched tests
+     * time the detached-leg drain, which ends when close() shuts {@code backgroundLegs} down, and
+     * shorten the request timeout so close() and the call still finish within the test's bounds.
+     */
+    private void assertTheDetachedLegsDrainPromptly(
+            NanocachedClient client, CompletableFuture<?> call, java.util.function.BooleanSupplier arrived)
+            throws Exception {
+        waitFor(arrived, "the replica leg to arrive");
+        Field field = NanocachedClient.class.getDeclaredField("backgroundLegs");
+        field.setAccessible(true);
+        ExecutorService backgroundLegs = (ExecutorService) field.get(client);
+        long started = System.nanoTime();
+        CompletableFuture<Void> closing = startClose(client);
+        while (!backgroundLegs.isShutdown()) {
+            long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (elapsedMillis > 2_000) {
+                throw new AssertionError("close() still draining the detached legs after " + elapsedMillis + " ms");
+            }
+            Thread.sleep(5);
+        }
+        awaitBounded(closing, "close()");
+        awaitBounded(call, "the in-flight call");
+    }
+
+    @Test
+    void closeDoesNotWaitForASilentPrimaryBehindARefusedDetachedBatchedSetLeg() throws Exception {
+        long defaultTimeout = Connection.requestTimeoutMillis;
+        Connection.requestTimeoutMillis = 4_000;
+        try {
+            List<String> keys = keysWithPrimaryZero(5);
+            NanocachedClient client = connect(true);
+            primary.goSilentAfterHandshake();
+            replica.answerWrongNodeOnce();
+            MockNode added = swapInAdded();
+
+            CompletableFuture<Void> call = inBackground(() -> {
+                client.setMany(valuesFor(keys));
+                return null;
+            });
+            assertTheDetachedLegsDrainPromptly(client, call, () -> replica.multiSetCount.get() >= 1);
+            assertEquals(0, added.multiSetCount.get() + added.setFrames.get(), "a closing client followed up");
+        } finally {
+            Connection.requestTimeoutMillis = defaultTimeout;
+        }
+    }
+
+    @Test
+    void closeDoesNotWaitForASilentPrimaryBehindARefusedDetachedBatchedTouchLeg() throws Exception {
+        long defaultTimeout = Connection.requestTimeoutMillis;
+        Connection.requestTimeoutMillis = 4_000;
+        try {
+            List<String> keys = keysWithPrimaryZero(5);
+            NanocachedClient client = connect(true);
+            client.setMany(valuesFor(keys));
+            drainBackground(client);
+            primary.goSilentAfterHandshake();
+            replica.answerWrongNodeOnce();
+            MockNode added = swapInAdded();
+
+            CompletableFuture<Void> call = inBackground(() -> {
+                client.touchMany(keys, 30);
+                return null;
+            });
+            assertTheDetachedLegsDrainPromptly(client, call, () -> replica.multiTouchFrames.size() >= 1);
+            assertEquals(0, added.multiTouchFrames.size(), "a closing client followed up");
+        } finally {
+            Connection.requestTimeoutMillis = defaultTimeout;
+        }
+    }
+
     /**
      * Waits, bounded, until every background replica write of {@code client} (follow-ups included:
      * they run in the leg) has released its permit.
