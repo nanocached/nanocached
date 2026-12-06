@@ -14224,8 +14224,9 @@ fn migration_targets_for_hashed(
 }
 
 /// Issue #2289: whether the join that made `after_ring` displaced no
-/// owner: the ring before it (one node fewer) had no more than
-/// `replication` nodes, so every old owner of every key stays one. Then a
+/// owner: the ring after it has no more than `replication` nodes (fewer
+/// than `replication` before it), so every old owner of every key stays
+/// one. Then a
 /// client with the list from before the join writes only to owners that
 /// accept the write, none answers `W`, and the forward is the only way the
 /// write reaches the joiner — so it goes on after the join is confirmed,

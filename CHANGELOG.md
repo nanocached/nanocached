@@ -44,8 +44,8 @@ with its language's adapters.
   discovery's published list, so it answers `W` for the keys it gave up; it
   waits for the writes already past it and sends what it had queued for the
   joiner, then answers. After a join is confirmed a member forwards no client
-  write to the joiner, unless the join displaced no owner (a ring of at most
-  R nodes before it), where the forward is the only way a client with the
+  write to the joiner, unless the join displaced no owner (a ring of fewer
+  than R nodes before it), where the forward is the only way a client with the
   older list reaches the joiner. A member that does not answer in time, or
   runs an earlier version (it answers `K` with an error), is not waited for:
   joins are fenced only against members already upgraded. The SDK caveat
