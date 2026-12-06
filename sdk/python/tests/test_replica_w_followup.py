@@ -1,5 +1,7 @@
 """Issue #2308: a replica leg that answers ``W`` sends the write to the
-owners the refreshed node list adds."""
+owners the refreshed node list adds. Issue #2332: so does one that fails
+with a connection error because a refresh dropped its member (and closed
+that member's connection)."""
 
 import asyncio
 import contextlib
@@ -302,6 +304,112 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("a bug", stderr.getvalue())
         self.assertIn(key.encode(), self.primary.store)
         self.assertNotIn(key.encode(), added.store)
+
+    # Issue #2332: a leg failed by the refresh that dropped its member.
+
+    async def drop_the_replica_mid_leg(self, client, arrived) -> None:
+        """The replica has taken the leg's frame and does not answer;
+        discovery has replaced it. A forced refresh installs the new list
+        and closes the replica's connection, failing the leg."""
+        await self.wait_for(arrived, "the replica leg never reached the replica")
+        await client._maybe_refresh(force=True)
+
+    async def test_a_set_whose_replica_is_dropped_mid_leg_reaches_the_added_owner(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.replica.delay_sets(30)
+        added = await self.swap_in_added()
+
+        call = asyncio.ensure_future(client.set(key, "v"))
+        await self.drop_the_replica_mid_leg(client, lambda: self.replica.set_count >= 1)
+        await asyncio.wait_for(call, 5)
+        self.assertIn(key.encode(), added.store)
+        self.assertIn(key.encode(), self.primary.store)
+        self.assertEqual(client.stats().replica_write_failures, 1)
+
+    async def test_a_delete_whose_replica_is_dropped_mid_leg_reaches_the_added_owner(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        added = await self.new_node()
+        for node in [self.primary, self.replica, added]:
+            node.store[key.encode()] = b"v"
+        self.replica.go_silent_after_handshake()
+        self.discovery.nodes = [(NAMES[0], self.primary.address), (ADDED, added.address)]
+
+        call = asyncio.ensure_future(client.delete(key))
+        await self.drop_the_replica_mid_leg(client, lambda: len(self.replica.deletes) >= 1)
+        self.assertTrue(await asyncio.wait_for(call, 5))
+        self.assertNotIn(key.encode(), added.store)
+        self.assertNotIn(key.encode(), self.primary.store)
+
+    async def test_a_fire_and_forget_leg_dropped_mid_leg_follows_up_in_the_background(self):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect(fire_and_forget_replicas=True)
+        self.replica.delay_sets(30)
+        added = await self.swap_in_added()
+
+        await asyncio.wait_for(client.set(key, "v"), 5)
+        await self.drop_the_replica_mid_leg(client, lambda: self.replica.set_count >= 1)
+        await self.wait_for(
+            lambda: key.encode() in added.store, "no follow-up reached the added owner"
+        )
+
+    async def test_a_batched_set_whose_replica_is_dropped_mid_leg_reaches_the_added_owner(self):
+        keys = keys_with_primary_zero(50)
+        client = await self.connect()
+        self.replica.go_silent_after_handshake()
+        added = await self.swap_in_added()
+
+        call = asyncio.ensure_future(client.set_many(dict.fromkeys(keys, "v")))
+        await self.drop_the_replica_mid_leg(client, lambda: self.replica.multi_set_count >= 1)
+        await asyncio.wait_for(call, 5)
+        for key in keys:
+            self.assertIn(key.encode(), added.store, key)
+
+    async def test_a_batched_touch_whose_replica_is_dropped_mid_leg_reaches_the_added_owner(self):
+        for ttl in [30, 0]:
+            with self.subTest(ttl=ttl):
+                keys = keys_with_primary_zero(4)
+                for node in [self.primary, self.replica]:
+                    for key in keys:
+                        node.store[key.encode()] = b"v"
+                client = await self.connect()
+                self.replica.hold_touch_replies()
+                added = await self.swap_in_added()
+
+                call = asyncio.ensure_future(client.touch_many(keys, ttl))
+                await self.drop_the_replica_mid_leg(
+                    client, lambda: len(self.replica.multi_touch_frames) >= 1
+                )
+                await asyncio.wait_for(call, 5)
+                frames = added.multi_touch_frames
+                self.assertEqual(len(frames), 1, frames)
+                self.assertEqual(sorted(frames[0][1]), sorted(key.encode() for key in keys))
+                self.assertEqual(frames[0][2], ttl)
+                await client.close()
+                self.client = None
+                self.replica.multi_touch_frames.clear()
+                self.discovery.nodes = [
+                    (NAMES[0], self.primary.address),
+                    (NAMES[1], self.replica.address),
+                ]
+
+    async def test_a_leg_whose_connection_drops_while_its_member_stays_listed_is_not_followed_up(
+        self,
+    ):
+        key = keys_with_primary_zero(1)[0]
+        client = await self.connect()
+        self.replica.delay_sets(30)
+        fetches = self.discovery.list_count
+
+        call = asyncio.ensure_future(client.set(key, "v"))
+        await self.wait_for(lambda: self.replica.set_count >= 1, "the replica leg never arrived")
+        self.replica.drop_connections()
+        await asyncio.wait_for(call, 5)
+        self.assertEqual(client.stats().replica_write_failures, 1)
+        self.assertEqual(
+            self.discovery.list_count, fetches, "a still-listed member was followed up"
+        )
 
 
 class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):
