@@ -217,7 +217,12 @@ the replicated result of `incr`/`decr` and of the CAS methods, and each key of
 frames, once the batch's passes are over). With `fireAndForgetReplicas` the
 follow-up runs in the background leg, after the call has returned; it still
 waits for the primary's answer (for a batch, for the passes) before it sends
-anything. It is one round: if the refreshed list names no owner beyond those
+anything. A replica leg that fails because a node-list refresh dropped its
+node is followed up the same way: the refresh closes that node's connection,
+failing the request in flight on it, and the node, having left, would have
+answered `W`. A leg to a node the list still names (a dead node discovery has
+not dropped yet) is not. It is one round: if the refreshed list names no owner
+beyond those
 already sent to, nothing more is sent; two replicas that both refused do not
 both send to the same owner; when the primary failed too, nothing is sent,
 since the retry over the refreshed list reaches those owners itself; and a

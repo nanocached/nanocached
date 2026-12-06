@@ -121,7 +121,12 @@ has not sent it to yet. This covers every replica write: `set`, `delete`,
 each key of `set_many` and `touch_many`. With fire-and-forget replica writes
 the follow-up runs in the detached leg, after the call has returned; it still
 waits for the primary's answer (for a batch, for the passes) before it sends
-anything. It is one round: if the refreshed list names no owner beyond those already sent
+anything. A replica leg that fails because a node-list refresh dropped its
+node is followed up the same way: the refresh closes that node's connection,
+failing the request in flight on it, and the node, having left, would have
+answered `W`. A leg to a node the list still names (a dead node discovery has
+not dropped yet) is not. It is one round: if the refreshed list names no owner
+beyond those already sent
 to, nothing more is sent, and a follow-up that fails only counts in
 `stats().replica_write_failures`.
 

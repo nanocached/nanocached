@@ -81,7 +81,12 @@ not sent it to yet. This covers every replica write: `Set`, `Delete`,
 each key of `SetMany` and `TouchMany`/`GetManyAndTouch` (sent per added
 owner in batched frames). With `FireAndForgetReplicas` the follow-up runs in
 the detached leg, after the call has returned; it still waits for the
-primary's answer (for a batch, for the passes) before it sends anything. It
+primary's answer (for a batch, for the passes) before it sends anything. A
+replica leg that fails because a node-list refresh dropped its node is
+followed up the same way: the refresh closes that node's connection, failing
+the request in flight on it, and the node, having left, would have answered
+`W`. A leg to a node the list still names (a dead node discovery has not
+dropped yet) is not. It
 is one round: if the
 refreshed list names no owner beyond those already sent to, nothing more is
 sent, two replicas that both refused do not both send to the same owner, and
