@@ -264,8 +264,9 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   retried over the refreshed list, which reaches the new owners itself; a
   delete or an expiring touch whose primary was lost still goes to the other
   owners, and is followed up the same way), they force one node-list refresh and send the same write to every owner of the
-  refreshed list they have not sent it to yet — for a batch, per key once its
-  passes are over; with fire-and-forget replicas, in the background leg. An
+  refreshed list they have not sent it to yet — for a batch, once its passes
+  are over, per key and only for a key whose primary answered it; with
+  fire-and-forget replicas, in the background leg. An
   SDK treats a replica leg that fails because a refresh dropped its node the
   same way: the refresh closes that node&rsquo;s connection, failing the
   request in flight on it, where the node, having left, would have answered
