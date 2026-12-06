@@ -172,6 +172,13 @@ seq_no=0
 # Sets $spawned (no command substitution: a subshell would lose live/seq_no).
 spawn(){ seq_no=$((seq_no+1)); spawned=$P-n$seq_no; node_up $spawned $D --drain-timeout 20 --metrics-port 9100; live+=("$spawned"); echo "$spawned $(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" $spawned)" >> "$L/ipmap.txt"; }
 for _ in 1 2 3; do spawn; wait_members ${#live[@]} $D 120 || { T "FAIL: bootstrap member $spawned"; cleanup; exit 1; }; done
+# BOOT_SETTLE (0 by default): seconds to wait before seeding and starting
+# the loads. The bootstrap grows the ring one node at a time, and the second
+# node's join, into a ring of one at R=2, displaces nobody, so the first
+# node forwards writes to it for that join's whole window (60 s or more,
+# accepted behaviour). Without the wait the first round's writes fall
+# inside that window; with BOOT_SETTLE=70 they do not.
+if [ "${BOOT_SETTLE:-0}" -gt 0 ]; then T "wait ${BOOT_SETTLE}s for the bootstrap joins' forwarding windows to close"; sleep "$BOOT_SETTLE"; fi
 T "seed 30000 keys (R=2): k0..k19999 is the load's keyspace, k20000..k29999 stays untouched"
 tmo 300 docker run --rm --name $P-seed --network $NET -v "$E:/w" -w /w $CLIENT python verify.py seed --addr $D,$D --n 30000 --size 256 | tail -1; [ "${PIPESTATUS[0]}" = 0 ] || { T "FAIL: verify.py seed failed or timed out (300s)"; cleanup; exit 1; }
 # nanocached_node_entries, touches_total and touch_misses_total of every live node, one line per node: "<label> <node> <entries> <touches> <touch_misses>".
