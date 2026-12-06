@@ -3533,13 +3533,30 @@ public final class NanocachedClient implements AutoCloseable {
      * then, on every way out: a detached leg that a replica refused waits for it, so its claim sees
      * what the retry pass sent and does not send it again.
      */
-    private static class BatchFollowUp {
+    private abstract static class BatchFollowUp {
         final Map<Integer, Set<String>> sent = new ConcurrentHashMap<>();
         final Set<Integer> replicaRefused = ConcurrentHashMap.newKeySet();
         final CompletableFuture<Void> passesDone = new CompletableFuture<>();
 
         void markSent(int idx, String owner) {
             sent.computeIfAbsent(idx, ignored -> ConcurrentHashMap.newKeySet()).add(owner);
+        }
+
+        /** Whether the primary of position {@code idx} answered it, as {@link #followedUp} needs. */
+        abstract boolean primaryAnswered(int idx);
+
+        /**
+         * Of the positions a replica refused, those to follow up once the passes are over: only a
+         * position whose primary answered it in either pass, as a single-key write follows up only
+         * after its primary succeeded. A key whose primary failed both passes was not written, and
+         * following it up could reach an owner a later list adds after the caller's own retry.
+         */
+        List<Integer> followedUp(Collection<Integer> refused) {
+            List<Integer> kept = new ArrayList<>(refused.size());
+            for (int idx : refused) {
+                if (primaryAnswered(idx)) kept.add(idx);
+            }
+            return kept;
         }
     }
 
@@ -3584,6 +3601,17 @@ public final class NanocachedClient implements AutoCloseable {
         final AtomicReference<NanocachedException> lostCause = new AtomicReference<>();
 
         volatile boolean rejected;
+
+        /**
+         * The primary touched the key or reported it missing; a {@code W}, an {@code En} and a
+         * failure do not count, except, with a TTL that expires the keys, a reply lost after the
+         * frame was sent ({@link #lostOn}): the other owners are sent that expiry anyway, so an
+         * owner a refused one leaves out must get it too.
+         */
+        @Override
+        boolean primaryAnswered(int idx) {
+            return answeredBy.containsKey(idx) || lostOn.containsKey(idx);
+        }
     }
 
     /**
@@ -3702,7 +3730,7 @@ public final class NanocachedClient implements AutoCloseable {
         }
         // Issue #2308: what an awaited replica leg refused goes to the
         // owners the refreshed list adds, before any outcome is reported.
-        sendTouchKeysToAddedOwners(namespace, state.replicaRefused, keys, wireTtl, state.sent);
+        sendTouchKeysToAddedOwners(namespace, state.followedUp(state.replicaRefused), keys, wireTtl, state.sent);
         for (Map.Entry<Integer, Connection.MultiEntry> result : state.results.entrySet()) {
             answers[result.getKey()] = result.getValue();
         }
@@ -3902,7 +3930,8 @@ public final class NanocachedClient implements AutoCloseable {
                             runMultiTouchLeg(backgroundNamespace, leg, backgroundKeys, wireTtl, retry, state);
                     if (refused.isEmpty()) return;
                     if (!settledUnlessClosing(state.passesDone)) return;
-                    sendTouchKeysToAddedOwners(backgroundNamespace, refused, backgroundKeys, wireTtl, state.sent);
+                    sendTouchKeysToAddedOwners(
+                            backgroundNamespace, state.followedUp(refused), backgroundKeys, wireTtl, state.sent);
                 };
                 try {
                     CompletableFuture.runAsync(backgroundLeg, backgroundLegs).whenComplete((ignoredResult, error) -> {
@@ -4221,7 +4250,13 @@ public final class NanocachedClient implements AutoCloseable {
             // they ended, before the call returns or throws; detached legs
             // follow up on their own once they see the passes end.
             tracker.passesDone.complete(null);
-            sendSetKeysToAddedOwners(namespace, tracker.replicaRefused, keys, valueBytes, wireTtlSeconds, tracker.sent);
+            sendSetKeysToAddedOwners(
+                    namespace,
+                    tracker.followedUp(tracker.replicaRefused),
+                    keys,
+                    valueBytes,
+                    wireTtlSeconds,
+                    tracker.sent);
         }
     }
 
@@ -4284,6 +4319,12 @@ public final class NanocachedClient implements AutoCloseable {
             acknowledged
                     .computeIfAbsent(idx, ignored -> ConcurrentHashMap.newKeySet())
                     .add(owner);
+        }
+
+        /** The primary stored the key. */
+        @Override
+        boolean primaryAnswered(int idx) {
+            return primaryAcknowledged.contains(idx);
         }
     }
 
@@ -4489,7 +4530,12 @@ public final class NanocachedClient implements AutoCloseable {
                     if (refused.isEmpty()) return;
                     if (!settledUnlessClosing(tracker.passesDone)) return;
                     sendSetKeysToAddedOwners(
-                            backgroundNamespace, refused, backgroundKeys, backgroundValues, ttlSeconds, tracker.sent);
+                            backgroundNamespace,
+                            tracker.followedUp(refused),
+                            backgroundKeys,
+                            backgroundValues,
+                            ttlSeconds,
+                            tracker.sent);
                 };
                 try {
                     CompletableFuture.runAsync(backgroundLeg, backgroundLegs).whenComplete((ignoredResult, error) -> {

@@ -730,6 +730,124 @@ class ReplicaWFollowUpTest {
         }
     }
 
+    // Issue #2343: a batch follows up a refused key only when its primary
+    // answered it.
+
+    private static final String ADDED_LATER = "c4d6e8f0-3a5b-4c7d-9e1f-2a4b6c8d0e13";
+
+    @Test
+    void aBatchedSetWhosePrimaryRefusedBothPassesIsNotFollowedUp() throws Exception {
+        aBatchedSetWhosePrimaryRefusedBothPasses(false);
+    }
+
+    @Test
+    void aFireAndForgetBatchedSetWhosePrimaryRefusedBothPassesIsNotFollowedUp() throws Exception {
+        aBatchedSetWhosePrimaryRefusedBothPasses(true);
+    }
+
+    /**
+     * The primary refuses both passes and the replica the first. The retry pass reaches the owner
+     * the first refresh adds, so the follow-up would send nothing new unless the list changes
+     * again before its refresh: it does here, adding an owner the key's unwritten value must not
+     * reach.
+     */
+    private void aBatchedSetWhosePrimaryRefusedBothPasses(boolean fireAndForget) throws Exception {
+        HashRing afterSwap = new HashRing(List.of(NAMES.get(0), ADDED));
+        HashRing afterSecondSwap = new HashRing(List.of(NAMES.get(0), ADDED_LATER));
+        List<String> keys = keysWithPrimaryZero(60).stream()
+                .filter(key -> {
+                    byte[] bytes = key.getBytes(StandardCharsets.UTF_8);
+                    return afterSwap.owners(bytes, 2).get(0).equals(NAMES.get(0))
+                            && afterSecondSwap.owners(bytes, 2).get(0).equals(NAMES.get(0));
+                })
+                .limit(5)
+                .toList();
+        assertEquals(5, keys.size());
+        NanocachedClient client = connect(fireAndForget);
+        refuseFrames(primary, 2);
+        replica.answerWrongNodeOnce();
+        // Holds the retry pass open while the list changes again, and puts
+        // the follow-up's refresh past the minimum interval.
+        primary.delayMultiSets(400);
+        MockNode added = swapInAdded();
+
+        CompletableFuture<Void> call = inBackground(() -> {
+            client.setMany(valuesFor(keys));
+            return null;
+        });
+        waitFor(() -> added.multiSetCount.get() >= 1, "the retry pass to reach the added owner");
+        MockNode later = startNode();
+        discovery.nodes = List.of(
+                new DiscoveredNode(NAMES.get(0), primary.address()), new DiscoveredNode(ADDED_LATER, later.address()));
+        try {
+            call.get(10, TimeUnit.SECONDS);
+            throw new AssertionError("setMany succeeded although its primary refused both passes");
+        } catch (java.util.concurrent.ExecutionException expected) {
+            assertTrue(
+                    expected.getCause() instanceof NanocachedException.WrongNode, String.valueOf(expected.getCause()));
+        }
+        if (fireAndForget) drainBackground(client);
+        assertEquals(0, later.multiSetCount.get() + later.setFrames.get(), "a key its primary refused was followed up");
+    }
+
+    @Test
+    void aBatchedTouchWhosePrimaryAnsweredEnIsNotFollowedUp() throws Exception {
+        aBatchedTouchWhosePrimaryAnsweredEn(false);
+    }
+
+    @Test
+    void aFireAndForgetBatchedTouchWhosePrimaryAnsweredEnIsNotFollowedUp() throws Exception {
+        aBatchedTouchWhosePrimaryAnsweredEn(true);
+    }
+
+    private void aBatchedTouchWhosePrimaryAnsweredEn(boolean fireAndForget) throws Exception {
+        List<String> keys = keysWithPrimaryZero(5);
+        NanocachedClient client = connect(fireAndForget);
+        client.setMany(valuesFor(keys));
+        if (fireAndForget) drainBackground(client);
+        primary.rejectMultiTouchLikeAnOldServer();
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+
+        try {
+            client.touchMany(keys, 30);
+            throw new AssertionError("touchMany succeeded against a primary that predates y");
+        } catch (NanocachedException.ServerTooOld expected) {
+            // The primary answered En.
+        }
+        if (fireAndForget) drainBackground(client);
+        assertEquals(1, replica.multiTouchFrames.size(), "the replica leg never arrived");
+        assertEquals(List.of(), added.multiTouchFrames, "a key whose primary answered En was followed up");
+    }
+
+    @Test
+    void anExpiringBatchedTouchWhosePrimaryReplyWasLostIsStillFollowedUp() throws Exception {
+        // The primary expired the keys and its reply was lost: the other
+        // owners are sent the expiry anyway, and the owner the list adds in
+        // place of a refusing one must get it too.
+        List<String> keys = keysWithPrimaryZero(5);
+        NanocachedClient client = connect(false);
+        client.setMany(valuesFor(keys));
+        primary.dropReplyAfterNextTouch();
+        replica.answerWrongNodeOnce();
+        MockNode added = swapInAdded();
+        for (String key : keys) added.store.put(key, "v".getBytes(StandardCharsets.UTF_8));
+
+        try {
+            client.touchMany(keys, 0);
+            throw new AssertionError("touchMany succeeded although the primary's reply was lost");
+        } catch (NanocachedException.ConnectionLost expected) {
+            // The keys may have been expired.
+        }
+        assertEquals(1, replica.multiTouchFrames.size(), "the lost reply's fan-out never reached the replica");
+        assertEquals(1, added.multiTouchFrames.size(), added.multiTouchFrames.toString());
+        MockNode.MultiTouchFrame frame = added.multiTouchFrames.get(0);
+        assertEquals(
+                keys.stream().sorted().toList(), frame.keys().stream().sorted().toList());
+        assertEquals(0L, frame.ttl());
+        for (String key : keys) assertFalse(holds(added, key), key + " survived on the added owner");
+    }
+
     /**
      * Waits, bounded, until every background replica write of {@code client} (follow-ups included:
      * they run in the leg) has released its permit.
