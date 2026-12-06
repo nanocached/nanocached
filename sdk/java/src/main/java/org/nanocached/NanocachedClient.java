@@ -3932,7 +3932,9 @@ public final class NanocachedClient implements AutoCloseable {
      * by position, since the same sub-frame can carry both primary- and replica-held keys; when a
      * chunk after the first failed (issue #411) only the positions from it onward are unresolved.
      * {@code retry} must already be a thread-safe list — this runs concurrently with every other
-     * leg. Returns the replica-held positions this owner answered {@code W} for (issue #2308).
+     * leg. Returns the replica-held positions this owner answered {@code W} for (issue #2308), and
+     * those a connection failure left unanswered when the list has since dropped the owner (issue
+     * #2332).
      */
     private List<Integer> runMultiTouchLeg(
             byte[] namespace,
@@ -3965,13 +3967,17 @@ public final class NanocachedClient implements AutoCloseable {
         }
 
         List<Integer> refused = new ArrayList<>();
+        // Issue #2332: the positions a failure left unanswered (including
+        // chunks never sent) on a member the list has since dropped are
+        // followed up like a `W`.
+        boolean departed = failure != null && leftTheList(leg.owner, failure);
         for (int i = 0; i < leg.indices.size(); i++) {
             int idx = leg.indices.get(i);
             Connection.MultiEntry entry = entries.get(i);
             boolean answered = entry != null && !entry.wrongNode();
             if (!leg.isPrimary.get(i)) {
                 if (!answered) replicaWriteFailures.incrementAndGet();
-                if (entry != null && entry.wrongNode()) refused.add(idx);
+                if (entry != null ? entry.wrongNode() : departed) refused.add(idx);
             } else if (answered) {
                 state.results.put(idx, entry);
                 state.answeredBy.put(idx, leg.owner);
@@ -4621,13 +4627,14 @@ public final class NanocachedClient implements AutoCloseable {
             entries = multiSetChunked(() -> memberConnection(name), namespace, groupKeys, groupValues, ttlSeconds);
         } catch (ChunkedConnectionFailure partial) {
             if (tracker != null) tracker.lastCause.set(partial.cause);
-            return applyLegOutcome(name, batch, partial.partialEntries, retry, tracker);
+            return applyLegOutcome(name, batch, partial.partialEntries, partial.cause, retry, tracker);
         } catch (NanocachedException connectionFailure) {
             if (tracker != null) tracker.lastCause.set(connectionFailure);
-            return applyLegOutcome(name, batch, Collections.nCopies(batch.indices.size(), null), retry, tracker);
+            return applyLegOutcome(
+                    name, batch, Collections.nCopies(batch.indices.size(), null), connectionFailure, retry, tracker);
         }
 
-        return applyLegOutcome(name, batch, entries, retry, tracker);
+        return applyLegOutcome(name, batch, entries, null, retry, tracker);
     }
 
     /**
@@ -4642,15 +4649,19 @@ public final class NanocachedClient implements AutoCloseable {
      * skips it, and is otherwise left alone: it already succeeded.
      *
      * <p>Returns the replica-held positions this owner answered {@code W} for (issue #2308), for
-     * the caller's follow-up; a connection failure is not a refusal.
+     * the caller's follow-up. A connection failure ({@code failure}, {@code null} on a clean reply)
+     * is not a refusal unless the list has since dropped the owner (issue #2332): then the
+     * positions it left unanswered, chunks never sent included, are returned too.
      */
     private List<Integer> applyLegOutcome(
             String owner,
             OwnerBatch batch,
             List<Connection.MultiEntry> entries,
+            NanocachedException failure,
             List<Integer> retry,
             MultiSetTracker tracker) {
         List<Integer> refused = new ArrayList<>();
+        boolean departed = failure != null && leftTheList(owner, failure);
         for (int i = 0; i < batch.indices.size(); i++) {
             Connection.MultiEntry entry = entries.get(i);
             int idx = batch.indices.get(i);
@@ -4674,7 +4685,7 @@ public final class NanocachedClient implements AutoCloseable {
                 retry.add(idx);
             } else {
                 replicaWriteFailures.incrementAndGet();
-                if (entry != null) refused.add(idx);
+                if (entry != null || departed) refused.add(idx);
             }
         }
         return refused;
@@ -6236,9 +6247,10 @@ public final class NanocachedClient implements AutoCloseable {
      * under-replicated, never fails the write. It is counted via {@code
      * stats().replicaWriteFailures} so operators can spot silently degrading replication, and
      * narrowed to the connection layer's own failure types so a programming bug is not treated
-     * like a dead replica. A {@code W} also gets {@link #followUpRefusedLeg} (issue #2308); a
-     * {@code detached} leg routes it by {@code namespace} and {@code key}, which must then be
-     * copies the caller cannot change.
+     * like a dead replica. A {@code W} also gets {@link #followUpRefusedLeg} (issue #2308), and so
+     * does a connection failure on a member the list no longer names (issue #2332, see {@link
+     * #leftTheList}); a {@code detached} leg routes it by {@code namespace} and {@code key}, which
+     * must then be copies the caller cannot change.
      */
     private Runnable replicaLeg(
             String replica, ConnectionOp<?> op, ReplicaFanout fan, boolean detached, byte[] namespace, byte[] key) {
@@ -6247,11 +6259,33 @@ public final class NanocachedClient implements AutoCloseable {
                 applyReconnecting(() -> memberConnection(replica), op);
             } catch (NanocachedException failed) {
                 replicaWriteFailures.incrementAndGet();
-                if (failed instanceof NanocachedException.WrongNode) {
+                if (failed instanceof NanocachedException.WrongNode || leftTheList(replica, failed)) {
                     followUpRefusedLeg(fan, detached, namespace, key, op);
                 }
             }
         };
+    }
+
+    /**
+     * Issue #2332: whether a replica leg to {@code name} that failed with {@code error} is followed
+     * up like one answered {@code W}. A refresh that drops a member closes its connection, failing
+     * the legs in flight on it; the member had left, so it would have answered {@code W}. Only a
+     * connection failure counts (not a node's {@code En}), and only once the list no longer names
+     * the member: a leg to a member still listed (a dead node discovery has not dropped yet) is left
+     * short, as before.
+     *
+     * <p>Read under {@code stateLock}: {@link #refreshNodeList} closes a departed member's
+     * connection and removes it from {@code members} under that lock in one step, so a leg failed
+     * by that close cannot see the member still listed here.
+     */
+    private boolean leftTheList(String name, Throwable error) {
+        if (!(error instanceof NanocachedException.ConnectionLost)
+                || error instanceof NanocachedException.ServerRejected) {
+            return false;
+        }
+        synchronized (stateLock) {
+            return !members.containsKey(name);
+        }
     }
 
     /**
