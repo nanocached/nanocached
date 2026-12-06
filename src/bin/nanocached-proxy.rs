@@ -8502,12 +8502,6 @@ impl FollowUpGate {
         };
         (signal, superseded)
     }
-
-    /// Whether the request's driver still holds the gate: its follow-up
-    /// may still start, so the registration must stay to be found.
-    fn live(gate: &Arc<FollowUpGate>) -> bool {
-        Arc::strong_count(gate) > 1
-    }
 }
 
 /// Whether `request` writes the keys it touches, for `FollowUpGate`: every
@@ -8620,7 +8614,11 @@ struct Registration {
     /// that writes the key has recorded it on those gates, or waits for
     /// their follow-up, so a later one need not reach them again; one that
     /// only reads it has not, and they stay reachable through it.
-    gates: Vec<Arc<FollowUpGate>>,
+    ///
+    /// Weak: only the request's driver holds its gate, so a gate is gone
+    /// once its follow-up can no longer start, however many registrations
+    /// (one per key of a batch) name it.
+    gates: Vec<Weak<FollowUpGate>>,
 }
 
 impl Registration {
@@ -8633,7 +8631,7 @@ impl Registration {
 
     /// The gates' part of `push_into`.
     fn push_gates(&self, pending: &mut Pending, key: Option<u64>, writes: bool) {
-        for gate in &self.gates {
+        for gate in self.gates.iter().filter_map(Weak::upgrade) {
             if let Some(wait) = gate.later(key, writes) {
                 pending.push(&wait, false);
             }
@@ -8642,7 +8640,7 @@ impl Registration {
 
     /// Whether the registration still matters to a later request.
     fn live(&self) -> bool {
-        order_pending(&self.wait) || self.gates.iter().any(FollowUpGate::live)
+        order_pending(&self.wait) || self.gates.iter().any(|gate| gate.strong_count() > 0)
     }
 
     /// The gates a new registration has: `own`, and those of `replaced`
@@ -8651,14 +8649,14 @@ impl Registration {
         own: Option<&Arc<FollowUpGate>>,
         replaced: Option<&Registration>,
         carry: bool,
-    ) -> Vec<Arc<FollowUpGate>> {
-        let mut gates: Vec<Arc<FollowUpGate>> = own.into_iter().cloned().collect();
+    ) -> Vec<Weak<FollowUpGate>> {
+        let mut gates: Vec<Weak<FollowUpGate>> = own.map(Arc::downgrade).into_iter().collect();
         if let Some(replaced) = replaced.filter(|_| carry) {
             gates.extend(
                 replaced
                     .gates
                     .iter()
-                    .filter(|g| FollowUpGate::live(g))
+                    .filter(|gate| gate.strong_count() > 0)
                     .cloned(),
             );
         }
@@ -18715,6 +18713,25 @@ mod tests {
         drop(incr);
         order.sweep();
         assert!(!registration(&order, b"k").gates.is_empty());
+
+        drop(gate);
+        order.sweep();
+        assert!(order.namespaces.is_empty());
+    }
+
+    #[test]
+    fn the_registrations_of_an_expiring_batch_touch_are_swept_once_its_driver_is_done() {
+        let mut order = ConnectionOrder::new();
+        let touch = order.admit(&Request::MultiTouch {
+            namespace: Bytes::new(),
+            keys: vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+            ttl: Some(0),
+            get: false,
+        });
+        let gate = ticket_gate(&touch);
+        drop(touch);
+        order.sweep();
+        assert_eq!(order.namespaces[&order_hash(b"")].keys.len(), 2);
 
         drop(gate);
         order.sweep();
