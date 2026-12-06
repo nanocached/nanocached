@@ -876,7 +876,10 @@ fn primary_known(ok: bool) -> PrimaryOutcome {
 }
 
 /// Waits for a [`PrimaryOutcome`]: true only if the primary succeeded.
-/// Bounded by the call itself: its future answers or is dropped.
+/// Bounded by the call itself: its future answers or is dropped. A
+/// detached follow-up also stops at `close()` (issue #2342, see
+/// [`NanocachedClient::settled_unless_closed`]), since a future kept
+/// without being polled never answers.
 async fn primary_succeeded(mut outcome: PrimaryOutcome) -> bool {
     match outcome.wait_for(Option::is_some).await {
         Ok(known) => known.unwrap_or(false),
@@ -902,10 +905,13 @@ impl PassesDone {
         self.0.send_replace(true);
     }
 
-    fn waiter(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+    /// Resolves (to true, for [`NanocachedClient::settled_unless_closed`])
+    /// once the passes are marked done or the call has ended.
+    fn waiter(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
         let mut done = self.0.subscribe();
         async move {
             let _ = done.wait_for(|done| *done).await;
+            true
         }
     }
 }
@@ -1380,6 +1386,11 @@ struct Inner {
     /// SDK's `this.url`).
     tracking_key: String,
     closed: AtomicBool,
+    /// Set by `close()` right after `closed` (issue #2342): a detached
+    /// replica follow-up still waiting for its primary's outcome (or a
+    /// batch's passes) stops at it and sends nothing. See
+    /// [`NanocachedClient::settled_unless_closed`].
+    closing: tokio::sync::watch::Sender<bool>,
     compress: bool,
     compression_threshold: usize,
     fire_and_forget_replicas: bool,
@@ -2070,6 +2081,7 @@ impl NanocachedClient {
             tls,
             tracking_key,
             closed: AtomicBool::new(false),
+            closing: tokio::sync::watch::channel(false).0,
             compress,
             compression_threshold: options.compression_threshold,
             fire_and_forget_replicas: options.fire_and_forget_replicas,
@@ -2235,6 +2247,10 @@ impl NanocachedClient {
             eprintln!("nanocached: close() called again on an already-closed client");
             return;
         }
+        // Issue #2342: before the drain below, so a detached follow-up
+        // waiting for a primary that only closing the connections would
+        // fail stops waiting instead of holding its permit.
+        self.inner.closing.send_replace(true);
         if let Some(keepalive) = &self.keepalive {
             keepalive.abort();
         }
@@ -3484,7 +3500,9 @@ impl NanocachedClient {
                             if refused.is_empty() {
                                 return;
                             }
-                            passes_done.await;
+                            if !client.settled_unless_closed(passes_done).await {
+                                return;
+                            }
                             let items = leg
                                 .indices
                                 .iter()
@@ -4569,7 +4587,9 @@ impl NanocachedClient {
                             if refused.refused.is_empty() {
                                 return;
                             }
-                            passes_done.await;
+                            if !client.settled_unless_closed(passes_done).await {
+                                return;
+                            }
                             let refused: std::collections::HashSet<usize> =
                                 refused.refused.into_iter().collect();
                             let items = batch
@@ -5899,7 +5919,11 @@ impl NanocachedClient {
                                 Err(error) => {
                                     client.count_replica_failure();
                                     if client.followed_up(&name, &error).await
-                                        && primary_succeeded(primary_outcome).await
+                                        && client
+                                            .settled_unless_closed(primary_succeeded(
+                                                primary_outcome,
+                                            ))
+                                            .await
                                     {
                                         client
                                             .send_to_added_owners(&namespace, &key, &sent, &body)
@@ -5988,6 +6012,29 @@ impl NanocachedClient {
             .stats
             .replica_write_failures
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Issue #2342: what a detached replica follow-up waits on before it
+    /// sends (its primary's outcome, or a batch's passes), cut short by
+    /// `close()`. `close()` collects every background permit before it
+    /// closes any connection, and closing them is what would fail a
+    /// primary that has not answered, so a leg left waiting would hold
+    /// `close()` for the primary's whole request timeout — or for ever,
+    /// when the caller keeps the write future without polling it, since
+    /// the outcome is only sent from that future. Returns whether to go
+    /// on: only if `settled` resolved true and `close()` has not started
+    /// (a closing client does not refresh, so the follow-up would send
+    /// nothing anyway).
+    async fn settled_unless_closed(
+        &self,
+        settled: impl std::future::Future<Output = bool>,
+    ) -> bool {
+        let mut closing = self.inner.closing.subscribe();
+        let settled = tokio::select! {
+            settled = settled => settled,
+            _ = closing.wait_for(|closing| *closing) => false,
+        };
+        settled && !self.inner.closed.load(Ordering::SeqCst)
     }
 
     /// Whether a replica leg to `name` that failed with `error` gets the
