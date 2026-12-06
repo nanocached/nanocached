@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from mock_servers import MockDiscovery, MockNode
-from nanocached import NanocachedClient
+from nanocached import NanocachedClient, ServerTooOldError, WrongNodeError
 from nanocached._client import _FORCED_REFRESH_MIN_INTERVAL
 from nanocached._hashring import HashRing
 
@@ -469,7 +469,6 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
                     (NAMES[1], self.replica.address),
                 ]
 
-
     # Issue #2343: a batch follows up only the keys whose primary answered,
     # and nothing once the call was cancelled.
 
@@ -535,9 +534,11 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
             followed.append({key_bytes_list[idx] for idx in refused})
             await send(namespace, refused, key_bytes_list, *rest)
 
-        with mock.patch.object(client, "_send_set_keys_to_added_owners", record):
-            with self.assertRaises(Exception):
-                await client.set_many(dict.fromkeys(keys, "v"))
+        with (
+            mock.patch.object(client, "_send_set_keys_to_added_owners", record),
+            self.assertRaises(WrongNodeError),
+        ):
+            await client.set_many(dict.fromkeys(keys, "v"))
         sent = set().union(*followed) if followed else set()
         self.assertFalse(sent & failed, "a key whose primary failed was followed up")
         self.assertEqual(sent, {key.encode() for key in keys[3:]})
@@ -558,9 +559,11 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
             followed.append(list(refused))
             await send(namespace, refused, *rest)
 
-        with mock.patch.object(client, "_send_touch_keys_to_added_owners", record):
-            with self.assertRaises(Exception):
-                await client.touch_many(keys, 30)
+        with (
+            mock.patch.object(client, "_send_touch_keys_to_added_owners", record),
+            self.assertRaises(ServerTooOldError),
+        ):
+            await client.touch_many(keys, 30)
         self.assertEqual([idx for call in followed for idx in call], [])
         self.assertEqual(added.multi_touch_frames, [])
 
@@ -576,7 +579,7 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
         added = await self.swap_in_added()
 
-        with self.assertRaises(Exception):
+        with self.assertRaises(ConnectionError):
             await client.touch_many(keys, 0)
         frames = added.multi_touch_frames
         self.assertEqual(len(frames), 1, frames)
