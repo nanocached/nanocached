@@ -49,7 +49,10 @@ with its language's adapters.
   older list reaches the joiner. A member that does not answer in time, or
   runs an earlier version (it answers `K` with an error), is not waited for:
   joins are fenced only against members already upgraded. The SDK caveat
-  above applies to the owner a join displaces. (#2289)
+  above applies to the owner a join displaces. (#2289) A member whose wait for
+  those writes ran out of time no longer lets a later join's `K` skip them:
+  the next wait first waits for the writes the timed-out one gave up on.
+  (#2344)
 
 - `nanocached-proxy`: a replica leg of a write that a node answered `W` (it no
   longer owns the key by its own view of the membership) was only logged and

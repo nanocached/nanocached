@@ -2030,9 +2030,22 @@ impl LeaveFence {
     /// (`count_relay`), has finished its arm (its local apply and the
     /// queueing of its forwards). Writes let through after it began are not waited
     /// for: whatever the caller changed before calling is what they read.
+    ///
+    /// A wait that is cancelled (its caller's timeout) leaves the epoch
+    /// advanced with the writes of the parity it was waiting for still
+    /// counted (issue #2344). New writes then count in the other parity,
+    /// which the next call would flip to and wait for, missing those. So
+    /// each call first waits for the parity it is about to count new writes
+    /// in to drain: zero at once unless a predecessor gave up on it.
     async fn wait_for_writes_past(&self) {
         let _turn = self.epoch_turn.lock().await;
+        let next = (self.epoch.load(Ordering::SeqCst) + 1) & 1;
+        self.wait_for_parity(next).await;
         let parity = self.epoch.fetch_add(1, Ordering::SeqCst) & 1;
+        self.wait_for_parity(parity).await;
+    }
+
+    async fn wait_for_parity(&self, parity: usize) {
         loop {
             let idle = self.epoch_idle.notified();
             let mut idle = std::pin::pin!(idle);
@@ -32524,6 +32537,33 @@ mod tests {
         timeout(Duration::from_secs(1), next)
             .await
             .unwrap()
+            .unwrap();
+    }
+
+    // Issue #2344: a wait cut short by its caller's timeout must not let
+    // the next one miss the writes it gave up on.
+    #[tokio::test]
+    async fn a_wait_after_one_that_timed_out_still_waits_for_the_writes_before_it() {
+        let fence = Arc::new(LeaveFence::default());
+        let stuck = fence.enter().await;
+        timeout(Duration::from_millis(50), fence.wait_for_writes_past())
+            .await
+            .expect_err("the stuck write keeps the first wait");
+        // Let through after the first wait gave up, and done at once.
+        drop(fence.enter().await);
+        let next = tokio::spawn({
+            let fence = Arc::clone(&fence);
+            async move { fence.wait_for_writes_past().await }
+        });
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !next.is_finished(),
+            "the write the timed-out wait gave up on is still in its arm"
+        );
+        drop(stuck);
+        timeout(Duration::from_secs(1), next)
+            .await
+            .expect("waited only until the stuck write finished")
             .unwrap();
     }
 
