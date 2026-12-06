@@ -13072,3 +13072,205 @@ async fn a_leg_whose_connection_drops_while_its_member_stays_listed_is_not_follo
         node.stop();
     }
 }
+
+// ── Issue #2342: close() does not wait out a silent primary behind a ──
+// detached replica leg that answered `W` ──
+
+/// The write each case below leaves in flight.
+#[derive(Clone, Copy, Debug)]
+enum InFlightWrite {
+    Set,
+    SetMany,
+    TouchMany,
+}
+
+/// A two-node cluster with fire-and-forget replicas, whose primary has
+/// gone silent and whose replica answers `W` to the write, with the added
+/// owner already swapped into the roster.
+async fn silent_primary_refusing_replica(
+    keys: &[String],
+) -> (
+    NanocachedClient,
+    Vec<(String, MockNode)>,
+    MockDiscovery,
+    MockNode,
+) {
+    let (nodes, discovery) = start_cluster(2).await;
+    for (_, node) in &nodes {
+        let mut store = node.state.store.lock().unwrap();
+        for key in keys {
+            store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+        }
+    }
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    node_named(&nodes, NAMES[0])
+        .state
+        .silent
+        .store(true, Ordering::SeqCst);
+    let replica = node_named(&nodes, NAMES[1]);
+    replica
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    replica
+        .state
+        .wrong_node_replies
+        .store(100, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+    (client, nodes, discovery, added)
+}
+
+/// Whether the replica leg of `write` has reached the replica (the mock
+/// counts it as it answers `W`).
+fn replica_leg_arrived(replica: &MockNode, write: InFlightWrite) -> bool {
+    match write {
+        InFlightWrite::Set => replica.state.sets.load(Ordering::SeqCst) >= 1,
+        InFlightWrite::SetMany => replica.state.multi_sets.load(Ordering::SeqCst) >= 1,
+        InFlightWrite::TouchMany => !multi_touch_frames(replica).is_empty(),
+    }
+}
+
+async fn start_write(
+    client: &NanocachedClient,
+    keys: &[String],
+    write: InFlightWrite,
+) -> Result<(), Error> {
+    match write {
+        InFlightWrite::Set => client.set(&keys[0], "v", 0).await,
+        InFlightWrite::SetMany => {
+            let values: HashMap<String, String> = keys
+                .iter()
+                .map(|key| (key.clone(), "v".to_string()))
+                .collect();
+            client.set_many(&values, 0).await
+        }
+        InFlightWrite::TouchMany => client.touch_many(keys, Some(30)).await.map(|_| ()),
+    }
+}
+
+async fn wait_for_replica_leg(replica: &MockNode, write: InFlightWrite) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !replica_leg_arrived(replica, write) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{write:?}: the replica leg never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The refused leg has had its answer before close() starts.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// `close()` returns within 2 s (bounded at 5 s so that a regression
+/// fails rather than waits out the request timeout).
+async fn assert_close_is_prompt(client: &NanocachedClient, write: InFlightWrite) {
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .unwrap_or_else(|_| panic!("{write:?}: close() did not return within 5 s"));
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(2),
+        "{write:?}: close() took {took:?}"
+    );
+}
+
+fn assert_added_owner_got_nothing(added: &MockNode, keys: &[String], write: InFlightWrite) {
+    assert!(
+        !keys.iter().any(|key| stored(added, key)),
+        "{write:?}: a closing client followed up"
+    );
+    assert_eq!(added.state.sets.load(Ordering::SeqCst), 0, "{write:?}");
+    assert_eq!(
+        added.state.multi_sets.load(Ordering::SeqCst),
+        0,
+        "{write:?}"
+    );
+    assert!(multi_touch_frames(added).is_empty(), "{write:?}");
+}
+
+/// A `write` in flight (its primary silent, its replica leg refused),
+/// then `close()`.
+async fn close_with_a_refused_detached_leg_in_flight(write: InFlightWrite) {
+    let keys = keys_with_primary_zero(5);
+    let (client, nodes, discovery, added) = silent_primary_refusing_replica(&keys).await;
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        let keys = keys.clone();
+        async move { start_write(&client, &keys, write).await }
+    });
+    wait_for_replica_leg(node_named(&nodes, NAMES[1]), write).await;
+    assert_close_is_prompt(&client, write).await;
+    // Closing the connections fails the in-flight primary.
+    let result = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap_or_else(|_| panic!("{write:?}: the call did not end within 5 s"))
+        .unwrap();
+    assert!(result.is_err(), "{write:?}: {result:?}");
+    assert_added_owner_got_nothing(&added, &keys, write);
+
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+/// As [`close_with_a_refused_detached_leg_in_flight`], but the caller
+/// keeps the write future without polling it. The primary's outcome (a
+/// batch's passes) is only delivered from that future, so it never comes,
+/// and the detached leg must not wait for it.
+async fn close_with_a_refused_detached_leg_behind_an_unpolled_future(write: InFlightWrite) {
+    let keys = keys_with_primary_zero(5);
+    let (client, nodes, discovery, added) = silent_primary_refusing_replica(&keys).await;
+
+    let mut call = Box::pin(start_write(&client, &keys, write));
+    let replica = node_named(&nodes, NAMES[1]);
+    tokio::select! {
+        result = &mut call => panic!("{write:?}: the call ended: {result:?}"),
+        () = wait_for_replica_leg(replica, write) => {}
+    }
+    // `call` stays alive, unpolled, across close().
+    assert_close_is_prompt(&client, write).await;
+    assert_added_owner_got_nothing(&added, &keys, write);
+    drop(call);
+
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_a_silent_primary_behind_a_refused_detached_set_leg() {
+    close_with_a_refused_detached_leg_in_flight(InFlightWrite::Set).await;
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_a_silent_primary_behind_a_refused_detached_set_many_leg() {
+    close_with_a_refused_detached_leg_in_flight(InFlightWrite::SetMany).await;
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_a_silent_primary_behind_a_refused_detached_touch_many_leg() {
+    close_with_a_refused_detached_leg_in_flight(InFlightWrite::TouchMany).await;
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_an_unpolled_set_behind_a_refused_detached_leg() {
+    close_with_a_refused_detached_leg_behind_an_unpolled_future(InFlightWrite::Set).await;
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_an_unpolled_set_many_behind_a_refused_detached_leg() {
+    close_with_a_refused_detached_leg_behind_an_unpolled_future(InFlightWrite::SetMany).await;
+}
+
+#[tokio::test]
+async fn close_does_not_wait_for_an_unpolled_touch_many_behind_a_refused_detached_leg() {
+    close_with_a_refused_detached_leg_behind_an_unpolled_future(InFlightWrite::TouchMany).await;
+}
