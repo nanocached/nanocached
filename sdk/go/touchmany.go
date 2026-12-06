@@ -517,8 +517,7 @@ func (c *Client) multiTouchPass(
 		// state.mu is released and the passes are over.
 		var refused []int
 		defer func() {
-			if detached && len(refused) > 0 {
-				<-state.passesDone
+			if detached && len(refused) > 0 && c.settledUnlessClosing(state.passesDone) {
 				c.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, ttlSeconds, state.sent)
 			}
 		}()
