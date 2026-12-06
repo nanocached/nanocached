@@ -6,7 +6,9 @@ namespace Nanocached.Tests;
 
 /// <summary>
 /// Issue #2308: a replica leg that answers <c>W</c> refreshes the node list
-/// once and sends the write to the owners the refreshed list adds.
+/// once and sends the write to the owners the refreshed list adds. Issue
+/// #2332: so does one that fails with a connection error because a refresh
+/// dropped its member (and closed that member's connection).
 /// </summary>
 [Collection(DialSettings.CollectionName)]
 public sealed class ReplicaWFollowUpTests : IDisposable
@@ -403,5 +405,154 @@ public sealed class ReplicaWFollowUpTests : IDisposable
         Assert.True(Holds(added, key));
         Assert.Equal(1, added.SetRequestCount);
         Assert.Equal(2, client.Stats().ReplicaWriteFailures);
+    }
+
+    // Issue #2332: a leg failed by the refresh that dropped its member.
+
+    private static readonly TimeSpan CallBound = TimeSpan.FromSeconds(5);
+
+    /// <summary>The replica has taken the leg's frame and does not answer;
+    /// discovery has replaced it. A forced refresh installs the new list
+    /// and closes the replica's connection, failing the leg.</summary>
+    private static async Task DropTheReplicaMidLegAsync(NanocachedClient client, Func<bool> arrived)
+    {
+        await WaitForAsync(arrived, "the replica leg to reach the replica");
+        var refresh = (Task)typeof(NanocachedClient)
+            .GetMethod("MaybeRefreshAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(client, new object[] { true })!;
+        await refresh.WaitAsync(CallBound);
+    }
+
+    private static void Seed(MockNode node, IEnumerable<string> keys)
+    {
+        foreach (string key in keys) node.Store[MockNode.KeyOf(Encoding.UTF8.GetBytes(key))] = Encoding.UTF8.GetBytes("v");
+    }
+
+    [Fact]
+    public async Task ASetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner()
+    {
+        string key = KeysWithPrimaryZero(1)[0];
+        NanocachedClient client = await ConnectAsync();
+        _replica.GoSilentAfterHandshake();
+        MockNode added = SwapInAdded();
+
+        Task call = client.SetAsync(key, "v");
+        await DropTheReplicaMidLegAsync(client, () => _replica.SetRequestCount >= 1);
+        await call.WaitAsync(CallBound);
+        Assert.Equal("v", ValueOn(added, key));
+        Assert.True(Holds(_primary, key));
+        Assert.Equal(1, client.Stats().ReplicaWriteFailures);
+    }
+
+    [Fact]
+    public async Task ADeleteWhoseReplicaIsDroppedMidLegReachesTheAddedOwner()
+    {
+        string key = KeysWithPrimaryZero(1)[0];
+        NanocachedClient client = await ConnectAsync();
+        MockNode added = StartNode();
+        foreach (MockNode node in new[] { _primary, _replica, added }) Seed(node, new[] { key });
+        _replica.GoSilentAfterHandshake();
+        _discovery.SetNodes(new List<(string, string)> { (Names[0], _primary.Address), (Added, added.Address) });
+
+        Task<bool> call = client.DeleteAsync(key);
+        await DropTheReplicaMidLegAsync(client, () => _replica.DeleteRequestCount >= 1);
+        Assert.True(await call.WaitAsync(CallBound));
+        Assert.False(Holds(added, key), "the added owner kept the deleted key");
+        Assert.False(Holds(_primary, key));
+    }
+
+    [Fact]
+    public async Task AnIncrementsResultWhoseReplicaIsDroppedMidLegReachesTheAddedOwner()
+    {
+        string key = KeysWithPrimaryZero(1)[0];
+        NanocachedClient client = await ConnectAsync();
+        await client.SetAsync(key, "41").WaitAsync(CallBound);
+        _replica.GoSilentAfterHandshake();
+        MockNode added = SwapInAdded();
+        int sets = _replica.SetRequestCount;
+
+        Task<long?> call = client.IncrAsync(key, 1);
+        await DropTheReplicaMidLegAsync(client, () => _replica.SetRequestCount > sets);
+        Assert.Equal(42, await call.WaitAsync(CallBound));
+        Assert.Equal("42", ValueOn(added, key));
+    }
+
+    [Fact]
+    public async Task AFireAndForgetLegDroppedMidLegFollowsUpInTheBackground()
+    {
+        string key = KeysWithPrimaryZero(1)[0];
+        NanocachedClient client = await ConnectAsync(fireAndForgetReplicas: true);
+        _replica.GoSilentAfterHandshake();
+        MockNode added = SwapInAdded();
+
+        await client.SetAsync(key, "v").WaitAsync(CallBound);
+        await DropTheReplicaMidLegAsync(client, () => _replica.SetRequestCount >= 1);
+        await WaitForAsync(() => Holds(added, key), "the detached leg's follow-up");
+    }
+
+    [Fact]
+    public async Task ABatchedSetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner()
+    {
+        List<string> keys = KeysWithPrimaryZero(50);
+        NanocachedClient client = await ConnectAsync();
+        _replica.GoSilentAfterHandshake();
+        MockNode added = SwapInAdded();
+
+        Task call = client.SetManyAsync(ValuesFor(keys));
+        await DropTheReplicaMidLegAsync(client, () => _replica.MultiSetRequestCount >= 1);
+        await call.WaitAsync(CallBound);
+        foreach (string key in keys) Assert.True(Holds(added, key), $"{key} missing on the added owner");
+    }
+
+    [Fact]
+    public async Task AFireAndForgetBatchedSetDroppedMidLegFollowsUpInTheBackground()
+    {
+        List<string> keys = KeysWithPrimaryZero(50);
+        NanocachedClient client = await ConnectAsync(fireAndForgetReplicas: true);
+        _replica.GoSilentAfterHandshake();
+        MockNode added = SwapInAdded();
+
+        await client.SetManyAsync(ValuesFor(keys)).WaitAsync(CallBound);
+        await DropTheReplicaMidLegAsync(client, () => _replica.MultiSetRequestCount >= 1);
+        await WaitForAsync(() => keys.All(key => Holds(added, key)), "the detached leg's follow-up");
+    }
+
+    [Theory]
+    [InlineData(30)]
+    [InlineData(0)]
+    public async Task ABatchedTouchWhoseReplicaIsDroppedMidLegReachesTheAddedOwner(long ttl)
+    {
+        List<string> keys = KeysWithPrimaryZero(4);
+        Seed(_primary, keys);
+        Seed(_replica, keys);
+        NanocachedClient client = await ConnectAsync();
+        _replica.GoSilentAfterHandshake();
+        MockNode added = SwapInAdded();
+
+        Task call = client.TouchManyAsync(keys, ttl);
+        await DropTheReplicaMidLegAsync(client, () => _replica.MultiTouchFrames.Count >= 1);
+        await call.WaitAsync(CallBound);
+        MockNode.MultiTouchFrame frame = Assert.Single(added.MultiTouchFrames);
+        Assert.Equal(keys.OrderBy(k => k, StringComparer.Ordinal), frame.Keys.OrderBy(k => k, StringComparer.Ordinal));
+        Assert.Equal(ttl, frame.Ttl);
+    }
+
+    [Fact]
+    public async Task ALegWhoseConnectionDropsWhileItsMemberStaysListedIsNotFollowedUp()
+    {
+        string key = KeysWithPrimaryZero(1)[0];
+        NanocachedClient client = await ConnectAsync();
+        _replica.GoSilentAfterHandshake();
+        int fetches = _discovery.ConnectionCount;
+
+        Task call = client.SetAsync(key, "v");
+        await WaitForAsync(() => _replica.SetRequestCount >= 1, "the replica leg to reach the replica");
+        // The leg's redial must fail too, or it would resend to the silent
+        // replica and wait out the request timeout.
+        _replica.RefuseHandshakes();
+        _replica.DropConnections();
+        await call.WaitAsync(CallBound);
+        Assert.Equal(1, client.Stats().ReplicaWriteFailures);
+        Assert.Equal(fetches, _discovery.ConnectionCount);
     }
 }

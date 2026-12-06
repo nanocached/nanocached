@@ -3085,7 +3085,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// it onward are unresolved. <paramref name="retry"/> is shared by
     /// every concurrently-running leg, so every access is under
     /// <c>lock (retry)</c>. Returns the replica-held positions this owner
-    /// answered <c>W</c> for (issue #2308).</summary>
+    /// answered <c>W</c> for (issue #2308), and the unanswered ones when
+    /// the leg failed on a member the list has since dropped (issue
+    /// #2332).</summary>
     private async Task<List<int>> RunMultiTouchLegAsync(
         byte[] namespaceBytes, TouchLeg leg, byte[][] keyBytes, long? ttlSeconds, List<int> retry,
         MultiTouchState state)
@@ -3130,6 +3132,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             }
         }
 
+        bool leftTheList = failure is not null && LeftTheList(leg.Owner, failure);
         var refused = new List<int>();
         for (int i = 0; i < leg.Indices.Count; i++)
         {
@@ -3139,7 +3142,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             if (!leg.IsPrimary[i])
             {
                 if (!answered) Interlocked.Increment(ref _replicaWriteFailures);
-                if (entry is not null && entry.Value.WrongNode) refused.Add(idx);
+                // Issue #2332: a key the leg left unanswered because a
+                // refresh dropped its member is followed up like a refusal.
+                if (entry is not null ? entry.Value.WrongNode : leftTheList) refused.Add(idx);
             }
             else if (answered)
             {
@@ -3651,7 +3656,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <paramref name="tracker"/> (when there is one — a fire-and-forget
     /// leg passes <c>null</c>) so the retry pass skips it. Returns the
     /// replica-held positions this owner answered <c>W</c> for (issue
-    /// #2308); a connection failure is not a refusal.</summary>
+    /// #2308); a connection failure is not a refusal unless the list no
+    /// longer names <paramref name="owner"/>, when the unanswered ones are
+    /// returned too (issue #2332, <see cref="LeftTheList"/>).</summary>
     private List<int> ApplyLegOutcome(
         string owner, OwnerBatch batch, Connection.MultiEntry?[] entries, List<int> retry,
         MultiSetTracker? tracker, Exception? cause)
@@ -3660,6 +3667,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             lock (tracker) tracker.LastCause = cause;
         }
+        bool leftTheList = cause is not null && LeftTheList(owner, cause);
         var refused = new List<int>();
         lock (retry)
         {
@@ -3696,7 +3704,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 else
                 {
                     Interlocked.Increment(ref _replicaWriteFailures);
-                    if (entry is not null) refused.Add(idx);
+                    if (entry is not null || leftTheList) refused.Add(idx);
                 }
             }
         }
@@ -5388,7 +5396,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// failure types so a programming bug is not treated like a dead
     /// replica; OperationCanceledException is deliberately not caught. A
     /// <c>W</c> also gets <see cref="FollowUpRefusedLegAsync"/> (issue
-    /// #2308).</summary>
+    /// #2308), and so does a connection failure on a member the list no
+    /// longer names (issue #2332, <see cref="LeftTheList"/>).</summary>
     private async Task ReplicaLegAsync(
         string name, Func<Connection, Task> send, ReplicaFanout fan, bool background, byte[] namespaceBytes,
         byte[] key)
@@ -5406,13 +5415,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             or System.Net.Sockets.SocketException or ObjectDisposedException)
         {
             Interlocked.Increment(ref _replicaWriteFailures);
-            refused = error is WrongNodeException;
+            refused = error is WrongNodeException || LeftTheList(name, error);
         }
         if (refused) await FollowUpRefusedLegAsync(fan, background, namespaceBytes, key, send).ConfigureAwait(false);
     }
 
     /// <summary>A replica leg of <paramref name="fan"/> answered <c>W</c>
-    /// (issue #2308). An awaited leg only records it, for
+    /// (issue #2308), or failed on a member the list has since dropped
+    /// (issue #2332). An awaited leg only records it, for
     /// <see cref="FinishReplicaWritesAsync"/> once the primary has answered;
     /// a detached one waits for the primary here and follows up itself,
     /// unless the primary failed. The key and namespace are the call's own
@@ -5444,6 +5454,28 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         fan.Refused && fan.PrimarySucceeded
             ? SendToAddedOwnersAsync(namespaceBytes, key, fan, send)
             : Task.CompletedTask;
+
+    /// <summary>Issue #2332: whether a replica leg to <paramref name="name"/>
+    /// that failed with <paramref name="error"/> is followed up like one
+    /// answered <c>W</c>. A refresh that drops a member closes its
+    /// connection, failing the legs in flight on it (and their redial finds
+    /// the member gone); the member had left, so it would have answered
+    /// <c>W</c>. Only a connection-level failure counts, not a node's
+    /// <c>En</c> or other answer, and only once the list no longer names the
+    /// member: a leg to a member still listed (a dead node discovery has not
+    /// dropped yet) is left short, as before. Read under
+    /// <see cref="_stateLock"/>: the refresh closes a departed member's
+    /// connection and removes it in one hold of that lock, so a leg failed by
+    /// that close cannot see the member still listed here.</summary>
+    private bool LeftTheList(string name, Exception error)
+    {
+        if (error is not (ConnectionLostException and not ServerRejectedException
+            or IOException or System.Net.Sockets.SocketException or ObjectDisposedException))
+        {
+            return false;
+        }
+        lock (_stateLock) return !_members.ContainsKey(name);
+    }
 
     /// <summary>Issue #2308: a replica leg answered <c>W</c>: the node no
     /// longer owns the key by its own view, so the list the call routed by
