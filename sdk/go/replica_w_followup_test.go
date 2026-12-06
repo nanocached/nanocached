@@ -7,6 +7,8 @@ import (
 )
 
 // ── Issue #2308: a replica's `W` sends the write to the added owner ──
+// (Issue #2332, at the end: so does a leg failed by the refresh that
+// dropped its member.)
 
 const addedName = "a9e1c3d5-2f4b-4a6c-8e0d-1b3c5d7e9f20"
 
@@ -412,5 +414,189 @@ func TestAFireAndForgetBatchedSetWhosePrimaryAndReplicaBothRefuseReachesEachNewO
 		if got := node.oCount.Load(); got != 1 {
 			t.Fatalf("a new owner got %d o frames, want 1", got)
 		}
+	}
+}
+
+// ── Issue #2332: a leg failed by the refresh that dropped its member ──
+
+// inBackground runs call in a goroutine and returns a function that waits
+// for it, at most 5 s, and returns its error.
+func inBackground(t *testing.T, call func() error) func() error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	return func() error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("the call never returned")
+			return nil
+		}
+	}
+}
+
+// dropTheReplicaMidLeg waits until the silent replica holds the leg's
+// frame, then forces the refresh that installs discovery's new list (the
+// replica swapped out) and closes the replica's connection, failing the
+// leg with a lost connection.
+func dropTheReplicaMidLeg(t *testing.T, client *Client, replica *mockNode) {
+	t.Helper()
+	waitFor(t, func() bool { return replica.silentHeld.Load() >= 1 }, "the replica leg to reach the replica")
+	client.maybeRefresh(true)
+}
+
+func TestASetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner(t *testing.T) {
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, false)
+	replica := nodes[testNames[1]]
+	replica.goSilentAfterHandshake()
+	added := swapInAdded(t, discovery, nodes, testNames[1])
+
+	wait := inBackground(t, func() error { return client.Set(key, "v", 0) })
+	dropTheReplicaMidLeg(t, client, replica)
+	if err := wait(); err != nil {
+		t.Fatal(err)
+	}
+	// Before Set returned, not eventually.
+	if !added.hasKey(key) {
+		t.Fatal("the added owner never got the write")
+	}
+	if !nodes[testNames[0]].hasKey(key) {
+		t.Fatal("the primary never got the write")
+	}
+	if got := client.Stats().ReplicaWriteFailures; got != 1 {
+		t.Fatalf("ReplicaWriteFailures = %d, want 1", got)
+	}
+}
+
+func TestADeleteWhoseReplicaIsDroppedMidLegReachesTheAddedOwner(t *testing.T) {
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, false)
+	added := startMockNode(t, nil)
+	for _, node := range []*mockNode{nodes[testNames[0]], nodes[testNames[1]], added} {
+		node.store.Store(storeKey{"", key}, []byte("v"))
+	}
+	replica := nodes[testNames[1]]
+	replica.goSilentAfterHandshake()
+	discovery.setNodes([]discoveredNode{
+		{Name: testNames[0], Address: nodes[testNames[0]].address()},
+		{Name: addedName, Address: added.address()},
+	})
+
+	var existed bool
+	wait := inBackground(t, func() error {
+		var err error
+		existed, err = client.Delete(key)
+		return err
+	})
+	dropTheReplicaMidLeg(t, client, replica)
+	if err := wait(); err != nil || !existed {
+		t.Fatalf("Delete = %v, %v", existed, err)
+	}
+	if added.hasKey(key) {
+		t.Fatal("the added owner still holds the key")
+	}
+	if nodes[testNames[0]].hasKey(key) {
+		t.Fatal("the primary still holds the key")
+	}
+}
+
+func TestAFireAndForgetLegDroppedMidLegFollowsUpInTheBackground(t *testing.T) {
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, true)
+	replica := nodes[testNames[1]]
+	replica.goSilentAfterHandshake()
+	added := swapInAdded(t, discovery, nodes, testNames[1])
+
+	if err := inBackground(t, func() error { return client.Set(key, "v", 0) })(); err != nil {
+		t.Fatal(err)
+	}
+	dropTheReplicaMidLeg(t, client, replica)
+	waitFor(t, func() bool { return added.hasKey(key) }, "the detached leg to follow up")
+}
+
+func TestABatchedSetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner(t *testing.T) {
+	keys := keysWithPrimaryZero(50)
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, false)
+	replica := nodes[testNames[1]]
+	replica.goSilentAfterHandshake()
+	added := swapInAdded(t, discovery, nodes, testNames[1])
+
+	values := make(map[string]string, len(keys))
+	for _, key := range keys {
+		values[key] = "v"
+	}
+	wait := inBackground(t, func() error { _, err := client.SetMany(values, 0); return err })
+	dropTheReplicaMidLeg(t, client, replica)
+	if err := wait(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range keys {
+		if !added.hasKey(key) {
+			t.Fatalf("%s never reached the added owner", key)
+		}
+	}
+	if got := client.Stats().ReplicaWriteFailures; got != uint64(len(keys)) {
+		t.Fatalf("ReplicaWriteFailures = %d, want %d", got, len(keys))
+	}
+}
+
+func TestABatchedTouchWhoseReplicaIsDroppedMidLegReachesTheAddedOwner(t *testing.T) {
+	// TTL 30 sends the replica's frame in the passes, TTL 0 after the
+	// primary has answered (touchReplicasAfterPrimary).
+	for _, ttl := range []int64{30, 0} {
+		t.Run(fmt.Sprint(ttl), func(t *testing.T) {
+			keys := keysWithPrimaryZero(4)
+			nodes, discovery := startCluster(t, 2)
+			for _, node := range nodes {
+				for _, key := range keys {
+					node.store.Store(storeKey{"", key}, []byte("v"))
+				}
+			}
+			client := connectForFollowUp(t, discovery, false)
+			replica := nodes[testNames[1]]
+			replica.goSilentAfterHandshake()
+			added := swapInAdded(t, discovery, nodes, testNames[1])
+
+			wait := inBackground(t, func() error { _, err := client.TouchMany(keys, ttl); return err })
+			dropTheReplicaMidLeg(t, client, replica)
+			if err := wait(); err != nil {
+				t.Fatal(err)
+			}
+			frames := added.yFramesSeen()
+			if len(frames) != 1 || frames[0].ttl != ttl || len(frames[0].keys) != len(keys) {
+				t.Fatalf("added owner's y frames = %+v", frames)
+			}
+		})
+	}
+}
+
+func TestALegWhoseConnectionDropsWhileItsMemberStaysListedIsNotFollowedUp(t *testing.T) {
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, false)
+	replica := nodes[testNames[1]]
+	replica.goSilentAfterHandshake()
+	fetches := discovery.lCount.Load()
+
+	wait := inBackground(t, func() error { return client.Set(key, "v", 0) })
+	waitFor(t, func() bool { return replica.silentHeld.Load() >= 1 }, "the replica leg to reach the replica")
+	// The node dies (its listener too, so the leg's redial fails) while
+	// discovery still lists it.
+	replica.close()
+	if err := wait(); err != nil {
+		t.Fatal(err)
+	}
+	if got := client.Stats().ReplicaWriteFailures; got != 1 {
+		t.Fatalf("ReplicaWriteFailures = %d, want 1", got)
+	}
+	if got := discovery.lCount.Load(); got != fetches {
+		t.Fatalf("node-list fetches = %d, want %d: a still-listed member was followed up", got, fetches)
 	}
 }

@@ -111,6 +111,7 @@ type mockNode struct {
 	deleteDelay            atomic.Int64 // nanoseconds; sleep this long before applying every D
 	conns                  sync.Map     // net.Conn -> struct{}
 	silent                 atomic.Bool  // once true, every G/S/D is read but never answered
+	silentHeld             atomic.Int32 // requests read and left unanswered while silent
 	closed                 atomic.Bool  // set by close(): no connection accepted from now on stays open
 	afterListenerClosed    func()       // test hook: runs in close() between the listener and the connections
 	failClearLeft          atomic.Int32 // issue #106: fail the next N c/F requests (read, then drop the connection with no reply)
@@ -661,6 +662,7 @@ func (m *mockNode) serve(conn net.Conn) {
 		case "G":
 			key := string(mustRead(reader, atoiOrPanic(parts[1])))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.getCount.Add(1)
@@ -738,6 +740,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			namespace := string(mustRead(reader, nsLen))
 			key := string(mustRead(reader, keyLen))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.getCount.Add(1)
@@ -789,6 +792,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			key := string(mustRead(reader, atoiOrPanic(parts[1])))
 			value := mustRead(reader, atoiOrPanic(parts[2]))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.dataRequestCount.Add(1)
@@ -843,6 +847,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			key := string(mustRead(reader, keyLen))
 			value := mustRead(reader, valLen)
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.dataRequestCount.Add(1)
@@ -905,6 +910,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			m.mFrameSizes = append(m.mFrameSizes, frameBytes)
 			m.frameSizesMu.Unlock()
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.mCount.Add(1)
@@ -976,6 +982,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			m.oKeyCounts = append(m.oKeyCounts, count)
 			m.frameSizesMu.Unlock()
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.oCount.Add(1)
@@ -1038,6 +1045,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			namespace := string(mustRead(reader, nsLen))
 			key := string(mustRead(reader, keyLen))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.iCount.Add(1)
@@ -1104,6 +1112,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			key := string(mustRead(reader, keyLen))
 			value := mustRead(reader, valLen)
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.kCount.Add(1)
@@ -1166,6 +1175,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			namespace := string(mustRead(reader, nsLen))
 			key := string(mustRead(reader, keyLen))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.xCount.Add(1)
@@ -1225,6 +1235,7 @@ func (m *mockNode) serve(conn net.Conn) {
 				return
 			}
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.dataRequestCount.Add(1)
@@ -1311,6 +1322,7 @@ func (m *mockNode) serve(conn net.Conn) {
 				return
 			}
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			if m.yFailArmed.Load() {
@@ -1403,6 +1415,7 @@ func (m *mockNode) serve(conn net.Conn) {
 		case "D":
 			key := string(mustRead(reader, atoiOrPanic(parts[1])))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.dataRequestCount.Add(1)
@@ -1434,6 +1447,7 @@ func (m *mockNode) serve(conn net.Conn) {
 			namespace := string(mustRead(reader, nsLen))
 			key := string(mustRead(reader, keyLen))
 			if m.silent.Load() {
+				m.silentHeld.Add(1)
 				continue
 			}
 			m.dataRequestCount.Add(1)
