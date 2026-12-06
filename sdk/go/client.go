@@ -2135,7 +2135,7 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 	// traffic, and a chance to re-apply an older value over a newer
 	// concurrent write. (A detached fire-and-forget replica leg is not
 	// tracked: its outcome may not be known when the retry runs.)
-	acknowledged := &ackTracker{owners: map[int]map[string]bool{}, unreachable: map[int]bool{}, passesDone: make(chan struct{})}
+	acknowledged := &ackTracker{owners: map[int]map[string]bool{}, unreachable: map[int]bool{}, primaryStored: map[int]bool{}, passesDone: make(chan struct{})}
 	// The owners each key has been sent to, across both passes and every
 	// leg, detached ones included (issue #2308).
 	sent := make([]*sentOwners, len(keys))
@@ -2143,11 +2143,12 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 		sent[i] = newSentOwners(nil)
 	}
 	// The keys an awaited replica leg refused, followed up once the passes
-	// are over and before the call returns, whatever it returns.
+	// are over and before the call returns, whatever it returns: only those
+	// whose primary stored them.
 	var refused []int
 	defer func() {
-		if len(refused) > 0 {
-			c.sendKeysToAddedOwners(namespace, refused, keyBytes, valueBytes, wireTTL, sent)
+		if followed := acknowledged.followedUp(refused); len(followed) > 0 {
+			c.sendKeysToAddedOwners(namespace, followed, keyBytes, valueBytes, wireTTL, sent)
 		}
 	}()
 	// Releases the detached legs' follow-ups, on every way out (issue #2308).
@@ -2192,9 +2193,35 @@ type ackTracker struct {
 	owners      map[int]map[string]bool
 	unreachable map[int]bool
 	lastErr     error
+	// primaryStored holds the keys a primary stored, in either pass: only
+	// those are followed up when a replica refused them. A key whose
+	// primary failed both passes was not written, and the caller may retry
+	// it; a follow-up after a later list change could land after that
+	// retry.
+	primaryStored map[int]bool
 	// passesDone is closed once SetManyBytes's passes are over (issue
 	// #2308): a detached leg a replica refused waits for it to follow up.
 	passesDone chan struct{}
+}
+
+func (a *ackTracker) markStored(idx int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.primaryStored[idx] = true
+}
+
+// followedUp returns the keys of refused whose primary stored them: the
+// ones a replica's refusal is followed up for.
+func (a *ackTracker) followedUp(refused []int) []int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []int
+	for _, idx := range refused {
+		if a.primaryStored[idx] {
+			out = append(out, idx)
+		}
+	}
+	return out
 }
 
 func (a *ackTracker) markPrimary(idx int, unreachable bool) {
@@ -2349,6 +2376,7 @@ func (c *Client) multiSetPass(
 			if acknowledged.has(idx, name) {
 				if rank == 0 && stored != nil {
 					stored[keys[idx]] = true
+					acknowledged.markStored(idx)
 				}
 				continue
 			}
@@ -2403,9 +2431,12 @@ func (c *Client) multiSetPass(
 						c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
 							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent, &refused)
 						// Issue #2308: after the passes, so the claim sees
-						// what the retry pass sent and does not send it again.
+						// what the retry pass sent and does not send it
+						// again, and only the keys whose primary stored them.
 						if len(refused) > 0 && c.settledUnlessClosing(acknowledged.passesDone) {
-							c.sendKeysToAddedOwners(namespace, refused, keyBytes, legValues, ttlSeconds, sent)
+							if followed := acknowledged.followedUp(refused); len(followed) > 0 {
+								c.sendKeysToAddedOwners(namespace, followed, keyBytes, legValues, ttlSeconds, sent)
+							}
 						}
 					}(name, batch, legValues)
 					continue
@@ -2438,7 +2469,8 @@ func (c *Client) multiSetPass(
 // keys it answered `W` are followed up (sendKeysToAddedOwners, issue
 // #2308), like its unanswered keys when the leg failed on an owner the
 // list has since dropped (issue #2332), after both passes: by SetManyBytes for an awaited leg, by the
-// detached leg's goroutine for a detached one.
+// detached leg's goroutine for a detached one, and only for a key whose
+// primary stored it (ackTracker.followedUp).
 //
 // A connection-level failure partway through this leg's (possibly
 // chunked, see multiSetChunked) sub-batch is handled key by key rather
@@ -2489,6 +2521,7 @@ func (c *Client) runMultiSetLeg(
 			}
 			if isPrimary[i] && stored != nil {
 				stored[keys[idx]] = true
+				acknowledged.markStored(idx)
 			}
 			continue
 		}
