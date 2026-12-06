@@ -1413,8 +1413,8 @@ func (c *Client) sendToOtherOwnersAfterLostPrimary(namespace, key []byte, op fun
 			defer wg.Done()
 			if err := c.applyReconnecting(name, op); err != nil {
 				c.stats.replicaWriteFailures.Add(1)
-				// Issue #2308, as for every replica leg.
-				if errors.Is(err, ErrWrongNode) {
+				// Issues #2308 and #2332, as for every replica leg.
+				if errors.Is(err, ErrWrongNode) || c.leftTheList(name, err) {
 					c.sendToAddedOwners(namespace, key, sent, op)
 				}
 			}
@@ -1424,7 +1424,8 @@ func (c *Client) sendToOtherOwnersAfterLostPrimary(namespace, key []byte, op fun
 }
 
 // replicaFanout is a key's replica fan-out (fanReplicasValue): the legs
-// the caller waits for, and whether one of them answered `W`.
+// the caller waits for, and whether one of them answered `W` (or failed
+// on a member the list has since dropped, issue #2332).
 type replicaFanout struct {
 	wg      sync.WaitGroup
 	refused atomic.Bool
@@ -1529,6 +1530,30 @@ func (c *Client) sendKeysToAddedOwners(namespace []byte, refused []int, keyBytes
 		}()
 	}
 	wg.Wait()
+}
+
+// leftTheList reports whether a replica leg to name that failed with err is
+// followed up like one answered `W` (issue #2332). A refresh that drops a
+// member closes its connection, failing the legs in flight on it with
+// ErrConnectionLost (their redial then finds the member gone, which fails
+// the same way); the member had left, so it would have answered `W`.
+// refreshNodeList installs the new list before it closes the dropped
+// connections, so a leg failed by that close always finds its member
+// unlisted here. Only a connection-level failure counts (not a node's `En`
+// rejecting the request), and only once the list no longer names the
+// member: a leg to a member still listed (a dead node discovery has not
+// dropped yet) is left short, as before.
+func (c *Client) leftTheList(name string, err error) bool {
+	if !errors.Is(err, ErrConnectionLost) || errors.Is(err, errServerRejected) || errors.Is(err, ErrWrongNode) {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ring == nil || c.closed {
+		return false
+	}
+	_, listed := c.members[name]
+	return !listed
 }
 
 // sendToAddedOwners is issue #2308's follow-up to a replica leg that
@@ -2381,7 +2406,8 @@ func (c *Client) multiSetPass(
 // Stats().ReplicaWriteFailures instead of affecting the caller's
 // result, mirroring fanReplicas' own stance for single-key Set, and the
 // keys it answered `W` are followed up (sendKeysToAddedOwners, issue
-// #2308) after both passes: by SetManyBytes for an awaited leg, by the
+// #2308), like its unanswered keys when the leg failed on an owner the
+// list has since dropped (issue #2332), after both passes: by SetManyBytes for an awaited leg, by the
 // detached leg's goroutine for a detached one.
 //
 // A connection-level failure partway through this leg's (possibly
@@ -2411,6 +2437,10 @@ func (c *Client) runMultiSetLeg(
 	if err != nil && acknowledged != nil {
 		acknowledged.fail(err)
 	}
+	// Issue #2332: a leg failed by the refresh that dropped this owner
+	// counts its unanswered replica keys (those of chunks never sent
+	// included) as refused.
+	left := err != nil && c.leftTheList(name, err)
 
 	// The keys this owner refused as a replica (issue #2308), handed back
 	// through refusedOut and followed up once both passes are over: by
@@ -2434,7 +2464,9 @@ func (c *Client) runMultiSetLeg(
 		}
 		if !isPrimary[i] {
 			c.stats.replicaWriteFailures.Add(1)
-			if entries[i].wrongNode {
+			// An `O` entry is `S` or `W`: one that is neither was never
+			// answered.
+			if entries[i].wrongNode || left {
 				refused = append(refused, idx)
 			}
 			continue
@@ -3593,7 +3625,9 @@ func (c *Client) fanReplicas(namespace, key []byte, sent *sentOwners, replicas [
 // slice, so it is handed a copy, made here before the goroutine starts and
 // shared by every detached leg of this call.
 //
-// A leg that answers `W` (issue #2308) is followed up with the same op
+// A leg that answers `W` (issue #2308), or fails with a connection error
+// on a member the list no longer names (issue #2332, see leftTheList), is
+// followed up with the same op
 // once the primary's outcome is known (finish) and only if it succeeded: a
 // detached one by its own goroutine, an awaited one by finish itself. sent holds every owner this call has sent
 // the write to.
@@ -3604,7 +3638,9 @@ func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, repli
 		legOp := func(conn *connection) error { return op(conn, value) }
 		if err := c.applyReconnecting(replica, legOp); err != nil {
 			c.stats.replicaWriteFailures.Add(1)
-			if errors.Is(err, ErrWrongNode) {
+			// A connection error on a member the list has since dropped
+			// stands in for its `W` (issue #2332).
+			if errors.Is(err, ErrWrongNode) || c.leftTheList(replica, err) {
 				if detached {
 					// Once the primary has answered, and not when it
 					// failed: the retry reaches the added owners itself.

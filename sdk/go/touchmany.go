@@ -413,7 +413,8 @@ type multiTouchState struct {
 	answeredBy map[int]string
 	// sent holds, per key, every owner the call has sent the touch to,
 	// detached legs included (issue #2308's follow-up claims from it), and
-	// refused the keys an awaited replica leg of a pass answered `W`,
+	// refused the keys an awaited replica leg of a pass answered `W` (or
+	// left unanswered on an owner the list has since dropped, #2332),
 	// followed up once the passes are over.
 	sent    []*sentOwners
 	refused []int
@@ -434,7 +435,8 @@ type multiTouchState struct {
 // as primary and others as replica gets one frame in the second case and
 // two in the first. Only the primary's answer is recorded in state.results;
 // a replica's failure or `W` is counted in Stats().ReplicaWriteFailures, and
-// a `W` followed up (sendTouchKeysToAddedOwners, issue #2308), as in
+// a `W` followed up (sendTouchKeysToAddedOwners, issue #2308), like a
+// connection error on an owner the list has since dropped (issue #2332), as in
 // runMultiSetLeg. A leg that holds no key as primary is eligible for
 // Config.FireAndForgetReplicas, exactly like a single-key replica write.
 //
@@ -503,6 +505,10 @@ func (c *Client) multiTouchPass(
 			anyPrimary = anyPrimary || isPrimary
 		}
 		entries, resolved, sentEnd, err := c.multiTouchChunked(leg.name, namespace, groupKeys, ttlSeconds, leg.get, !anyPrimary)
+		// Issue #2332: a leg failed by the refresh that dropped this owner
+		// counts its unanswered replica keys (those of chunks never sent
+		// included) as refused.
+		left := err != nil && c.leftTheList(leg.name, err)
 
 		// The keys this owner refused as a replica (issue #2308): an awaited
 		// leg leaves them in state.refused for TouchMany to follow up after
@@ -546,7 +552,7 @@ func (c *Client) multiTouchPass(
 				if !answered {
 					c.stats.replicaWriteFailures.Add(1)
 				}
-				if i < resolved && entries[i].wrongNode {
+				if (i < resolved && entries[i].wrongNode) || (i >= resolved && left) {
 					refused = append(refused, idx)
 				}
 			case answered:
@@ -688,17 +694,18 @@ func (c *Client) touchReplicasAfterPrimary(namespace []byte, keyBytes [][]byte, 
 			for i, idx := range indices {
 				groupKeys[i] = keyBytes[idx]
 			}
-			entries, resolved, _, _ := c.multiTouchChunked(id.name, namespace, groupKeys, 0, false, true)
+			entries, resolved, _, err := c.multiTouchChunked(id.name, namespace, groupKeys, 0, false, true)
+			left := err != nil && c.leftTheList(id.name, err)
 			var refused []int
 			for i, idx := range indices {
 				if i >= resolved || entries[i].wrongNode {
 					c.stats.replicaWriteFailures.Add(1)
 				}
-				if i < resolved && entries[i].wrongNode {
+				if (i < resolved && entries[i].wrongNode) || (i >= resolved && left) {
 					refused = append(refused, idx)
 				}
 			}
-			// Issue #2308, as for every replica leg.
+			// Issues #2308 and #2332, as for every replica leg.
 			if len(refused) > 0 {
 				c.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, 0, state.sent)
 			}
