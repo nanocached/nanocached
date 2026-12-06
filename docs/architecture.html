@@ -716,7 +716,21 @@ here.</p>
   counters had a replica behind in three runs (in 11 of the 21 the replica
   writes were issued in the opposite order of the primary&rsquo;s values),
   against none of 2,000 with one client
-  (one connection per node) and none with serial increments. Accepted
+  (one connection per node) and none with serial increments. A
+  membership change can make the replica&rsquo;s value the counter with
+  the primary still running: a node that joins, or that a removal promotes, can
+  receive the key from more than one old owner (a join&rsquo;s transfer,
+  a leaving node&rsquo;s handoff, a re-replication pass), and a
+  put-if-absent copy does not replace the one it already holds, so when
+  the lagging replica&rsquo;s copy lands first and the node becomes the
+  key&rsquo;s primary, the counter goes back to the replica&rsquo;s
+  value. In a rolling replacement of three nodes (six replacements 75&nbsp;s apart,
+  started after the bootstrap&rsquo;s forwarding windows had closed, the
+  same counters and turns as above), 176 to 212 of 2,000 counters in
+  each of three runs ended below their acknowledged increments; 567 of
+  the 569 came from a replica left behind this way, 150 through that
+  replica&rsquo;s own promotion when the primary left and 417 through a
+  copy handed on from it to a new owner (measured 2026-12-06). Accepted
   2026-10-29: ordering the replica writes would need a version on every
   replica write in the server and every SDK. A single client, or one
   client per counter, does not see it, through a proxy too: the proxy
