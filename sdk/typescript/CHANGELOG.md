@@ -14,6 +14,10 @@ some of them, an SDK always together with its language's adapters. There is no
 
 - A replica leg of a write that a node answered `W` (it no longer owns the key by its own view of the membership) was only counted in `replicaWriteFailures`, so an owner the current node list names could be left without the write until the next one. Before the call returns, the client now forces a node-list refresh and sends the same write to every owner of the refreshed list it has not sent it to yet: `set`, `delete`, `touch`, the replicated result of `incr`/`decr` and of the CAS methods, and each key of `setMany` and `touchMany`/`getManyAndTouch`, per added owner in batched frames once the passes are over (with `fireAndForgetReplicas`, in the background leg, which still waits for the primary's answer, or for the batch's passes, before it sends anything). The owners already sent to are shared by every leg of the call, so two refusing replicas do not both send to the same owner, and when the primary failed too no follow-up is sent: the call is retried over the refreshed list, which reaches those owners itself. One round; a follow-up that fails is counted in `replicaWriteFailures` and never fails the call, and an unexpected error in one is only warned. No API change. (#2308)
 
+### Fixed
+
+- A replica leg in flight to a node that had just left the cluster could fail with a connection error instead of that node's `W`: the node-list refresh that drops a departed member closes its connection, failing the requests waiting on it. Such a failure was only counted in `replicaWriteFailures`, so the owner that took the departed node's place never got the write (a delete issued about 0.1 s after a decommissioning node left reached only the other owner, and the deleted key was served again from the copy the node had handed off). A replica leg that fails with a connection error on a member the current list no longer names is now followed up like one answered `W`, for every write the `W` follow-up covers. A leg whose member is still listed (a dead node discovery has not dropped yet) is not. (#2332)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

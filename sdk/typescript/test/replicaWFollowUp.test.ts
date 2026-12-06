@@ -1,5 +1,7 @@
 // Issue #2308: a replica leg that answers `W` refreshes the node list once
-// and sends the write to the owners the refreshed list adds.
+// and sends the write to the owners the refreshed list adds. Issue #2332:
+// so does one that fails with a connection error because a refresh dropped
+// its member (and closed that member's connection).
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { NanocachedClient } from "../src/index.js";
@@ -41,6 +43,21 @@ async function drainBackground(client: NanocachedClient): Promise<void> {
     while (writes.size > 0) await Promise.allSettled(writes);
   })();
   await Promise.race([drain, delay(5000).then(() => Promise.reject(new Error("background writes did not drain in 5 s")))]);
+}
+
+/** `promise`, failing the test if it has not settled in 5 s. */
+async function within<T>(promise: Promise<T>, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} did not settle in 5 s`)), 5000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function closeBounded(client: NanocachedClient): Promise<void> {
@@ -323,6 +340,108 @@ describe("a replica's W sends the write to the owner the refreshed list adds (is
       for (const key of keys) assert.ok(node.store.has(key), `${key} missing on a new owner`);
       assert.equal(node.multiSetCount(), 1);
     }
+  });
+
+  // Issue #2332: a leg failed by the refresh that dropped its member.
+
+  /** The replica has taken the leg's frame and does not answer; discovery
+   * has replaced it. A forced refresh installs the new list and closes the
+   * replica's connection, failing the leg. */
+  async function dropTheReplicaMidLeg(client: NanocachedClient, arrived: () => boolean): Promise<void> {
+    await waitFor(arrived, "the replica leg to reach the replica");
+    const fetches = discovery.listCount();
+    const internals = client as unknown as { maybeRefreshNodeList: (options: { force: boolean }) => Promise<void> };
+    await within(internals.maybeRefreshNodeList({ force: true }), "the forced refresh");
+    assert.equal(discovery.listCount(), fetches + 1, "the forced refresh did not fetch the node list");
+  }
+
+  it("a set whose replica is dropped mid-leg reaches the added owner before the call returns", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    replica.goSilentAfterHandshake();
+    const added = await swapInAdded();
+
+    const call = client.set(key, "v");
+    await dropTheReplicaMidLeg(client, () => replica.setCount() >= 1);
+    await within(call, "set");
+    assert.equal(added.store.get(key)?.toString(), "v");
+    assert.ok(primary.store.has(key));
+    assert.equal(client.stats().replicaWriteFailures, 1);
+  });
+
+  it("a delete whose replica is dropped mid-leg reaches the added owner", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    const added = await startMockNode();
+    extra.push(added);
+    for (const node of [primary, replica, added]) node.store.set(key, Buffer.from("v"));
+    replica.goSilentAfterHandshake();
+    discovery.setNodes([
+      { name: NAMES[0], address: primary.address },
+      { name: ADDED, address: added.address },
+    ]);
+
+    const call = client.delete(key);
+    // A silent node does not count the delete; the command is recorded first.
+    await dropTheReplicaMidLeg(client, () => replica.lastCommand() === "D");
+    assert.equal(await within(call, "delete"), true);
+    assert.ok(!added.store.has(key), "the added owner kept the deleted key");
+    assert.ok(!primary.store.has(key));
+  });
+
+  it("a fire-and-forget leg dropped mid-leg follows up in the background", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect(true);
+    replica.goSilentAfterHandshake();
+    const added = await swapInAdded();
+
+    await within(client.set(key, "v"), "set");
+    await dropTheReplicaMidLeg(client, () => replica.setCount() >= 1);
+    await waitFor(() => added.store.has(key), "the detached leg's follow-up");
+  });
+
+  it("a batched set whose replica is dropped mid-leg reaches the added owner", async () => {
+    const keys = keysWithPrimaryZero(50);
+    const client = await connect();
+    replica.goSilentAfterHandshake();
+    const added = await swapInAdded();
+
+    const call = client.setMany(Object.fromEntries(keys.map((key) => [key, "v"])));
+    await dropTheReplicaMidLeg(client, () => replica.multiSetCount() >= 1);
+    await within(call, "setMany");
+    for (const key of keys) assert.ok(added.store.has(key), `${key} missing on the added owner`);
+  });
+
+  for (const ttl of [30, 0]) {
+    it(`a batched touch (ttl ${ttl}) whose replica is dropped mid-leg reaches the added owner`, async () => {
+      const keys = keysWithPrimaryZero(4);
+      for (const node of [primary, replica]) for (const key of keys) node.store.set(key, Buffer.from("v"));
+      const client = await connect();
+      replica.goSilentAfterHandshake();
+      const added = await swapInAdded();
+
+      const call = client.touchMany(keys, ttl);
+      await dropTheReplicaMidLeg(client, () => replica.multiTouchFrames().length >= 1);
+      await within(call, "touchMany");
+      const frames = added.multiTouchFrames();
+      assert.equal(frames.length, 1);
+      assert.deepEqual([...frames[0].keys].sort(), [...keys].sort());
+      assert.equal(frames[0].ttl, ttl);
+    });
+  }
+
+  it("a leg whose connection drops while its member stays listed is not followed up", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect();
+    replica.goSilentAfterHandshake();
+    const fetches = discovery.listCount();
+
+    const call = client.set(key, "v");
+    await waitFor(() => replica.setCount() >= 1, "the replica leg to reach the replica");
+    replica.dropConnections();
+    await within(call, "set");
+    assert.equal(client.stats().replicaWriteFailures, 1);
+    assert.equal(discovery.listCount(), fetches, "a still-listed member was followed up");
   });
 
   it("an unexpected error in a follow-up is warned, not thrown", async () => {
