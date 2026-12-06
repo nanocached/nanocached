@@ -120,8 +120,10 @@ has not sent it to yet. This covers every replica write: `set`, `delete`,
 `touch`, the replicated result of `incr`/`decr` and of the CAS methods, and
 each key of `set_many` and `touch_many`. With fire-and-forget replica writes
 the follow-up runs in the detached leg, after the call has returned; it still
-waits for the primary's answer (for a batch, for the passes) before it sends
-anything. A replica leg that fails because a node-list refresh dropped its
+waits for the primary's answer (for a batch, for the call to return) before
+it sends anything. A batch follows up only the keys whose primary answered,
+and a batch call that is cancelled (its future dropped) follows nothing up,
+its detached legs included. A replica leg that fails because a node-list refresh dropped its
 node is followed up the same way: the refresh closes that node's connection,
 failing the request in flight on it, and the node, having left, would have
 answered `W`. A leg to a node the list still names (a dead node discovery has
