@@ -2352,6 +2352,15 @@ impl NanocachedClient {
             .store(ms, Ordering::SeqCst);
     }
 
+    /// Runs a forced node-list refresh, as a failed operation does (with
+    /// the usual single-flight and minimum interval). Public-but-hidden
+    /// purely as a test hook (issue #2332).
+    #[cfg(feature = "__test_hooks")]
+    #[doc(hidden)]
+    pub async fn force_refresh_for_test(&self) {
+        self.maybe_refresh(true).await;
+    }
+
     /// Number of per-address reconnect-cooldown entries currently held
     /// (issue #296). Public-but-hidden purely as a test hook to observe
     /// that a departed proxy's entry does not linger forever after a
@@ -2713,13 +2722,13 @@ impl NanocachedClient {
         )
         .await;
         let mut refused = false;
-        for outcome in outcomes {
+        for (name, outcome) in owners.iter().skip(1).zip(outcomes) {
             if let Err(error) = outcome {
-                refused |= matches!(error, Error::WrongNode);
+                refused |= self.followed_up(name, &error).await;
                 self.count_replica_failure();
             }
         }
-        // Issue #2308, as for every replica leg.
+        // Issues #2308 and #2332, as for every replica leg.
         if refused {
             let sent: SentOwners =
                 Arc::new(std::sync::Mutex::new(owners.iter().cloned().collect()));
@@ -3645,6 +3654,11 @@ impl NanocachedClient {
         // to the next pass like any other unresolved position.
         let lost_after_send = failure.as_ref().is_some_and(Self::lost_after_send);
         let failure = failure.map(Self::downgrade_sent_error);
+        // Issue #2332: as in `run_multi_set_leg`.
+        let left = match &failure {
+            Some(failure) => self.left_the_list(&leg.owner, failure).await,
+            None => false,
+        };
         if let Some(failure) = failure {
             if holds_primary {
                 let mut inner = state.inner.lock().unwrap();
@@ -3663,8 +3677,10 @@ impl NanocachedClient {
                 if !answered {
                     self.count_replica_failure();
                 }
-                // Issue #2308: a refusal means the list was stale.
-                if matches!(entry, Some(MultiEntry::WrongNode)) {
+                // Issue #2308: a refusal means the list was stale; so does
+                // an unanswered key of a leg whose owner the list has since
+                // dropped (issue #2332).
+                if matches!(entry, Some(MultiEntry::WrongNode)) || (entry.is_none() && left) {
                     state.inner.lock().unwrap().replica_refused.insert(idx);
                 }
             } else if answered {
@@ -4642,7 +4658,9 @@ impl NanocachedClient {
         if !is_primary {
             self.count_replica_failure();
             // Issue #2308: a refusal (not an unreachable owner) means the
-            // list this pass routed by is stale.
+            // list this pass routed by is stale. (An unanswered key of a
+            // leg whose owner the list has since dropped is added by
+            // `run_multi_set_leg`, issue #2332.)
             if matches!(entry, Some(MultiEntry::WrongNode)) {
                 outcome.refused.push(idx);
                 if let Some(tracker) = tracker {
@@ -4705,6 +4723,13 @@ impl NanocachedClient {
                 (partial_entries, Some(connection_failure))
             }
         };
+        // Issue #2332: the keys this leg left unanswered (chunks never
+        // sent included) are followed up like refused ones when the
+        // failure is a refresh dropping the owner.
+        let left = match &failure {
+            Some(failure) => self.left_the_list(name, failure).await,
+            None => false,
+        };
         if let (Some(tracker), Some(failure)) = (tracker, failure) {
             tracker.inner.lock().unwrap().last_cause = Some(failure);
         }
@@ -4717,6 +4742,12 @@ impl NanocachedClient {
                 &mut outcome,
                 tracker,
             );
+            if left && !is_primary && entries.get(i).is_none() {
+                outcome.refused.push(idx);
+                if let Some(tracker) = tracker {
+                    tracker.inner.lock().unwrap().replica_refused.insert(idx);
+                }
+            }
         }
         outcome
     }
@@ -5861,16 +5892,20 @@ impl NanocachedClient {
                                 // primary has answered, and not when it
                                 // failed: as for an awaited leg
                                 // (`finish_replica_writes`), the retry
-                                // reaches the added owners itself.
-                                Err(Error::WrongNode) => {
+                                // reaches the added owners itself. A
+                                // connection error on a member the list
+                                // has since dropped counts as a `W`
+                                // (issue #2332).
+                                Err(error) => {
                                     client.count_replica_failure();
-                                    if primary_succeeded(primary_outcome).await {
+                                    if client.followed_up(&name, &error).await
+                                        && primary_succeeded(primary_outcome).await
+                                    {
                                         client
                                             .send_to_added_owners(&namespace, &key, &sent, &body)
                                             .await;
                                     }
                                 }
-                                Err(_) => client.count_replica_failure(),
                             }
                         });
                         continue;
@@ -5890,11 +5925,11 @@ impl NanocachedClient {
         )
         .await;
         let mut refused = false;
-        for outcome in outcomes {
+        for (name, outcome) in sync_names.iter().zip(outcomes) {
             match outcome {
                 Ok(()) => {}
                 Err(error) => {
-                    refused |= matches!(error, Error::WrongNode);
+                    refused |= self.followed_up(name, &error).await;
                     self.count_replica_failure();
                 }
             }
@@ -5953,6 +5988,42 @@ impl NanocachedClient {
             .stats
             .replica_write_failures
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether a replica leg to `name` that failed with `error` gets the
+    /// follow-up of [`Self::send_to_added_owners`]: the node answered `W`
+    /// (issue #2308), or the leg failed with a connection error on a
+    /// member the list no longer names (issue #2332, see
+    /// [`Self::left_the_list`]).
+    async fn followed_up(&self, name: &str, error: &Error) -> bool {
+        matches!(error, Error::WrongNode) || self.left_the_list(name, error).await
+    }
+
+    /// Issue #2332: whether a replica leg to `name` that failed with
+    /// `error` is followed up like one answered `W`. A refresh that drops
+    /// a member closes its connection (`refresh_node_list`), failing the
+    /// legs in flight on it, and the leg's own redial then finds no member
+    /// of that name; the member had left, so it would have answered `W`.
+    /// Only a connection error counts (not a node's `En`, which is a
+    /// `Protocol` or `ServerTooOld` error), and only once the list no
+    /// longer names the member: a leg to a member still listed (a dead
+    /// node discovery has not dropped yet) is left short, as before. The
+    /// refresh closes the connection and installs the new list under one
+    /// hold of `state`, so a leg failed by that close reads the new list
+    /// here.
+    async fn left_the_list(&self, name: &str, error: &Error) -> bool {
+        if !matches!(
+            error,
+            Error::ConnectionLost(_)
+                | Error::ConnectionLostAfterSend(_)
+                | Error::ConnectionLostTimedOut(_)
+        ) {
+            return false;
+        }
+        match &self.inner.state.lock().await.target {
+            Target::Cluster { members, .. } => !members.contains_key(name),
+            Target::Single { .. } => false,
+        }
     }
 
     /// Issue #2308: a replica leg answered `W` — the node no longer owns
