@@ -569,6 +569,10 @@ type Client struct {
 
 	closed        bool
 	stopKeepalive chan struct{}
+	// closing is closed by Close() as it starts (issue #2342): a detached
+	// replica follow-up still waiting for its primary's outcome, or for a
+	// batch's passes, stops waiting and sends nothing (settledUnlessClosing).
+	closing chan struct{}
 	// keepaliveWG lets Close() wait for the keepalive goroutine itself to
 	// exit (issue #192) — otherwise it could still be mid-ping against a
 	// connection Close()'s teardown() is about to close out from under
@@ -697,6 +701,7 @@ func Connect(config Config) (*Client, error) {
 		replication:           1,
 		lastFetch:             time.Now(),
 		stopKeepalive:         make(chan struct{}),
+		closing:               make(chan struct{}),
 		compress:              config.Compress,
 		inflate:               newInflateBudget(maxInflightDecompressedBytes),
 		compressionThreshold:  compressionThreshold,
@@ -1456,6 +1461,32 @@ func (f *replicaFanout) finish(primaryOK bool) {
 	f.wg.Wait()
 	if primaryOK && f.refused.Load() {
 		f.c.sendToAddedOwners(f.namespace, f.key, f.sent, f.op)
+	}
+}
+
+// settledUnlessClosing is what a detached replica follow-up waits on before
+// it sends (its primary's outcome, or a batch's passes), cut short by
+// Close() (issue #2342). Close() drains the detached legs before it closes
+// any connection, and closing them is what would fail a primary that has
+// not answered, so a leg left waiting would hold Close() for the primary's
+// whole request timeout. It reports whether to go on: only if settled is
+// closed and Close() has not started — a closing client does not refresh,
+// so the follow-up would send nothing anyway.
+func (c *Client) settledUnlessClosing(settled <-chan struct{}) bool {
+	select {
+	case <-settled:
+	case <-c.closing:
+	}
+	select {
+	case <-c.closing:
+		return false
+	default:
+	}
+	select {
+	case <-settled:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -2373,8 +2404,7 @@ func (c *Client) multiSetPass(
 							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent, &refused)
 						// Issue #2308: after the passes, so the claim sees
 						// what the retry pass sent and does not send it again.
-						if len(refused) > 0 {
-							<-acknowledged.passesDone
+						if len(refused) > 0 && c.settledUnlessClosing(acknowledged.passesDone) {
 							c.sendKeysToAddedOwners(namespace, refused, keyBytes, legValues, ttlSeconds, sent)
 						}
 					}(name, batch, legValues)
@@ -2910,6 +2940,7 @@ func (c *Client) Close() {
 	}
 	c.closed = true
 	close(c.stopKeepalive)
+	close(c.closing)
 	c.mu.Unlock()
 	// Fire-and-forget replica writes: give background replica writes (if any) a chance
 	// to finish before their connections are torn out from under them.
@@ -3644,8 +3675,7 @@ func (c *Client) fanReplicasValue(namespace, key []byte, sent *sentOwners, repli
 				if detached {
 					// Once the primary has answered, and not when it
 					// failed: the retry reaches the added owners itself.
-					<-fan.settled
-					if fan.primaryOK.Load() {
+					if c.settledUnlessClosing(fan.settled) && fan.primaryOK.Load() {
 						c.sendToAddedOwners(namespace, key, sent, legOp)
 					}
 				} else {

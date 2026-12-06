@@ -19,6 +19,7 @@ was a server-only release.
 ### Fixed
 
 - A replica leg in flight to a node that had just left the cluster could fail with a lost connection instead of that node's `W`: the node-list refresh that drops a departed member closes its connection, failing the requests waiting on it. Such a failure was only counted in `ReplicaWriteFailures`, so the owner that took the departed node's place never got the write (a delete issued about 0.1 s after a decommissioning node left reached only the other owner, and the deleted key was served again from the copy the node had handed off). A replica leg that fails with a connection error on a member the current list no longer names is now followed up like one answered `W`, for every write the `W` follow-up covers. A leg whose member is still listed (a dead node discovery has not dropped yet) is not. (#2332)
+- With `FireAndForgetReplicas`, `Close()` could take the primary's whole request timeout (30 s) when a replica leg of a call still in flight had answered `W` (or failed on a node the list had dropped) before the primary answered: the detached leg waited for the primary's answer to decide whether to follow up, and `Close()` drains the detached legs before it closes the connections that would fail that primary. A detached follow-up still waiting for its primary (or for a batch's passes) now stops when `Close()` starts and sends nothing. (#2342)
 
 ## [0.7.0] - 2026-12-01
 

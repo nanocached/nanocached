@@ -602,3 +602,83 @@ func TestALegWhoseConnectionDropsWhileItsMemberStaysListedIsNotFollowedUp(t *tes
 		t.Fatalf("node-list fetches = %d, want %d: a still-listed member was followed up", got, fetches)
 	}
 }
+
+// ── Issue #2342: Close() does not wait out a silent primary's request
+// timeout for a detached follow-up still waiting on its answer ──
+
+// closePromptly closes client while call (a write whose primary is silent)
+// is in flight, and fails unless Close() returns within 2 s. It waits for
+// Close() at most 5 s, then (bounded by inBackground) for the call, which
+// closing fails.
+func closePromptly(t *testing.T, client *Client, call func() error) {
+	t.Helper()
+	// The refused leg has had its answer before Close() starts.
+	time.Sleep(50 * time.Millisecond)
+	started := time.Now()
+	closed := make(chan struct{})
+	go func() {
+		client.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not return within 5 s")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("Close() took %v", elapsed)
+	}
+	_ = call()
+}
+
+func TestCloseDoesNotWaitForASilentPrimaryBehindARefusedDetachedLeg(t *testing.T) {
+	key := keysWithPrimaryZero(1)[0]
+	nodes, discovery := startCluster(t, 2)
+	client := connectForFollowUp(t, discovery, true)
+	nodes[testNames[0]].goSilentAfterHandshake()
+	replica := nodes[testNames[1]]
+	replica.setWrongNodeLeft.Store(1)
+	added := swapInAdded(t, discovery, nodes, testNames[1])
+
+	call := inBackground(t, func() error { return client.Set(key, "v", 0) })
+	waitFor(t, func() bool { return replica.setWrongNodeLeft.Load() == 0 }, "the replica leg to be refused")
+	closePromptly(t, client, call)
+	if got := added.dataRequestsReceived(); got != 0 {
+		t.Fatalf("the added owner got %d requests from a closing client", got)
+	}
+}
+
+func TestCloseDoesNotWaitForASilentPrimaryBehindARefusedDetachedBatchLeg(t *testing.T) {
+	for _, op := range []string{"setMany", "touchMany"} {
+		t.Run(op, func(t *testing.T) {
+			keys := keysWithPrimaryZero(5)
+			nodes, discovery := startCluster(t, 2)
+			for _, node := range nodes {
+				for _, key := range keys {
+					node.store.Store(storeKey{"", key}, []byte("v"))
+				}
+			}
+			client := connectForFollowUp(t, discovery, true)
+			nodes[testNames[0]].goSilentAfterHandshake()
+			replica := nodes[testNames[1]]
+			replica.multiWrongNodeFramesLeft.Store(1)
+			added := swapInAdded(t, discovery, nodes, testNames[1])
+
+			var call func() error
+			if op == "setMany" {
+				values := make(map[string]string, len(keys))
+				for _, key := range keys {
+					values[key] = "v"
+				}
+				call = inBackground(t, func() error { _, err := client.SetMany(values, 0); return err })
+			} else {
+				call = inBackground(t, func() error { _, err := client.TouchMany(keys, 30); return err })
+			}
+			waitFor(t, func() bool { return replica.multiWrongNodeFramesLeft.Load() == 0 }, "the replica leg to be refused")
+			closePromptly(t, client, call)
+			if got := added.dataRequestsReceived(); got != 0 {
+				t.Fatalf("the added owner got %d requests from a closing client", got)
+			}
+		})
+	}
+}
