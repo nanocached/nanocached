@@ -14718,19 +14718,15 @@ mod tests {
 
     // ── end-to-end ───────────────────────────────────────────────────
 
+    const DEAD_NODE_ADDR: &str = "127.0.0.1:1";
+
     /// Issue #125: a roster whose only node is a dead address — every
     /// upstream attempt fails, which is the transient-failure shape the
     /// retryable status exists for.
     async fn dead_node_cluster() -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
         let discovery = start_mock_discovery(vec![("node-dead".to_string(), dead_addr)], 1).await;
-        let proxy = start_proxy(&discovery, None, 64).await;
-        // Freed only once the discovery and proxy listeners have their own
-        // ports: freed first, the kernel can hand the same port to one of
-        // them and the "dead" node is then alive.
-        drop(listener);
-        proxy
+        start_proxy(&discovery, None, 64).await
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -14757,17 +14753,13 @@ mod tests {
     /// each node.
     async fn live_and_dead_node_cluster() -> (MockNode, String, String, String) {
         let live = MockNode::start().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
         let roster = vec![
             ("node-live".to_string(), live.addr.clone()),
             ("node-dead".to_string(), dead_addr.clone()),
         ];
         let discovery = start_mock_discovery(roster.clone(), 1).await;
         let proxy = start_proxy(&discovery, None, 64).await;
-        // Freed only once the discovery and proxy listeners have their own
-        // ports (see `dead_node_cluster`).
-        drop(listener);
 
         let ring = RingView::new(roster, 1);
         let mut on_live = None;
@@ -15015,8 +15007,7 @@ mod tests {
     /// involved. Only a backend failure counts.
     #[tokio::test(flavor = "current_thread")]
     async fn client_protocol_errors_are_not_counted_as_upstream_failures() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
         let discovery = start_mock_discovery(vec![("node-dead".to_string(), dead_addr)], 1).await;
         let (proxy, _drain, context) = start_proxy_full(
             &discovery,
@@ -15026,7 +15017,6 @@ mod tests {
             Arc::new(SharedBackends::new()),
         )
         .await;
-        drop(listener);
         let failures = || {
             context
                 .upstream_failures_total
@@ -15288,8 +15278,7 @@ mod tests {
         // frame, and never let one bad group cost the others their
         // answer).
         let live = MockNode::start().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
 
         let discovery = start_mock_discovery(
             vec![
@@ -15300,9 +15289,6 @@ mod tests {
         )
         .await;
         let proxy = start_proxy(&discovery, None, 64).await;
-        // Freed only once the discovery and proxy listeners have their own
-        // ports (see `dead_node_cluster`).
-        drop(listener);
 
         let ring = RingView::new(
             vec![
@@ -15350,8 +15336,7 @@ mod tests {
 
     async fn dead_primary_live_replica_cluster() -> (MockNode, String, String, String) {
         let live = MockNode::start().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
 
         let discovery = start_mock_discovery(
             vec![
@@ -15362,9 +15347,6 @@ mod tests {
         )
         .await;
         let proxy = start_proxy(&discovery, None, 64).await;
-        // Freed only once the discovery and proxy listeners have their own
-        // ports (see `dead_node_cluster`).
-        drop(listener);
 
         let ring = RingView::new(
             vec![
@@ -16414,17 +16396,13 @@ mod tests {
     /// and the primary of the rest.
     async fn proxy_with_a_dead_replica() -> (MockNode, String) {
         let live = MockNode::start().await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
         let roster = vec![
             ("node-live".to_string(), live.addr.clone()),
             ("node-dead".to_string(), dead_addr),
         ];
         let discovery = start_mock_discovery(roster, 2).await;
         let proxy = start_proxy(&discovery, None, 64).await;
-        // Freed only once the discovery and proxy listeners have their own
-        // ports (see `dead_node_cluster`).
-        drop(listener);
         (live, proxy)
     }
 
@@ -20103,8 +20081,7 @@ mod tests {
         for _ in 0..live {
             nodes.push(MockNode::start().await);
         }
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = listener.local_addr().unwrap().to_string();
+        let dead_addr = DEAD_NODE_ADDR.to_string();
         let mut roster: Vec<(String, String)> = nodes
             .iter()
             .enumerate()
@@ -20113,9 +20090,6 @@ mod tests {
         roster.push(("node-dead".to_string(), dead_addr.clone()));
         let discovery = start_mock_discovery_handle(roster, 2).await;
         let proxy = start_proxy(&discovery.addr, None, 64).await;
-        // Freed only once the discovery and proxy listeners have their own
-        // ports (see `dead_node_cluster`).
-        drop(listener);
         (nodes, proxy, dead_addr, discovery)
     }
 
