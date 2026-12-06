@@ -1,7 +1,9 @@
 package nanocached
 
 import (
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -680,5 +682,161 @@ func TestCloseDoesNotWaitForASilentPrimaryBehindARefusedDetachedBatchLeg(t *test
 				t.Fatalf("the added owner got %d requests from a closing client", got)
 			}
 		})
+	}
+}
+
+// ── A batch follows up only the keys whose primary answered them ──
+
+const secondAddedName = "c4d6e8f0-1a3b-4c5d-9e7f-2b4d6f8a0c1e"
+
+// keysWithPrimaryZeroThroughTwoSwaps returns keys whose primary is
+// testNames[0] under the two-node list and under both lists that replace
+// the replica (with addedName, then with secondAddedName): a key its
+// primary refuses is retried on the same node.
+func keysWithPrimaryZeroThroughTwoSwaps(count int) []string {
+	first := newHashRing([]string{testNames[0], addedName})
+	second := newHashRing([]string{testNames[0], secondAddedName})
+	var keys []string
+	for _, key := range keysWithPrimaryZero(count * 20) {
+		if first.Owners([]byte(key), 2)[0] == testNames[0] && second.Owners([]byte(key), 2)[0] == testNames[0] {
+			keys = append(keys, key)
+			if len(keys) == count {
+				break
+			}
+		}
+	}
+	return keys
+}
+
+func TestABatchFollowsUpOnlyTheKeysWhosePrimaryAnsweredThem(t *testing.T) {
+	// The primary refuses one key on both passes, the replica every key.
+	// The list changes twice: once before the call (the replica swapped for
+	// added, which the retry pass sends the refused key to) and once while
+	// the retry pass waits on the primary (added swapped for added2, which
+	// only the follow-up reaches). A follow-up of the key the primary never
+	// took would land on added2 after the call had already failed it.
+	for _, round := range []struct {
+		op            string
+		fireAndForget bool
+	}{{"setMany", false}, {"setMany", true}, {"touchMany", false}, {"touchMany", true}} {
+		t.Run(fmt.Sprintf("%s/fireAndForget=%v", round.op, round.fireAndForget), func(t *testing.T) {
+			keys := keysWithPrimaryZeroThroughTwoSwaps(6)
+			if len(keys) != 6 {
+				t.Fatalf("found %d keys", len(keys))
+			}
+			failed := keys[0]
+			nodes, discovery := startCluster(t, 2)
+			if round.op == "touchMany" {
+				for _, node := range nodes {
+					for _, key := range keys {
+						node.store.Store(storeKey{"", key}, []byte("v"))
+					}
+				}
+			}
+			client := connectForFollowUp(t, discovery, round.fireAndForget)
+			primary, replica := nodes[testNames[0]], nodes[testNames[1]]
+			primary.multiWrongNodeKey.Store(failed)
+			primary.multiWrongNodeLeft.Store(2)
+			// Past the forced-refresh spacing, so the follow-up's refresh
+			// fetches the list swapped in while the retry pass waits.
+			primary.oDelay.Store(int64(500 * time.Millisecond))
+			primary.touchDelay.Store(int64(500 * time.Millisecond))
+			replica.multiWrongNodeFramesLeft.Store(100)
+			added := swapInAdded(t, discovery, nodes, testNames[1])
+			added2 := startMockNode(t, nil)
+
+			var call func() error
+			if round.op == "setMany" {
+				values := make(map[string]string, len(keys))
+				for _, key := range keys {
+					values[key] = "v"
+				}
+				call = inBackground(t, func() error { _, err := client.SetMany(values, 0); return err })
+			} else {
+				call = inBackground(t, func() error { _, err := client.TouchMany(keys, 30); return err })
+			}
+			// The retry pass has reached added: swap it out.
+			waitFor(t, func() bool { return added.oCount.Load()+int32(len(added.yFramesSeen())) >= 1 }, "the retry pass to reach added")
+			discovery.setNodes([]discoveredNode{
+				{Name: testNames[0], Address: primary.address()},
+				{Name: secondAddedName, Address: added2.address()},
+			})
+			if err := call(); !errors.Is(err, ErrWrongNode) {
+				t.Fatalf("err = %v, want ErrWrongNode", err)
+			}
+			reached := func() []string {
+				var got []string
+				if round.op == "setMany" {
+					for _, key := range keys {
+						if added2.hasKey(key) {
+							got = append(got, key)
+						}
+					}
+					return got
+				}
+				for _, frame := range added2.yFramesSeen() {
+					got = append(got, frame.keys...)
+				}
+				return got
+			}
+			// The other keys are followed up (before the call returned, or
+			// by the detached leg soon after).
+			waitFor(t, func() bool { return len(reached()) >= len(keys)-1 }, "the other keys to be followed up")
+			time.Sleep(200 * time.Millisecond)
+			if got := reached(); slices.Contains(got, failed) || len(got) != len(keys)-1 {
+				t.Fatalf("added2 got %v; the key whose primary refused it (%s) must not be among them", got, failed)
+			}
+		})
+	}
+}
+
+func TestABatchedTouchWhosePrimaryAnsweredEnIsNotFollowedUp(t *testing.T) {
+	keys := keysWithPrimaryZero(3)
+	primary := startMockNodeOpts(t, nil, mockNodeOpts{withoutMultiTouch: true})
+	replica := startMockNode(t, nil)
+	nodes := map[string]*mockNode{testNames[0]: primary, testNames[1]: replica}
+	for _, node := range nodes {
+		for _, key := range keys {
+			node.store.Store(storeKey{"", key}, []byte("v"))
+		}
+	}
+	discovery := startMockDiscovery(t, []discoveredNode{
+		{Name: testNames[0], Address: primary.address()},
+		{Name: testNames[1], Address: replica.address()},
+	}, 2)
+	client := connectForFollowUp(t, discovery, false)
+	replica.multiWrongNodeFramesLeft.Store(1)
+	added := swapInAdded(t, discovery, nodes, testNames[1])
+
+	if _, err := client.TouchMany(keys, 30); !errors.Is(err, ErrServerTooOldBatch) {
+		t.Fatalf("err = %v, want ErrServerTooOldBatch", err)
+	}
+	if frames := added.yFramesSeen(); len(frames) != 0 {
+		t.Fatalf("the added owner got %+v for keys whose primary answered En", frames)
+	}
+}
+
+func TestAnExpiringBatchedTouchWhosePrimaryReplyWasLostIsStillFollowedUp(t *testing.T) {
+	// The primary's reply is lost after the frame was written, so the keys
+	// may be expired there: the other owners are expired too, and an owner
+	// the list adds in place of a refusing replica must be as well.
+	keys := keysWithPrimaryZero(3)
+	nodes, discovery := startCluster(t, 2)
+	for _, node := range nodes {
+		for _, key := range keys {
+			node.store.Store(storeKey{"", key}, []byte("v"))
+		}
+	}
+	client := connectForFollowUp(t, discovery, false)
+	nodes[testNames[0]].failMultiTouchAfter(0)
+	nodes[testNames[1]].multiWrongNodeFramesLeft.Store(1)
+	added := swapInAdded(t, discovery, nodes, testNames[1])
+
+	if _, err := client.TouchMany(keys, 0); !errors.Is(err, ErrConnectionLost) {
+		t.Fatalf("err = %v, want ErrConnectionLost", err)
+	}
+	frames := added.yFramesSeen()
+	if len(frames) != 1 || frames[0].ttl != 0 || len(frames[0].keys) != len(keys) {
+		t.Fatalf("added owner's y frames = %+v", frames)
 	}
 }

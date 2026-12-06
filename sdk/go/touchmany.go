@@ -286,8 +286,8 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 	if ttlSeconds == 0 {
 		c.touchReplicasAfterPrimary(namespace, keyBytes, state)
 	}
-	if len(state.refused) > 0 {
-		c.sendTouchKeysToAddedOwners(namespace, state.refused, keyBytes, ttlSeconds, state.sent)
+	if followed := state.followedUp(state.refused); len(followed) > 0 {
+		c.sendTouchKeysToAddedOwners(namespace, followed, keyBytes, ttlSeconds, state.sent)
 	}
 	if state.rejected {
 		return keys, state.results, errors.Join(ErrServerTooOldBatch, state.lastErr)
@@ -415,13 +415,33 @@ type multiTouchState struct {
 	// detached legs included (issue #2308's follow-up claims from it), and
 	// refused the keys an awaited replica leg of a pass answered `W` (or
 	// left unanswered on an owner the list has since dropped, #2332),
-	// followed up once the passes are over.
+	// followed up once the passes are over (see followedUp).
 	sent    []*sentOwners
 	refused []int
 	// passesDone is closed once the passes are over: a detached leg a
 	// replica refused waits for it to follow up, so its claim sees what
 	// the retry pass sent and does not send it again.
 	passesDone chan struct{}
+}
+
+// followedUp returns the keys of refused whose primary answered them: it
+// touched the key or reported it missing, or (an expiring touch only) the
+// reply was lost after the frame was written (lost), a key the other owners
+// are expired for anyway. A `W`, an `En` or a failure before the send
+// leaves the key out: its touch did not take effect on the primary, and a
+// follow-up after a later list change could land after the caller's retry.
+func (s *multiTouchState) followedUp(refused []int) []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []int
+	for _, idx := range refused {
+		_, answered := s.answeredBy[idx]
+		_, lost := s.lost[idx]
+		if answered || lost {
+			out = append(out, idx)
+		}
+	}
+	return out
 }
 
 // multiTouchPass runs one pass of the cluster routing of TouchMany and
@@ -437,7 +457,8 @@ type multiTouchState struct {
 // a replica's failure or `W` is counted in Stats().ReplicaWriteFailures, and
 // a `W` followed up (sendTouchKeysToAddedOwners, issue #2308), like a
 // connection error on an owner the list has since dropped (issue #2332), as in
-// runMultiSetLeg. A leg that holds no key as primary is eligible for
+// runMultiSetLeg, for a key whose primary answered (see followedUp). A leg
+// that holds no key as primary is eligible for
 // Config.FireAndForgetReplicas, exactly like a single-key replica write.
 //
 // Returns the indices whose primary answered `W` or could not be reached (a
@@ -518,7 +539,9 @@ func (c *Client) multiTouchPass(
 		var refused []int
 		defer func() {
 			if detached && len(refused) > 0 && c.settledUnlessClosing(state.passesDone) {
-				c.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, ttlSeconds, state.sent)
+				if followed := state.followedUp(refused); len(followed) > 0 {
+					c.sendTouchKeysToAddedOwners(namespace, followed, keyBytes, ttlSeconds, state.sent)
+				}
 			}
 		}()
 		state.mu.Lock()
@@ -705,8 +728,8 @@ func (c *Client) touchReplicasAfterPrimary(namespace []byte, keyBytes [][]byte, 
 				}
 			}
 			// Issues #2308 and #2332, as for every replica leg.
-			if len(refused) > 0 {
-				c.sendTouchKeysToAddedOwners(namespace, refused, keyBytes, 0, state.sent)
+			if followed := state.followedUp(refused); len(followed) > 0 {
+				c.sendTouchKeysToAddedOwners(namespace, followed, keyBytes, 0, state.sent)
 			}
 		}
 		if !id.awaited && c.detachReplicaLeg(run) {
