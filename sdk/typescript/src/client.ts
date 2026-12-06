@@ -144,7 +144,7 @@ export class PartialConnectionLostError<T = unknown> extends ConnectionLostError
   constructor(
     public readonly partialValues: T,
     message: string,
-    options?: { requestWasSent?: boolean },
+    options?: { requestWasSent?: boolean; cause?: unknown },
   ) {
     super(message, options);
     this.name = "PartialConnectionLostError";
@@ -234,20 +234,36 @@ interface MultiSetTracker extends BatchFollowUp {
  * `replicaRefused` the keys an awaited replica leg answered `W` for,
  * followed up once the passes are over. `passesDone` resolves then, on
  * every way out: a detached leg that a replica refused waits for it, so its
- * claim sees what the retry pass sent and does not send it again. */
+ * claim sees what the retry pass sent and does not send it again.
+ * `followedUp` picks, from the keys a replica refused, the ones to follow
+ * up: only a key whose primary answered it in either pass. A key whose
+ * primary failed both passes was not written, and following it up could
+ * land after the caller's own retry; it is called once the passes are
+ * over, so it sees both. */
 interface BatchFollowUp {
   sent: Map<number, Set<string>>;
   replicaRefused: Set<number>;
   passesDone: Promise<void>;
   endPasses: () => void;
+  followedUp: (refused: Iterable<number>) => number[];
 }
 
-function batchFollowUp(): BatchFollowUp {
+/** `primaryAnswered` says whether a key's primary answered it: for a set,
+ * stored it; for a touch, touched it or reported it missing, or (an
+ * expiring touch only) lost the reply after the frame was written. Not
+ * `W`, not `En`, not any other failure. */
+function batchFollowUp(primaryAnswered: (index: number) => boolean): BatchFollowUp {
   let endPasses!: () => void;
   const passesDone = new Promise<void>((resolve) => {
     endPasses = resolve;
   });
-  return { sent: new Map(), replicaRefused: new Set(), passesDone, endPasses };
+  return {
+    sent: new Map(),
+    replicaRefused: new Set(),
+    passesDone,
+    endPasses,
+    followedUp: (refused) => [...refused].filter(primaryAnswered),
+  };
 }
 
 /** Records that key `index` of a batch is sent to `name` (issue #2308). */
@@ -2443,16 +2459,21 @@ export class NanocachedClient {
       return collect(new Map(entries.map((entry, i) => [i, entry] as const)));
     }
 
+    const results = new Map<number, TouchAnswer>();
+    const lost = new Set<number>();
     const state: MultiTouchState = {
-      results: new Map(),
+      results,
       wrongNode: new Set(),
       lastCause: undefined,
       rejected: false,
-      lost: new Set(),
+      lost,
       lostCause: undefined,
       answeredBy: new Map(),
       lostOn: new Map(),
-      followUp: batchFollowUp(),
+      // A key whose expiring touch lost its reply after the frame was
+      // written counts as answered: its other owners are expired anyway
+      // (issue #2052), and an added owner must not keep the value either.
+      followUp: batchFollowUp((index) => results.has(index) || lost.has(index)),
     };
     // With `get`, the hits other primaries already returned ride along
     // (issue #924): a `ttlSeconds === 0` call consumed them.
@@ -2499,8 +2520,16 @@ export class NanocachedClient {
       }
     }
     // Issue #2308: what an awaited replica leg refused goes to the owners
-    // the refreshed list adds, before any of the outcomes below.
-    await this.sendTouchKeysToAddedOwners(namespace, state.followUp.replicaRefused, keyBytes, ttlSeconds, state.followUp.sent);
+    // the refreshed list adds, before any of the outcomes below. Only a key
+    // whose primary answered it: not one whose primary answered `En` (a
+    // final rejection, thrown below) or failed both passes.
+    await this.sendTouchKeysToAddedOwners(
+      namespace,
+      state.followUp.followedUp(state.followUp.replicaRefused),
+      keyBytes,
+      ttlSeconds,
+      state.followUp.sent,
+    );
     if (finalRejection) throw tooOld();
     if (retryIndices.length === 0 && state.lost.size === 0) return collect(state.results);
     if (state.rejected) throw tooOld();
@@ -3321,7 +3350,10 @@ export class NanocachedClient {
           for (let i = 0; i < partial.length; i++) {
             if (partial[i].kind === "stored") stored.push(keys[i]);
           }
-          throw new PartialConnectionLostError(stored, error.message, { requestWasSent: error.requestWasSent });
+          throw new PartialConnectionLostError(stored, error.message, {
+            requestWasSent: error.requestWasSent,
+            cause: error.cause,
+          });
         }
         throw error;
       }
@@ -3335,12 +3367,13 @@ export class NanocachedClient {
     // including the replica that had already stored it — duplicate
     // traffic, and a chance to re-apply an older value over a newer
     // concurrent write. getMany keeps its completed chunks the same way.
+    const primaryAcknowledged = new Set<number>();
     const tracker: MultiSetTracker = {
       acknowledged: new Map(),
       primaryUnreachable: new Set(),
-      primaryAcknowledged: new Set(),
+      primaryAcknowledged,
       lastCause: undefined,
-      ...batchFollowUp(),
+      ...batchFollowUp((index) => primaryAcknowledged.has(index)),
     };
     try {
       await this.setManyPasses(namespace, keys, keyBytes, valueBytes, ttlSeconds, tracker);
@@ -3348,9 +3381,17 @@ export class NanocachedClient {
       // Issue #2308: what a replica refused goes to the owners the
       // refreshed list adds once the passes are over, whichever way they
       // ended, before the call returns or throws; detached legs follow up
-      // on their own once they see the passes end.
+      // on their own once they see the passes end. Only the keys whose
+      // primary stored them.
       tracker.endPasses();
-      await this.sendSetKeysToAddedOwners(namespace, tracker.replicaRefused, keyBytes, valueBytes, ttlSeconds, tracker.sent);
+      await this.sendSetKeysToAddedOwners(
+        namespace,
+        tracker.followedUp(tracker.replicaRefused),
+        keyBytes,
+        valueBytes,
+        ttlSeconds,
+        tracker.sent,
+      );
     }
   }
 
@@ -3427,9 +3468,12 @@ export class NanocachedClient {
       } catch (error) {
         // multiGetChunked's write-side twin of the issue #411 fix — see
         // its own comment for why start > 0 is the deciding factor.
+        // The failure rides as the cause, so a node's `En` on a later chunk
+        // still reads as one (wasRejectedByServer, leftTheList).
         if (start > 0 && isConnectionError(error)) {
           throw new PartialConnectionLostError<MultiAckEntry[]>(entries.slice(0, start), (error as Error).message, {
             requestWasSent: error instanceof ConnectionLostError ? error.requestWasSent : true,
+            cause: error,
           });
         }
         throw error;
@@ -4451,9 +4495,9 @@ export class NanocachedClient {
   }
 
   /** A detached batch leg's follow-up (issue #2308): once the leg has
-   * answered and the call's passes are over, the keys the owner refused go
-   * to the owners the refreshed list adds — unless close() starts first
-   * (issue #2342). */
+   * answered and the call's passes are over, the keys the owner refused
+   * whose primary answered them go to the owners the refreshed list adds —
+   * unless close() starts first (issue #2342). */
   private async detachedBatchFollowUp(
     leg: Promise<number[]>,
     batch: BatchFollowUp,
@@ -4461,7 +4505,9 @@ export class NanocachedClient {
   ): Promise<void> {
     const refused = await leg;
     if (refused.length === 0) return;
-    if (await this.settledUnlessClosed(batch.passesDone)) await followUp(refused);
+    if (!(await this.settledUnlessClosed(batch.passesDone))) return;
+    const keys = batch.followedUp(refused);
+    if (keys.length > 0) await followUp(keys);
   }
 
   /** The forced refresh of a batched follow-up (issue #2308) and its

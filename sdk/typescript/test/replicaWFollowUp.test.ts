@@ -4,7 +4,7 @@
 // its member (and closed that member's connection).
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
-import { NanocachedClient } from "../src/index.js";
+import { NanocachedClient, ServerTooOldError, WrongNodeError } from "../src/index.js";
 import { HashRing } from "../src/hashRing.js";
 import { startMockDiscovery, startMockNode, type MockDiscovery, type MockNode } from "./mockServers.js";
 
@@ -502,6 +502,101 @@ describe("a replica's W sends the write to the owner the refreshed list adds (is
       assert.equal(added.multiSetCount() + added.multiTouchFrames().length + added.setCount(), 0, "a closing client followed up");
     });
   }
+
+  // A batch follows up only the keys whose primary answered them.
+
+  /** Keys whose primary is NAMES[0] under the two-node list and still is
+   * once ADDED takes the replica's place, so the retry pass asks the same
+   * primary (a key that moved to ADDED would be stored there legitimately). */
+  function keysWithPrimaryZeroAfterSwap(count: number): string[] {
+    const after = new HashRing([NAMES[0], ADDED]);
+    const keys = keysWithPrimaryZero(count * 4).filter((key) => after.owners(Buffer.from(key), 2)[0] === NAMES[0]);
+    assert.ok(keys.length >= count, "test setup: not enough keys");
+    return keys.slice(0, count);
+  }
+
+  /** Records the keys every batched follow-up of `client` is asked to send. */
+  function recordFollowUps(
+    client: NanocachedClient,
+    method: "sendSetKeysToAddedOwners" | "sendTouchKeysToAddedOwners",
+  ): number[] {
+    const followed: number[] = [];
+    const internals = client as unknown as Record<
+      string,
+      (namespace: Uint8Array, refused: Iterable<number>, ...rest: unknown[]) => Promise<void>
+    >;
+    const send = internals[method].bind(client);
+    internals[method] = (namespace, refused, ...rest) => {
+      const indices = [...refused];
+      followed.push(...indices);
+      return send(namespace, indices, ...rest);
+    };
+    return followed;
+  }
+
+  for (const fireAndForget of [false, true]) {
+    it(`a batched set${fireAndForget ? " (fire-and-forget)" : ""} follows up only the keys whose primary stored them`, async () => {
+      const keys = keysWithPrimaryZeroAfterSwap(4);
+      const client = await connect(fireAndForget);
+      // The primary refuses keys[0] on both passes; the replica refuses
+      // every key.
+      primary.answerMultiWrongNodeTimes(keys[0], 2);
+      replica.answerMultiWrongNodeFrames(1);
+      await swapInAdded();
+      const followed = recordFollowUps(client, "sendSetKeysToAddedOwners");
+
+      await assert.rejects(within(client.setMany(Object.fromEntries(keys.map((key) => [key, "v"]))), "setMany"), WrongNodeError);
+      await drainBackground(client);
+      assert.ok(!followed.includes(0), "a key whose primary refused it on both passes was followed up");
+      assert.deepEqual(
+        [...followed].sort((a, b) => a - b),
+        [1, 2, 3],
+      );
+    });
+
+    it(`a batched touch${fireAndForget ? " (fire-and-forget)" : ""} whose primary answers En does not follow up`, async () => {
+      const keys = keysWithPrimaryZero(3);
+      const legacy = await startMockNode({ withoutMultiTouch: true });
+      extra.push(legacy);
+      for (const node of [legacy, replica]) for (const key of keys) node.store.set(key, Buffer.from("v"));
+      discovery.setNodes([
+        { name: NAMES[0], address: legacy.address },
+        { name: NAMES[1], address: replica.address },
+      ]);
+      const client = await connect(fireAndForget);
+      replica.answerMultiWrongNodeFrames(1);
+      const added = await startMockNode();
+      extra.push(added);
+      discovery.setNodes([
+        { name: NAMES[0], address: legacy.address },
+        { name: ADDED, address: added.address },
+      ]);
+      const followed = recordFollowUps(client, "sendTouchKeysToAddedOwners");
+
+      await assert.rejects(within(client.touchMany(keys, 30), "touchMany"), ServerTooOldError);
+      await drainBackground(client);
+      assert.equal(replica.multiTouchFrames().length, 1, "test setup: the replica leg did not run");
+      assert.deepEqual(followed, []);
+      assert.equal(added.multiTouchFrames().length, 0, "a key whose primary answered En was followed up");
+    });
+  }
+
+  it("an expiring batched touch whose primary lost the reply still follows up", async () => {
+    // The lost reply's keys are expired on their other owners anyway, so a
+    // refused one of those legs must still reach the added owner.
+    const keys = keysWithPrimaryZero(3);
+    for (const node of [primary, replica]) for (const key of keys) node.store.set(key, Buffer.from("v"));
+    const client = await connect();
+    primary.failMultiTouchAfter(0);
+    replica.answerMultiWrongNodeFrames(1);
+    const added = await swapInAdded();
+
+    await assert.rejects(within(client.touchMany(keys, 0), "touchMany"));
+    const frames = added.multiTouchFrames();
+    assert.equal(frames.length, 1, "the added owner was not expired");
+    assert.deepEqual([...frames[0].keys].sort(), [...keys].sort());
+    assert.equal(frames[0].ttl, 0);
+  });
 
   it("an unexpected error in a follow-up is warned, not thrown", async () => {
     const [key] = keysWithPrimaryZero(1);
