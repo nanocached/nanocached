@@ -265,7 +265,14 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   delete or an expiring touch whose primary was lost still goes to the other
   owners, and is followed up the same way), they force one node-list refresh and send the same write to every owner of the
   refreshed list they have not sent it to yet — for a batch, per key once its
-  passes are over; with fire-and-forget replicas, in the background leg. What
+  passes are over; with fire-and-forget replicas, in the background leg. An
+  SDK treats a replica leg that fails because a refresh dropped its node the
+  same way: the refresh closes that node&rsquo;s connection, failing the
+  request in flight on it, where the node, having left, would have answered
+  <code>W</code> (without this, a delete issued about 0.1&nbsp;s after a
+  decommissioning node left reached only the other owner, and the copy the
+  node had handed to its successor came back). A leg to a node the list
+  still names is not followed up. What
   remains is a refusal the refresh does not resolve, after which the key sits
   on one copy until its next write: the refreshed list names no owner beyond
   those already sent to (the node's ask failed or took over a second, or
@@ -621,8 +628,9 @@ here.</p>
     taken for its keys before the next join is confirmed can land on it
     after a newer write made there directly, since nothing holds that
     node&rsquo;s writes.</li>
-    <li>A client&rsquo;s SDK drops a <code>W</code> from a replica instead
-    of writing the owners the refreshed list adds (SDK versions up to
+    <li>A client&rsquo;s SDK drops a <code>W</code> from a replica, or a
+    replica leg failed by the refresh that dropped the replica&rsquo;s node,
+    instead of writing the owners the refreshed list adds (SDK versions up to
     0.7.0). For the keys the displaced or leaving node held as a replica,
     that client&rsquo;s write reaches the other owner but not the new one,
     which keeps the previous value until the next write or TTL expiry.

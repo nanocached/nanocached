@@ -241,7 +241,9 @@ existed, err := client.Delete("greeting")</code></pre>
   forces one node-list refresh and sends the same write to every owner of
   the refreshed list it has not sent it to yet. One round; a batch does it
   per key once its passes are over, and a fire-and-forget leg in the
-  background.</li>
+  background. A replica leg that fails because a refresh dropped its node
+  (the refresh closes that node&rsquo;s connection) is followed up the same
+  way; one to a node the list still names is not.</li>
   <li><b>Namespaces</b> — <code>client.namespace("users")</code>
   (<code>Namespace(...)</code> in .NET) returns a handle with the same
   <code>get</code>/<code>set</code>/<code>delete</code> operations scoped to
