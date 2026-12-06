@@ -107,6 +107,12 @@ run; the logs are kept for 14 days.
   while the commits that could have caused it are few.
 - By hand (`gh workflow run chaos-nightly.yaml -f cells=21`, or Run workflow
   in the Actions tab) it runs as many cells as asked, in parallel.
+- Besides those, `roll_cells` cells (1 by default, every night too) run
+  `chaos.sh` as a rolling upgrade: `SCHEDULE=roll ROLL_SETTLE=75
+  BOOT_SETTLE=70`. Some paths showed only under that schedule: a joiner
+  keeping the first of several copies the old owners send it, and a client's
+  replica write failed by the node-list refresh that drops a node that has
+  just left.
 
 The node image of these runs is built with the `trace` cargo feature
 (`src/trace.rs`, selected by `NANOCACHED_TRACE_PREFIX`): it writes a `TRACE`
@@ -160,7 +166,7 @@ of cases, three clean runs in 63 %, and twenty-one clean runs in 4 %.
 A release of the node or discovery is judged by:
 
 1. `chaos-nightly.yaml` run by hand with `cells=21` on the release commit:
-   all 21 cells PASS.
+   all 21 cells, and the rolling-upgrade cell, PASS.
 2. `scalein.sh` and `proxydrain.sh` pass once on images built from the
    release commit.
 3. A failure in either is followed to its mechanism, from a trace or a

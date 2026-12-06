@@ -30,6 +30,14 @@ name: Chaos nightly
 # Tracing broad prefixes made cells fail on untraced keys (the output volume
 # slows the membership changes); these two ran clean. See tests/e2e/README.md.
 #
+# Besides those cells, `roll_cells` (1 by default, the nightly included) run
+# chaos.sh as a rolling upgrade (SCHEDULE=roll): every round stops the oldest
+# node and starts a new one, 75 s apart (ROLL_SETTLE), after waiting out the
+# bootstrap joins' forwarding windows (BOOT_SETTLE=70). The paths a rolling
+# replacement takes (a joiner taking copies from more than one old owner, a
+# client's replica leg failed by the refresh that drops a left node) showed
+# only under that schedule.
+#
 # It reports; it does not gate release tagging.
 
 on:
@@ -41,6 +49,9 @@ on:
       cells:
         description: "Number of chaos runs, one runner each (21 before a release)"
         default: "3"
+      roll_cells:
+        description: "Number of extra runs as a rolling upgrade (SCHEDULE=roll), one runner each"
+        default: "1"
 
 permissions:
   contents: read
@@ -56,21 +67,31 @@ jobs:
         id: plan
         env:
           CELLS: ${{ inputs.cells }}
+          ROLL_CELLS: ${{ inputs.roll_cells }}
         run: |
-          n="${CELLS:-3}"
+          # The schedule trigger has no inputs: 3 cells and 1 rolling one.
+          n="${CELLS:-3}"; r="${ROLL_CELLS:-1}"
           case "$n" in ''|*[!0-9]*) echo "cells must be a number, got '$n'" >&2; exit 1;; esac
-          [ "$n" -ge 1 ] && [ "$n" -le 30 ] || { echo "cells must be 1 to 30, got $n" >&2; exit 1; }
-          echo "runs=[$(seq 1 "$n" | paste -sd, -)]" >> "$GITHUB_OUTPUT"
+          case "$r" in ''|*[!0-9]*) echo "roll_cells must be a number, got '$r'" >&2; exit 1;; esac
+          [ "$n" -ge 0 ] && [ "$r" -ge 0 ] && [ $((n + r)) -ge 1 ] && [ $((n + r)) -le 30 ] \
+            || { echo "cells + roll_cells must be 1 to 30, got $n + $r" >&2; exit 1; }
+          # Runs 1..n follow the join/decommission/kill cycle, n+1..n+r roll.
+          runs=""; i=1
+          while [ "$i" -le $((n + r)) ]; do
+            schedule=cycle; [ "$i" -gt "$n" ] && schedule=roll
+            runs="$runs${runs:+,}{\"run\":$i,\"schedule\":\"$schedule\"}"; i=$((i + 1))
+          done
+          echo "runs=[$runs]" >> "$GITHUB_OUTPUT"
 
   chaos:
     needs: plan
-    name: run ${{ matrix.run }}
+    name: run ${{ matrix.cell.run }} (${{ matrix.cell.schedule }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+        cell: ${{ fromJSON(needs.plan.outputs.runs) }}
 
     steps:
       - name: Check out repository
@@ -121,7 +142,10 @@ jobs:
           # keys (see the header).
           NENV: "-e NANOCACHED_TRACE_PREFIX=is,cp"
           ROUNDS: "6"
-          RUN: ci${{ matrix.run }}
+          SCHEDULE: ${{ matrix.cell.schedule }}
+          ROLL_SETTLE: ${{ matrix.cell.schedule == 'roll' && '75' || '0' }}
+          BOOT_SETTLE: ${{ matrix.cell.schedule == 'roll' && '70' || '0' }}
+          RUN: ci${{ matrix.cell.run }}
           DELETE_ORACLE: "1"
           TTL_ORACLE: "1"
           CAS_ORACLE: "1"
@@ -136,7 +160,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "### chaos run ${{ matrix.run }}"
+            echo "### chaos run ${{ matrix.cell.run }} (${{ matrix.cell.schedule }})"
             echo '```'
             grep -E "DONE|FAIL|leaver .* drain:|re-replication after the leave|^=== (check|discovery|incr trace|.* accepted)" chaos.log | cut -c1-700 || true
             echo '```'
@@ -146,9 +170,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: chaos-${{ matrix.run }}
+          name: chaos-${{ matrix.cell.run }}
           path: |
             chaos.log
-            tests/e2e/logs/chaos-ci${{ matrix.run }}/
+            tests/e2e/logs/chaos-ci${{ matrix.cell.run }}/
           if-no-files-found: warn
           retention-days: 14
