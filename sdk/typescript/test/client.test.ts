@@ -31,7 +31,8 @@ import {
   readRepairRecheckWaitMs,
   resolveReconnectCooldownMs,
 } from "../src/client.js";
-import { Connection, REQUEST_TIMEOUT_TUNING } from "../src/connection.js";
+import { Connection, REQUEST_TIMEOUT_TUNING, wasRejectedByServer } from "../src/connection.js";
+import { ServerRejectedError } from "../src/errors.js";
 import { MAX_REQUEST_BYTES, MULTI_GET_TUNING } from "../src/protocol.js";
 import { maxMultiGetDecompressedBytes, setMaxMultiGetDecompressedBytesForTest } from "../src/compression.js";
 import {
@@ -3905,6 +3906,47 @@ describe("NanocachedClient chunked batch partial success on connection loss (iss
           }
         }
         assert.equal(calls, 2, "test setup: expected exactly chunk 1 (through) and chunk 2 (rejected) to run");
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await node.close();
+    }
+  });
+
+  it("setManyBytes: a node's En on chunk 2 keeps its cause on the PartialConnectionLostError", async () => {
+    const node = await startMockNode();
+    try {
+      const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: node.port }] });
+      try {
+        await client.set("warmup", "1");
+        const count = 50;
+        const valueSize = 50_000;
+        assert.ok(count * valueSize > MAX_REQUEST_BYTES, "cumulative bytes must force more than one o sub-frame");
+        const values: Record<string, Uint8Array> = {};
+        for (let i = 0; i < count; i++) values[`key-${i}`] = Buffer.alloc(valueSize, i % 256);
+
+        const connection: any = (client as any).target.connection;
+        const originalMultiSet = connection.multiSet.bind(connection);
+        let calls = 0;
+        // The shape Connection gives a request the node answered `En`.
+        mock.method(connection, "multiSet", (...args: unknown[]) => {
+          calls++;
+          if (calls === 1) return originalMultiSet(...args);
+          const rejected = new ServerRejectedError();
+          return Promise.reject(
+            new ConnectionLostError(`nanocached: connection closed: ${rejected.message}`, { cause: rejected }),
+          );
+        });
+
+        const error = await client.setManyBytes(values).then(
+          () => assert.fail("expected setManyBytes to reject"),
+          (error: unknown) => error,
+        );
+        assert.ok(error instanceof PartialConnectionLostError, `expected PartialConnectionLostError, got ${String(error)}`);
+        assert.ok((error as PartialConnectionLostError<string[]>).partialValues.length > 0, "chunk 1's keys were not kept");
+        assert.ok(wasRejectedByServer(error), "the En cause was lost");
+        assert.equal(calls, 2);
       } finally {
         await client.close();
       }
