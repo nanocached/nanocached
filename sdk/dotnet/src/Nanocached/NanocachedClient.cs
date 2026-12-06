@@ -448,6 +448,10 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     private readonly object _lateHedgeLock = new();
     private int _lateHedgeTotal;
     private readonly CancellationTokenSource _lifetime = new();
+    // Completed by Close() (issue #2342): a detached replica follow-up still
+    // waiting for its primary's answer stops waiting and sends nothing. Not
+    // _lifetime's token: Teardown() disposes that source.
+    private readonly TaskCompletionSource _closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Observability for failures this client swallows by design — see
     // Stats(). Interlocked because they're incremented from whichever
@@ -2617,7 +2621,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="PrimaryOk"/> and follows up only if it is true: a failed
     /// primary is retried over the refreshed list, which reaches the added
     /// owners itself. The caller settles it on every path, or a detached leg
-    /// would wait for ever.</summary>
+    /// would wait until <see cref="Close"/> (issue #2342).</summary>
     private sealed class ReplicaFanout
     {
         private readonly HashSet<string> _sent;
@@ -3028,7 +3032,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // Issue #2308: as a detached multi-set leg, once the passes
                 // are over.
                 if (refused.Count == 0) return;
-                await state.PassesDone.ConfigureAwait(false);
+                if (!await SettledUnlessClosedAsync(state.PassesDone).ConfigureAwait(false)) return;
                 await SendTouchKeysToAddedOwnersAsync(namespaceBytes, refused, keyBytes, ttlSeconds, state)
                     .ConfigureAwait(false);
             }
@@ -3534,7 +3538,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // itself, once the passes are over, so its claim sees what
                 // the retry pass sent.
                 if (refused.Count == 0) return;
-                await tracker.PassesDone.ConfigureAwait(false);
+                if (!await SettledUnlessClosedAsync(tracker.PassesDone).ConfigureAwait(false)) return;
                 await SendSetKeysToAddedOwnersAsync(namespaceBytes, refused, keyBytes, valueBytes, ttlSeconds, tracker)
                     .ConfigureAwait(false);
             }
@@ -4525,6 +4529,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             return;
         }
         _closed = true;
+        _closing.TrySetResult();
         _lifetime.Cancel();
         // Fire-and-forget replica writes: give background replica writes a chance to
         // finish before their connections are torn out from under them.
@@ -5436,7 +5441,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             fan.Refused = true;
             return;
         }
-        if (await fan.PrimaryOk.ConfigureAwait(false))
+        if (await SettledUnlessClosedAsync(fan.PrimaryOk).ConfigureAwait(false) && fan.PrimarySucceeded)
         {
             await SendToAddedOwnersAsync(namespaceBytes, key, fan, send).ConfigureAwait(false);
         }
@@ -5454,6 +5459,24 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         fan.Refused && fan.PrimarySucceeded
             ? SendToAddedOwnersAsync(namespaceBytes, key, fan, send)
             : Task.CompletedTask;
+
+    /// <summary>Issue #2342: what a detached replica follow-up waits on
+    /// before it sends (its primary's answer, or a batch's passes), cut short
+    /// by <see cref="Close"/>. Close() drains the detached legs before it
+    /// closes any connection, and closing them is what would fail a primary
+    /// that has not answered, so a leg left waiting would hold Close() for
+    /// the primary's whole request timeout. Returns whether to go on: only if
+    /// <paramref name="settled"/> completed and Close() has not started (a
+    /// closing client does not refresh, so the follow-up would send nothing
+    /// anyway).</summary>
+    private async Task<bool> SettledUnlessClosedAsync(Task settled)
+    {
+        if (!settled.IsCompleted && !_closed)
+        {
+            await Task.WhenAny(settled, _closing.Task).ConfigureAwait(false);
+        }
+        return settled.IsCompletedSuccessfully && !_closed;
+    }
 
     /// <summary>Issue #2332: whether a replica leg to <paramref name="name"/>
     /// that failed with <paramref name="error"/> is followed up like one
