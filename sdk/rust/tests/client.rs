@@ -8047,8 +8047,14 @@ async fn fire_and_forget_replicas_returns_as_soon_as_the_primary_acks() {
     }
 }
 
+/// Held by a test while it lowers `MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES`
+/// for its own connect and restores it, so two such tests running in
+/// parallel neither connect with the other's cap nor restore it.
+static BACKGROUND_CAP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn fire_and_forget_replicas_falls_back_to_synchronous_past_the_cap() {
+    let cap_guard = BACKGROUND_CAP.lock().await;
     let default_cap = nanocached::MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.load(Ordering::SeqCst);
     nanocached::MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.store(2, Ordering::SeqCst);
 
@@ -8063,6 +8069,7 @@ async fn fire_and_forget_replicas_falls_back_to_synchronous_past_the_cap() {
         .await
         .unwrap();
     nanocached::MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.store(default_cap, Ordering::SeqCst);
+    drop(cap_guard);
 
     let mut tasks = Vec::new();
     for _ in 0..3 {
@@ -13180,7 +13187,7 @@ async fn assert_close_is_prompt(client: &NanocachedClient, write: InFlightWrite)
 fn assert_added_owner_got_nothing(added: &MockNode, keys: &[String], write: InFlightWrite) {
     assert!(
         !keys.iter().any(|key| stored(added, key)),
-        "{write:?}: a closing client followed up"
+        "{write:?}: the owner was followed up"
     );
     assert_eq!(added.state.sets.load(Ordering::SeqCst), 0, "{write:?}");
     assert_eq!(
@@ -13273,4 +13280,366 @@ async fn close_does_not_wait_for_an_unpolled_set_many_behind_a_refused_detached_
 #[tokio::test]
 async fn close_does_not_wait_for_an_unpolled_touch_many_behind_a_refused_detached_leg() {
     close_with_a_refused_detached_leg_behind_an_unpolled_future(InFlightWrite::TouchMany).await;
+}
+
+// ── Issue #2343: a batch follows up only the keys whose primary ──
+// answered, and nothing once the call was cancelled ──
+
+/// A `write` in flight (its primary silent, its replica leg refused),
+/// then dropped: past the forced refresh's minimum interval, and before
+/// `close()` (which would stop a follow-up on its own), the added owner
+/// has been sent nothing.
+async fn drop_with_a_refused_detached_leg_in_flight(write: InFlightWrite) {
+    let keys = keys_with_primary_zero(5);
+    let (client, nodes, discovery, added) = silent_primary_refusing_replica(&keys).await;
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        let keys = keys.clone();
+        async move { start_write(&client, &keys, write).await }
+    });
+    wait_for_replica_leg(node_named(&nodes, NAMES[1]), write).await;
+    call.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap_or_else(|_| panic!("{write:?}: the aborted call did not end within 5 s"));
+    // A follow-up would have refreshed and sent by now.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_added_owner_got_nothing(&added, &keys, write);
+
+    assert_close_is_prompt(&client, write).await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_set_many_does_not_follow_up_from_its_detached_legs() {
+    drop_with_a_refused_detached_leg_in_flight(InFlightWrite::SetMany).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_touch_many_does_not_follow_up_from_its_detached_legs() {
+    drop_with_a_refused_detached_leg_in_flight(InFlightWrite::TouchMany).await;
+}
+
+/// The node the primary-outcome cases below swap in, in place of
+/// `ADDED`, while the retry pass is in flight.
+const ADDED_LATER: &str = "c3e5a7b9-4d6f-4b8a-9c0e-2f4a6c8e0b13";
+
+/// Keys whose primary is `NAMES[0]` both under the two-node list and
+/// once `ADDED` replaces `NAMES[1]`, so the retry pass asks the same
+/// primary again.
+fn keys_with_primary_zero_after_the_swap(count: usize) -> Vec<String> {
+    let after = HashRing::new(vec![NAMES[0].to_string(), ADDED.to_string()]);
+    let keys: Vec<String> = keys_with_primary_zero(200)
+        .into_iter()
+        .filter(|key| after.owners(b"", key.as_bytes(), 2)[0] == NAMES[0])
+        .take(count)
+        .collect();
+    assert_eq!(keys.len(), count);
+    keys
+}
+
+/// A batched `write` whose replica refuses every key and whose primary
+/// answers `W` to its first `refusals` frames, slowly. While the retry
+/// pass waits for the primary, the list changes again (`ADDED_LATER`
+/// replaces `ADDED`), so a follow-up's refresh finds an owner the call
+/// never sent the keys to. With `fire_and_forget` the refused leg is a
+/// detached one. Returns the keys, that owner and the call's outcome.
+async fn refused_replica_with_a_primary_refusing(
+    write: InFlightWrite,
+    refusals: usize,
+    fire_and_forget: bool,
+) -> (Vec<String>, MockNode, Result<(), Error>) {
+    let keys = keys_with_primary_zero_after_the_swap(6);
+    let (nodes, discovery) = start_cluster(2).await;
+    for (_, node) in &nodes {
+        let mut store = node.state.store.lock().unwrap();
+        for key in &keys {
+            store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+        }
+    }
+    let client = NanocachedClient::connect(
+        options(discovery.port).fire_and_forget_replicas(fire_and_forget),
+    )
+    .await
+    .unwrap();
+    let primary = node_named(&nodes, NAMES[0]);
+    primary
+        .state
+        .wrong_node_replies
+        .store(refusals, Ordering::SeqCst);
+    // Past the forced refresh's minimum interval, so the follow-up's
+    // refresh fetches the list rather than reusing the retry's.
+    primary
+        .state
+        .multi_set_delay_ms
+        .store(400, Ordering::SeqCst);
+    primary.state.touch_delay_ms.store(400, Ordering::SeqCst);
+    node_named(&nodes, NAMES[1])
+        .state
+        .wrong_node_replies
+        .store(100, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+    let later = MockNode::start().await;
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        let keys = keys.clone();
+        async move { start_write(&client, &keys, write).await }
+    });
+    // The retry pass has reached `ADDED` (a replica of every key now),
+    // and the primary has not answered it yet.
+    wait_until(
+        "the retry pass never reached the added owner",
+        || match write {
+            InFlightWrite::TouchMany => !multi_touch_frames(&added).is_empty(),
+            _ => added.state.multi_sets.load(Ordering::SeqCst) >= 1,
+        },
+    )
+    .await;
+    *discovery.nodes.lock().unwrap() = vec![
+        (NAMES[0].to_string(), primary.address()),
+        (ADDED_LATER.to_string(), later.address()),
+    ];
+    let result = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap_or_else(|_| panic!("{write:?}: the call did not end within 5 s"))
+        .unwrap();
+    if fire_and_forget {
+        // A detached follow-up would have refreshed and sent by now;
+        // `close()` would stop one that had not.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close() drains within 5 s");
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+    (keys, later, result)
+}
+
+/// A key whose primary answered `W` on both passes is not followed up.
+/// First the control: the same list change reaches the later owner when
+/// the primary answered the retry.
+async fn a_key_whose_primary_refused_both_passes_is_not_followed_up(
+    write: InFlightWrite,
+    fire_and_forget: bool,
+) {
+    let (keys, later, result) =
+        refused_replica_with_a_primary_refusing(write, 1, fire_and_forget).await;
+    assert!(result.is_ok(), "{write:?}: {result:?}");
+    match write {
+        InFlightWrite::TouchMany => {
+            let frames = multi_touch_frames(&later);
+            assert_eq!(frames.len(), 1, "{write:?}: {frames:?}");
+            for key in &keys {
+                assert!(frames[0].keys.contains(key), "{key}: {frames:?}");
+            }
+        }
+        _ => {
+            for key in &keys {
+                assert!(stored(&later, key), "{write:?}: {key}");
+            }
+        }
+    }
+    later.stop();
+
+    let (keys, later, result) =
+        refused_replica_with_a_primary_refusing(write, 2, fire_and_forget).await;
+    assert!(result.is_err(), "{write:?}: {result:?}");
+    assert_added_owner_got_nothing(&later, &keys, write);
+    later.stop();
+}
+
+#[tokio::test]
+async fn a_set_many_key_whose_primary_refused_both_passes_is_not_followed_up() {
+    a_key_whose_primary_refused_both_passes_is_not_followed_up(InFlightWrite::SetMany, false).await;
+}
+
+#[tokio::test]
+async fn a_touch_many_key_whose_primary_refused_both_passes_is_not_followed_up() {
+    a_key_whose_primary_refused_both_passes_is_not_followed_up(InFlightWrite::TouchMany, false)
+        .await;
+}
+
+#[tokio::test]
+async fn a_set_many_key_whose_primary_refused_both_passes_is_not_followed_up_from_a_detached_leg() {
+    a_key_whose_primary_refused_both_passes_is_not_followed_up(InFlightWrite::SetMany, true).await;
+}
+
+#[tokio::test]
+async fn a_touch_many_key_whose_primary_refused_both_passes_is_not_followed_up_from_a_detached_leg()
+{
+    a_key_whose_primary_refused_both_passes_is_not_followed_up(InFlightWrite::TouchMany, true)
+        .await;
+}
+
+#[tokio::test]
+async fn a_batched_touch_whose_primary_answered_en_is_not_followed_up() {
+    let keys = keys_with_primary_zero(3);
+    let (nodes, discovery) = start_cluster(2).await;
+    for (_, node) in &nodes {
+        let mut store = node.state.store.lock().unwrap();
+        for key in &keys {
+            store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+        }
+    }
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    node_named(&nodes, NAMES[0])
+        .state
+        .reject_multi_touch
+        .store(true, Ordering::SeqCst);
+    node_named(&nodes, NAMES[1])
+        .state
+        .wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let result = client.touch_many(&keys, Some(30)).await;
+    assert!(
+        matches!(result, Err(Error::ServerTooOld { .. })),
+        "{result:?}"
+    );
+    let frames = multi_touch_frames(&added);
+    assert!(frames.is_empty(), "{frames:?}");
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn an_expiring_batched_touch_whose_primary_lost_the_reply_is_followed_up() {
+    // The primary took the frame and lost its connection before
+    // answering: the key may be expired there, so its other owners are
+    // expired anyway, and a refused one is followed up like any other.
+    let keys = keys_with_primary_zero(3);
+    let (nodes, discovery) = start_cluster(2).await;
+    for (_, node) in &nodes {
+        let mut store = node.state.store.lock().unwrap();
+        for key in &keys {
+            store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+        }
+    }
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    node_named(&nodes, NAMES[0])
+        .state
+        .die_on_multi_touch_frame
+        .store(1, Ordering::SeqCst);
+    node_named(&nodes, NAMES[1])
+        .state
+        .wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let result = client.touch_many(&keys, Some(0)).await;
+    assert!(result.is_err(), "{result:?}");
+    let frames = multi_touch_frames(&added);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0].ttl_seconds, Some(0));
+    for key in &keys {
+        assert!(frames[0].keys.contains(key), "{key}: {frames:?}");
+    }
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_dropped_mid_send_leaves_the_added_owner_to_a_detached_leg() {
+    // Replication 3 with room for one detached leg: the first replica's
+    // leg is detached and answers `W` late, the second is awaited and
+    // answers `W` at once. The caller is dropped while its own follow-up
+    // waits on the added owner, which has not taken the write; the
+    // detached leg must still reach it.
+    let names = ["n-one", "n-two", "n-three"];
+    let mut nodes = Vec::new();
+    for name in names {
+        nodes.push((name.to_string(), MockNode::start().await));
+    }
+    let listed = nodes
+        .iter()
+        .map(|(name, node)| (name.clone(), node.address()))
+        .collect();
+    let discovery = MockDiscovery::start(listed, 3).await;
+    let cap_guard = BACKGROUND_CAP.lock().await;
+    let default_cap = nanocached::MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.load(Ordering::SeqCst);
+    nanocached::MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.store(1, Ordering::SeqCst);
+    let client =
+        NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true)).await;
+    nanocached::MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.store(default_cap, Ordering::SeqCst);
+    drop(cap_guard);
+    let client = client.unwrap();
+    let key = "shared-key";
+    let owners: Vec<String> = HashRing::new(names.iter().map(|n| n.to_string()).collect())
+        .owners(b"", key.as_bytes(), 3)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let detached = node_named(&nodes, &owners[1]);
+    detached
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    detached.state.set_delay_ms.store(1000, Ordering::SeqCst);
+    node_named(&nodes, &owners[2])
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, &owners[2]).await;
+    added.state.silent.store(true, Ordering::SeqCst);
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        async move { client.set(key, "v", 0).await }
+    });
+    wait_until(
+        "the awaited follow-up never reached the added owner",
+        || added.state.held.load(Ordering::SeqCst) >= 1,
+    )
+    .await;
+    assert_eq!(
+        detached.state.sets.load(Ordering::SeqCst),
+        0,
+        "the detached leg answered before the caller was dropped"
+    );
+    call.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the aborted call ends within 5 s");
+    // What the dropped follow-up wrote was never taken; what comes next is.
+    added.state.silent.store(false, Ordering::SeqCst);
+    wait_until(
+        "the detached leg never sent the added owner the write",
+        || stored(&added, key),
+    )
+    .await;
+
+    // The detached follow-up's reply is matched to the dropped request,
+    // so it waits out its request timeout: close() is not awaited here.
+    drop(client);
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
 }

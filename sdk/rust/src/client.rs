@@ -875,43 +875,89 @@ fn primary_known(ok: bool) -> PrimaryOutcome {
     tokio::sync::watch::channel(Some(ok)).1
 }
 
-/// Waits for a [`PrimaryOutcome`]: true only if the primary succeeded.
+/// Waits for a [`PrimaryOutcome`]: `Some` only if the primary succeeded.
 /// Bounded by the call itself: its future answers or is dropped. A
 /// detached follow-up also stops at `close()` (issue #2342, see
 /// [`NanocachedClient::settled_unless_closed`]), since a future kept
 /// without being polled never answers.
-async fn primary_succeeded(mut outcome: PrimaryOutcome) -> bool {
+async fn primary_succeeded(mut outcome: PrimaryOutcome) -> Option<()> {
     match outcome.wait_for(Option::is_some).await {
-        Ok(known) => known.unwrap_or(false),
-        Err(_) => false,
+        Ok(known) => known.unwrap_or(false).then_some(()),
+        Err(_) => None,
     }
 }
 
-/// Marked once a batched write's passes are over (issue #2308): a
-/// detached replica leg that a node refused waits for it before following
-/// up, so its claim on an added owner sees what the retry pass sent and
-/// does not send it again. Dropping it (the call ended, cancellation
-/// included) releases the waiters as well, so none waits for ever.
-struct PassesDone(tokio::sync::watch::Sender<bool>);
+/// How a batched write's call stands, for the follow-ups of its detached
+/// replica legs (issues #2308 and #2343).
+enum BatchProgress {
+    Running,
+    /// The call returned. The positions whose primary answered: for a
+    /// set, those it stored; for a touch, those it touched or reported
+    /// missing, plus (an expiring touch only) those whose reply was lost
+    /// after the frame was written, which the other owners are expired
+    /// for anyway.
+    Finished(Arc<std::collections::HashSet<usize>>),
+    /// The call was dropped before it returned.
+    Cancelled,
+}
 
-impl Default for PassesDone {
+/// The call a batched write's detached replica legs belong to (issues
+/// #2308 and #2343). A leg that a node refused follows up only once the
+/// call has returned, so its claim on an added owner sees what the retry
+/// pass and the call's own follow-up sent, and only for the positions
+/// whose primary answered: a key whose primary failed both passes was
+/// not written, and following it up could land after the caller's own
+/// retry. A call dropped before it returned (cancelled) follows nothing
+/// up, as a cancelled single-key write does not: dropping this marks it
+/// so, which reaches the detached legs without the caller's future being
+/// polled again, and releases them, so none waits for ever. Since the
+/// legs send only after the call returned, the call's own follow-up can
+/// no longer be dropped half-way under them.
+struct BatchCall(tokio::sync::watch::Sender<BatchProgress>);
+
+impl Default for BatchCall {
     fn default() -> Self {
-        Self(tokio::sync::watch::channel(false).0)
+        Self(tokio::sync::watch::channel(BatchProgress::Running).0)
     }
 }
 
-impl PassesDone {
-    fn mark(&self) {
-        self.0.send_replace(true);
+impl Drop for BatchCall {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|progress| {
+            let running = matches!(progress, BatchProgress::Running);
+            if running {
+                *progress = BatchProgress::Cancelled;
+            }
+            running
+        });
+    }
+}
+
+impl BatchCall {
+    /// Marks the call returned, with the positions whose primary
+    /// answered.
+    fn finish(&self, answered: std::collections::HashSet<usize>) {
+        self.0
+            .send_replace(BatchProgress::Finished(Arc::new(answered)));
     }
 
-    /// Resolves (to true, for [`NanocachedClient::settled_unless_closed`])
-    /// once the passes are marked done or the call has ended.
-    fn waiter(&self) -> impl std::future::Future<Output = bool> + Send + 'static {
-        let mut done = self.0.subscribe();
+    /// Resolves (for [`NanocachedClient::settled_unless_closed`]) once the
+    /// call has returned, to the positions whose primary answered, or to
+    /// `None` once it was dropped before that.
+    fn waiter(
+        &self,
+    ) -> impl std::future::Future<Output = Option<Arc<std::collections::HashSet<usize>>>> + Send + 'static
+    {
+        let mut progress = self.0.subscribe();
         async move {
-            let _ = done.wait_for(|done| *done).await;
-            true
+            let progress = progress
+                .wait_for(|progress| !matches!(progress, BatchProgress::Running))
+                .await
+                .ok()?;
+            match &*progress {
+                BatchProgress::Finished(answered) => Some(Arc::clone(answered)),
+                _ => None,
+            }
         }
     }
 }
@@ -922,6 +968,44 @@ struct AddedOwnersItem {
     key: Arc<[u8]>,
     body: OwnedWriteBody,
     sent: SentOwners,
+}
+
+/// An added owner a follow-up claimed in the [`SentOwners`] of the keys it
+/// sends it (issues #2308 and #2343). The claim keeps the call's other
+/// legs from sending the same owner the write again, so it must not
+/// outlive a send that never completed: dropped before [`Self::complete`]
+/// (the caller dropped its future mid-send), it takes the owner back out,
+/// and a detached leg of the same call that was refused as well still
+/// reaches it. A completed send keeps the claim whatever it returned: a
+/// follow-up is one round.
+struct OwnerClaim {
+    owner: String,
+    sent: Vec<SentOwners>,
+    completed: bool,
+}
+
+impl OwnerClaim {
+    fn new(owner: String, sent: Vec<SentOwners>) -> Self {
+        Self {
+            owner,
+            sent,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for OwnerClaim {
+    fn drop(&mut self) {
+        if !self.completed {
+            for sent in &self.sent {
+                sent.lock().unwrap().remove(&self.owner);
+            }
+        }
+    }
 }
 
 impl OwnedWriteBody {
@@ -972,7 +1056,7 @@ struct MultiSetOwnerBatch {
 #[derive(Default)]
 struct MultiSetTracker {
     inner: std::sync::Mutex<MultiSetTrackerInner>,
-    passes_done: PassesDone,
+    call: BatchCall,
 }
 
 #[derive(Default)]
@@ -989,6 +1073,12 @@ struct MultiSetTrackerInner {
 }
 
 impl MultiSetTracker {
+    /// Issue #2343: the positions whose primary stored them, the only
+    /// refused ones a follow-up sends (see [`BatchCall`]).
+    fn primary_answered(&self) -> std::collections::HashSet<usize> {
+        self.inner.lock().unwrap().primary_acknowledged.clone()
+    }
+
     fn is_acknowledged(&self, idx: usize, owner: &str) -> bool {
         self.inner
             .lock()
@@ -1028,7 +1118,9 @@ struct MultiTouchChunkFailure {
 #[derive(Default)]
 struct MultiTouchState {
     inner: std::sync::Mutex<MultiTouchStateInner>,
-    passes_done: PassesDone,
+    /// Shared with the state of the deferred replica fan-out, whose
+    /// detached legs belong to the same call.
+    call: Arc<BatchCall>,
 }
 
 #[derive(Default)]
@@ -1059,6 +1151,24 @@ struct MultiTouchStateInner {
     /// the passes and the deferred fan-out are over.
     sent: HashMap<usize, SentOwners>,
     replica_refused: std::collections::BTreeSet<usize>,
+}
+
+impl MultiTouchState {
+    /// Issue #2343: the positions whose primary touched them or reported
+    /// them missing (not `W`, not `En`, not a failure), the only refused
+    /// ones a follow-up sends (see [`BatchCall`]). An expiring touch's
+    /// position whose primary lost the reply after the frame was written
+    /// counts too: its other owners are expired anyway (issue #2054), and
+    /// an added owner must not keep the value either.
+    fn primary_answered(&self) -> std::collections::HashSet<usize> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .answered_by
+            .keys()
+            .chain(inner.lost_after_send.keys())
+            .copied()
+            .collect()
+    }
 }
 
 /// What one batched touch ended with, over its distinct keys: `answers[i]`
@@ -1388,7 +1498,7 @@ struct Inner {
     closed: AtomicBool,
     /// Set by `close()` right after `closed` (issue #2342): a detached
     /// replica follow-up still waiting for its primary's outcome (or a
-    /// batch's passes) stops at it and sends nothing. See
+    /// batch's call) stops at it and sends nothing. See
     /// [`NanocachedClient::settled_unless_closed`].
     closing: tokio::sync::watch::Sender<bool>,
     compress: bool,
@@ -3265,18 +3375,20 @@ impl NanocachedClient {
                 .multi_touch_pass(namespace, key_bytes, ttl_seconds, get, retry, &state)
                 .await;
         }
-        state.passes_done.mark();
         if ttl_seconds == Some(0) {
             self.multi_touch_replica_fanout(namespace, key_bytes, &state)
                 .await;
         }
         // Issue #2308: the keys a replica refused go to the owners the
-        // refreshed list adds — awaited, as the legs were.
+        // refreshed list adds — awaited, as the legs were. Issue #2343:
+        // only the keys whose primary answered.
+        let answered = state.primary_answered();
         let items: Vec<AddedOwnersItem> = {
             let inner = state.inner.lock().unwrap();
             inner
                 .replica_refused
                 .iter()
+                .filter(|idx| answered.contains(idx))
                 .map(|&idx| AddedOwnersItem {
                     key: Arc::from(key_bytes[idx].as_slice()),
                     body: OwnedWriteBody::Touch { ttl_seconds },
@@ -3285,6 +3397,8 @@ impl NanocachedClient {
                 .collect()
         };
         self.send_keys_to_added_owners(namespace, items).await;
+        // The detached legs follow up from here on (issue #2343).
+        state.call.finish(answered);
         let inner = state.inner.lock().unwrap();
         for (&idx, entry) in &inner.results {
             answers[idx] = Some(entry.clone());
@@ -3485,7 +3599,7 @@ impl NanocachedClient {
                                 .map(|idx| (*idx, Arc::clone(inner.sent.entry(*idx).or_default())))
                                 .collect()
                         };
-                        let passes_done = state.passes_done.waiter();
+                        let call = state.call.waiter();
                         tokio::spawn(async move {
                             let _permit = permit; // held until this task finishes
                             let own = MultiTouchState::default();
@@ -3494,20 +3608,22 @@ impl NanocachedClient {
                                 .await;
                             // Issue #2308: the follow-up runs in this
                             // detached task, as unordered as the leg, once
-                            // the batch's passes are over.
+                            // the call has returned. Issue #2343: only for
+                            // the keys whose primary answered, and not at
+                            // all once the call was cancelled.
                             let refused =
                                 std::mem::take(&mut own.inner.lock().unwrap().replica_refused);
                             if refused.is_empty() {
                                 return;
                             }
-                            if !client.settled_unless_closed(passes_done).await {
+                            let Some(answered) = client.settled_unless_closed(call).await else {
                                 return;
-                            }
+                            };
                             let items = leg
                                 .indices
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, idx)| refused.contains(idx))
+                                .filter(|(_, idx)| refused.contains(idx) && answered.contains(idx))
                                 .map(|(position, idx)| AddedOwnersItem {
                                     key: Arc::from(leg.keys[position].as_slice()),
                                     body: OwnedWriteBody::Touch { ttl_seconds },
@@ -3616,7 +3732,11 @@ impl NanocachedClient {
         };
         // Pure-replica legs record nothing in a state of their own, and a
         // replica leg never reports a position to retry.
-        let unused = MultiTouchState::default();
+        let unused = MultiTouchState {
+            // Their detached legs belong to this call (issue #2343).
+            call: Arc::clone(&state.call),
+            ..Default::default()
+        };
         // The detached legs read the owners sent to from here.
         unused.inner.lock().unwrap().sent = state.inner.lock().unwrap().sent.clone();
         let awaited = lost_legs
@@ -4326,15 +4446,17 @@ impl NanocachedClient {
         let result = self
             .set_many_passes(namespace, &key_bytes, &value_bytes, ttl_seconds, &tracker)
             .await;
-        tracker.passes_done.mark();
         // Issue #2308: once the passes are done, the keys a replica
         // refused go to the owners the refreshed list adds — awaited, as
-        // the legs were.
+        // the legs were. Issue #2343: only the keys whose primary stored
+        // them.
+        let answered = tracker.primary_answered();
         let items: Vec<AddedOwnersItem> = {
             let inner = tracker.inner.lock().unwrap();
             inner
                 .replica_refused
                 .iter()
+                .filter(|idx| answered.contains(idx))
                 .map(|&idx| AddedOwnersItem {
                     key: Arc::from(key_bytes[idx].as_slice()),
                     body: OwnedWriteBody::Set {
@@ -4346,6 +4468,8 @@ impl NanocachedClient {
                 .collect()
         };
         self.send_keys_to_added_owners(namespace, items).await;
+        // The detached legs follow up from here on (issue #2343).
+        tracker.call.finish(answered);
         result
     }
 
@@ -4569,7 +4693,7 @@ impl NanocachedClient {
                                 .map(|idx| (*idx, Arc::clone(inner.sent.entry(*idx).or_default())))
                                 .collect()
                         };
-                        let passes_done = tracker.passes_done.waiter();
+                        let call = tracker.call.waiter();
                         tokio::spawn(async move {
                             let _permit = permit; // held until this task finishes
                             let refused = client
@@ -4583,20 +4707,22 @@ impl NanocachedClient {
                                 .await;
                             // Issue #2308: the follow-up runs in this
                             // detached task, as unordered as the leg, once
-                            // the batch's passes are over.
+                            // the call has returned. Issue #2343: only for
+                            // the keys whose primary stored them, and not
+                            // at all once the call was cancelled.
                             if refused.refused.is_empty() {
                                 return;
                             }
-                            if !client.settled_unless_closed(passes_done).await {
+                            let Some(answered) = client.settled_unless_closed(call).await else {
                                 return;
-                            }
+                            };
                             let refused: std::collections::HashSet<usize> =
                                 refused.refused.into_iter().collect();
                             let items = batch
                                 .indices
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, idx)| refused.contains(idx))
+                                .filter(|(_, idx)| refused.contains(idx) && answered.contains(idx))
                                 .map(|(position, idx)| AddedOwnersItem {
                                     key: Arc::clone(&batch.keys[position]),
                                     body: OwnedWriteBody::Set {
@@ -5924,6 +6050,7 @@ impl NanocachedClient {
                                                 primary_outcome,
                                             ))
                                             .await
+                                            .is_some()
                                     {
                                         client
                                             .send_to_added_owners(&namespace, &key, &sent, &body)
@@ -6015,26 +6142,26 @@ impl NanocachedClient {
     }
 
     /// Issue #2342: what a detached replica follow-up waits on before it
-    /// sends (its primary's outcome, or a batch's passes), cut short by
+    /// sends (its primary's outcome, or a batch's call), cut short by
     /// `close()`. `close()` collects every background permit before it
     /// closes any connection, and closing them is what would fail a
     /// primary that has not answered, so a leg left waiting would hold
     /// `close()` for the primary's whole request timeout — or for ever,
     /// when the caller keeps the write future without polling it, since
-    /// the outcome is only sent from that future. Returns whether to go
-    /// on: only if `settled` resolved true and `close()` has not started
-    /// (a closing client does not refresh, so the follow-up would send
+    /// the outcome is only sent from that future. Returns what `settled`
+    /// resolved to, `None` (do not go on) once `close()` has started (a
+    /// closing client does not refresh, so the follow-up would send
     /// nothing anyway).
-    async fn settled_unless_closed(
+    async fn settled_unless_closed<T>(
         &self,
-        settled: impl std::future::Future<Output = bool>,
-    ) -> bool {
+        settled: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
         let mut closing = self.inner.closing.subscribe();
         let settled = tokio::select! {
             settled = settled => settled,
-            _ = closing.wait_for(|closing| *closing) => false,
+            _ = closing.wait_for(|closing| *closing) => None,
         };
-        settled && !self.inner.closed.load(Ordering::SeqCst)
+        settled.filter(|_| !self.inner.closed.load(Ordering::SeqCst))
     }
 
     /// Whether a replica leg to `name` that failed with `error` gets the
@@ -6089,19 +6216,20 @@ impl NanocachedClient {
         body: &WriteBody<'_>,
     ) {
         self.maybe_refresh(true).await;
-        let added: Vec<String> = {
+        let claims: Vec<OwnerClaim> = {
             let state = self.inner.state.lock().await;
-            let mut sent = sent.lock().unwrap();
+            let mut claimed = sent.lock().unwrap();
             Self::owner_names(&state, namespace, key)
                 .into_iter()
-                .filter(|name| sent.insert(name.clone()))
+                .filter(|name| claimed.insert(name.clone()))
+                .map(|name| OwnerClaim::new(name, vec![Arc::clone(sent)]))
                 .collect()
         };
-        let outcomes = futures_util::future::join_all(
-            added
-                .iter()
-                .map(|name| self.apply_body(name, namespace, key, body)),
-        )
+        let outcomes = futures_util::future::join_all(claims.into_iter().map(|claim| async move {
+            let outcome = self.apply_body(&claim.owner, namespace, key, body).await;
+            claim.complete();
+            outcome
+        }))
         .await;
         for outcome in outcomes {
             if outcome.is_err() {
@@ -6121,21 +6249,27 @@ impl NanocachedClient {
             return;
         }
         self.maybe_refresh(true).await;
-        let mut by_owner: HashMap<String, Vec<&AddedOwnersItem>> = HashMap::new();
+        let mut by_owner: HashMap<String, (OwnerClaim, Vec<&AddedOwnersItem>)> = HashMap::new();
         {
             let state = self.inner.state.lock().await;
             for item in &items {
                 let mut sent = item.sent.lock().unwrap();
                 for name in Self::owner_names(&state, namespace, &item.key) {
                     if sent.insert(name.clone()) {
-                        by_owner.entry(name).or_default().push(item);
+                        let (claim, owned) = by_owner
+                            .entry(name.clone())
+                            .or_insert_with(|| (OwnerClaim::new(name, Vec::new()), Vec::new()));
+                        claim.sent.push(Arc::clone(&item.sent));
+                        owned.push(item);
                     }
                 }
             }
         }
-        let legs = by_owner
-            .iter()
-            .map(|(name, items)| self.send_items_to_owner(namespace, name, items));
+        let legs = by_owner.into_values().map(|(claim, items)| async move {
+            self.send_items_to_owner(namespace, &claim.owner, &items)
+                .await;
+            claim.complete();
+        });
         futures_util::future::join_all(legs).await;
     }
 
