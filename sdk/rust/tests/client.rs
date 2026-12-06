@@ -49,6 +49,12 @@ struct NodeState {
     /// well-formed) but never answered — a half-open server, for the
     /// request-timeout regression test.
     silent: std::sync::atomic::AtomicBool,
+    /// How many request frames `silent` has read and left unanswered.
+    held: AtomicUsize,
+    /// When set, every `S`/`s` frame is read in full and then the
+    /// connection is closed without a reply — on every connection,
+    /// redials included.
+    close_on_set: std::sync::atomic::AtomicBool,
     /// Echoed response tags: acknowledge an extended `A ... T` with `OnT\n` and echo
     /// tags on that connection's G/S/D replies. Off by default so the
     /// bulk of the suite keeps exercising the legacy untagged path
@@ -384,6 +390,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 // namespace bytes lead the body; `G` has neither.
                 let (namespace, key) = read_ns_and_key(&mut stream, &parts, parts[0] == "g").await;
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 state.gets.fetch_add(1, Ordering::SeqCst);
@@ -471,7 +478,12 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 };
                 let key = read_exact(&mut stream, parts[key_len_idx].parse().unwrap()).await;
                 let value = read_exact(&mut stream, parts[value_len_idx].parse().unwrap()).await;
+                if state.close_on_set.load(Ordering::SeqCst) {
+                    state.sets.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let delay = state.set_delay_ms.load(Ordering::SeqCst);
@@ -528,6 +540,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     Vec::new()
                 };
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 state.clears.fetch_add(1, Ordering::SeqCst);
@@ -569,6 +582,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
             "D" | "d" => {
                 let (namespace, key) = read_ns_and_key(&mut stream, &parts, parts[0] == "d").await;
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 if take_one(&state.retryable_replies) {
@@ -605,6 +619,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 let key = read_exact(&mut stream, parts[2].parse().unwrap()).await;
                 let delta: i64 = parts[3].parse().unwrap();
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 state.incrs.fetch_add(1, Ordering::SeqCst);
@@ -714,6 +729,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     }
                 }
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 if take_one(&state.retryable_replies) {
@@ -824,6 +840,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
                 }
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let die_after = state.die_after_multi_touch_frames.load(Ordering::SeqCst);
@@ -920,6 +937,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 let value = read_exact(&mut stream, parts[3].parse().unwrap()).await;
                 let cond = parts[4].to_string();
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 state.cas_sets.fetch_add(1, Ordering::SeqCst);
@@ -966,6 +984,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 let key = read_exact(&mut stream, parts[2].parse().unwrap()).await;
                 let cond = parts[3].to_string();
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 state.cas_deletes.fetch_add(1, Ordering::SeqCst);
@@ -1010,6 +1029,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     keys.push(read_exact(&mut stream, key_len).await);
                 }
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let gets_delay = state.gets_delay_ms.load(Ordering::SeqCst);
@@ -1109,6 +1129,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     values.push(read_exact(&mut stream, value_lens[i]).await);
                 }
                 if state.silent.load(Ordering::SeqCst) {
+                    state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
                 let delay = state.multi_set_delay_ms.load(Ordering::SeqCst);
@@ -12790,6 +12811,263 @@ async fn a_cancelled_fire_and_forget_write_does_not_leave_its_follow_up_waiting(
 
     discovery.stop();
     added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+// ── Issue #2332: a replica leg failed by the refresh that dropped its member ──
+
+/// Waits (bounded) until `done` holds.
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The replica has taken the leg's frame and does not answer; discovery
+/// has replaced it. A forced refresh installs the new list and closes the
+/// replica's connection, failing the leg with a connection error.
+async fn drop_the_replica_mid_leg(client: &NanocachedClient, arrived: impl Fn() -> bool) {
+    wait_until("the replica leg never reached the replica", arrived).await;
+    client.force_refresh_for_test().await;
+}
+
+#[tokio::test]
+async fn a_set_whose_replica_is_dropped_mid_leg_reaches_the_added_owner() {
+    let key = keys_with_primary_zero(1).remove(0);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.silent.store(true, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        let key = key.clone();
+        async move { client.set(&key, "v", 0).await }
+    });
+    drop_the_replica_mid_leg(&client, || replica.state.held.load(Ordering::SeqCst) >= 1).await;
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the set returns within 5 s")
+        .unwrap()
+        .unwrap();
+    // Before the call returned, not eventually.
+    assert!(stored(&added, &key), "the added owner never got the write");
+    assert!(stored(node_named(&nodes, NAMES[0]), &key));
+    assert_eq!(client.stats().replica_write_failures, 1);
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_delete_whose_replica_is_dropped_mid_leg_reaches_the_added_owner() {
+    let key = keys_with_primary_zero(1).remove(0);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let primary = node_named(&nodes, NAMES[0]);
+    let replica = node_named(&nodes, NAMES[1]);
+    let added = MockNode::start().await;
+    for node in [primary, replica, &added] {
+        node.state
+            .store
+            .lock()
+            .unwrap()
+            .insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+    }
+    replica.state.silent.store(true, Ordering::SeqCst);
+    *discovery.nodes.lock().unwrap() = vec![
+        (NAMES[0].to_string(), primary.address()),
+        (ADDED.to_string(), added.address()),
+    ];
+
+    let call = tokio::spawn({
+        let client = client.clone();
+        let key = key.clone();
+        async move { client.delete(&key).await }
+    });
+    drop_the_replica_mid_leg(&client, || replica.state.held.load(Ordering::SeqCst) >= 1).await;
+    let deleted = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the delete returns within 5 s")
+        .unwrap()
+        .unwrap();
+    assert!(deleted);
+    assert!(!stored(&added, &key), "the added owner still holds the key");
+    assert!(!stored(primary, &key));
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_fire_and_forget_leg_dropped_mid_leg_follows_up_in_the_background() {
+    let key = keys_with_primary_zero(1).remove(0);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.silent.store(true, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    tokio::time::timeout(Duration::from_secs(5), client.set(&key, "v", 0))
+        .await
+        .expect("the set returns within 5 s")
+        .unwrap();
+    drop_the_replica_mid_leg(&client, || replica.state.held.load(Ordering::SeqCst) >= 1).await;
+    wait_until("no follow-up reached the added owner", || {
+        stored(&added, &key)
+    })
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), client.close())
+        .await
+        .expect("close() drains within 5 s");
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_batched_set_whose_replica_is_dropped_mid_leg_reaches_the_added_owner() {
+    // More keys than one `o` frame holds: the chunks after the held one
+    // count as refused too.
+    let keys = keys_with_primary_zero(900);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.silent.store(true, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+    let values: HashMap<String, String> = keys
+        .iter()
+        .map(|key| (key.clone(), "v".to_string()))
+        .collect();
+    let call = tokio::spawn({
+        let client = client.clone();
+        async move { client.set_many(&values, 0).await }
+    });
+    drop_the_replica_mid_leg(&client, || replica.state.held.load(Ordering::SeqCst) >= 1).await;
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the batch returns within 5 s")
+        .unwrap()
+        .unwrap();
+    for key in &keys {
+        assert!(stored(&added, key), "{key} never reached the added owner");
+        assert!(stored(node_named(&nodes, NAMES[0]), key));
+    }
+    let frames = added.state.multi_sets.load(Ordering::SeqCst);
+    assert!(
+        frames <= keys.len().div_ceil(400),
+        "{frames} frames for {} keys",
+        keys.len()
+    );
+
+    client.close().await;
+    discovery.stop();
+    added.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_batched_touch_whose_replica_is_dropped_mid_leg_reaches_the_added_owner() {
+    // `Some(0)` reaches the replica only after the passes, through the
+    // deferred fan-out; it is followed up all the same.
+    for ttl in [Some(30), Some(0)] {
+        let keys = keys_with_primary_zero(4);
+        let (nodes, discovery) = start_cluster(2).await;
+        for (_, node) in &nodes {
+            let mut store = node.state.store.lock().unwrap();
+            for key in &keys {
+                store.insert(store_key(b"", key.as_bytes()), b"v".to_vec());
+            }
+        }
+        let client = NanocachedClient::connect(options(discovery.port))
+            .await
+            .unwrap();
+        let replica = node_named(&nodes, NAMES[1]);
+        replica.state.silent.store(true, Ordering::SeqCst);
+        let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+
+        let call = tokio::spawn({
+            let client = client.clone();
+            let keys = keys.clone();
+            async move { client.touch_many(&keys, ttl).await }
+        });
+        drop_the_replica_mid_leg(&client, || !multi_touch_frames(replica).is_empty()).await;
+        tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the batch returns within 5 s")
+            .unwrap()
+            .unwrap();
+        let frames = multi_touch_frames(&added);
+        assert_eq!(frames.len(), 1, "{ttl:?}: {frames:?}");
+        for key in &keys {
+            assert!(frames[0].keys.contains(key), "{ttl:?} {key}: {frames:?}");
+        }
+        assert_eq!(frames[0].ttl_seconds, ttl);
+
+        client.close().await;
+        discovery.stop();
+        added.stop();
+        for (_, node) in nodes {
+            node.stop();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_leg_whose_connection_drops_while_its_member_stays_listed_is_not_followed_up() {
+    let key = keys_with_primary_zero(1).remove(0);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.close_on_set.store(true, Ordering::SeqCst);
+    let fetches = discovery.l_requests.load(Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_secs(5), client.set(&key, "v", 0))
+        .await
+        .expect("the set returns within 5 s")
+        .unwrap();
+    assert!(
+        replica.state.sets.load(Ordering::SeqCst) >= 1,
+        "the replica leg never arrived"
+    );
+    assert_eq!(client.stats().replica_write_failures, 1);
+    assert_eq!(
+        discovery.l_requests.load(Ordering::SeqCst),
+        fetches,
+        "a still-listed member was followed up"
+    );
+
+    client.close().await;
+    discovery.stop();
     for (_, node) in nodes {
         node.stop();
     }
