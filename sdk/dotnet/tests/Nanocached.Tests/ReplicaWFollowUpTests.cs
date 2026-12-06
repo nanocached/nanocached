@@ -555,4 +555,78 @@ public sealed class ReplicaWFollowUpTests : IDisposable
         Assert.Equal(1, client.Stats().ReplicaWriteFailures);
         Assert.Equal(fetches, _discovery.ConnectionCount);
     }
+
+    // Issue #2342: Close() does not wait out the primary's request timeout
+    // for a detached follow-up still waiting on the primary's answer (or a
+    // batch's passes).
+
+    /// <summary>Closes <paramref name="client"/> while <paramref name="call"/>
+    /// is in flight and asserts Close() returned within 2 s. The call
+    /// itself may fail: Close() closes its connections.</summary>
+    private async Task AssertCloseIsPromptAsync(NanocachedClient client, Task call)
+    {
+        _disposables.Remove(client);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await Task.Run(client.Close).WaitAsync(CallBound);
+        watch.Stop();
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2), $"Close() took {watch.Elapsed.TotalSeconds:F2} s");
+        try
+        {
+            await call.WaitAsync(CallBound);
+        }
+        catch (Exception error) when (error is not TimeoutException)
+        {
+            // The in-flight call fails once Close() closes its connections.
+        }
+    }
+
+    [Fact]
+    public async Task CloseDoesNotWaitForASilentPrimaryBehindARefusedDetachedLeg()
+    {
+        string key = KeysWithPrimaryZero(1)[0];
+        NanocachedClient client = await ConnectAsync(fireAndForgetReplicas: true);
+        _primary.GoSilentAfterHandshake();
+        _replica.AnswerWrongNodeOnSetOnce();
+        MockNode added = SwapInAdded();
+
+        Task call = client.SetAsync(key, "v");
+        await WaitForAsync(() => _replica.SetRequestCount >= 1, "the replica leg to reach the replica");
+        // The refused leg has had its answer before Close() starts.
+        await Task.Delay(50);
+        await AssertCloseIsPromptAsync(client, call);
+        Assert.False(Holds(added, key), "a closing client followed up");
+        Assert.Equal(0, added.SetRequestCount);
+    }
+
+    [Theory]
+    [InlineData("SetMany")]
+    [InlineData("TouchMany")]
+    public async Task CloseDoesNotWaitForASilentPrimaryBehindARefusedDetachedBatchLeg(string op)
+    {
+        List<string> keys = KeysWithPrimaryZero(5);
+        Seed(_primary, keys);
+        Seed(_replica, keys);
+        NanocachedClient client = await ConnectAsync(fireAndForgetReplicas: true);
+        _primary.GoSilentAfterHandshake();
+        _replica.AnswerWrongNodeOnce();
+        MockNode added = SwapInAdded();
+
+        Task call;
+        Func<bool> arrived;
+        if (op == "SetMany")
+        {
+            call = client.SetManyAsync(ValuesFor(keys));
+            arrived = () => _replica.MultiSetRequestCount >= 1;
+        }
+        else
+        {
+            call = client.TouchManyAsync(keys, 30);
+            arrived = () => _replica.MultiTouchFrames.Count >= 1;
+        }
+        await WaitForAsync(arrived, "the replica leg to reach the replica");
+        // The refused leg has had its answer before Close() starts.
+        await Task.Delay(50);
+        await AssertCloseIsPromptAsync(client, call);
+        Assert.Equal(0, added.MultiSetRequestCount + added.MultiTouchFrames.Count + added.SetRequestCount);
+    }
 }
