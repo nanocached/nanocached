@@ -32,8 +32,10 @@ with the missing amount in *_lost_min) and answers that repeat on one key
 kill's rejoin window rewound the counter. That is accepted behaviour
 (docs/architecture.html), so it is counted and printed, not asserted. So is
 a replica left behind the primary by two clients incrementing one key at
-once (only incrcheck.py sees it: the SDK reads the primary); --clients 1
-runs every increment through one client, which does not show it.
+once (incrcheck.py sees it on the replica; the SDK reads the primary, so
+it shows here only once a membership change makes that replica, or a copy
+handed on from it, the primary's value); --clients 1 runs every increment
+through one client, which does not show it.
 
 Turns are spread like touchload.py's: evenly over --span seconds, or with
 --bursts N one N-th of each class over the --burst-secs after each SIGUSR1
