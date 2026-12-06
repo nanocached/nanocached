@@ -37331,14 +37331,7 @@ mod tests {
         (before_ring, after_ring, stored, request_tx, cache_task)
     }
 
-    /// A discovery address nothing listens on: the roster fetch fails at
-    /// once.
-    async fn unreachable_discovery_addr() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        drop(listener);
-        addr
-    }
+    const UNREACHABLE_DISCOVERY_ADDR: &str = "127.0.0.1:1";
 
     /// Issue #2258: a ring change whose roster fetch fails is covered by
     /// the next pass, even though that pass's own change re-ranks none of
@@ -37361,7 +37354,7 @@ mod tests {
             Duration::from_secs(30),
             spawn_or_supersede_rereplication(
                 node_context.clone(),
-                unreachable_discovery_addr().await,
+                UNREACHABLE_DISCOVERY_ADDR.to_string(),
                 Arc::clone(&before_ring),
                 Arc::new(Membership {
                     ring: Arc::clone(&after_ring),
@@ -37469,7 +37462,7 @@ mod tests {
             Duration::from_secs(30),
             spawn_or_supersede_rereplication(
                 node_context.clone(),
-                unreachable_discovery_addr().await,
+                UNREACHABLE_DISCOVERY_ADDR.to_string(),
                 Arc::clone(&other_before),
                 Arc::new(Membership {
                     ring: Arc::clone(&after_ring),
