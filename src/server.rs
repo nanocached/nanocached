@@ -10400,9 +10400,13 @@ async fn send_leave(
         let connected = Arc::clone(connected);
         leaves.spawn(async move {
             let result = timeout(OUTBOUND_IO_TIMEOUT, async {
-                let mut stream =
-                    connect_and_authenticate(&node_context, &addr, AuthPeer::Discovery).await?;
-                connected.store(true, Ordering::SeqCst);
+                let mut stream = connect_and_authenticate_noting(
+                    &node_context,
+                    &addr,
+                    AuthPeer::Discovery,
+                    Some(&connected),
+                )
+                .await?;
                 let mut frame = format!(
                     "V {} {}\n",
                     node_context.name.len(),
@@ -12404,7 +12408,30 @@ async fn connect_and_authenticate(
     addr: &str,
     peer: AuthPeer,
 ) -> io::Result<ClientStream> {
-    let mut stream = connect_client_stream(addr, node_context.tls_connector.as_ref()).await?;
+    connect_and_authenticate_noting(node_context, addr, peer, None).await
+}
+
+/// `connect_and_authenticate`, setting `connected` as soon as the TCP
+/// connection is up, before the TLS handshake and the auth exchange: a
+/// peer that took the connection and stalled after it is reachable
+/// (issue #2344).
+async fn connect_and_authenticate_noting(
+    node_context: &NodeContext,
+    addr: &str,
+    peer: AuthPeer,
+    connected: Option<&AtomicBool>,
+) -> io::Result<ClientStream> {
+    let tcp = infra::connect_tcp(addr, OUTBOUND_IO_TIMEOUT).await?;
+    if let Some(connected) = connected {
+        connected.store(true, Ordering::SeqCst);
+    }
+    let mut stream = infra::wrap_client_stream(
+        addr,
+        tcp,
+        node_context.tls_connector.as_ref(),
+        TLS_HANDSHAKE_TIMEOUT,
+    )
+    .await?;
 
     if let Some(secret) = &node_context.auth_secret {
         timeout(OUTBOUND_IO_TIMEOUT, async {
@@ -42440,6 +42467,52 @@ mod tests {
             "answers W while a reachable replica may still list the node"
         );
         silent_task.abort();
+        answering_task.abort();
+    }
+
+    // A replica that takes the connection and stalls in the auth exchange
+    // was reached: it may still list the node.
+    #[tokio::test]
+    async fn a_leave_counts_a_replica_stalled_in_auth_as_reached() {
+        let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stalled_addr = stalled.local_addr().unwrap().to_string();
+        let stalled_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((connection, _)) = stalled.accept().await {
+                held.push(connection);
+            }
+        });
+        let answering = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let answering_addr = answering.local_addr().unwrap().to_string();
+        let (_left, answering_task) =
+            spawn_mock_discovery(answering, "127.0.0.1:1".to_string(), Some(b"shared-secret"));
+        let mut node_context = test_node_context(
+            "leaver",
+            "tk-leaver",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.auth_secret = Some(Bytes::from_static(b"shared-secret"));
+        let outcome = timeout(
+            Duration::from_secs(5),
+            send_leave(
+                &node_context,
+                &[stalled_addr, answering_addr],
+                Duration::from_millis(500),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            LeaveOutcome {
+                replicas: 2,
+                acknowledged: 1,
+                unacknowledged: 1,
+            }
+        );
+        assert!(!outcome.delisted());
+        stalled_task.abort();
         answering_task.abort();
     }
 
