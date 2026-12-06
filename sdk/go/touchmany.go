@@ -413,7 +413,8 @@ type multiTouchState struct {
 	answeredBy map[int]string
 	// sent holds, per key, every owner the call has sent the touch to,
 	// detached legs included (issue #2308's follow-up claims from it), and
-	// refused the keys an awaited replica leg of a pass answered `W`,
+	// refused the keys an awaited replica leg of a pass answered `W` (or
+	// left unanswered on an owner the list has since dropped, #2332),
 	// followed up once the passes are over.
 	sent    []*sentOwners
 	refused []int

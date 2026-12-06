@@ -1424,7 +1424,8 @@ func (c *Client) sendToOtherOwnersAfterLostPrimary(namespace, key []byte, op fun
 }
 
 // replicaFanout is a key's replica fan-out (fanReplicasValue): the legs
-// the caller waits for, and whether one of them answered `W`.
+// the caller waits for, and whether one of them answered `W` (or failed
+// on a member the list has since dropped, issue #2332).
 type replicaFanout struct {
 	wg      sync.WaitGroup
 	refused atomic.Bool
@@ -2405,7 +2406,8 @@ func (c *Client) multiSetPass(
 // Stats().ReplicaWriteFailures instead of affecting the caller's
 // result, mirroring fanReplicas' own stance for single-key Set, and the
 // keys it answered `W` are followed up (sendKeysToAddedOwners, issue
-// #2308) after both passes: by SetManyBytes for an awaited leg, by the
+// #2308), like its unanswered keys when the leg failed on an owner the
+// list has since dropped (issue #2332), after both passes: by SetManyBytes for an awaited leg, by the
 // detached leg's goroutine for a detached one.
 //
 // A connection-level failure partway through this leg's (possibly

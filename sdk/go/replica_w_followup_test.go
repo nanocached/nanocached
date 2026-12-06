@@ -521,7 +521,9 @@ func TestAFireAndForgetLegDroppedMidLegFollowsUpInTheBackground(t *testing.T) {
 }
 
 func TestABatchedSetWhoseReplicaIsDroppedMidLegReachesTheAddedOwner(t *testing.T) {
-	keys := keysWithPrimaryZero(50)
+	// More than one chunk: the replica holds the first, and the keys of
+	// the chunks never sent count as refused too.
+	keys := keysWithPrimaryZero(500)
 	nodes, discovery := startCluster(t, 2)
 	client := connectForFollowUp(t, discovery, false)
 	replica := nodes[testNames[1]]
