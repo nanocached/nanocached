@@ -564,6 +564,25 @@ class ReplicaWrongNodeFollowUpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([idx for call in followed for idx in call], [])
         self.assertEqual(added.multi_touch_frames, [])
 
+    async def test_an_expiring_batched_touch_whose_primary_reply_was_lost_is_followed_up(self):
+        # The primary may have expired the keys, so the other owners are
+        # expired too; a refusing replica's share goes to the added owner.
+        keys = keys_with_primary_zero(3)
+        for node in [self.primary, self.replica]:
+            for key in keys:
+                node.store[key.encode()] = b"v"
+        client = await self.connect()
+        self.primary.fail_multi_touch_after(0)
+        self.replica.answer_wrong_node_for_keys({key.encode() for key in keys})
+        added = await self.swap_in_added()
+
+        with self.assertRaises(Exception):
+            await client.touch_many(keys, 0)
+        frames = added.multi_touch_frames
+        self.assertEqual(len(frames), 1, frames)
+        self.assertEqual(sorted(frames[0][1]), sorted(key.encode() for key in keys))
+        self.assertEqual(frames[0][2], 0)
+
 
 class ReplicationThreeFollowUpTests(unittest.IsolatedAsyncioTestCase):
     async def test_two_refusing_fire_and_forget_replicas_send_to_the_added_owner_once(self):

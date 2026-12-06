@@ -263,10 +263,14 @@ class _MultiTouchState:
     def followed_up(self, refused: list[int]) -> list[int]:
         """Issue #2343, as on _MultiSetTracker: only a key whose primary
         answered it (touched or missing; not `W`, not `En`, not a
-        failure), and none once the call was cancelled."""
+        failure that left the frame unsent), and none once the call was
+        cancelled. A ``ttl_seconds == 0`` key whose primary lost its reply
+        after the frame was written (``lost``) counts as answered: the
+        other owners are expired for it all the same (issue #2055), and an
+        added owner must not keep the value either."""
         if self.cancelled:
             return []
-        return [idx for idx in refused if idx in self.answered_by]
+        return [idx for idx in refused if idx in self.answered_by or idx in self.lost]
 
 
 @dataclass(frozen=True)
