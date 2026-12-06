@@ -2670,8 +2670,17 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// passes are over. <see cref="PassesDone"/> completes then, on every
     /// way out: a detached leg that a replica refused waits for it, so its
     /// claim sees what the retry pass sent and does not send it
-    /// again.</summary>
-    private class BatchFollowUp
+    /// again.
+    ///
+    /// <para>Only what <see cref="FollowedUp"/> keeps is sent (issue
+    /// #2343): a refused position whose primary answered it, on every way
+    /// out, the error path included. A position whose primary did not
+    /// answer was not written (or is still unresolved), and a follow-up
+    /// could land after the caller's own retry of it. A cancelled call is
+    /// not treated apart: cancelling only abandons the caller's wait (see
+    /// <see cref="Cancellation"/>), the passes and the retry pass still run,
+    /// and a cancelled single-key write still follows up too.</para></summary>
+    private abstract class BatchFollowUp
     {
         private readonly Dictionary<int, HashSet<string>> _sent = new();
         private readonly HashSet<int> _replicaRefused = new();
@@ -2680,6 +2689,17 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         public Task PassesDone => _passesDone.Task;
 
         public void EndPasses() => _passesDone.TrySetResult();
+
+        /// <summary>Whether the primary of position <paramref name="idx"/>
+        /// answered it in either pass; called under <c>lock (this)</c>.</summary>
+        protected abstract bool PrimaryAnswered(int idx);
+
+        /// <summary>Of <paramref name="refused"/>, the positions to follow
+        /// up once the passes are over: those whose primary answered.</summary>
+        public List<int> FollowedUp(IEnumerable<int> refused)
+        {
+            lock (this) return refused.Where(PrimaryAnswered).ToList();
+        }
 
         public void MarkSent(int idx, string owner) => Claim(idx, owner);
 
@@ -2718,6 +2738,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <c>lock (this)</c>.</summary>
     private sealed class MultiTouchState : BatchFollowUp
     {
+        /// <summary>The primary touched the key or reported it missing, or
+        /// (an expiring touch only) the frame was sent and its reply lost:
+        /// the key may have expired there, and the replica fan-out expires
+        /// it on the other owners too, so a refused one is followed up like
+        /// an answered one. A <c>W</c>, an <c>En</c> or a failure before
+        /// sending is not an answer.</summary>
+        protected override bool PrimaryAnswered(int idx) => Results.ContainsKey(idx) || Lost.Contains(idx);
+
         public readonly Dictionary<int, Connection.MultiEntry> Results = new();
         /// <summary>issue #934: for a <c>ttl == 0</c> call, the owner whose
         /// answer is in <see cref="Results"/> for each position — the node
@@ -2852,7 +2880,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
         // Issue #2308: what an awaited replica leg refused goes to the
         // owners the refreshed list adds, before any outcome is reported.
-        await SendTouchKeysToAddedOwnersAsync(namespaceBytes, state.Refused(), keyBytes, ttlSeconds, state)
+        await SendTouchKeysToAddedOwnersAsync(
+                namespaceBytes, state.FollowedUp(state.Refused()), keyBytes, ttlSeconds, state)
             .ConfigureAwait(false);
         lock (state)
         {
@@ -3033,7 +3062,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // are over.
                 if (refused.Count == 0) return;
                 if (!await SettledUnlessClosedAsync(state.PassesDone).ConfigureAwait(false)) return;
-                await SendTouchKeysToAddedOwnersAsync(namespaceBytes, refused, keyBytes, ttlSeconds, state)
+                await SendTouchKeysToAddedOwnersAsync(
+                        namespaceBytes, state.FollowedUp(refused), keyBytes, ttlSeconds, state)
                     .ConfigureAwait(false);
             }
 
@@ -3310,8 +3340,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // they ended, before the call returns or throws; detached legs
             // follow up on their own once they see the passes end.
             tracker.EndPasses();
+            // Only the keys whose primary stored them (issue #2343), on
+            // the error path too.
             await SendSetKeysToAddedOwnersAsync(
-                namespaceBytes, tracker.Refused(), keyBytes, valueBytes, ttlSeconds, tracker).ConfigureAwait(false);
+                namespaceBytes, tracker.FollowedUp(tracker.Refused()), keyBytes, valueBytes, ttlSeconds, tracker)
+                .ConfigureAwait(false);
         }
     }
 
@@ -3367,6 +3400,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         public readonly HashSet<int> PrimaryUnreachable = new();
         public readonly HashSet<int> PrimaryAcknowledged = new();
         public Exception? LastCause;
+
+        /// <summary>The primary stored the key.</summary>
+        protected override bool PrimaryAnswered(int idx) => PrimaryAcknowledged.Contains(idx);
 
         public bool IsAcknowledged(int idx, string owner)
         {
@@ -3539,7 +3575,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // the retry pass sent.
                 if (refused.Count == 0) return;
                 if (!await SettledUnlessClosedAsync(tracker.PassesDone).ConfigureAwait(false)) return;
-                await SendSetKeysToAddedOwnersAsync(namespaceBytes, refused, keyBytes, valueBytes, ttlSeconds, tracker)
+                await SendSetKeysToAddedOwnersAsync(
+                        namespaceBytes, tracker.FollowedUp(refused), keyBytes, valueBytes, ttlSeconds, tracker)
                     .ConfigureAwait(false);
             }
 
