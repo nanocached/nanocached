@@ -629,4 +629,71 @@ public sealed class ReplicaWFollowUpTests : IDisposable
         await AssertCloseIsPromptAsync(client, call);
         Assert.Equal(0, added.MultiSetRequestCount + added.MultiTouchFrames.Count + added.SetRequestCount);
     }
+    // A batch follows up only the keys whose primary answered them.
+
+    [Fact]
+    public async Task ABatchedSetDoesNotFollowUpAKeyWhosePrimaryRefusedBothPasses()
+    {
+        const string third = "c3d5e7f9-4a6b-4c8d-9e0f-2b4d6f8a0c13";
+        // Keys whose primary is still Names[0] after the swap, so the retry
+        // pass asks the same refusing primary.
+        var afterSwap = new HashRing(new[] { Names[0], Added });
+        List<string> keys = KeysWithPrimaryZero(40)
+            .Where(key => afterSwap.Owners(Encoding.UTF8.GetBytes(key), 2)[0] == Names[0])
+            .Take(5)
+            .ToList();
+        Assert.Equal(5, keys.Count);
+        NanocachedClient client = await ConnectAsync();
+        RefuseFrames(_primary, 2);
+        _replica.AnswerWrongNodeOnce();
+        MockNode added = SwapInAdded();
+        // The added owner answers the retry pass late, past the minimum
+        // interval between forced refreshes; meanwhile the list changes
+        // again, so the follow-up's own refresh finds an owner the retry
+        // pass never sent to.
+        added.DelayMultiSets(600);
+        MockNode later = StartNode();
+
+        Task call = client.SetManyAsync(ValuesFor(keys));
+        await WaitForAsync(() => added.MultiSetRequestCount >= 1, "the retry pass to reach the added owner");
+        _discovery.SetNodes(new List<(string, string)> { (Names[0], _primary.Address), (third, later.Address) });
+        await Assert.ThrowsAsync<WrongNodeException>(() => call.WaitAsync(CallBound));
+        Assert.Equal(0, later.MultiSetRequestCount + later.SetRequestCount);
+    }
+
+    [Fact]
+    public async Task ABatchedTouchWhosePrimaryAnsweredEnIsNotFollowedUp()
+    {
+        List<string> keys = KeysWithPrimaryZero(3);
+        Seed(_primary, keys);
+        Seed(_replica, keys);
+        NanocachedClient client = await ConnectAsync();
+        _primary.RejectMultiTouchLikeAnOldServer();
+        _replica.AnswerWrongNodeOnce();
+        MockNode added = SwapInAdded();
+
+        await Assert.ThrowsAnyAsync<ServerTooOldException>(() => client.TouchManyAsync(keys, 30).WaitAsync(CallBound));
+        Assert.Empty(added.MultiTouchFrames);
+    }
+
+    [Fact]
+    public async Task AnExpiringBatchedTouchWhosePrimaryLostItsReplyIsFollowedUp()
+    {
+        // The primary may have expired the keys, so the replica fan-out
+        // expires them on the other owners too; a replica that refused gets
+        // the follow-up as for an answered key, or the added owner would
+        // keep a value the caller expired.
+        List<string> keys = KeysWithPrimaryZero(3);
+        Seed(_primary, keys);
+        Seed(_replica, keys);
+        NanocachedClient client = await ConnectAsync();
+        _primary.FailTouchAfterApplyOnce();
+        _replica.AnswerWrongNodeOnce();
+        MockNode added = SwapInAdded();
+
+        await Assert.ThrowsAnyAsync<NanocachedException>(() => client.TouchManyAsync(keys, 0).WaitAsync(CallBound));
+        MockNode.MultiTouchFrame frame = Assert.Single(added.MultiTouchFrames);
+        Assert.Equal(keys.OrderBy(k => k, StringComparer.Ordinal), frame.Keys.OrderBy(k => k, StringComparer.Ordinal));
+        Assert.Equal(0, frame.Ttl);
+    }
 }
