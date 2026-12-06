@@ -2226,7 +2226,8 @@ export class NanocachedClient {
         } catch (error) {
           if (!isSwallowable(error)) throw error;
           this.replicaWriteFailures++;
-          if (error instanceof WrongNodeError) fan.refused = true;
+          // Issue #2332: as is one failed on a member the list has since dropped.
+          if (error instanceof WrongNodeError || this.leftTheList(name, error)) fan.refused = true;
         }
       }),
     );
@@ -2666,7 +2667,9 @@ export class NanocachedClient {
           const answered = i < resolved && entries[i].kind !== "wrongNode";
           if (!leg.isPrimary[i]) {
             if (!answered) this.replicaWriteFailures++;
-            if (i < resolved && entries[i].kind === "wrongNode") refused.push(index);
+            // Issue #2332: an unanswered key of a leg failed on a member the
+            // list has since dropped counts as refused.
+            if (i < resolved ? entries[i].kind === "wrongNode" : this.leftTheList(leg.name, error)) refused.push(index);
           } else if (answered) {
             state.results.set(index, entries[i]);
             state.answeredBy.set(index, leg.name);
@@ -2761,7 +2764,7 @@ export class NanocachedClient {
     for (const [name, indices] of legs) {
       // Returns the keys this owner refused (issue #2308).
       const runLeg = async (): Promise<number[]> => {
-        const { entries, resolved } = await this.multiTouchChunked(
+        const { entries, resolved, error } = await this.multiTouchChunked(
           () => this.memberConnection(name),
           namespace,
           indices.map((index) => keyBytes[index]),
@@ -2771,7 +2774,8 @@ export class NanocachedClient {
         const refused: number[] = [];
         for (let i = 0; i < indices.length; i++) {
           if (!(i < resolved && entries[i].kind !== "wrongNode")) this.replicaWriteFailures++;
-          if (i < resolved && entries[i].kind === "wrongNode") refused.push(indices[i]);
+          // Issue #2332, as in multiTouchPass.
+          if (i < resolved ? entries[i].kind === "wrongNode" : this.leftTheList(name, error)) refused.push(indices[i]);
         }
         return refused;
       };
@@ -3550,6 +3554,9 @@ export class NanocachedClient {
                 unresolvedPrimary(group.indices[i], false);
               } else {
                 this.replicaWriteFailures++;
+                // Issue #2332: a key the chunk never answered, on a member
+                // the list has since dropped, counts as refused.
+                if (this.leftTheList(name, error)) refused.push(group.indices[i]);
               }
             }
             return refused;
@@ -3559,9 +3566,14 @@ export class NanocachedClient {
           // propagates instead of vanishing into a retry/stat.
           if (!isSwallowable(error)) throw error;
           tracker.lastCause = error;
+          // Issue #2332, as above.
+          const leftTheList = this.leftTheList(name, error);
           for (let i = 0; i < group.indices.length; i++) {
             if (group.isPrimary[i]) unresolvedPrimary(group.indices[i], false);
-            else this.replicaWriteFailures++;
+            else {
+              this.replicaWriteFailures++;
+              if (leftTheList) refused.push(group.indices[i]);
+            }
           }
           return refused;
         }
@@ -4126,7 +4138,9 @@ export class NanocachedClient {
           throw error;
         }
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) {
+        // Issue #2332: a connection error on a member the list has since
+        // dropped stands in for the `W` it would have answered.
+        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
           await this.followUpRefusedLeg(fan, background, bytes.key, namespace, (connection) => replicaOp(connection, bytes));
         }
       }
@@ -4241,7 +4255,24 @@ export class NanocachedClient {
     throw primary.error;
   }
 
-  /** A replica leg of `fan` answered `W` (issue #2308). An awaited leg
+  /** Issue #2332: whether a replica leg to `name` that failed with `error`
+   * is followed up like one answered `W`. A refresh that drops a member
+   * closes its connection, failing the legs in flight on it; the member had
+   * left, so it would have answered `W`. The refresh installs the new list
+   * before it closes the departed connections, and their waiters are
+   * rejected later still, from the socket's `close` event, so such a leg
+   * always finds its member gone here. Only a connection error counts (not
+   * a node's `En`), and only once the list no longer names the member: a
+   * leg to a member still listed (a dead node discovery has not dropped
+   * yet) is left short, as before. */
+  private leftTheList(name: string, error: unknown): boolean {
+    return (
+      isConnectionError(error) && !wasRejectedByServer(error) && this.target.kind === "cluster" && !this.target.members.has(name)
+    );
+  }
+
+  /** A replica leg of `fan` answered `W` (issue #2308), or failed on a
+   * member the list has since dropped (issue #2332). An awaited leg
    * only records it, for finishReplicaWrites once the primary has answered;
    * a detached one waits for the primary here and follows up itself, unless
    * the primary failed. A detached leg passes its own copy of the key, for
@@ -4514,7 +4545,9 @@ export class NanocachedClient {
         // (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
+        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+          await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
+        }
       }
     };
 
@@ -4625,7 +4658,9 @@ export class NanocachedClient {
         // programming bug (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, bytes?.key ?? key, namespace, send);
+        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+          await this.followUpRefusedLeg(fan, background, bytes?.key ?? key, namespace, send);
+        }
       }
     };
 
@@ -4703,7 +4738,9 @@ export class NanocachedClient {
       } catch (error) {
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError) await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
+        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+          await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
+        }
       }
     };
 
