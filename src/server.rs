@@ -32420,7 +32420,7 @@ mod tests {
         Box::leak(Box::new(request_rx));
 
         let node_context = NodeContext {
-            gates: Default::default(),
+            gates: gates_without_join_fence(),
             name: "ready-node".to_string(),
             token: "tk-ready-node".to_string(),
             discovery_addr: "127.0.0.1:1".to_string(),
@@ -37697,16 +37697,20 @@ mod tests {
             .unwrap();
     }
 
+    fn gates_without_join_fence() -> Arc<SimGates> {
+        let gates = SimGates::default();
+        gates.no_join_fence.store(true, Ordering::SeqCst);
+        Arc::new(gates)
+    }
+
     fn test_node_context(
         name: &str,
         token: &str,
         known_ring: KnownRing,
         active_migration: Arc<Mutex<Option<ActiveMigration>>>,
     ) -> NodeContext {
-        let gates = SimGates::default();
-        gates.no_join_fence.store(true, Ordering::SeqCst);
         NodeContext {
-            gates: Arc::new(gates),
+            gates: gates_without_join_fence(),
             name: name.to_string(),
             token: token.to_string(),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -38939,7 +38943,7 @@ mod tests {
         let (rereplication_tx, rereplication_rx) = mpsc::channel::<RereplicationTask>(4);
 
         let node_context = NodeContext {
-            gates: Default::default(),
+            gates: gates_without_join_fence(),
             name: "n1".to_string(),
             token: "tk-n1".to_string(),
             discovery_addr: discovery_addr.clone(),
@@ -40062,7 +40066,7 @@ mod tests {
             replication: 2,
         });
         let node_context = NodeContext {
-            gates: Default::default(),
+            gates: gates_without_join_fence(),
             name: "ready-node".to_string(),
             token: "tk-ready-node".to_string(),
             discovery_addr: discovery_addr.clone(),
