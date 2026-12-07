@@ -13843,12 +13843,7 @@ mod tests {
         // concurrency cap allows in flight at once.
         let member_count = MAX_FANOUT_CONCURRENCY + 20;
 
-        // A port nothing is listening on: every dial fails fast
-        // (connection refused) instead of hanging, so this stays fast even
-        // spread over more than one batch of MAX_FANOUT_CONCURRENCY.
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dead_addr = probe.local_addr().unwrap().to_string();
-        drop(probe);
+        let dead_addr = "127.0.0.1:1".to_string();
 
         let registry: Registry = Arc::new(RegistryState::default());
         let mut expected = HashMap::new();
