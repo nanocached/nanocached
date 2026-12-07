@@ -13843,7 +13843,9 @@ mod tests {
         // concurrency cap allows in flight at once.
         let member_count = MAX_FANOUT_CONCURRENCY + 20;
 
-        let dead_addr = "127.0.0.1:1".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let member_addr = listener.local_addr().unwrap().to_string();
+        let (node_task, frames) = spawn_refusing_node(listener, 0);
 
         let registry: Registry = Arc::new(RegistryState::default());
         let mut expected = HashMap::new();
@@ -13854,7 +13856,7 @@ mod tests {
                 let token = format!("tk-{i}");
                 guard.insert(
                     name.clone(),
-                    NodeInfo::new(dead_addr.clone(), NodeState::Joined, token.clone()),
+                    NodeInfo::new(member_addr.clone(), NodeState::Joined, token.clone()),
                 );
                 expected.insert(name, token);
             }
@@ -13901,6 +13903,7 @@ mod tests {
             "abandon_current_join must still finish with more ready members than \
              MAX_FANOUT_CONCURRENCY",
         );
+        node_task.abort();
 
         assert!(
             lock_current_join(&current_join).is_none(),
@@ -13910,6 +13913,26 @@ mod tests {
             !lock(&registry).contains_key("joining-node"),
             "abandon_current_join must still strand the joining node's own entry"
         );
+
+        let mut cancelled: Vec<String> = frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|frame| String::from_utf8_lossy(frame).into_owned())
+            .collect();
+        cancelled.sort();
+        let mut every_member: Vec<String> = (0..member_count)
+            .map(|i| {
+                let token = format!("tk-{i}");
+                format!(
+                    "X {} {}\n{token}joining-node",
+                    "joining-node".len(),
+                    token.len()
+                )
+            })
+            .collect();
+        every_member.sort();
+        assert_eq!(cancelled, every_member);
     }
 
     #[tokio::test(flavor = "current_thread")]
