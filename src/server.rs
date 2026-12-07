@@ -32420,7 +32420,7 @@ mod tests {
         Box::leak(Box::new(request_rx));
 
         let node_context = NodeContext {
-            gates: Default::default(),
+            gates: gates_without_join_fence(),
             name: "ready-node".to_string(),
             token: "tk-ready-node".to_string(),
             discovery_addr: "127.0.0.1:1".to_string(),
@@ -37331,14 +37331,7 @@ mod tests {
         (before_ring, after_ring, stored, request_tx, cache_task)
     }
 
-    /// A discovery address nothing listens on: the roster fetch fails at
-    /// once.
-    async fn unreachable_discovery_addr() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        drop(listener);
-        addr
-    }
+    const UNREACHABLE_DISCOVERY_ADDR: &str = "127.0.0.1:1";
 
     /// Issue #2258: a ring change whose roster fetch fails is covered by
     /// the next pass, even though that pass's own change re-ranks none of
@@ -37361,7 +37354,7 @@ mod tests {
             Duration::from_secs(30),
             spawn_or_supersede_rereplication(
                 node_context.clone(),
-                unreachable_discovery_addr().await,
+                UNREACHABLE_DISCOVERY_ADDR.to_string(),
                 Arc::clone(&before_ring),
                 Arc::new(Membership {
                     ring: Arc::clone(&after_ring),
@@ -37469,7 +37462,7 @@ mod tests {
             Duration::from_secs(30),
             spawn_or_supersede_rereplication(
                 node_context.clone(),
-                unreachable_discovery_addr().await,
+                UNREACHABLE_DISCOVERY_ADDR.to_string(),
                 Arc::clone(&other_before),
                 Arc::new(Membership {
                     ring: Arc::clone(&after_ring),
@@ -37697,16 +37690,20 @@ mod tests {
             .unwrap();
     }
 
+    fn gates_without_join_fence() -> Arc<SimGates> {
+        let gates = SimGates::default();
+        gates.no_join_fence.store(true, Ordering::SeqCst);
+        Arc::new(gates)
+    }
+
     fn test_node_context(
         name: &str,
         token: &str,
         known_ring: KnownRing,
         active_migration: Arc<Mutex<Option<ActiveMigration>>>,
     ) -> NodeContext {
-        let gates = SimGates::default();
-        gates.no_join_fence.store(true, Ordering::SeqCst);
         NodeContext {
-            gates: Arc::new(gates),
+            gates: gates_without_join_fence(),
             name: name.to_string(),
             token: token.to_string(),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -38939,7 +38936,7 @@ mod tests {
         let (rereplication_tx, rereplication_rx) = mpsc::channel::<RereplicationTask>(4);
 
         let node_context = NodeContext {
-            gates: Default::default(),
+            gates: gates_without_join_fence(),
             name: "n1".to_string(),
             token: "tk-n1".to_string(),
             discovery_addr: discovery_addr.clone(),
@@ -40062,7 +40059,7 @@ mod tests {
             replication: 2,
         });
         let node_context = NodeContext {
-            gates: Default::default(),
+            gates: gates_without_join_fence(),
             name: "ready-node".to_string(),
             token: "tk-ready-node".to_string(),
             discovery_addr: discovery_addr.clone(),
@@ -41645,16 +41642,14 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn send_heartbeats_retries_after_the_discovery_server_is_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let discovery_addr = listener.local_addr().unwrap().to_string();
-        // Close the listener immediately so the first connect attempt fails,
-        // then bind a fresh listener on the same address for the retry.
-        drop(listener);
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let discovery_addr = socket.local_addr().unwrap().to_string();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let heartbeat_task = tokio::spawn(send_heartbeats(
             HeartbeatConfig {
-                discovery_addrs: vec![discovery_addr.clone()],
+                discovery_addrs: vec![discovery_addr],
                 port: 8356,
                 interval: Duration::from_millis(20),
                 auth_secret: None,
@@ -41673,7 +41668,7 @@ mod tests {
 
         sleep(Duration::from_millis(50)).await;
 
-        let listener = TcpListener::bind(&discovery_addr).await.unwrap();
+        let listener = socket.listen(1).unwrap();
         let accepted = timeout(Duration::from_secs(2), listener.accept()).await;
 
         shutdown_tx.send_replace(true);
