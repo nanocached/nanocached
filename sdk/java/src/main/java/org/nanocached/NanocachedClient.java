@@ -5154,7 +5154,8 @@ public final class NanocachedClient implements AutoCloseable {
     /**
      * Idempotent (later get/set/delete throw {@link NanocachedException.AlreadyClosed}), but a
      * second call warns to stderr — usually a sign the caller lost track of this instance's
-     * lifecycle.
+     * lifecycle. A call on another thread still waiting for a node when close() runs fails
+     * instead of holding close() until its request timeout.
      */
     @Override
     public void close() {
@@ -5200,34 +5201,10 @@ public final class NanocachedClient implements AutoCloseable {
             hedgeLegs.shutdown();
             awaitTerminationQuietly(hedgeLegs);
         }
-        if (replicaWriters != null) {
-            replicaWriters.shutdown();
-            // A longer bound than keepAlive's: a synchronous (or
-            // replication-factor-exceeded fallback) replica leg is neither
-            // permit-tracked nor interrupted, so — unlike the fire-and-forget
-            // and hedged legs already drained above — it can still be doing
-            // real work here, blocked in Connection.request()'s future.join()
-            // for up to the connection request timeout (issue #97). Wait it
-            // out (plus the thread-teardown margin) rather than proceed into
-            // teardown() and close the connection it's reading from, which
-            // would poison its future and surface a spurious I/O exception on
-            // a leg the caller never saw — contradicting "close() drains
-            // everything". The leg self-bounds at requestTimeoutMillis, so
-            // this is bounded regardless of how unresponsive the node is.
-            awaitTerminationQuietly(replicaWriters, replicaWriterDrainTimeoutMillis());
-        }
         teardown();
-    }
-
-    /**
-     * How long {@link #close()} waits for {@link #replicaWriters} to terminate: the connection
-     * request timeout (the longest a still-running synchronous replica leg can be blocked in {@code
-     * future.join()}) plus the same thread-teardown margin keepAlive gets — see the call site and
-     * {@link #EXECUTOR_TERMINATION_TIMEOUT_SECONDS} (issue #97). Reads the live {@code
-     * Connection.requestTimeoutMillis}, so a test that shortens it shortens this too.
-     */
-    private static long replicaWriterDrainTimeoutMillis() {
-        return Connection.requestTimeoutMillis + executorTerminationTimeoutMillis;
+        if (replicaWriters != null) {
+            awaitTerminationQuietly(replicaWriters);
+        }
     }
 
     /**
@@ -5272,21 +5249,17 @@ public final class NanocachedClient implements AutoCloseable {
     // stopped running (audit finding, close() not awaiting
     // termination). A few seconds is generous for keepAlive (shutdownNow()
     // interrupted it) and for replicaWriters' *tracked* work (the
-    // permit-drain above already waited it out). It is NOT enough on its
-    // own for a still-running synchronous replica leg, which is neither
-    // permit-tracked nor interrupted — replicaWriters is awaited for
-    // requestTimeout + this margin instead (see replicaWriterDrainTimeoutMillis,
-    // issue #97). Non-final only so tests can shorten it, mirroring
+    // permit-drain above already waited it out). A synchronous leg still
+    // running on replicaWriters is awaited only after teardown() has closed
+    // its connection, which fails its request at once (issue #2352); its
+    // caller is the thread joining it, so the error reaches that caller.
+    // Non-final only so tests can shorten it, mirroring
     // Connection.requestTimeoutMillis.
     static volatile long executorTerminationTimeoutMillis = 5_000;
 
     private static void awaitTerminationQuietly(ExecutorService executor) {
-        awaitTerminationQuietly(executor, executorTerminationTimeoutMillis);
-    }
-
-    private static void awaitTerminationQuietly(ExecutorService executor, long timeoutMillis) {
         try {
-            executor.awaitTermination(timeoutMillis, TimeUnit.MILLISECONDS);
+            executor.awaitTermination(executorTerminationTimeoutMillis, TimeUnit.MILLISECONDS);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -6177,8 +6150,8 @@ public final class NanocachedClient implements AutoCloseable {
             replicaWrites.addAll(startReplicaWrites(others, op, backgroundSafeOp, replicaOp, namespace, key, fan));
         }
 
-        // Always drain the synchronous replica legs — for close()'s
-        // tracking, and so a genuine replica-leg bug (a RuntimeException
+        // Always drain the synchronous replica legs, so a genuine
+        // replica-leg bug (a RuntimeException
         // that escaped replicaWrite's own NanocachedException-only catch
         // above) doesn't linger as an unobserved CompletableFuture
         // failure — but never let one override an already-successful
