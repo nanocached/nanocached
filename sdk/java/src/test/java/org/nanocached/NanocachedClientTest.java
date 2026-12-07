@@ -9009,8 +9009,8 @@ class NanocachedClientTest {
                 java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
                 java.util.concurrent.CountDownLatch occupied = new java.util.concurrent.CountDownLatch(threads);
                 // Whatever happens below, the blocked tasks must be released:
-                // client.close() waits for them, and would otherwise turn a
-                // failed assertion into a hang.
+                // client.close() waits for them up to its teardown margin,
+                // and a failed assertion would otherwise leave them running.
                 try {
                     java.util.concurrent.Callable<Object> block = () -> {
                         occupied.countDown();

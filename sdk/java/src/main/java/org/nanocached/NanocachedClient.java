@@ -5154,8 +5154,9 @@ public final class NanocachedClient implements AutoCloseable {
     /**
      * Idempotent (later get/set/delete throw {@link NanocachedException.AlreadyClosed}), but a
      * second call warns to stderr — usually a sign the caller lost track of this instance's
-     * lifecycle. A call on another thread still waiting for a node when close() runs fails
-     * instead of holding close() until its request timeout.
+     * lifecycle. A leg on the replica-writer pool (every leg of a batch call, and the replica legs
+     * of a write without {@code fireAndForgetReplicas}) still waiting for a node when close() runs
+     * fails instead of holding close() until its request timeout.
      */
     @Override
     public void close() {
@@ -5267,8 +5268,8 @@ public final class NanocachedClient implements AutoCloseable {
 
     /**
      * Closes every connection this attempt opened. Called both from {@link #close()} (after it has
-     * already drained/shut down {@link #replicaWriters}/{@link #backgroundLegs}/{@link #keepAlive}
-     * itself) and from {@link #connect}'s catch blocks whenever anything after {@link #openCluster}
+     * drained {@link #backgroundLegs}/{@link #hedgeLegs}/{@link #keepAlive}, and before it waits for
+     * {@link #replicaWriters}, whose legs closing the connections fails) and from {@link #connect}'s catch blocks whenever anything after {@link #openCluster}
      * fails — including {@link #startKeepAlive} itself throwing, which can happen after openCluster
      * already built {@link #replicaWriters} and {@link #backgroundReplicaWritePermits}. That second
      * caller used to leave replicaWriters running (its daemon threads survive until the executor is

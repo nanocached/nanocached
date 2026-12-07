@@ -698,7 +698,8 @@ class ReplicaWFollowUpTest {
             client.set(key, "v");
             return null;
         });
-        Throwable thrown = assertCloseReturnsPromptly(client, call, () -> replica.setFrames.get() >= 1);
+        Throwable thrown = assertCloseReturnsPromptly(
+                client, call, () -> replica.setFrames.get() >= 1 && holds(primary, key));
         assertEquals(null, thrown, "the set failed although its primary stored it");
         assertEquals(1, client.stats().replicaWriteFailures());
     }
