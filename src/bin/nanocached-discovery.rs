@@ -13903,6 +13903,7 @@ mod tests {
             "abandon_current_join must still finish with more ready members than \
              MAX_FANOUT_CONCURRENCY",
         );
+        node_task.abort();
 
         assert!(
             lock_current_join(&current_join).is_none(),
@@ -13913,21 +13914,22 @@ mod tests {
             "abandon_current_join must still strand the joining node's own entry"
         );
 
-        node_task.abort();
         let mut cancelled: Vec<String> = frames
             .lock()
             .unwrap()
             .iter()
-            .map(|frame| {
-                let frame = String::from_utf8_lossy(frame);
-                let (header, body) = frame.split_once('\n').unwrap();
-                assert!(header.starts_with("X "), "{header}");
-                body.to_string()
-            })
+            .map(|frame| String::from_utf8_lossy(frame).into_owned())
             .collect();
         cancelled.sort();
         let mut every_member: Vec<String> = (0..member_count)
-            .map(|i| format!("tk-{i}joining-node"))
+            .map(|i| {
+                let token = format!("tk-{i}");
+                format!(
+                    "X {} {}\n{token}joining-node",
+                    "joining-node".len(),
+                    token.len()
+                )
+            })
             .collect();
         every_member.sort();
         assert_eq!(cancelled, every_member);
