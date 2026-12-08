@@ -2546,6 +2546,12 @@ pub(crate) struct SimGates {
     /// How many of the next roster fetches for a re-replication pass fail
     /// without reaching discovery, as a dial error would.
     pub(crate) failed_rereplication_fetches: AtomicUsize,
+    /// `run_rereplication`: held as the pass ends, after its last send and
+    /// before its caller marks the run done.
+    pub(crate) pass_end: Gate,
+    /// `run_rereplication`: how many passes stopped because no heartbeat
+    /// had been acknowledged for `DISCOVERY_SILENCE_LIMIT`.
+    pub(crate) passes_stopped_for_silence: AtomicUsize,
 }
 
 pub(crate) struct RunHooks {
@@ -12327,6 +12333,11 @@ async fn run_rereplication(
              which runs again once the primary acknowledges a heartbeat",
             DISCOVERY_SILENCE_LIMIT.as_secs()
         );
+        #[cfg(test)]
+        node_context
+            .gates
+            .passes_stopped_for_silence
+            .fetch_add(1, Ordering::SeqCst);
         node_context
             .discovery_contact
             .pass_stopped
@@ -12344,6 +12355,8 @@ async fn run_rereplication(
         owners_reached.len(),
         skipped
     );
+    #[cfg(test)]
+    node_context.gates.pass_end.wait().await;
     // False when an abort or a shutdown cut the pass short, or (issue
     // #2257) a target could not be sent its keys, so a later pass knows
     // this run's ring change is not fully covered yet.
@@ -39198,6 +39211,169 @@ mod tests {
                 .pass_stopped
                 .load(Ordering::SeqCst),
             "the rerun is not flagged again"
+        );
+    }
+
+    /// Issue #2383: a heartbeat tick that is acknowledged but whose
+    /// pending-joiner verdict cannot be read ends the connection before it
+    /// queues anything. A pass stopped for a silence from discovery stays
+    /// flagged, so that the next acknowledged heartbeat runs it again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_heartbeat_whose_verdict_is_lost_leaves_a_stopped_pass_flagged() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = listener.local_addr().unwrap().to_string();
+        let (acked_tx, acked_rx) = oneshot::channel::<()>();
+        let fake_discovery = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            // No later connection is answered.
+            drop(listener);
+            connection.write_all(b"R\n").await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let mut seen = String::new();
+            while !seen.contains("H ") {
+                let n = connection.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the node closed the connection");
+                seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            // The heartbeat is acknowledged, and the connection closed
+            // before the verdict line.
+            connection.write_all(b"A\n").await.unwrap();
+            drop(connection);
+            let _ = acked_tx.send(());
+        });
+
+        let node_context = test_node_context(
+            "test-node",
+            "tk-test-node",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(test_active_migration(
+                Some(Instant::now()),
+            )))),
+        );
+        node_context
+            .discovery_contact
+            .pass_stopped
+            .store(true, Ordering::SeqCst);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let heartbeat_task = tokio::spawn(send_heartbeats(
+            HeartbeatConfig {
+                discovery_addrs: vec![discovery_addr],
+                port: 8356,
+                interval: Duration::from_secs(60),
+                auth_secret: None,
+                tls_connector: None,
+            },
+            node_context.clone(),
+            mpsc::channel::<RereplicationTask>(4).1,
+            shutdown_rx,
+            mpsc::channel(1).0,
+        ));
+
+        timeout(Duration::from_secs(10), acked_rx)
+            .await
+            .expect("the node sends a heartbeat")
+            .unwrap();
+        sleep(Duration::from_millis(300)).await;
+        let still_flagged = node_context
+            .discovery_contact
+            .pass_stopped
+            .load(Ordering::SeqCst);
+        shutdown_tx.send_replace(true);
+        timeout(Duration::from_secs(10), heartbeat_task)
+            .await
+            .expect("the heartbeat task stops on shutdown")
+            .unwrap();
+        fake_discovery.abort();
+        assert!(
+            still_flagged,
+            "the stopped pass is no longer flagged, and nothing was queued to run it"
+        );
+    }
+
+    /// Issue #2383: a ring-change pass queued before the node started over
+    /// belongs to the old membership. Its failed roster fetch neither parks
+    /// that change for the new membership's passes nor flags a rerun.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_queued_before_a_reset_parks_and_flags_nothing() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        let before = Arc::new(HashRing::new(vec![
+            "self".to_string(),
+            "gone".to_string(),
+            "peer".to_string(),
+        ]));
+        let after = Arc::new(Membership {
+            ring: Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()])),
+            replication: 2,
+        });
+        let queued = spawn_or_supersede_rereplication(
+            node_context.clone(),
+            UNREACHABLE_DISCOVERY_ADDR.to_string(),
+            before,
+            after,
+            watch::channel(false).1,
+            true,
+        );
+        reset_to_fresh_joiner(&node_context).await;
+        // Promoted again, as after the next join, before the pass runs.
+        node_context.promoted.store(true, Ordering::SeqCst);
+        timeout(Duration::from_secs(30), queued)
+            .await
+            .expect("the pass returns");
+        assert!(
+            node_context.active_rereplication.lock().unwrap().is_none(),
+            "the old membership's ring change was parked"
+        );
+        assert!(
+            !node_context
+                .discovery_contact
+                .pass_stopped
+                .load(Ordering::SeqCst),
+            "a rerun was flagged for the old membership"
+        );
+    }
+
+    /// Issue #2383: a pass queued before the node started over does not
+    /// install itself, or its forwarding window, once it runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_queued_before_a_reset_does_not_install_itself() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        let before = Arc::new(HashRing::new(vec![
+            "self".to_string(),
+            "gone".to_string(),
+            "peer".to_string(),
+        ]));
+        let after = Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()]));
+        let queued = run_superseding_rereplication(
+            node_context.clone(),
+            before,
+            after,
+            2,
+            HashMap::from([("peer".to_string(), "127.0.0.1:1".to_string())]),
+            HashMap::from([("peer".to_string(), "tok-peer".to_string())]),
+            watch::channel(false).1,
+        );
+        reset_to_fresh_joiner(&node_context).await;
+        node_context.promoted.store(true, Ordering::SeqCst);
+        timeout(Duration::from_secs(30), queued)
+            .await
+            .expect("the pass returns");
+        assert!(
+            node_context.rereplication_forward.lock().unwrap().is_none(),
+            "the old membership's pass opened a forwarding window"
+        );
+        assert!(
+            node_context.active_rereplication.lock().unwrap().is_none(),
+            "the old membership's pass is in the slot"
         );
     }
 

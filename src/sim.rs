@@ -4259,6 +4259,15 @@ enum EvictedPass {
     /// alone: the primary evicts A while the standby goes on acknowledging
     /// its heartbeats, and the client deletes every key on B.
     CutOffFromPrimary,
+    /// As `SlowHeartbeat`, but the stopped pass is held as it ends, before
+    /// its run is marked done, while the next heartbeat is acknowledged.
+    /// Nothing is deleted.
+    StoppedPassEndsLate,
+    /// No eviction: one heartbeat goes unacknowledged and the next is
+    /// acknowledged, as after a lost ack and the redial that follows at
+    /// once. The pass is let through 11 s after the last acknowledged
+    /// heartbeat. Nothing is deleted.
+    OneLostAck,
 }
 
 #[derive(Debug)]
@@ -4270,8 +4279,12 @@ struct EvictPassOutcome {
     /// is missing at the end.
     missing_on_b: usize,
     /// For `PrimaryOutage`: keys B was missing while the primary was down,
-    /// after the pass was let through.
+    /// after the pass was let through. For `OneLostAck`: keys B was missing
+    /// after the pass was let through, before the next heartbeat was
+    /// acknowledged.
     missing_on_b_during_outage: usize,
+    /// How many of A's passes stopped for the silence.
+    passes_stopped: usize,
 }
 
 /// A discovery process on `dport` again, as after a restart.
@@ -4359,10 +4372,14 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
                 }
             }
         }
-        EvictedPass::SlowHeartbeat | EvictedPass::RerunDeletes => {
+        EvictedPass::SlowHeartbeat
+        | EvictedPass::RerunDeletes
+        | EvictedPass::StoppedPassEndsLate => {
             // Held half a second after a heartbeat (the nodes share the 5 s
-            // phase, see `trio`), so that 11 s later A has gone past
-            // `DISCOVERY_SILENCE_LIMIT` while discovery, at 11.5 s, has not
+            // phase, see `trio`), so that when the pass is let through 12 s
+            // later A has gone 12.5 s without an acknowledged heartbeat,
+            // past `DISCOVERY_SILENCE_LIMIT`, while discovery, 13 s after
+            // it last heard from A once the pass has stopped, has not
             // reached its 15 s liveness window.
             let heartbeat_phase = na.started;
             while (tokio::time::Instant::now() - heartbeat_phase).as_millis() % 5000 != 500 {
@@ -4371,9 +4388,23 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
             na.gates.heartbeat.hold();
             run_for(Duration::from_secs(11)).await;
         }
+        EvictedPass::OneLostAck => {
+            // Half a second after a heartbeat, as above: the next one is
+            // held, as one whose ack is lost, and the pass is let through
+            // 11 s after the last acknowledged one, about where a redial
+            // that sends at once after the lost exchange's 5 s brings it.
+            let heartbeat_phase = na.started;
+            while (tokio::time::Instant::now() - heartbeat_phase).as_millis() % 5000 != 500 {
+                run_for(Duration::from_millis(250)).await;
+            }
+            na.gates.heartbeat.hold();
+            run_for(Duration::from_millis(9500)).await;
+        }
         EvictedPass::DiscoveryRestart | EvictedPass::PrimaryOutage => {
+            // At least 13 s since the last acknowledged heartbeat when the
+            // pass is let through, whatever the phase.
             disc.abort();
-            run_for(Duration::from_secs(11)).await;
+            run_for(Duration::from_secs(12)).await;
         }
     }
     run_for(Duration::from_secs(1)).await;
@@ -4410,6 +4441,32 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
             na.gates.pass.release();
             run_for(Duration::from_millis(500)).await;
             assert_eq!(roster(dport).await.len(), 2, "A was evicted");
+            na.gates.heartbeat.release();
+        }
+        EvictedPass::StoppedPassEndsLate => {
+            // The pass stops and is held before its run is marked done,
+            // while the next heartbeat is acknowledged; then it ends.
+            na.gates.pass_end.hold();
+            na.gates.pass.release();
+            run_for(Duration::from_millis(500)).await;
+            assert_eq!(roster(dport).await.len(), 2, "A was evicted");
+            assert_eq!(
+                na.gates.passes_stopped_for_silence.load(Ordering::SeqCst),
+                1,
+                "the pass did not stop"
+            );
+            na.gates.heartbeat.release();
+            run_for(Duration::from_secs(6)).await;
+            na.gates.pass_end.release();
+        }
+        EvictedPass::OneLostAck => {
+            na.gates.pass.release();
+            run_for(Duration::from_millis(500)).await;
+            for key in &keys {
+                if !client.holds(b, key).await {
+                    missing_on_b_during_outage += 1;
+                }
+            }
             na.gates.heartbeat.release();
         }
         EvictedPass::RerunDeletes => {
@@ -4457,12 +4514,17 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
         resurrected_on_a: 0,
         missing_on_b: 0,
         missing_on_b_during_outage,
+        passes_stopped: na.gates.passes_stopped_for_silence.load(Ordering::SeqCst),
     };
     for key in &keys {
         let on_b = client.holds(b, key).await;
         if matches!(
             case,
-            EvictedPass::SlowHeartbeat | EvictedPass::DiscoveryRestart | EvictedPass::PrimaryOutage
+            EvictedPass::SlowHeartbeat
+                | EvictedPass::DiscoveryRestart
+                | EvictedPass::PrimaryOutage
+                | EvictedPass::StoppedPassEndsLate
+                | EvictedPass::OneLostAck
         ) {
             if !on_b {
                 out.missing_on_b += 1;
@@ -4526,6 +4588,7 @@ async fn a_pass_stopped_for_a_slow_heartbeat_runs_again_once_one_is_acknowledged
     let _spin = spin();
     let out = scenario_evicted_pass(EvictedPass::SlowHeartbeat).await;
     eprintln!("{out:?}");
+    assert!(out.passes_stopped > 0, "the pass did not stop: {out:?}");
     assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
 }
 
@@ -4534,6 +4597,7 @@ async fn a_pass_stopped_while_discovery_restarts_runs_again_once_its_startup_gra
     let _spin = spin();
     let out = scenario_evicted_pass(EvictedPass::DiscoveryRestart).await;
     eprintln!("{out:?}");
+    assert!(out.passes_stopped > 0, "the pass did not stop: {out:?}");
     assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
 }
 
@@ -4542,6 +4606,7 @@ async fn a_rerun_of_a_stopped_pass_relays_the_deletes_made_while_it_runs() {
     let _spin = spin();
     let out = scenario_evicted_pass(EvictedPass::RerunDeletes).await;
     eprintln!("{out:?}");
+    assert!(out.passes_stopped > 0, "the pass did not stop: {out:?}");
     assert_eq!(
         (out.resurrected_on_b, out.resurrected_on_a),
         (0, 0),
@@ -4557,6 +4622,7 @@ async fn a_pass_stopped_while_the_primary_discovery_is_down_waits_for_the_primar
     let _spin = spin();
     let out = scenario_evicted_pass(EvictedPass::PrimaryOutage).await;
     eprintln!("{out:?}");
+    assert!(out.passes_stopped > 0, "the pass did not stop: {out:?}");
     assert!(
         out.missing_on_b_during_outage > 0,
         "the pass ran on the standby's acknowledgements: {out:?}"
@@ -4579,11 +4645,40 @@ async fn a_node_cut_off_from_the_primary_alone_does_not_bring_back_deleted_keys(
     );
 }
 
+/// A heartbeat acknowledged while a stopped pass is still on its way out
+/// does not lose the rerun: the pass is flagged only once its run is done,
+/// so the rerun the flag queues finds the ring changes the run left behind.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_pass_that_ends_after_the_next_acknowledged_heartbeat_still_runs_again() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::StoppedPassEndsLate).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
+}
+
+/// One lost heartbeat ack, followed by the redial's acknowledged
+/// heartbeat, is not long enough a silence to stop a pass (see
+/// `DISCOVERY_SILENCE_LIMIT`).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn one_lost_heartbeat_ack_does_not_stop_a_pass() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::OneLostAck).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.passes_stopped, 0, "the pass stopped: {out:?}");
+    assert_eq!(
+        out.missing_on_b_during_outage, 0,
+        "B was short until the next acknowledged heartbeat: {out:?}"
+    );
+    assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
+}
+
 /// What `scenario_stopped_pass_and_failed_fetch` saw.
 #[derive(Debug)]
 struct StoppedAndFailedOutcome {
     /// Keys A holds that B, the only other member at the end, lacks.
     missing_on_b: usize,
+    /// How many of A's passes stopped for the silence.
+    passes_stopped: usize,
 }
 
 /// Issue #2383: A, B, C and D, replication 2. C is killed and A's pass
@@ -4620,8 +4715,10 @@ async fn scenario_stopped_pass_and_failed_fetch() -> StoppedAndFailedOutcome {
     run_for(Duration::from_secs(6)).await;
 
     // Half a second after one of A's heartbeats (see `SlowHeartbeat`), D
-    // goes; five seconds on, A's heartbeat is held. Discovery evicts D
-    // within 15 s, before A's held heartbeat goes out 11.5 s later.
+    // goes; five seconds on, A's heartbeat is held, and the pass is let
+    // through 12.5 s after A's last acknowledged heartbeat. Discovery
+    // evicts D within 15 s, before A's held heartbeat goes out 13 s after
+    // that last one.
     let heartbeat_phase = na.started;
     while (tokio::time::Instant::now() - heartbeat_phase).as_millis() % 5000 != 500 {
         run_for(Duration::from_millis(250)).await;
@@ -4629,7 +4726,7 @@ async fn scenario_stopped_pass_and_failed_fetch() -> StoppedAndFailedOutcome {
     nd.abort();
     run_for(Duration::from_secs(5)).await;
     na.gates.heartbeat.hold();
-    run_for(Duration::from_secs(11)).await;
+    run_for(Duration::from_secs(12)).await;
     na.gates.pass.release();
     run_for(Duration::from_millis(500)).await;
     assert_eq!(roster(dport).await.len(), 2, "A was evicted, or D was not");
@@ -4644,7 +4741,10 @@ async fn scenario_stopped_pass_and_failed_fetch() -> StoppedAndFailedOutcome {
         "no pass was queued on the acknowledgement with D gone"
     );
 
-    let mut out = StoppedAndFailedOutcome { missing_on_b: 0 };
+    let mut out = StoppedAndFailedOutcome {
+        missing_on_b: 0,
+        passes_stopped: na.gates.passes_stopped_for_silence.load(Ordering::SeqCst),
+    };
     for key in &keys {
         if client.holds(a, key).await && !client.holds(b, key).await {
             out.missing_on_b += 1;
@@ -4661,5 +4761,6 @@ async fn a_stopped_pass_runs_again_when_the_pass_that_took_it_over_fails_its_fet
     let _spin = spin();
     let out = scenario_stopped_pass_and_failed_fetch().await;
     eprintln!("{out:?}");
+    assert!(out.passes_stopped > 0, "the pass did not stop: {out:?}");
     assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
 }
