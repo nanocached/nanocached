@@ -137,8 +137,9 @@ unreachable.</p>
   the joiner clears its cache before the join that hands it its keys
   again. It joins again under a new membership token, so whatever an old
   source still sends (one discovery evicted mid-join is not told to stop)
-  carries the old token and is refused. An attempt discovery still holds, because it has not noticed the
-  old connection end, simply carries on.</li>
+  carries the old token and is refused. An attempt discovery still holds,
+  because it has not noticed the old connection end, simply carries
+  on.</li>
   <li>A node that comes back after being evicted <strong>starts over</strong>
   instead of resuming. A process that was stopped, or cut off from
   discovery, for longer than the liveness timeout is evicted while it is

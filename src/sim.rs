@@ -4108,8 +4108,21 @@ async fn scenario_evicted_source(hold_survivors: bool) -> EvictedSourceOutcome {
             }
         }
     }
-    // J's retried `J`, the `G`, the clear and the plain `J`.
-    run_for(Duration::from_secs(15)).await;
+    // J's retried `J`, the `G`, the clear and the plain `J`. C's transfer
+    // is let through only once J has cleared: before that, the clear would
+    // wipe C's copies and the scenario would check nothing.
+    for _ in 0..240 {
+        if nj.gates.dropped_joins.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        run_for(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        nj.gates.dropped_joins.load(Ordering::SeqCst),
+        1,
+        "J dropped the abandoned attempt and cleared"
+    );
+    run_for(Duration::from_secs(2)).await;
     nc.gates.transfer.release();
     run_for(Duration::from_secs(5)).await;
     if hold_survivors {

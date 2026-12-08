@@ -2430,6 +2430,9 @@ pub(crate) struct SimGates {
     /// `report_complete`: how many of the next `C` reports fail without
     /// reaching discovery, as a dial error would.
     pub(crate) failed_reports: AtomicUsize,
+    /// `discard_unfinished_join`: how many unfinished joins the node has
+    /// dropped, its cache cleared and its token replaced.
+    pub(crate) dropped_joins: AtomicUsize,
 }
 
 pub(crate) struct RunHooks {
@@ -6712,6 +6715,11 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
         .token
         .replace_and(reset_to_fresh_joiner(node_context))
         .await;
+    #[cfg(test)]
+    node_context
+        .gates
+        .dropped_joins
+        .fetch_add(1, Ordering::SeqCst);
     true
 }
 
