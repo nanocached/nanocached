@@ -3335,7 +3335,8 @@ impl ConnStream {
     /// `future` is not polled while the queue is written, so a budget
     /// charge or a fence entry it makes completes only once the queue is
     /// out. A future that already holds something other
-    /// connections wait for goes through `wait_for_polling` instead.
+    /// connections wait for, or a write that must not be parked between
+    /// its apply and its forward, goes through `wait_for_polling` instead.
     async fn wait_for<F: Future>(
         &mut self,
         hold: Duration,
@@ -3359,19 +3360,31 @@ impl ConnStream {
     }
 
     /// `wait_for`, except that `future` goes on being polled while the
-    /// queue is written (issue #2375). For a roster refresh
-    /// (`wrong_node_refreshed`) only: `refresh_published_roster` holds the
-    /// node-wide `RosterRefresh::in_flight` lock across its fetch, and its
-    /// `ROSTER_REFRESH_TIMEOUT` runs only while it is polled. Parked behind
-    /// a write to a client that does not read, it held every other
-    /// connection's refresh for up to `WRITE_TIMEOUT` instead of the
-    /// fetch's timeout. The refresh takes nothing the write could be
-    /// waiting on, so it may finish first. The other futures stay with
-    /// `wait_for`: a fence entry completed during a stuck write would
-    /// count the write as in flight for as long as it is stuck, which a
-    /// join window's close or a leave waits for, and a budget charge is
-    /// kept behind the write that releases the queue's own charge (issue
-    /// #2278).
+    /// queue is written. For two kinds of future only, neither of which
+    /// takes anything the write could be waiting on, so either may finish
+    /// first:
+    ///
+    /// - a roster refresh (`wrong_node_refreshed`, issue #2375):
+    ///   `refresh_published_roster` holds the node-wide
+    ///   `RosterRefresh::in_flight` lock across its fetch, and its
+    ///   `ROSTER_REFRESH_TIMEOUT` runs only while it is polled. Parked
+    ///   behind a write to a client that does not read, it held every
+    ///   other connection's refresh for up to `WRITE_TIMEOUT` instead of
+    ///   the fetch's timeout.
+    /// - an `S` or `D` together with its forward (`forward_result`, issue
+    ///   #2380). The write reaches the cache on the future's first poll,
+    ///   so with the forward parked behind a stuck write the leave fence
+    ///   gave up waiting for it (`LEAVE_FENCE_HOLD`) and the leave went
+    ///   out first; the forward reached the entrant up to `WRITE_TIMEOUT`
+    ///   later and replaced a newer write a client had made there. The
+    ///   forward waits only for room in the entrant's queue, which its
+    ///   drainer makes whatever the client does.
+    ///
+    /// The other futures stay with `wait_for`: a fence entry completed
+    /// during a stuck write would count the write as in flight for as long
+    /// as it is stuck, which a join window's close or a leave waits for,
+    /// and a budget charge is kept behind the write that releases the
+    /// queue's own charge (issue #2278).
     async fn wait_for_polling<F: Future>(
         &mut self,
         hold: Duration,
@@ -5024,31 +5037,30 @@ async fn serve_connection(
                     crate::trace::name(&value[..value.len().min(24)])
                 );
 
+                // Issue #2380: the set and its forward run as one future,
+                // polled while the queue is written (`wait_for_polling`),
+                // so nothing waits on the client's socket between the
+                // cache applying the set and its forward being queued.
+                // Issue #2279: the set is applied even when the queue
+                // failed to write, so it is forwarded before that failure
+                // ends the connection.
                 let (flushed, response) = stream
-                    .wait_for(
-                        REPLY_QUEUE_HOLD,
-                        execute_command(
+                    .wait_for_polling(REPLY_QUEUE_HOLD, async {
+                        let response = execute_command(
                             &request_tx,
                             Command::Set {
                                 key: key.clone(),
                                 value: value.clone(),
                                 ttl,
                             },
-                        ),
-                    )
+                        )
+                        .await?;
+                        forward_result(&config, &key, ForwardedResult::Set { value, ttl }).await;
+                        io::Result::Ok(response)
+                    })
                     .await;
                 let response = response?;
-                // Issue #2279: the set is applied even when the queue
-                // failed to write, so it is forwarded before that failure
-                // ends the connection. A failed write emptied the queue,
-                // so this wait writes nothing more.
-                let (forward_flushed, ()) = stream
-                    .wait_for(
-                        REPLY_QUEUE_HOLD,
-                        forward_result(&config, &key, ForwardedResult::Set { value, ttl }),
-                    )
-                    .await;
-                flushed.and(forward_flushed)?;
+                flushed?;
 
                 queue_response(
                     &mut *stream,
@@ -5365,22 +5377,21 @@ async fn serve_connection(
                     continue;
                 }
 
+                // Issues #2279 and #2380: as for `S`, the delete and its
+                // forward run as one future polled while the queue is
+                // written, and an applied delete is forwarded before a
+                // failed write of the queue ends the connection.
                 let (flushed, response) = stream
-                    .wait_for(
-                        REPLY_QUEUE_HOLD,
-                        execute_command(&request_tx, Command::Delete { key: key.clone() }),
-                    )
+                    .wait_for_polling(REPLY_QUEUE_HOLD, async {
+                        let response =
+                            execute_command(&request_tx, Command::Delete { key: key.clone() })
+                                .await?;
+                        forward_result(&config, &key, ForwardedResult::Delete).await;
+                        io::Result::Ok(response)
+                    })
                     .await;
                 let response = response?;
-                // Issue #2279: as for `S`, an applied delete is forwarded
-                // before a failed write of the queue ends the connection.
-                let (forward_flushed, ()) = stream
-                    .wait_for(
-                        REPLY_QUEUE_HOLD,
-                        forward_result(&config, &key, ForwardedResult::Delete),
-                    )
-                    .await;
-                flushed.and(forward_flushed)?;
+                flushed?;
 
                 queue_response(
                     &mut *stream,
@@ -25022,6 +25033,217 @@ mod tests {
             b"U 0 5 2 12 A\ntok-joiner-0key-av1".to_vec(),
             "an applied if_absent handoff must relay to the joiner as an if_absent U"
         );
+    }
+
+    /// Issue #2380: a leaving node's `S` or `D` from a client that has
+    /// stopped reading. The client's socket is full, and a `G` pipelined
+    /// ahead of the write left a reply queued, so the write's arm writes
+    /// the queue once the cache takes longer than `REPLY_QUEUE_HOLD`, and
+    /// that write is stuck for up to `WRITE_TIMEOUT`. The write's forward
+    /// to the entrant must not wait behind it: queued only once the stuck
+    /// write timed out, it reached the entrant long after the leave fence
+    /// had given up on it and the leave had gone out, and replaced a newer
+    /// write a client had made there (or, for a `D`, deleted it).
+    ///
+    /// Returns once the entrant has the forward; fails if it did not get
+    /// it within a second while the connection was still stuck.
+    async fn stalled_client_write_is_forwarded_while_its_reply_queue_is_stuck(delete: bool) {
+        // The leaver's cache, behind a relay that holds every `Set` and
+        // `Delete` past `REPLY_QUEUE_HOLD`, so the arm writes the queue.
+        let (cache_tx, cache_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(cache_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let (request_tx, mut relay_rx) = mpsc::channel::<CacheRequest>(16);
+        let relay = tokio::spawn(async move {
+            while let Some(request) = relay_rx.recv().await {
+                if matches!(
+                    request.command,
+                    Command::Set { .. } | Command::Delete { .. }
+                ) {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                if cache_tx.send(request).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let (frames, peer_task) = spawn_recording_peer(peer_listener);
+
+        let before_ring = Arc::new(HashRing::new(vec![
+            "leaver".to_string(),
+            "peer".to_string(),
+        ]));
+        let after_ring = Arc::new(HashRing::new(vec!["peer".to_string()]));
+        let owned = (0u32..1000)
+            .map(|index| format!("key-{index}"))
+            .find(|name| before_ring.is_owner(&key(name.as_bytes()), "leaver", 1))
+            .expect("a key the leaver owns");
+        let big = (0u32..1000)
+            .map(|index| format!("big-{index}"))
+            .find(|name| before_ring.is_owner(&key(name.as_bytes()), "leaver", 1))
+            .expect("a second key the leaver owns");
+        let mut seeded = vec![(big.clone(), Bytes::from(vec![b'b'; 60 * 1024]))];
+        if delete {
+            seeded.push((owned.clone(), Bytes::from_static(b"v0")));
+        }
+        for (name, value) in seeded {
+            execute_command(
+                &request_tx,
+                Command::Set {
+                    key: key(name.as_bytes()),
+                    value,
+                    ttl: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let mut node_context = test_node_context(
+            "leaver",
+            "tok-leaver",
+            Arc::new(Mutex::new(Some(Arc::new(Membership {
+                ring: Arc::clone(&before_ring),
+                replication: 1,
+            })))),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.request_tx = request_tx.clone();
+        node_context.leaving = Arc::new(Mutex::new(Some(LeaveState {
+            before_ring,
+            after_ring,
+            replication: 1,
+            addresses: HashMap::from([("peer".to_string(), peer_addr)]),
+            tokens: HashMap::from([("peer".to_string(), "tok-peer".to_string())]),
+            connections: Mutex::new(HashMap::new()),
+        })));
+        let fence = Arc::clone(&node_context.leave_fence);
+
+        // The client's socket is full before it sends anything, so every
+        // write of the node's to it blocks.
+        let (mut client, server) = tcp_pair_with_small_client_buffer().await;
+        for size in [64 * 1024, 4096, 256, 1] {
+            let chunk = vec![b'x'; size];
+            let mut stalls = 0;
+            while stalls < 3 {
+                match server.try_write(&chunk) {
+                    Ok(_) => stalls = 0,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        stalls += 1;
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("filling the client's socket: {error}"),
+                }
+            }
+        }
+        let (forward_tx, mut forward_rx) = mpsc::channel::<MigrationTask>(16);
+        let forward_relay = tokio::spawn(async move {
+            while let Some(task) = forward_rx.recv().await {
+                tokio::spawn(task);
+            }
+        });
+        // Kept, so the connection does not take the dropped sender for a
+        // shutdown.
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connection_task = tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx.clone(),
+            ConnectionConfig {
+                idle_timeout: Duration::from_secs(60),
+                auth_secret: None,
+                tls_acceptor: None,
+                node_context: Some(node_context),
+                migration_tx: mpsc::channel(1).0,
+                forward_tx,
+                forward_queues: Arc::new(ForwardQueues::default()),
+                in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
+            },
+            shutdown_rx,
+        ));
+        // The `G`'s 60 KiB reply is queued, not written; the write behind
+        // it in the same read then waits on the (slowed) cache past
+        // `REPLY_QUEUE_HOLD`, and the arm writes the queue.
+        let write = if delete {
+            format!("D {}\n{owned}", owned.len())
+        } else {
+            format!("S {} 2\n{owned}v1", owned.len())
+        };
+        client
+            .write_all(format!("G {}\n{big}{write}", big.len()).as_bytes())
+            .await
+            .unwrap();
+
+        // The write is applied, and its arm is still running: stuck on the
+        // client's socket.
+        let applied = timeout(Duration::from_secs(2), async {
+            loop {
+                let local = execute_command(
+                    &request_tx,
+                    Command::Get {
+                        key: key(owned.as_bytes()),
+                    },
+                )
+                .await
+                .unwrap();
+                let done = if delete {
+                    matches!(local, Response::NotFound)
+                } else {
+                    matches!(&local, Response::Value(value) if value.as_ref() == b"v1")
+                };
+                if done && fence.in_flight.load(Ordering::SeqCst) == 1 {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            applied.is_ok(),
+            "the write was not applied with its arm in flight"
+        );
+
+        let expected: &[u8] = if delete { b"u " } else { b"U " };
+        let forwarded = timeout(Duration::from_secs(1), async {
+            loop {
+                if frames.lock().unwrap().iter().any(|frame| {
+                    frame.starts_with(expected)
+                        && frame
+                            .windows(owned.len())
+                            .any(|window| window == owned.as_bytes())
+                }) {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            fence.in_flight.load(Ordering::SeqCst),
+            1,
+            "the write's arm was meant to be stuck on the client's full socket"
+        );
+        assert!(
+            forwarded.is_ok(),
+            "the applied write was not forwarded to the entrant while the reply queue's write \
+             was stuck"
+        );
+
+        connection_task.abort();
+        forward_relay.abort();
+        peer_task.abort();
+        relay.abort();
+        cache_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leaving_nodes_set_is_forwarded_while_a_stalled_clients_reply_queue_is_stuck() {
+        stalled_client_write_is_forwarded_while_its_reply_queue_is_stuck(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_leaving_nodes_delete_is_forwarded_while_a_stalled_clients_reply_queue_is_stuck() {
+        stalled_client_write_is_forwarded_while_its_reply_queue_is_stuck(true).await;
     }
 
     #[tokio::test(flavor = "current_thread")]

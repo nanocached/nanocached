@@ -112,6 +112,14 @@ with its language's adapters.
   replies queued ahead of it to the full socket, and other connections that
   needed the same ask waited for it instead of for the usual at most 1 s.
   The ask now runs while the replies are written. (#2375)
+- `nanocached-node`: during a decommission, a pipelining client that stopped
+  reading could make the leaving node forward one of its `set`s or
+  `delete`s to the key's new owner up to 10 s after the leave, where it
+  replaced a newer value another client had written there since, or
+  deleted it. The node applied the write, then tried to write the replies
+  queued ahead of it to the full socket before queueing the forward, and the
+  leave stopped waiting for it after 2 s. The forward is now queued while
+  those replies are written. (#2380)
 - `nanocached-proxy`: a client connection that pipelined expiring batch
   touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
   the proxy record every key of each later request in the same namespace
