@@ -95,6 +95,14 @@ with its language's adapters.
   acknowledged before it were forwarded to the joiner on another, and a
   write that lagged landed after the clear and survived it. The clear is now
   forwarded behind those writes as well. (#2320)
+- `nanocached-proxy`: a client connection that pipelined expiring batch
+  touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
+  the proxy record every key of each later request in the same namespace
+  once per such touch still in flight, in the connection's reader. 255 of
+  them in flight followed by one 40,000-key `y` took over a second and 12
+  million entries (200,000 keys: about 8 s and 53 million). Each later
+  request now visits those touches once and records only the keys they
+  carry; the same case takes milliseconds and records nothing. (#2376)
 - `tests/e2e`: the oracle scripts kept the first `--max-examples` examples of
   any kind, so a frequent accepted kind could fill the list before a rare
   failing one, and a failed check named no key. They now keep the first

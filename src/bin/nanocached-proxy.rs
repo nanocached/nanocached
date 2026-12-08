@@ -8418,6 +8418,15 @@ fn follow_up_gate(signal: Option<&OrderSignal>) -> Option<Arc<FollowUpGate>> {
 /// from this request, as before issue #2308, rather than an older one.
 struct FollowUpGate {
     state: std::sync::Mutex<GateState>,
+    /// Issue #2376: for a batch wider than `ORDER_MULTI_KEYS_MAX` (whose
+    /// gate a namespace's `wide` registration carries), `order_hash` of its
+    /// keys, sorted and deduplicated. A later request visits such a gate
+    /// once with all its keys (`later_keys`) rather than once per key, and
+    /// records only the keys the batch holds: the only ones the follow-up
+    /// ever asks about (`Superseded::covers`). What a gate keeps is then
+    /// bounded by its own batch, and admitting a request costs its keys
+    /// plus, per gate, the smaller of the two batches — not gates × keys.
+    keys: Option<Box<[u64]>>,
 }
 
 enum GateState {
@@ -8465,6 +8474,18 @@ impl FollowUpGate {
     fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(GateState::Open(Superseded::None)),
+            keys: None,
+        }
+    }
+
+    /// The gate of a batch registered for its namespace as a whole.
+    fn for_wide_batch(keys: &[Bytes]) -> Self {
+        let mut hashes: Vec<u64> = keys.iter().map(|key| order_hash(key)).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        Self {
+            keys: Some(hashes.into_boxed_slice()),
+            ..Self::new()
         }
     }
 
@@ -8484,6 +8505,44 @@ impl FollowUpGate {
             GateState::Open(superseded) => {
                 if writes {
                     superseded.add(key);
+                }
+                None
+            }
+        }
+    }
+
+    /// `later` for every key of a later request at once, for a gate a
+    /// `wide` registration carries (issue #2376): returns the follow-up's
+    /// wait once, or records those of `later`'s keys that this gate's batch
+    /// holds. Deciding under the same lock as `later`, it keeps the same
+    /// guarantee: each key is either left out of the follow-up or comes
+    /// after its frames.
+    fn later_keys(&self, later: &mut LaterKeys<'_>, writes: bool) -> Option<OrderWait> {
+        match &mut *self.lock() {
+            GateState::FollowingUp(wait) => order_pending(wait).then(|| wait.clone()),
+            GateState::Open(superseded) => {
+                if writes {
+                    match &self.keys {
+                        // Not a wide batch's gate: every key, as `later`.
+                        None => {
+                            for &key in later.hashes() {
+                                superseded.add(Some(key));
+                            }
+                        }
+                        Some(own) if own.len() <= later.keys.len() => {
+                            let set = later.set();
+                            for &key in own.iter().filter(|key| set.contains(key)) {
+                                superseded.add(Some(key));
+                            }
+                        }
+                        Some(own) => {
+                            for &key in later.hashes() {
+                                if own.binary_search(&key).is_ok() {
+                                    superseded.add(Some(key));
+                                }
+                            }
+                        }
+                    }
                 }
                 None
             }
@@ -8517,6 +8576,40 @@ fn writes_its_keys(request: &Request) -> bool {
         Request::Get { .. } | Request::MultiGet { .. } => false,
         Request::Touch { ttl, .. } | Request::MultiTouch { ttl, .. } => expires_at_once(*ttl),
         _ => true,
+    }
+}
+
+/// The keys of a request that visits a `wide` registration's gates
+/// (`FollowUpGate::later_keys`), hashed once for all of them, and only if a
+/// gate asks.
+struct LaterKeys<'a> {
+    keys: &'a [Bytes],
+    hashes: Option<Vec<u64>>,
+    set: Option<std::collections::HashSet<u64>>,
+}
+
+impl<'a> LaterKeys<'a> {
+    fn new(keys: &'a [Bytes]) -> Self {
+        Self {
+            keys,
+            hashes: None,
+            set: None,
+        }
+    }
+
+    fn hashes(&mut self) -> &[u64] {
+        let keys = self.keys;
+        self.hashes
+            .get_or_insert_with(|| keys.iter().map(|key| order_hash(key)).collect())
+    }
+
+    fn set(&mut self) -> &std::collections::HashSet<u64> {
+        let keys = self.keys;
+        let hashes = self
+            .hashes
+            .get_or_insert_with(|| keys.iter().map(|key| order_hash(key)).collect());
+        self.set
+            .get_or_insert_with(|| hashes.iter().copied().collect())
     }
 }
 
@@ -8639,6 +8732,18 @@ impl Registration {
     fn push_gates(&self, pending: &mut Pending, key: Option<u64>, writes: bool) {
         for gate in self.gates.iter().filter_map(Weak::upgrade) {
             if let Some(wait) = gate.later(key, writes) {
+                pending.push(&wait, false);
+            }
+        }
+    }
+
+    /// `push_gates` for every key of a later request at once, visiting
+    /// each gate once (issue #2376): what a `wide` registration, whose
+    /// gates every request in the namespace reaches, has to do.
+    fn push_gates_once(&self, pending: &mut Pending, keys: &[Bytes], writes: bool) {
+        let mut later = LaterKeys::new(keys);
+        for gate in self.gates.iter().filter_map(Weak::upgrade) {
+            if let Some(wait) = gate.later_keys(&mut later, writes) {
                 pending.push(&wait, false);
             }
         }
@@ -8807,7 +8912,12 @@ impl ConnectionOrder {
         // Issue #2341: the requests whose replica legs are in the order keep
         // a follow-up of them in it too.
         if primary_evaluated || replicas_after_primary(request) {
-            signal.gate = Some(Arc::new(FollowUpGate::new()));
+            signal.gate = Some(Arc::new(match request {
+                Request::MultiTouch { keys, .. } if keys.len() > ORDER_MULTI_KEYS_MAX => {
+                    FollowUpGate::for_wide_batch(keys)
+                }
+                _ => FollowUpGate::new(),
+            }));
         }
         self.register_gated(request, wait, inline_primary, signal.gate.as_ref());
         OrderTicket {
@@ -8866,12 +8976,12 @@ impl ConnectionOrder {
         }
         if let Some(wide) = &order.wide {
             pending.push(&wide.wait, false);
+            if !keys.is_empty() {
+                wide.push_gates_once(pending, keys, writes);
+            }
         }
         for key in keys {
             let key = order_hash(key);
-            if let Some(wide) = &order.wide {
-                wide.push_gates(pending, Some(key), writes);
-            }
             if let Some(registration) = order.keys.get(&key) {
                 registration.push_into(pending, Some(key), writes);
             }
@@ -18687,6 +18797,129 @@ mod tests {
             .collect();
         assert_eq!(registration(&order, b"k").gates.len(), 1);
         drop(tickets);
+    }
+
+    /// An expiring `y` of `keys` keys named `{prefix}{n}` in the default
+    /// namespace: wider than `ORDER_MULTI_KEYS_MAX`, a gated request that
+    /// is registered as the namespace's `wide` once it has to wait.
+    fn wide_expiring_touch(prefix: &str, keys: usize) -> Request {
+        Request::MultiTouch {
+            namespace: Bytes::new(),
+            keys: (0..keys)
+                .map(|n| Bytes::from(format!("{prefix}{n}")))
+                .collect(),
+            ttl: Some(0),
+            get: false,
+        }
+    }
+
+    /// The keys a gate's `Open` state has recorded so far.
+    fn superseded_len(gate: &FollowUpGate) -> usize {
+        match &*gate.lock() {
+            GateState::Open(Superseded::Keys(keys)) => keys.len(),
+            GateState::Open(Superseded::None) => 0,
+            other => panic!(
+                "not an open gate with keys: {}",
+                matches!(other, GateState::FollowingUp(_))
+            ),
+        }
+    }
+
+    /// A pipeline of wide expiring touches, each deferred behind the one
+    /// before it, so the namespace's `wide` carries every one's gate.
+    fn wide_gated_pipeline(order: &mut ConnectionOrder, batches: usize) -> Vec<OrderTicket> {
+        let tickets: Vec<OrderTicket> = (0..batches)
+            .map(|batch| order.admit(&wide_expiring_touch(&format!("b{batch}-"), 65)))
+            .collect();
+        let wide = order.namespaces[&order_hash(b"")].wide.as_ref().unwrap();
+        assert_eq!(wide.gates.len(), batches);
+        tickets
+    }
+
+    // Issue #2376: a later write records on a wide registration's gates
+    // only the keys the gated batch holds, so what the gates keep is bounded
+    // by the gated batches, not by gates × the later request's keys.
+    #[test]
+    fn a_wide_gate_records_only_its_own_keys_of_a_later_write() {
+        let mut order = ConnectionOrder::new();
+        let tickets = wide_gated_pipeline(&mut order, 32);
+        // Disjoint keys: the pipeline itself recorded nothing.
+        for ticket in &tickets {
+            assert_eq!(superseded_len(&ticket_gate(ticket)), 0);
+        }
+
+        // A later batch with 4,000 other keys and three of the first batch's.
+        let mut keys: Vec<Bytes> = (0..4000)
+            .map(|n| Bytes::from(format!("other{n}")))
+            .collect();
+        keys.extend(["b0-1", "b0-2", "b0-64"].map(Bytes::from));
+        let later = order.admit(&Request::MultiTouch {
+            namespace: Bytes::new(),
+            keys,
+            ttl: Some(0),
+            get: false,
+        });
+        assert!(later.defer);
+
+        let first = ticket_gate(&tickets[0]);
+        assert_eq!(superseded_len(&first), 3);
+        for ticket in &tickets[1..] {
+            assert_eq!(superseded_len(&ticket_gate(ticket)), 0);
+        }
+        let (_turn, superseded) = first.begin();
+        assert!(superseded.covers(b"b0-1") && superseded.covers(b"b0-64"));
+        assert!(!superseded.covers(b"b0-3"));
+        drop((tickets, later));
+    }
+
+    // Issue #2376: once their follow-ups have started, a later request
+    // waits for each once, not once per key it carries.
+    #[test]
+    fn a_wide_request_waits_for_each_started_follow_up_once() {
+        let mut order = ConnectionOrder::new();
+        let tickets = wide_gated_pipeline(&mut order, 32);
+        let turns: Vec<OrderSignal> = tickets
+            .iter()
+            .map(|ticket| ticket_gate(ticket).begin().0)
+            .collect();
+
+        let later = order.admit(&Request::MultiGet {
+            namespace: Bytes::new(),
+            keys: (0..4000)
+                .map(|n| Bytes::from(format!("other{n}")))
+                .collect(),
+        });
+        // The wide registration itself, and each follow-up once.
+        assert_eq!(later.waits.len(), 1 + turns.len());
+        drop((tickets, turns));
+        assert!(later.waits.iter().all(|wait| !order_pending(wait)));
+    }
+
+    // Issue #2376: the wide path keeps the follow-up's ordering — a later
+    // single-key write leaves its key out, a key it did not write stays,
+    // and a request after the follow-up has started waits for it.
+    #[test]
+    fn a_wide_gate_orders_a_later_single_key_request_like_a_key_gate() {
+        let mut order = ConnectionOrder::new();
+        let tickets = wide_gated_pipeline(&mut order, 2);
+        let set = order.admit(&order_request("set", "b1-5"));
+        assert!(set.defer);
+        let get = order.admit(&order_request("get", "b1-6"));
+        assert!(get.defer);
+
+        let gate = ticket_gate(&tickets[1]);
+        let (turn, superseded) = gate.begin();
+        assert!(superseded.covers(b"b1-5"));
+        assert!(!superseded.covers(b"b1-6"));
+        assert_eq!(superseded_len(&ticket_gate(&tickets[0])), 0);
+
+        let after = order.admit(&order_request("get", "b1-6"));
+        assert!(after.defer);
+        drop((tickets, set, get));
+        // Only the follow-up is still to be released.
+        assert_eq!(after.waits.iter().filter(|w| order_pending(w)).count(), 1);
+        drop(turn);
+        assert!(after.waits.iter().all(|wait| !order_pending(wait)));
     }
 
     #[test]
