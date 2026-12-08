@@ -8479,6 +8479,15 @@ impl FollowUpGate {
     }
 
     /// The gate of a batch registered for its namespace as a whole.
+    ///
+    /// Built eagerly at admission, even if nothing ever queues behind the
+    /// batch: one hash and a sort of 8-byte values per key, next to the
+    /// ring hash per key the batch already pays to be planned and the
+    /// `MULTI_KEY_OVERHEAD_BYTES` per key it is charged. Building it on the
+    /// first later request instead would mean keeping a clone of the
+    /// request's key handles in the gate (32 bytes each against 8), and
+    /// would move the build onto that later request's admission, in the
+    /// same reader, so nothing would be saved where it matters.
     fn for_wide_batch(keys: &[Bytes]) -> Self {
         let mut hashes: Vec<u64> = keys.iter().map(|key| order_hash(key)).collect();
         hashes.sort_unstable();
@@ -8517,29 +8526,38 @@ impl FollowUpGate {
     /// holds. Deciding under the same lock as `later`, it keeps the same
     /// guarantee: each key is either left out of the follow-up or comes
     /// after its frames.
+    ///
+    /// `later`'s hashes (and the set, when this gate's batch is the smaller
+    /// side) are built before the lock is taken, so the driver's `begin`
+    /// never waits for a large request to be hashed; only the lookups run
+    /// under it.
     fn later_keys(&self, later: &mut LaterKeys<'_>, writes: bool) -> Option<OrderWait> {
+        enum Probe<'a> {
+            /// Walk this gate's own keys and look each up in the request's.
+            Own(&'a [u64], &'a std::collections::HashSet<u64>),
+            /// Walk the request's keys, keeping those this gate holds (all
+            /// of them for a gate that is not a wide batch's, as `later`).
+            Later(&'a [u64]),
+        }
+        let probe = writes.then(|| match self.keys.as_deref() {
+            Some(own) if own.len() <= later.keys.len() => Probe::Own(own, later.set()),
+            _ => Probe::Later(later.hashes()),
+        });
         match &mut *self.lock() {
             GateState::FollowingUp(wait) => order_pending(wait).then(|| wait.clone()),
             GateState::Open(superseded) => {
-                if writes {
-                    match &self.keys {
-                        // Not a wide batch's gate: every key, as `later`.
-                        None => {
-                            for &key in later.hashes() {
-                                superseded.add(Some(key));
-                            }
+                match probe {
+                    None => {}
+                    Some(Probe::Own(own, set)) => {
+                        for &key in own.iter().filter(|key| set.contains(key)) {
+                            superseded.add(Some(key));
                         }
-                        Some(own) if own.len() <= later.keys.len() => {
-                            let set = later.set();
-                            for &key in own.iter().filter(|key| set.contains(key)) {
+                    }
+                    Some(Probe::Later(hashes)) => {
+                        let own = self.keys.as_deref();
+                        for &key in hashes {
+                            if own.is_none_or(|own| own.binary_search(&key).is_ok()) {
                                 superseded.add(Some(key));
-                            }
-                        }
-                        Some(own) => {
-                            for &key in later.hashes() {
-                                if own.binary_search(&key).is_ok() {
-                                    superseded.add(Some(key));
-                                }
                             }
                         }
                     }
@@ -18818,10 +18836,8 @@ mod tests {
         match &*gate.lock() {
             GateState::Open(Superseded::Keys(keys)) => keys.len(),
             GateState::Open(Superseded::None) => 0,
-            other => panic!(
-                "not an open gate with keys: {}",
-                matches!(other, GateState::FollowingUp(_))
-            ),
+            GateState::Open(Superseded::All) => panic!("the gate recorded every key (a clear)"),
+            GateState::FollowingUp(_) => panic!("the gate's follow-up has already started"),
         }
     }
 
