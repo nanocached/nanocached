@@ -812,7 +812,18 @@ here.</p>
   on a connection of their own, so a copy read before the clear can land
   after it. A delete or an expiry is not exposed: the window passes it on
   ahead of the copy and the receiver keeps a tombstone that refuses the
-  copy, and a clear has no counterpart of that. Measured on three nodes
+  copy, and a clear has no counterpart of that. That holds while the
+  sender is a member. A sender discovery has evicted, and that has not
+  learnt of it yet, sees none of the deletes clients send the remaining
+  owners, which keep no tombstone for them; so a pass stops before its
+  next copy once no heartbeat of the node has been acknowledged for 10 s
+  (the smallest liveness timeout discovery accepts, less one heartbeat
+  interval), and stops when the node learns of the eviction and starts
+  over. A node that was only slow to heartbeat runs the pass again after
+  its next acknowledged heartbeat. Still exposed: a copy already on its
+  way when the silence began; a node whose own clock did not advance
+  through the silence (a suspended machine); and the drain, which does not
+  stop this way and sends its copies as plain writes. Measured on three nodes
   with the pass held at its first key while the client changed every key
   on both owners: a delete, an expiry, a rewrite and a TTL removal left
   nothing behind; a clear left that one key with its old value (the pass;

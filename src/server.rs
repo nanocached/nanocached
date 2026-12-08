@@ -1912,6 +1912,10 @@ struct NodeContext {
     /// from that moment and not from the roster fetch that precedes
     /// `leaving`. See `DrainState`.
     drain: DrainState,
+    /// Issue #2383: when the primary discovery last acknowledged this
+    /// node's heartbeat, and whether a re-replication pass stopped for the
+    /// silence since. See `DiscoveryContact`.
+    discovery_contact: Arc<DiscoveryContact>,
 }
 
 /// Issue #1333: where this node is in a decommission, readable from the
@@ -1954,6 +1958,78 @@ impl DrainState {
     /// takes on no new join handoff.
     fn begun(&self) -> bool {
         self.0.load(Ordering::SeqCst) != 0
+    }
+}
+
+/// Issue #2383: how long this node may have gone without a heartbeat the
+/// primary discovery acknowledged before it stops sending re-replication
+/// copies. Discovery evicts a node it has not heard from for its
+/// `--liveness-timeout`, which only discovery knows: the node is not told
+/// the value. Discovery refuses a timeout shorter than three heartbeat
+/// intervals (15 s, also the default), so this is that minimum less one
+/// interval (5 s) of margin, for the copy's way to its target and for the
+/// two clocks' rates: a node within it cannot have been evicted under any
+/// timeout discovery accepts. A larger configured timeout only makes the
+/// stop come earlier than needed; the pass is run again once a heartbeat is
+/// acknowledged (`DiscoveryContact::pass_stopped`).
+///
+/// A constant, like `HEARTBEAT_EXCHANGE_TIMEOUT`, not derived from the
+/// configured interval: tests run the loop on a 20 ms interval.
+/// `discovery_silence_limit_is_inside_the_smallest_liveness_timeout`
+/// (src/main.rs) ties it to the node's interval.
+pub(crate) const DISCOVERY_SILENCE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Issue #2383: this node's own view of whether discovery may have evicted
+/// it. An evicted node learns of it only on its next contact with the
+/// primary (`P` answered `G`, `discard_state_to_rejoin`); until then it
+/// still holds its old cache and its re-replication pass goes on sending
+/// put-if-absent copies to the owners it last knew, under their valid
+/// tokens. Clients meanwhile route by the roster without it, so a key they
+/// delete on a surviving owner leaves no tombstone there (only a relayed
+/// delete does), and the copy brings the deleted key back.
+///
+/// The heartbeat is the evidence: discovery records a heartbeat no earlier
+/// than this node sent it, and acknowledges only a `Joined` name under its
+/// token, so the send time of the last acknowledged heartbeat is a lower
+/// bound on discovery's own last-heard time for this node. A process that
+/// was paused and resumes sees the whole pause at its first check.
+#[derive(Default)]
+struct DiscoveryContact {
+    /// When the last heartbeat the primary acknowledged was sent. `None`
+    /// before the first, which the check lets through: every pass starts
+    /// from a ring change the heartbeat ack or a join's `M` delivered, so
+    /// only a context with no heartbeat loop at all (unit tests) gets here
+    /// without one.
+    last_acked_heartbeat_sent: Mutex<Option<Instant>>,
+    /// A re-replication pass stopped because of the silence. Its ring
+    /// changes stay in `NodeContext::active_rereplication` as unfinished
+    /// (issue #2257), and the next acknowledged heartbeat queues a pass that
+    /// takes them over: a node that was only slow to heartbeat, and not
+    /// evicted, otherwise left the keys under-replicated until the next ring
+    /// change. Cleared by `reset_to_fresh_joiner`, whose node has nothing
+    /// left to send.
+    pass_stopped: AtomicBool,
+}
+
+impl DiscoveryContact {
+    /// The primary acknowledged the heartbeat sent at `sent_at`.
+    fn note_acked(&self, sent_at: Instant) {
+        let mut last = self
+            .last_acked_heartbeat_sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.is_none_or(|last| last < sent_at) {
+            *last = Some(sent_at);
+        }
+    }
+
+    /// Whether the last acknowledged heartbeat was sent longer ago than
+    /// `DISCOVERY_SILENCE_LIMIT`, so discovery may have evicted this node.
+    fn silent_too_long(&self) -> bool {
+        self.last_acked_heartbeat_sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|sent_at| sent_at.elapsed() > DISCOVERY_SILENCE_LIMIT)
     }
 }
 
@@ -2581,6 +2657,7 @@ pub(crate) async fn run_with_hooks(
         rereplication_forward: Arc::new(Mutex::new(None)),
         shutdown_rx: shutdown_rx.clone(),
         drain: DrainState::default(),
+        discovery_contact: Arc::default(),
     });
     // After `node_context`: the sweep judges a marked copy by the ring this
     // node has adopted (`Command::Sweep::owned`); standalone it has none.
@@ -6797,6 +6874,30 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
 async fn reset_to_fresh_joiner(node_context: &NodeContext) {
     // First, so that nothing is served from what is about to go.
     node_context.promoted.store(false, Ordering::SeqCst);
+    // Issue #2383: and nothing sent. The cache is cleared below, but a
+    // re-replication pass reads each value just before sending it, so the
+    // one it has read may still go out — the key the cluster has deleted
+    // since, brought back. The ring changes it owed are void with the
+    // membership they came from: the slot is emptied, so that no later
+    // pass takes them over, and the rerun of a pass stopped for silence is
+    // dropped. The pass sees the abort right before its next send.
+    //
+    // An outgoing join handoff (`active_migration`) is left alone: its
+    // abort unwinds marks and rings the reset has already dropped, and
+    // what it may still send goes to a joiner whose token the abandon of
+    // that join replaces (`MembershipToken`).
+    if let Some(active) = node_context
+        .active_rereplication
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+    {
+        active.abort_requested.store(true, Ordering::SeqCst);
+    }
+    node_context
+        .discovery_contact
+        .pass_stopped
+        .store(false, Ordering::SeqCst);
     for ring in [&node_context.known_ring, &node_context.latest_published] {
         *ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
@@ -7149,6 +7250,12 @@ async fn register_with_discovery(
                                 Ok(Ok(roster)) => roster,
                                 _ => break,
                             };
+                            // Issue #2383: the primary has heard from this
+                            // node no earlier than `sent_at` — see
+                            // `DiscoveryContact`. A standby does not evict.
+                            if matches!(role, DiscoveryRole::Primary(_)) {
+                                node_context.discovery_contact.note_acked(sent_at);
+                            }
 
                             // Issue #571: one more line whenever the
                             // heartbeat asked, grace or not. A `G` abandons
@@ -7156,6 +7263,9 @@ async fn register_with_discovery(
                             // is scheduled below, once this ack's roster
                             // has been adopted.
                             let mut departed_ring: Option<Arc<HashRing>> = None;
+                            // Issue #2383: whether this tick queued a pass,
+                            // which takes over a stopped one's ring changes.
+                            let mut queued_pass = false;
                             if let Some((joiner, identity)) = pending_joiner.as_ref() {
                                 let verdict = tokio::select! {
                                     _ = shutdown_rx.changed() => return,
@@ -7269,6 +7379,7 @@ async fn register_with_discovery(
                                             Arc::clone(&change.after),
                                             shutdown_rx.clone(),
                                         ));
+                                    queued_pass = true;
                                     if node_context.rereplication_tx.send(task).await.is_err() {
                                         eprintln!(
                                             "WARN re-replication: could not queue the task for a \
@@ -7302,6 +7413,7 @@ async fn register_with_discovery(
                                                 after,
                                                 shutdown_rx.clone(),
                                             ));
+                                        queued_pass = true;
                                         if node_context.rereplication_tx.send(task).await.is_err() {
                                             eprintln!(
                                                 "WARN re-replication: could not queue the task \
@@ -7314,6 +7426,48 @@ async fn register_with_discovery(
                                          membership view yet; the next ring change picks up \
                                          any key it left under-replicated"
                                     ),
+                                }
+                            }
+
+                            // Issue #2383: a pass stopped because no
+                            // heartbeat had been acknowledged for
+                            // `DISCOVERY_SILENCE_LIMIT`, and this one was:
+                            // the node was not evicted (an evicted one is
+                            // refused its heartbeat), only slow to reach
+                            // discovery. Its ring changes are still owed;
+                            // a pass from the ring held now to itself
+                            // covers nothing of its own and takes them over
+                            // (`run_superseding_rereplication`). Not while
+                            // draining: the drain hands the keys off itself.
+                            if matches!(role, DiscoveryRole::Primary(_))
+                                && !is_leaving(&node_context)
+                                && node_context
+                                    .discovery_contact
+                                    .pass_stopped
+                                    .swap(false, Ordering::SeqCst)
+                                && !queued_pass
+                            {
+                                let current = node_context
+                                    .known_ring
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                if let Some(current) = current {
+                                    let task: RereplicationTask =
+                                        Box::pin(spawn_or_supersede_rereplication(
+                                            node_context.clone(),
+                                            discovery_addr.clone(),
+                                            Arc::clone(&current.ring),
+                                            current,
+                                            shutdown_rx.clone(),
+                                        ));
+                                    if node_context.rereplication_tx.send(task).await.is_err() {
+                                        eprintln!(
+                                            "WARN re-replication: could not queue the rerun of a \
+                                             pass stopped for a silence from discovery (shutting \
+                                             down)"
+                                        );
+                                    }
                                 }
                             }
 
@@ -11752,6 +11906,9 @@ async fn run_rereplication(
     let mut retry: Vec<(Key, Vec<String>)> = Vec::new();
     let mut round_keys: Vec<(Key, Option<Vec<String>>)> =
         keys.into_iter().map(|key| (key, None)).collect();
+    // Issue #2383: the pass stopped because no heartbeat had been
+    // acknowledged for `DISCOVERY_SILENCE_LIMIT`.
+    let mut stopped_for_silence = false;
 
     'rounds: for round in 0..=REREPLICATION_RETRY_DELAYS.len() {
         if round > 0 {
@@ -11906,6 +12063,21 @@ async fn run_rereplication(
                     };
                     #[cfg(test)]
                     node_context.gates.pass.wait().await;
+                    // Issue #2383: last, right before the copy goes out —
+                    // after the dial and anything else that waited. A
+                    // reset (`reset_to_fresh_joiner`) aborts the pass
+                    // while a key read before it is still to be sent, and
+                    // a node discovery may have evicted, without having
+                    // been told, must not send at all: see
+                    // `DiscoveryContact`. Whichever it is, nothing more of
+                    // this pass goes out.
+                    if abort_requested.load(Ordering::SeqCst) {
+                        break 'rounds;
+                    }
+                    if node_context.discovery_contact.silent_too_long() {
+                        stopped_for_silence = true;
+                        break 'rounds;
+                    }
                     let sent_one = tokio::select! {
                         biased;
                         _ = shutdown_requested(shutdown_rx) => None,
@@ -11992,6 +12164,18 @@ async fn run_rereplication(
             }
         }
     }
+    if stopped_for_silence && !abort_requested.load(Ordering::SeqCst) {
+        eprintln!(
+            "WARN re-replication: no heartbeat acknowledged by discovery for over {}s, so this \
+             node may have been evicted without knowing yet; stopping this pass, which runs again \
+             once a heartbeat is acknowledged",
+            DISCOVERY_SILENCE_LIMIT.as_secs()
+        );
+        node_context
+            .discovery_contact
+            .pass_stopped
+            .store(true, Ordering::SeqCst);
+    }
     // Issue #2257: what is still failing after the last round.
     skipped += retry
         .iter()
@@ -12010,6 +12194,7 @@ async fn run_rereplication(
     !abort_requested.load(Ordering::SeqCst)
         && !*shutdown_rx.borrow()
         && !unhealed
+        && !stopped_for_silence
         && retry.is_empty()
 }
 
@@ -15585,6 +15770,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let started = tokio::time::Instant::now();
@@ -18252,6 +18438,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let target = ForwardTarget {
@@ -18350,6 +18537,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // Exactly what `migration_target_for` would hand every concurrent
@@ -18440,6 +18628,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         });
         let target = Arc::new(ForwardTarget {
             addr: joining_addr,
@@ -18526,6 +18715,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let target = ForwardTarget {
@@ -18606,6 +18796,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let connection = Arc::new(AsyncMutex::new(None));
         let target = || ForwardTarget {
@@ -18715,6 +18906,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let target = |token: &str| ForwardTarget {
             addr: addr.clone(),
@@ -19017,6 +19209,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let connection = Arc::new(AsyncMutex::new(None));
         let revoked = Arc::new(AtomicBool::new(false));
@@ -19151,6 +19344,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let connection = Arc::new(AsyncMutex::new(None));
 
@@ -19310,6 +19504,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // A dedicated forward channel, deliberately tiny (capacity 2) and
@@ -19467,6 +19662,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // Capacity 1, occupied by an inert filler that's never polled —
@@ -22673,6 +22869,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let scope = ClearScope::Namespace(Bytes::from_static(b"users"));
         let a_key = key(b"k");
@@ -22788,6 +22985,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let scope = ClearScope::Namespace(Bytes::from_static(b"users"));
 
@@ -23071,6 +23269,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let joined = vec![("ready-node".to_string(), "127.0.0.1:1".to_string())];
@@ -23188,6 +23387,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let connection_task = tokio::spawn(handle_connection(
@@ -23266,6 +23466,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let connection_task = tokio::spawn(handle_connection(
             ServerStream::Plain(server),
@@ -23375,6 +23576,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let connection_task = tokio::spawn(handle_connection(
@@ -23469,6 +23671,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -23775,6 +23978,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -24853,6 +25057,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -24992,6 +25197,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -25701,6 +25907,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let fence = Arc::clone(&node_context.leave_fence);
         fence.set(LEAVE_FENCE_HOLDING);
@@ -25843,6 +26050,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -26209,6 +26417,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -26320,6 +26529,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // No decommission in flight: nothing to forward to.
@@ -26408,6 +26618,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -26542,6 +26753,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -26656,6 +26868,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let k = key(b"any");
 
@@ -26738,6 +26951,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let adopted = Arc::new(HashRing::new(vec![
             "me".to_string(),
@@ -26811,6 +27025,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         assert!(rereplication_clear_targets(&node_context).is_empty());
 
@@ -26880,6 +27095,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -26987,6 +27203,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -27106,6 +27323,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -27646,6 +27864,7 @@ mod tests {
             rereplication_tx: mpsc::channel(1).0,
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -27758,6 +27977,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -27897,6 +28117,7 @@ mod tests {
             join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -28071,6 +28292,7 @@ mod tests {
             join_fence: Arc::default(),
             roster_refresh: Arc::default(),
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -28268,6 +28490,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let slot = Arc::clone(&node_context.active_migration);
 
@@ -28563,6 +28786,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (mut client, server) = tcp_pair().await;
@@ -28864,6 +29088,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -29026,6 +29251,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // The relay `handle_connection` actually talks to: forwards every
@@ -29186,6 +29412,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let (proxy_tx, mut proxy_rx) = mpsc::channel::<CacheRequest>(4);
@@ -29526,6 +29753,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let joined = vec![
@@ -29700,6 +29928,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // R=1 over {leaver, peer}: every key the leaver owns must move
@@ -30361,6 +30590,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let started = Instant::now();
@@ -30465,6 +30695,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let started = Instant::now();
@@ -30571,6 +30802,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let before = HashRing::new(vec!["leaver".to_string(), "peer".to_string()]);
@@ -30722,6 +30954,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let before = HashRing::new(vec!["leaver".to_string(), "peer".to_string()]);
@@ -30934,6 +31167,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let before = HashRing::new(vec!["leaver".into(), "dead".into(), "peer".into()]);
         let after = HashRing::new(vec!["dead".into(), "peer".into()]);
@@ -31010,6 +31244,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -31903,6 +32138,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -32081,6 +32317,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let before = HashRing::new(vec!["leaver".to_string(), "peer".to_string()]);
@@ -32329,6 +32566,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         let joined = vec![
@@ -32642,6 +32880,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // The `M`'s own roster: discovery's *current* view, which never
@@ -32885,6 +33124,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -33454,6 +33694,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         (node_context, after_ring, pre_completion_ring)
     }
@@ -34621,6 +34862,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         *node_context.active_migration.lock().unwrap() = Some(ActiveMigration {
@@ -35144,6 +35386,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -35721,6 +35964,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -35874,6 +36118,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -36015,6 +36260,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -36149,6 +36395,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -36342,6 +36589,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let mut stale = completed_forwarding_slot(&["dead"]);
         stale.completed_at = Some(Instant::now() - forwarding_grace(0) - Duration::from_secs(1));
@@ -36469,6 +36717,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -36656,6 +36905,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -36862,6 +37112,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -37006,6 +37257,7 @@ mod tests {
                     rereplication_forward: Arc::new(Mutex::new(None)),
                     shutdown_rx: watch::channel(false).1,
                     drain: DrainState::default(),
+                    discovery_contact: Arc::default(),
                 }),
                 migration_tx,
                 forward_tx: mpsc::channel(1).0,
@@ -38705,6 +38957,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         }
     }
 
@@ -38989,6 +39242,7 @@ mod tests {
                 rereplication_forward: Arc::new(Mutex::new(None)),
                 shutdown_rx: watch::channel(false).1,
                 drain: DrainState::default(),
+                discovery_contact: Arc::default(),
             };
 
             let error = fetch_roster_once(&node_context, &discovery_addr)
@@ -39938,6 +40192,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: shutdown_rx.clone(),
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
 
         // Moved, not cloned: a lingering clone in this test's own scope
@@ -41084,6 +41339,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let revoked = Arc::clone(
             &node_context
@@ -41364,6 +41620,7 @@ mod tests {
             rereplication_forward: Arc::new(Mutex::new(None)),
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
+            discovery_contact: Arc::default(),
         };
         let joined = vec![
             ("ready-node".to_string(), "127.0.0.1:1".to_string()),

@@ -4191,3 +4191,200 @@ async fn a_source_evicted_mid_join_does_not_bring_back_keys_deleted_while_the_jo
         "the joiner holds copies from the abandoned attempt: {out:?}"
     );
 }
+
+/// What `scenario_evicted_pass` sets A's held re-replication pass going
+/// against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EvictedPass {
+    /// A is evicted and the pass let through while A has not been told yet
+    /// (its heartbeat still held).
+    Unaware,
+    /// A is evicted, learns of it and starts over, and the pass is let
+    /// through only once A is a member again with its heartbeats answered:
+    /// the key the pass read before the reset is still to be sent.
+    AfterReset,
+    /// No eviction: the client deletes every key on both owners while the
+    /// pass is held.
+    Control,
+    /// No eviction either, but A's heartbeat is held long enough for the
+    /// pass to stop for the silence (see `DISCOVERY_SILENCE_LIMIT`), and is
+    /// then let through. Nothing is deleted.
+    SlowHeartbeat,
+}
+
+#[derive(Debug)]
+struct EvictPassOutcome {
+    /// Deleted keys that B (or A) holds again at the end.
+    resurrected_on_b: usize,
+    resurrected_on_a: usize,
+    /// For `SlowHeartbeat`: keys B is missing at the end.
+    missing_on_b: usize,
+}
+
+/// Issue #2383: A, B, C, 200 keys, replication 2. C is killed; A's
+/// re-replication pass, which promotes B for the keys A and C held, is held
+/// right before its first send, that key's value already read. For the
+/// eviction cases A's heartbeat is then held until discovery evicts it, and
+/// the client deletes every key on B, their only owner by then. A delete
+/// sent straight to B leaves no tombstone there, so a put-if-absent copy
+/// from A that lands afterwards brings the key back.
+async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let keys: Vec<String> = (0..200).map(|i| format!("p{i}")).collect();
+    let Trio {
+        dport,
+        disc,
+        a,
+        b,
+        names: _,
+        nodes: [na, nb, nc],
+        mut client,
+    } = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+
+    na.gates.pass.hold();
+    nc.abort();
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(6)).await;
+
+    match case {
+        EvictedPass::Unaware | EvictedPass::AfterReset => {
+            // A goes silent to discovery and is evicted: B is the whole ring.
+            na.gates.heartbeat.hold();
+            run_until_members(dport, 1).await;
+            run_for(Duration::from_secs(5)).await;
+            for key in &keys {
+                let reply = client.delete(b, key).await;
+                assert_ne!(reply, "W", "{key} on B");
+            }
+        }
+        EvictedPass::Control => {
+            for key in &keys {
+                for port in [a, b] {
+                    let reply = client.delete(port, key).await;
+                    assert_ne!(reply, "W", "{key} on {port}");
+                }
+            }
+        }
+        EvictedPass::SlowHeartbeat => {
+            // Held half a second after a heartbeat (the nodes share the 5 s
+            // phase, see `trio`), so that 11 s later A has gone past
+            // `DISCOVERY_SILENCE_LIMIT` while discovery, at 11.5 s, has not
+            // reached its 15 s liveness window.
+            let heartbeat_phase = na.started;
+            while (tokio::time::Instant::now() - heartbeat_phase).as_millis() % 5000 != 500 {
+                run_for(Duration::from_millis(250)).await;
+            }
+            na.gates.heartbeat.hold();
+            run_for(Duration::from_secs(11)).await;
+        }
+    }
+    run_for(Duration::from_secs(1)).await;
+
+    match case {
+        EvictedPass::Unaware => {
+            na.gates.pass.release();
+            run_for(Duration::from_secs(2)).await;
+            na.gates.heartbeat.release();
+        }
+        EvictedPass::AfterReset => {
+            na.gates.heartbeat.release();
+            // A learns of its eviction and starts over (answers `W`) ...
+            let mut waited = Duration::ZERO;
+            loop {
+                let (line, _) = client.request(a, b"G 2\np0").await;
+                if !line.starts_with('V') {
+                    break;
+                }
+                assert!(waited < Duration::from_secs(30), "A never reset");
+                run_for(Duration::from_millis(100)).await;
+                waited += Duration::from_millis(100);
+            }
+            // ... joins again, and has a heartbeat acknowledged, so that the
+            // silence does not stop the pass: only the reset can.
+            run_until_members(dport, 2).await;
+            run_for(Duration::from_secs(6)).await;
+            na.gates.pass.release();
+        }
+        EvictedPass::Control => na.gates.pass.release(),
+        EvictedPass::SlowHeartbeat => {
+            // The pass stops for the silence; the heartbeat that follows is
+            // acknowledged (A was never evicted) and runs it again.
+            na.gates.pass.release();
+            run_for(Duration::from_millis(500)).await;
+            assert_eq!(roster(dport).await.len(), 2, "A was evicted");
+            na.gates.heartbeat.release();
+        }
+    }
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(20)).await;
+
+    let mut out = EvictPassOutcome {
+        resurrected_on_b: 0,
+        resurrected_on_a: 0,
+        missing_on_b: 0,
+    };
+    for key in &keys {
+        let on_b = client.holds(b, key).await;
+        if case == EvictedPass::SlowHeartbeat {
+            if !on_b {
+                out.missing_on_b += 1;
+            }
+            continue;
+        }
+        if on_b {
+            out.resurrected_on_b += 1;
+        }
+        if client.holds(a, key).await {
+            out.resurrected_on_a += 1;
+        }
+    }
+    disc.abort();
+    na.abort();
+    nb.abort();
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_not_yet_told_does_not_bring_back_deleted_keys_with_its_pass() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::Unaware).await;
+    eprintln!("{out:?}");
+    assert_eq!(
+        (out.resurrected_on_b, out.resurrected_on_a),
+        (0, 0),
+        "deleted keys came back: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_that_starts_over_does_not_send_the_key_its_pass_had_read() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::AfterReset).await;
+    eprintln!("{out:?}");
+    assert_eq!(
+        (out.resurrected_on_b, out.resurrected_on_a),
+        (0, 0),
+        "deleted keys came back: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_pass_held_without_an_eviction_brings_back_no_key_deleted_on_both_owners() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::Control).await;
+    eprintln!("{out:?}");
+    assert_eq!(
+        (out.resurrected_on_b, out.resurrected_on_a),
+        (0, 0),
+        "deleted keys came back: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_pass_stopped_for_a_slow_heartbeat_runs_again_once_one_is_acknowledged() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::SlowHeartbeat).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
+}

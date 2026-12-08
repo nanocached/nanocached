@@ -600,6 +600,17 @@ mod tests {
     }
 
     #[test]
+    fn discovery_silence_limit_is_inside_the_smallest_liveness_timeout() {
+        // Issue #2383: a re-replication pass stops once no heartbeat has
+        // been acknowledged for `DISCOVERY_SILENCE_LIMIT`. That has to come
+        // at least one interval before the three-interval liveness minimum
+        // discovery enforces, so the node stops before discovery can have
+        // evicted it under any accepted timeout.
+        let interval = Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS);
+        assert!(server::DISCOVERY_SILENCE_LIMIT + interval <= 3 * interval);
+    }
+
+    #[test]
     fn port_0_is_refused_with_discovery_in_either_flag_order() {
         for flags in [
             &["--port", "0", "--discovery", "127.0.0.1:8357"],
