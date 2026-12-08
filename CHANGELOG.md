@@ -120,6 +120,15 @@ with its language's adapters.
   queued ahead of it to the full socket before queueing the forward, and the
   leave stopped waiting for it after 2 s. The forward is now queued while
   those replies are written. (#2380)
+- `nanocached-node`: a client that stopped reading held up a decommission
+  and the end of a join's forwarding window for each write it sent while
+  its reply could not be written (up to 10 s): the leaving node waited 2 s,
+  held every other client's writes meanwhile, and then left without
+  waiting for its forwards to the new owners to go out; an old owner did not
+  close its forwarding window for a joiner, which held its own clients'
+  writes until it did. A write now stops
+  counting as in progress once it is applied and its forwards are queued,
+  before its reply is written. (#2380)
 - `nanocached-proxy`: a client connection that pipelined expiring batch
   touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
   the proxy record every key of each later request in the same namespace
