@@ -3253,21 +3253,16 @@ impl ConnStream {
     }
 
     /// Awaits `future`. If replies are queued and it is not done within
-    /// `hold`, they are written while it is still awaited, and it is then
-    /// awaited to the end. Returns how writing the queue went alongside
-    /// `future`'s output: `future` is never dropped part-way, so a write it
-    /// applied is done even when the queue failed to write, and the caller
-    /// still has to forward it before it returns that failure (issue
-    /// #2279).
+    /// `hold`, they are written first, and it is then awaited to the end.
+    /// Returns how writing the queue went alongside `future`'s output:
+    /// `future` is never dropped part-way, so a write it applied is done
+    /// even when the queue failed to write, and the caller still has to
+    /// forward it before it returns that failure (issue #2279).
     ///
-    /// The write and `future` are polled together, not one after the
-    /// other (issue #2375). A client that does not read keeps the write
-    /// pending for up to `WRITE_TIMEOUT`, and `future` may hold something
-    /// other connections wait for: `refresh_published_roster` holds the
-    /// node-wide `RosterRefresh::in_flight` lock, and its own
-    /// `ROSTER_REFRESH_TIMEOUT` runs only while it is polled. Left parked
-    /// behind the write, it held every other connection's refresh for the
-    /// write's timeout instead of the fetch's.
+    /// `future` is not polled while the queue is written, so a budget
+    /// charge or a fence entry it makes completes only once the queue is
+    /// out. A future that already holds something other
+    /// connections wait for goes through `wait_for_polling` instead.
     async fn wait_for<F: Future>(
         &mut self,
         hold: Duration,
@@ -3284,6 +3279,36 @@ impl ConnStream {
         if !hold.is_zero()
             && let Ok(output) = timeout(hold, future.as_mut()).await
         {
+            return (Ok(()), output);
+        }
+        let flushed = self.flush().await;
+        (flushed, future.await)
+    }
+
+    /// `wait_for`, except that `future` goes on being polled while the
+    /// queue is written (issue #2375). For a roster refresh
+    /// (`wrong_node_refreshed`) only: `refresh_published_roster` holds the
+    /// node-wide `RosterRefresh::in_flight` lock across its fetch, and its
+    /// `ROSTER_REFRESH_TIMEOUT` runs only while it is polled. Parked behind
+    /// a write to a client that does not read, it held every other
+    /// connection's refresh for up to `WRITE_TIMEOUT` instead of the
+    /// fetch's timeout. The refresh takes nothing the write could be
+    /// waiting on, so it may finish first. The other futures stay with
+    /// `wait_for`: a fence entry completed during a stuck write would
+    /// count the write as in flight for as long as it is stuck, which a
+    /// join window's close or a leave waits for, and a budget charge is
+    /// kept behind the write that releases the queue's own charge (issue
+    /// #2278).
+    async fn wait_for_polling<F: Future>(
+        &mut self,
+        hold: Duration,
+        future: F,
+    ) -> (io::Result<()>, F::Output) {
+        let mut future = std::pin::pin!(future);
+        if self.queued.is_empty() {
+            return (Ok(()), future.await);
+        }
+        if let Ok(output) = timeout(hold, future.as_mut()).await {
             return (Ok(()), output);
         }
         tokio::join!(self.flush(), future)
@@ -4565,7 +4590,10 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && {
                         let (flushed, wrong) = stream
-                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .wait_for_polling(
+                                REPLY_QUEUE_HOLD,
+                                wrong_node_refreshed(node_context, &key),
+                            )
                             .await;
                         flushed?;
                         wrong
@@ -4891,7 +4919,10 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && {
                         let (flushed, wrong) = stream
-                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .wait_for_polling(
+                                REPLY_QUEUE_HOLD,
+                                wrong_node_refreshed(node_context, &key),
+                            )
                             .await;
                         flushed?;
                         wrong
@@ -5234,7 +5265,10 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && {
                         let (flushed, wrong) = stream
-                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .wait_for_polling(
+                                REPLY_QUEUE_HOLD,
+                                wrong_node_refreshed(node_context, &key),
+                            )
                             .await;
                         flushed?;
                         wrong
@@ -21489,7 +21523,7 @@ mod tests {
         // Fill the node's send buffer and the client's receive buffer until
         // the kernel takes no more, whatever their sizes (Linux loopback
         // buffers are several MiB): any write the queue makes now blocks.
-        let (_client, server) = tcp_pair_with_small_client_buffer().await;
+        let (mut client, server) = tcp_pair_with_small_client_buffer().await;
         let chunk = vec![b'x'; 64 * 1024];
         let mut filled = 0;
         let mut stalled = 0;
@@ -21515,7 +21549,7 @@ mod tests {
             let node_context = Arc::clone(&node_context);
             tokio::spawn(async move {
                 let (flushed, ()) = stream
-                    .wait_for(REPLY_QUEUE_HOLD, refresh_published_roster(&node_context))
+                    .wait_for_polling(REPLY_QUEUE_HOLD, refresh_published_roster(&node_context))
                     .await;
                 flushed
             })
@@ -21542,8 +21576,26 @@ mod tests {
             1,
             "the second refresh shared the first's fetch"
         );
+        assert!(
+            node_context.latest_published.lock().unwrap().is_some(),
+            "the parked refresh finished its fetch"
+        );
         assert!(!parked.is_finished(), "the queue write is still stuck");
-        parked.abort();
+
+        // The write was held by the full socket alone: once the client
+        // reads, the queued reply arrives behind the filler and the parked
+        // wait returns.
+        let mut received = vec![0_u8; filled + 2];
+        timeout(Duration::from_secs(5), client.read_exact(&mut received))
+            .await
+            .expect("the client drains the socket")
+            .unwrap();
+        assert_eq!(&received[filled..], b"S\n");
+        timeout(Duration::from_secs(5), parked)
+            .await
+            .expect("the queue write completes once the client reads")
+            .unwrap()
+            .unwrap();
         serving.abort();
     }
 
