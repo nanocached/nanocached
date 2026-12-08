@@ -3331,6 +3331,11 @@ impl ConnStream {
     /// `future` is never dropped part-way, so a write it applied is done
     /// even when the queue failed to write, and the caller still has to
     /// forward it before it returns that failure (issue #2279).
+    ///
+    /// `future` is not polled while the queue is written, so a budget
+    /// charge or a fence entry it makes completes only once the queue is
+    /// out. A future that already holds something other
+    /// connections wait for goes through `wait_for_polling` instead.
     async fn wait_for<F: Future>(
         &mut self,
         hold: Duration,
@@ -3351,6 +3356,35 @@ impl ConnStream {
         }
         let flushed = self.flush().await;
         (flushed, future.await)
+    }
+
+    /// `wait_for`, except that `future` goes on being polled while the
+    /// queue is written (issue #2375). For a roster refresh
+    /// (`wrong_node_refreshed`) only: `refresh_published_roster` holds the
+    /// node-wide `RosterRefresh::in_flight` lock across its fetch, and its
+    /// `ROSTER_REFRESH_TIMEOUT` runs only while it is polled. Parked behind
+    /// a write to a client that does not read, it held every other
+    /// connection's refresh for up to `WRITE_TIMEOUT` instead of the
+    /// fetch's timeout. The refresh takes nothing the write could be
+    /// waiting on, so it may finish first. The other futures stay with
+    /// `wait_for`: a fence entry completed during a stuck write would
+    /// count the write as in flight for as long as it is stuck, which a
+    /// join window's close or a leave waits for, and a budget charge is
+    /// kept behind the write that releases the queue's own charge (issue
+    /// #2278).
+    async fn wait_for_polling<F: Future>(
+        &mut self,
+        hold: Duration,
+        future: F,
+    ) -> (io::Result<()>, F::Output) {
+        let mut future = std::pin::pin!(future);
+        if self.queued.is_empty() {
+            return (Ok(()), future.await);
+        }
+        if let Ok(output) = timeout(hold, future.as_mut()).await {
+            return (Ok(()), output);
+        }
+        tokio::join!(self.flush(), future)
     }
 }
 
@@ -4629,7 +4663,10 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && {
                         let (flushed, wrong) = stream
-                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .wait_for_polling(
+                                REPLY_QUEUE_HOLD,
+                                wrong_node_refreshed(node_context, &key),
+                            )
                             .await;
                         flushed?;
                         wrong
@@ -4955,7 +4992,10 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && {
                         let (flushed, wrong) = stream
-                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .wait_for_polling(
+                                REPLY_QUEUE_HOLD,
+                                wrong_node_refreshed(node_context, &key),
+                            )
                             .await;
                         flushed?;
                         wrong
@@ -5306,7 +5346,10 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && {
                         let (flushed, wrong) = stream
-                            .wait_for(REPLY_QUEUE_HOLD, wrong_node_refreshed(node_context, &key))
+                            .wait_for_polling(
+                                REPLY_QUEUE_HOLD,
+                                wrong_node_refreshed(node_context, &key),
+                            )
                             .await;
                         flushed?;
                         wrong
@@ -21553,6 +21596,107 @@ mod tests {
                 .as_ref()
                 .is_some_and(|m| m.ring.route(&key(b"any")) != "a")
         );
+        serving.abort();
+    }
+
+    /// Issue #2375: a roster refresh a hot-path frame waits on behind a
+    /// queued reply keeps running while the queue is written. The client
+    /// reads nothing and its socket is full, so the write stays pending
+    /// (up to `WRITE_TIMEOUT`); the refresh holds the node-wide refresh
+    /// lock meanwhile. It used to be parked until the write ended, and a
+    /// second connection's refresh waited on that lock for seconds rather
+    /// than for the one fetch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_roster_refresh_parked_behind_a_stuck_queue_write_does_not_hold_other_refreshes() {
+        let roster = vec![("b", "127.0.0.1:1", "tk-b"), ("c", "127.0.0.1:2", "tk-c")];
+        let (discovery_addr, asks, serving) =
+            fake_discovery_serving_views(roster.clone(), roster, 2, Duration::from_millis(50))
+                .await;
+        let mut node_context = test_node_context(
+            "c",
+            "tk-c",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.discovery_addr = discovery_addr;
+        let node_context = Arc::new(node_context);
+
+        // Fill the node's send buffer and the client's receive buffer until
+        // the kernel takes no more, whatever their sizes (Linux loopback
+        // buffers are several MiB): any write the queue makes now blocks.
+        let (mut client, server) = tcp_pair_with_small_client_buffer().await;
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut filled = 0;
+        let mut stalled = 0;
+        while stalled < 3 {
+            match server.try_write(&chunk) {
+                Ok(n) => {
+                    filled += n;
+                    stalled = 0;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Let a delayed window update or buffer growth land.
+                    stalled += 1;
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("filling the socket: {e}"),
+            }
+        }
+        assert!(filled > 0);
+        let mut stream = ConnStream::new(ServerStream::Plain(server));
+        stream.queued.extend_from_slice(b"S\n");
+
+        let parked = {
+            let node_context = Arc::clone(&node_context);
+            tokio::spawn(async move {
+                let (flushed, ()) = stream
+                    .wait_for_polling(REPLY_QUEUE_HOLD, refresh_published_roster(&node_context))
+                    .await;
+                flushed
+            })
+        };
+        // The refresh has taken the lock and its fetch is under way; the
+        // queue write is stuck behind the full socket.
+        sleep(Duration::from_millis(10)).await;
+        assert!(!parked.is_finished(), "the queue write is stuck");
+
+        let started = Instant::now();
+        timeout(
+            Duration::from_secs(1),
+            refresh_published_roster(&node_context),
+        )
+        .await
+        .expect("a second refresh waits for the fetch, not the stuck write");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            asks.load(Ordering::SeqCst),
+            1,
+            "the second refresh shared the first's fetch"
+        );
+        assert!(
+            node_context.latest_published.lock().unwrap().is_some(),
+            "the parked refresh finished its fetch"
+        );
+        assert!(!parked.is_finished(), "the queue write is still stuck");
+
+        // The write was held by the full socket alone: once the client
+        // reads, the queued reply arrives behind the filler and the parked
+        // wait returns.
+        let mut received = vec![0_u8; filled + 2];
+        timeout(Duration::from_secs(5), client.read_exact(&mut received))
+            .await
+            .expect("the client drains the socket")
+            .unwrap();
+        assert_eq!(&received[filled..], b"S\n");
+        timeout(Duration::from_secs(5), parked)
+            .await
+            .expect("the queue write completes once the client reads")
+            .unwrap()
+            .unwrap();
         serving.abort();
     }
 

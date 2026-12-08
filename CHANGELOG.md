@@ -105,6 +105,21 @@ with its language's adapters.
   simulated run). A joiner that drops an abandoned attempt now joins again
   under a new membership token, and refuses whatever any source of the
   earlier attempt still sends. (#2374)
+- `nanocached-node`: a pipelining client that stopped reading could hold up
+  every other connection's misrouted `get`, `set` and `delete` for up to
+  10 s. When one of its requests made the node ask discovery for the
+  current node list, that ask was paused while the node tried to write the
+  replies queued ahead of it to the full socket, and other connections that
+  needed the same ask waited for it instead of for the usual at most 1 s.
+  The ask now runs while the replies are written. (#2375)
+- `nanocached-proxy`: a client connection that pipelined expiring batch
+  touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
+  the proxy record every key of each later request in the same namespace
+  once per such touch still in flight, in the connection's reader. 255 of
+  them in flight followed by one 40,000-key `y` took over a second and 12
+  million entries (200,000 keys: about 8 s and 53 million). Each later
+  request now visits those touches once and records only the keys they
+  carry; the same case takes milliseconds and records nothing. (#2376)
 - `tests/e2e`: the oracle scripts kept the first `--max-examples` examples of
   any kind, so a frequent accepted kind could fill the list before a rare
   failing one, and a failed check named no key. They now keep the first
