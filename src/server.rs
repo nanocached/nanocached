@@ -25082,6 +25082,25 @@ mod tests {
         Touch,
     }
 
+    /// Writes to `server` until it blocks: the peer does not read, so every
+    /// later write to it blocks too.
+    async fn fill_until_blocked(server: &TcpStream) {
+        for size in [64 * 1024, 4096, 256, 1] {
+            let chunk = vec![b'x'; size];
+            let mut stalls = 0;
+            while stalls < 3 {
+                match server.try_write(&chunk) {
+                    Ok(_) => stalls = 0,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        stalls += 1;
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => panic!("filling the client's socket: {error}"),
+                }
+            }
+        }
+    }
+
     /// Issues #2380 and #2289: a leaving node's write from a client that
     /// has stopped reading. The client's socket is full, so the write's
     /// reply cannot go out for up to `WRITE_TIMEOUT`. For an `S` or `D`, a
@@ -25102,7 +25121,7 @@ mod tests {
     ///   and kept an old owner's join window open (`wait_for_writes_past`).
     ///
     /// A probe write pipelined behind the write shows the arm is still
-    /// stuck throughout: it is not applied.
+    /// stuck once the guards are released: it is not applied.
     async fn stalled_client_write_releases_the_fences_once_forwarded(write: StalledWrite) {
         // The leaver's cache, behind a relay that holds every `Set` and
         // `Delete` past `REPLY_QUEUE_HOLD`, so the arm writes the queue.
@@ -25182,20 +25201,7 @@ mod tests {
         // The client's socket is full before it sends anything, so every
         // write of the node's to it blocks.
         let (mut client, server) = tcp_pair_with_small_client_buffer().await;
-        for size in [64 * 1024, 4096, 256, 1] {
-            let chunk = vec![b'x'; size];
-            let mut stalls = 0;
-            while stalls < 3 {
-                match server.try_write(&chunk) {
-                    Ok(_) => stalls = 0,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        stalls += 1;
-                        sleep(Duration::from_millis(10)).await;
-                    }
-                    Err(error) => panic!("filling the client's socket: {error}"),
-                }
-            }
-        }
+        fill_until_blocked(&server).await;
         let (forward_tx, mut forward_rx) = mpsc::channel::<MigrationTask>(16);
         let forward_relay = tokio::spawn(async move {
             while let Some(task) = forward_rx.recv().await {
@@ -25296,6 +25302,14 @@ mod tests {
             0,
             "the write's fence guard was held after its forward was queued"
         );
+        // The write's arm is still stuck on the client's socket: the probe
+        // behind it is not applied. Checked before the leave, after which
+        // the probe would be refused `W` whether the arm was stuck or not.
+        assert!(
+            matches!(local(&probe).await, Response::NotFound),
+            "the write's arm was meant to be stuck on the client's full socket"
+        );
+        assert!(!connection_task.is_finished());
 
         // An old owner closing a join window waits for the writes past the
         // fence; this one is done.
@@ -25348,14 +25362,6 @@ mod tests {
         );
         assert!(fence.has_left());
 
-        // The write's arm was stuck on the client's socket all along: the
-        // probe behind it is not applied.
-        assert!(
-            matches!(local(&probe).await, Response::NotFound),
-            "the write's arm was meant to be stuck on the client's full socket"
-        );
-        assert!(!connection_task.is_finished());
-
         connection_task.abort();
         forward_relay.abort();
         peer_task.abort();
@@ -25376,6 +25382,293 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_leaving_nodes_touch_releases_its_fences_while_a_stalled_clients_reply_is_stuck() {
         stalled_client_write_releases_the_fences_once_forwarded(StalledWrite::Touch).await;
+    }
+
+    /// Issue #2380 follow-up: a fenced `S` or `D` for a key the node does
+    /// not own under its adopted ring asks discovery for the published
+    /// roster first (`wrong_node_refreshed`), under the write's fence
+    /// guards. With a reply queued for a client that has stopped reading,
+    /// a refresh slower than `REPLY_QUEUE_HOLD` writes the queue, and the
+    /// arm used to wait for that write (up to `WRITE_TIMEOUT`) before it
+    /// applied or refused the write, with the guards held: the leave
+    /// waited out `LEAVE_FENCE_HOLD` and an old owner's join window stayed
+    /// open, as for issue #2380's stuck reply.
+    ///
+    /// `served`: the published roster gives the leaver the key, so the
+    /// write is applied and forwarded to the entrant; otherwise it is
+    /// refused `W`. Either way the guards must be released as soon as
+    /// that is done, while the queue's write is still stuck.
+    async fn slow_refresh_releases_the_fences_while_a_stalled_clients_queue_is_stuck(
+        write: StalledWrite,
+        served: bool,
+    ) {
+        let (request_tx, cache_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(cache_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let (frames, peer_task) = spawn_recording_peer(peer_listener);
+
+        // The leaver adopted a ring that still lists "other"; discovery
+        // publishes the leave's `before_ring`, without it.
+        let adopted = membership_of(&["leaver", "peer", "other"], 1);
+        let before_ring = Arc::new(HashRing::new(vec![
+            "leaver".to_string(),
+            "peer".to_string(),
+        ]));
+        let after_ring = Arc::new(HashRing::new(vec!["peer".to_string()]));
+        let names = (0u32..10_000).map(|index| format!("key-{index}"));
+        let leavers = |name: &String| adopted.ring.is_owner(&key(name.as_bytes()), "leaver", 1);
+        let mut leavers_keys = names.clone().filter(leavers);
+        let big = leavers_keys.next().expect("a key the leaver owns");
+        let probe = leavers_keys.next().expect("a second key the leaver owns");
+        // Wrong-node under the adopted ring either way; the leaver's under
+        // the published one only when `served`.
+        let written = names
+            .clone()
+            .find(|name| {
+                !leavers(name) && before_ring.is_owner(&key(name.as_bytes()), "leaver", 1) == served
+            })
+            .expect("a key to write");
+        let mut seeded = vec![(big.clone(), Bytes::from(vec![b'b'; 60 * 1024]))];
+        if write == StalledWrite::Delete {
+            seeded.push((written.clone(), Bytes::from_static(b"v0")));
+        }
+        for (name, value) in seeded {
+            execute_command(
+                &request_tx,
+                Command::Set {
+                    key: key(name.as_bytes()),
+                    value,
+                    ttl: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        // Slower than `REPLY_QUEUE_HOLD`, well within
+        // `ROSTER_REFRESH_TIMEOUT`.
+        let published = vec![
+            ("leaver", "127.0.0.1:1", "tk"),
+            ("peer", "127.0.0.1:2", "tk"),
+        ];
+        let (discovery_addr, asks, discovery_task) = fake_discovery_serving_views(
+            published.clone(),
+            published,
+            1,
+            Duration::from_millis(50),
+        )
+        .await;
+        let mut node_context = test_node_context(
+            "leaver",
+            "tok-leaver",
+            Arc::new(Mutex::new(Some(adopted))),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.discovery_addr = discovery_addr;
+        node_context.request_tx = request_tx.clone();
+        node_context.leaving = Arc::new(Mutex::new(Some(LeaveState {
+            before_ring,
+            after_ring,
+            replication: 1,
+            addresses: HashMap::from([("peer".to_string(), peer_addr)]),
+            tokens: HashMap::from([("peer".to_string(), "tok-peer".to_string())]),
+            connections: Mutex::new(HashMap::new()),
+        })));
+        let fence = Arc::clone(&node_context.leave_fence);
+        let latest_published = Arc::clone(&node_context.latest_published);
+        let leaver = node_context.clone();
+        let forward_queues = Arc::new(ForwardQueues::default());
+
+        let (mut client, server) = tcp_pair_with_small_client_buffer().await;
+        fill_until_blocked(&server).await;
+        let (forward_tx, mut forward_rx) = mpsc::channel::<MigrationTask>(16);
+        let forward_relay = tokio::spawn(async move {
+            while let Some(task) = forward_rx.recv().await {
+                tokio::spawn(task);
+            }
+        });
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connection_task = tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx.clone(),
+            ConnectionConfig {
+                idle_timeout: Duration::from_secs(60),
+                auth_secret: None,
+                tls_acceptor: None,
+                node_context: Some(node_context),
+                migration_tx: mpsc::channel(1).0,
+                forward_tx,
+                forward_queues: Arc::clone(&forward_queues),
+                in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
+            },
+            shutdown_rx,
+        ));
+        // The `G`'s 60 KiB reply is queued; the write behind it in the
+        // same read then waits on the refresh past `REPLY_QUEUE_HOLD`, and
+        // the queue is written. The probe comes last.
+        let frames_sent = match write {
+            StalledWrite::Set => {
+                format!("G {}\n{big}S {} 2\n{written}v1", big.len(), written.len())
+            }
+            StalledWrite::Delete => format!("G {}\n{big}D {}\n{written}", big.len(), written.len()),
+            StalledWrite::Touch => unreachable!("a touch writes the queue before its fence"),
+        };
+        client
+            .write_all(format!("{frames_sent}S {} 2\n{probe}pv", probe.len()).as_bytes())
+            .await
+            .unwrap();
+
+        let local = |name: &str| {
+            let request_tx = request_tx.clone();
+            let name = name.to_string();
+            async move {
+                execute_command(
+                    &request_tx,
+                    Command::Get {
+                        key: key(name.as_bytes()),
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let refreshed = timeout(Duration::from_secs(2), async {
+            while latest_published.lock().unwrap().is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(refreshed.is_ok(), "the write did not refresh the roster");
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+
+        let released = timeout(Duration::from_secs(1), async {
+            while fence.in_flight.load(Ordering::SeqCst) != 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            released.is_ok(),
+            "the write's fence guard was held through the queue's write after the refresh"
+        );
+        let applied = match (write, local(&written).await) {
+            (StalledWrite::Set, Response::Value(value)) => value.as_ref() == b"v1",
+            (StalledWrite::Delete, Response::NotFound) => true,
+            _ => false,
+        };
+        assert_eq!(
+            applied, served,
+            "the write was to be applied exactly when the published roster gave the key"
+        );
+        if served {
+            let expected: &[u8] = if write == StalledWrite::Delete {
+                b"u "
+            } else {
+                b"U "
+            };
+            let forwarded = timeout(Duration::from_secs(1), async {
+                loop {
+                    if frames.lock().unwrap().iter().any(|frame| {
+                        frame.starts_with(expected)
+                            && frame
+                                .windows(written.len())
+                                .any(|window| window == written.as_bytes())
+                    }) {
+                        return;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                forwarded.is_ok(),
+                "the applied write was not forwarded to the entrant"
+            );
+        }
+        // The write's arm is still stuck on the client's socket: the probe
+        // behind it is not applied.
+        assert!(
+            matches!(local(&probe).await, Response::NotFound),
+            "the write's arm was meant to be stuck on the client's full socket"
+        );
+        assert!(!connection_task.is_finished());
+
+        assert!(
+            timeout(Duration::from_millis(500), fence.wait_for_writes_past())
+                .await
+                .is_ok(),
+            "closing a join window waited for the write"
+        );
+
+        let started = Instant::now();
+        let leaving = tokio::spawn({
+            let leaver = leaver.clone();
+            let forward_queues = Arc::clone(&forward_queues);
+            async move {
+                let mut shutdown_rx = watch::channel(false).1;
+                fence_and_leave(
+                    &leaver,
+                    &[],
+                    &forward_queues,
+                    Instant::now() + Duration::from_secs(60),
+                    &mut shutdown_rx,
+                )
+                .await;
+            }
+        });
+        timeout(Duration::from_secs(5), leaving)
+            .await
+            .expect("the leave is bounded")
+            .unwrap();
+        assert!(
+            started.elapsed() < LEAVE_FENCE_HOLD / 2,
+            "the leave waited {:?} for the write",
+            started.elapsed()
+        );
+        assert!(fence.has_left());
+
+        connection_task.abort();
+        forward_relay.abort();
+        discovery_task.abort();
+        peer_task.abort();
+        cache_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_set_after_a_slow_refresh_releases_its_fences_while_the_queue_is_stuck() {
+        slow_refresh_releases_the_fences_while_a_stalled_clients_queue_is_stuck(
+            StalledWrite::Set,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_served_set_after_a_slow_refresh_releases_its_fences_while_the_queue_is_stuck() {
+        slow_refresh_releases_the_fences_while_a_stalled_clients_queue_is_stuck(
+            StalledWrite::Set,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_delete_after_a_slow_refresh_releases_its_fences_while_the_queue_is_stuck() {
+        slow_refresh_releases_the_fences_while_a_stalled_clients_queue_is_stuck(
+            StalledWrite::Delete,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_served_delete_after_a_slow_refresh_releases_its_fences_while_the_queue_is_stuck() {
+        slow_refresh_releases_the_fences_while_a_stalled_clients_queue_is_stuck(
+            StalledWrite::Delete,
+            true,
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
