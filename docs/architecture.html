@@ -429,7 +429,7 @@ shared storage:</p>
   keeps handoffs simple, and so does the re-replication that follows a
   member&rsquo;s eviction: nodes adopt only the primary&rsquo;s node list,
   and a pass in progress stops once the primary has not acknowledged the
-  node for 10 s (see the accepted behaviour below).</li>
+  node for 12 s (see the accepted behaviour below).</li>
   <li>A restarted replica answers <code>B</code> (busy) during a startup
   grace while live members re-announce, so clients never bootstrap from
   a half-recovered list; SDKs skip a busy replica like a dead one. A
@@ -820,8 +820,9 @@ here.</p>
   learnt of it yet, sees none of the deletes clients send the remaining
   owners, which keep no tombstone for them; so a pass stops before its
   next copy once the primary discovery has acknowledged no heartbeat of
-  the node for 10 s (the smallest liveness timeout discovery accepts, less
-  one heartbeat interval), and stops when the node learns of the eviction
+  the node for 12 s (3 s inside the smallest liveness timeout discovery
+  accepts, and more than one lost heartbeat ack, which the node redials at
+  once, takes), and stops when the node learns of the eviction
   and starts over. A node that was only slow to heartbeat runs the pass
   again, with the same forwarding window, after the primary acknowledges
   its next heartbeat. A standby replica&rsquo;s acknowledgement does not

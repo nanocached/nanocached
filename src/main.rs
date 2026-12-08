@@ -600,14 +600,18 @@ mod tests {
     }
 
     #[test]
-    fn discovery_silence_limit_is_inside_the_smallest_liveness_timeout() {
+    fn discovery_silence_limit_tolerates_one_lost_ack_inside_the_liveness_minimum() {
         // Issue #2383: a re-replication pass stops once no heartbeat has
-        // been acknowledged for `DISCOVERY_SILENCE_LIMIT`. That has to come
-        // at least one interval before the three-interval liveness minimum
-        // discovery enforces, so the node stops before discovery can have
-        // evicted it under any accepted timeout.
+        // been acknowledged for `DISCOVERY_SILENCE_LIMIT`. One lost ack is
+        // given up on an interval plus `HEARTBEAT_EXCHANGE_TIMEOUT` after
+        // the last acknowledged heartbeat was sent, and redialed at once:
+        // the limit leaves room past that for the redial's heartbeat to be
+        // acknowledged. And it stays 3 s inside the three-interval liveness
+        // minimum discovery enforces, for a copy on its way when it passes.
         let interval = Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS);
-        assert!(server::DISCOVERY_SILENCE_LIMIT + interval <= 3 * interval);
+        let one_lost_ack = interval + server::HEARTBEAT_EXCHANGE_TIMEOUT;
+        assert!(server::DISCOVERY_SILENCE_LIMIT >= one_lost_ack + Duration::from_secs(2));
+        assert!(server::DISCOVERY_SILENCE_LIMIT + Duration::from_secs(3) <= 3 * interval);
     }
 
     #[test]

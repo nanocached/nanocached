@@ -112,9 +112,10 @@ with its language's adapters.
   meantime (73 of 200 deleted keys, in a simulated run); after learning of
   the eviction and starting over, it could still send the one key the pass
   had read. The pass now stops before any send once the primary discovery
-  has acknowledged no heartbeat for 10 s (discovery's smallest liveness
-  timeout less one heartbeat interval), and is stopped when the node starts
-  over. A node that was only slow to heartbeat, and not evicted, runs the
+  has acknowledged no heartbeat for 12 s (3 s inside discovery's smallest
+  liveness timeout, and long enough that one lost heartbeat ack, which the
+  node redials at once, does not stop it), and is stopped when the node
+  starts over, including a pass that was still fetching its node list. A node that was only slow to heartbeat, and not evicted, runs the
   pass again, relaying the deletes made meanwhile as the stopped pass did,
   after the primary acknowledges its next heartbeat. A standby replica's
   acknowledgement does not count, as each replica evicts on its own: a pass

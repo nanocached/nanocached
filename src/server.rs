@@ -1966,18 +1966,35 @@ impl DrainState {
 /// copies. Discovery evicts a node it has not heard from for its
 /// `--liveness-timeout`, which only discovery knows: the node is not told
 /// the value. Discovery refuses a timeout shorter than three heartbeat
-/// intervals (15 s, also the default), so this is that minimum less one
-/// interval (5 s) of margin, for the copy's way to its target and for the
-/// two clocks' rates: a node within it cannot have been evicted under any
-/// timeout discovery accepts. A larger configured timeout only makes the
-/// stop come earlier than needed; the pass is run again once a heartbeat is
-/// acknowledged (`DiscoveryContact::pass_stopped`).
+/// intervals, 15 s with the node's 5 s interval (also the default), and
+/// records a heartbeat no earlier than the node sent it, so a node whose
+/// last acknowledged heartbeat was sent less than 15 s ago cannot have been
+/// evicted under any timeout discovery accepts.
+///
+/// The bound, from the send time `t` of the last acknowledged heartbeat:
+///
+/// - The next heartbeat goes out at `t` + 5 s (the interval). If its ack is
+///   lost, the exchange is given up at `t` + 10 s
+///   (`HEARTBEAT_EXCHANGE_TIMEOUT`, 5 s) and the node redials at once
+///   (issue #2253): dial, register with `P`, and send a heartbeat right
+///   away. That heartbeat's ack makes the silence end a little after
+///   `t` + 10 s. 12 s leaves 2 s for that redial, so one lost ack does not
+///   stop a pass, which would then list and send every key again.
+/// - Two lost acks in a row, or a redial that does not get through, keep
+///   the node silent past `t` + 12 s, and the pass stops there.
+/// - 12 s is 3 s inside the 15 s minimum. The check comes right before each
+///   copy is sent, so that margin is for a copy already on its way when the
+///   limit passes, and for the two clocks' rates.
+///
+/// A larger configured timeout only makes the stop come earlier than
+/// needed; the pass is run again once a heartbeat is acknowledged
+/// (`DiscoveryContact::pass_stopped`).
 ///
 /// A constant, like `HEARTBEAT_EXCHANGE_TIMEOUT`, not derived from the
 /// configured interval: tests run the loop on a 20 ms interval.
-/// `discovery_silence_limit_is_inside_the_smallest_liveness_timeout`
-/// (src/main.rs) ties it to the node's interval.
-pub(crate) const DISCOVERY_SILENCE_LIMIT: Duration = Duration::from_secs(10);
+/// `discovery_silence_limit_tolerates_one_lost_ack_inside_the_liveness_minimum`
+/// (src/main.rs) ties it to the node's interval and exchange timeout.
+pub(crate) const DISCOVERY_SILENCE_LIMIT: Duration = Duration::from_secs(12);
 
 /// Issue #2383: this node's own view of whether discovery may have evicted
 /// it. An evicted node learns of it only on its next contact with the
@@ -2026,6 +2043,16 @@ struct DiscoveryContact {
     /// change. Cleared by `reset_to_fresh_joiner`, whose node has nothing
     /// left to send.
     pass_stopped: AtomicBool,
+    /// How many times the node has started over (`reset_to_fresh_joiner`),
+    /// bumped under the `active_rereplication` lock. A pass or rerun reads
+    /// it when it is queued, and one queued before a reset belongs to the
+    /// old membership: once it sees the count moved, it neither installs
+    /// itself, parks a ring change, nor flags a rerun.
+    resets: AtomicU64,
+    /// A re-replication roster fetch failed and was logged, and none has
+    /// succeeded since: a discovery that keeps refusing the fetch would
+    /// otherwise log one line per heartbeat interval through the reruns.
+    fetch_failure_logged: AtomicBool,
 }
 
 impl DiscoveryContact {
@@ -2045,12 +2072,28 @@ impl DiscoveryContact {
     /// yet. The old time would stop the first pass of that membership for a
     /// silence that ended with its promotion, which can follow a long wait
     /// in `J`.
+    ///
+    /// Call with the `active_rereplication` lock held, so that a pass
+    /// checking `resets` under that lock sees the reset whole.
     fn forget(&self) {
         *self
             .last_acked_heartbeat_sent
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         self.pass_stopped.store(false, Ordering::SeqCst);
+        self.fetch_failure_logged.store(false, Ordering::SeqCst);
+        self.resets.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// See `resets`.
+    fn resets(&self) -> u64 {
+        self.resets.load(Ordering::SeqCst)
+    }
+
+    /// A re-replication roster fetch failed: whether it is the first since
+    /// the last that succeeded, and so to be logged.
+    fn first_fetch_failure(&self) -> bool {
+        !self.fetch_failure_logged.swap(true, Ordering::SeqCst)
     }
 
     /// Whether the last acknowledged heartbeat was sent longer ago than
@@ -6927,15 +6970,21 @@ async fn reset_to_fresh_joiner(node_context: &NodeContext) {
     // abort unwinds marks and rings the reset has already dropped, and
     // what it may still send goes to a joiner whose token the abandon of
     // that join replaces (`MembershipToken`).
-    if let Some(active) = node_context
-        .active_rereplication
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
+    //
+    // A pass or rerun already queued, still fetching its roster or waiting,
+    // is not in the slot yet: `forget` bumps the reset count under the same
+    // lock, and such a pass checks it under that lock before it installs
+    // itself, parks a ring change or flags a rerun.
     {
-        active.abort_requested.store(true, Ordering::SeqCst);
+        let mut slot = node_context
+            .active_rereplication
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = slot.take() {
+            active.abort_requested.store(true, Ordering::SeqCst);
+        }
+        node_context.discovery_contact.forget();
     }
-    node_context.discovery_contact.forget();
     for ring in [&node_context.known_ring, &node_context.latest_published] {
         *ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
@@ -7304,28 +7353,6 @@ async fn register_with_discovery(
                             // is scheduled below, once this ack's roster
                             // has been adopted.
                             let mut departed_ring: Option<Arc<HashRing>> = None;
-                            // Issue #2383: a pass stopped because no
-                            // heartbeat had been acknowledged for
-                            // `DISCOVERY_SILENCE_LIMIT`, and this one was:
-                            // discovery still lists the node under its
-                            // token, so the cluster has not moved on
-                            // without it (a node discovery answers `G`
-                            // starts over instead). Its ring changes are
-                            // still owed. A pass this tick queues takes them
-                            // over, and sets the flag again if its roster
-                            // fetch fails; otherwise
-                            // `rerun_stopped_rereplication` runs them below.
-                            // Only the primary's acknowledgement counts: see
-                            // `DiscoveryContact`. Not while draining: the
-                            // drain hands the keys off itself.
-                            let takes_over_stopped = matches!(role, DiscoveryRole::Primary(_))
-                                && !is_leaving(&node_context)
-                                && node_context
-                                    .discovery_contact
-                                    .pass_stopped
-                                    .swap(false, Ordering::SeqCst);
-                            // Whether this tick queued a pass.
-                            let mut queued_pass = false;
                             if let Some((joiner, identity)) = pending_joiner.as_ref() {
                                 let verdict = tokio::select! {
                                     _ = shutdown_rx.changed() => return,
@@ -7354,6 +7381,35 @@ async fn register_with_discovery(
                                     _ => break,
                                 }
                             }
+
+                            // Issue #2383: a pass stopped because no
+                            // heartbeat had been acknowledged for
+                            // `DISCOVERY_SILENCE_LIMIT`, and this one was:
+                            // discovery still lists the node under its
+                            // token, so the cluster has not moved on
+                            // without it (a node discovery answers `G`
+                            // starts over instead). Its ring changes are
+                            // still owed. A pass this tick queues takes them
+                            // over, and sets the flag again if its roster
+                            // fetch fails; otherwise
+                            // `rerun_stopped_rereplication` runs them below.
+                            // Only the primary's acknowledgement counts: see
+                            // `DiscoveryContact`. Not while draining: the
+                            // drain hands the keys off itself.
+                            //
+                            // Taken here, after the verdict: a failed verdict
+                            // read ends the connection above, and a flag
+                            // taken before it was lost. From here to the
+                            // queueing below nothing leaves the tick but a
+                            // shutdown.
+                            let takes_over_stopped = matches!(role, DiscoveryRole::Primary(_))
+                                && !is_leaving(&node_context)
+                                && node_context
+                                    .discovery_contact
+                                    .pass_stopped
+                                    .swap(false, Ordering::SeqCst);
+                            // Whether this tick queued a pass.
+                            let mut queued_pass = false;
 
                             // Issue #61: only the primary's view is
                             // adopted — replicas never reconcile with each
@@ -7512,6 +7568,15 @@ async fn register_with_discovery(
                                              down)"
                                         );
                                     }
+                                } else {
+                                    // No membership view to rerun towards
+                                    // (only a reset clears it, and that
+                                    // clears the flag too): left for a
+                                    // later tick.
+                                    node_context
+                                        .discovery_contact
+                                        .pass_stopped
+                                        .store(true, Ordering::SeqCst);
                                 }
                             }
 
@@ -9553,6 +9618,8 @@ async fn run_migration(
     if let Some(previous_membership) = pre_completion_ring {
         let previous_ring = Arc::clone(&previous_membership.ring);
         if ring_dropped_a_member(&previous_ring, &after_ring) {
+            // Issue #2383: a reset during the fetch drops this pass.
+            let generation = node_context.discovery_contact.resets();
             let (addresses, tokens): (HashMap<String, String>, HashMap<String, String>) =
                 match timeout(
                     OUTBOUND_IO_TIMEOUT,
@@ -9570,7 +9637,7 @@ async fn run_migration(
                              join-flip trigger failed: {error} — giving up on this pass; the \
                              next ring change's pass covers this change too"
                         );
-                        park_rereplication_baseline(&node_context, previous_ring);
+                        park_rereplication_baseline(&node_context, previous_ring, generation);
                         return;
                     }
                     Err(_) => {
@@ -9579,12 +9646,13 @@ async fn run_migration(
                              join-flip trigger timed out — giving up on this pass; the next \
                              ring change's pass covers this change too"
                         );
-                        park_rereplication_baseline(&node_context, previous_ring);
+                        park_rereplication_baseline(&node_context, previous_ring, generation);
                         return;
                     }
                 };
             let task: RereplicationTask = Box::pin(run_superseding_rereplication(
                 node_context.clone(),
+                generation,
                 previous_ring,
                 Arc::clone(&after_ring),
                 replication,
@@ -11556,12 +11624,20 @@ fn rereplication_targets_since(
 /// racing. That preserves the at-most-one-running invariant for any
 /// number of concurrent triggers, since each new state can only ever be
 /// superseded by the one state that actually swapped it out.
+///
+/// Issue #2383: `None`, installing nothing, once the node has started over
+/// since `generation` (`DiscoveryContact::resets`): checked under the slot
+/// lock, which `reset_to_fresh_joiner` holds as it empties the slot and
+/// bumps the count, so a pass of the old membership never lands in the
+/// slot the reset has just emptied.
 fn take_over_rereplication_slot(
     slot: &Arc<Mutex<Option<Arc<ActiveRereplication>>>>,
     state: &Arc<ActiveRereplication>,
-) -> Option<Arc<ActiveRereplication>> {
+    contact: &DiscoveryContact,
+    generation: u64,
+) -> Option<Option<Arc<ActiveRereplication>>> {
     let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    slot.replace(Arc::clone(state))
+    (contact.resets() == generation).then(|| slot.replace(Arc::clone(state)))
 }
 
 /// Issue #266: shared core for both re-replication trigger sites —
@@ -11601,8 +11677,15 @@ fn take_over_rereplication_slot(
 /// state in, in which case `slot` no longer points at `state` and this
 /// is correctly a no-op — clearing would otherwise erase a successor's
 /// still-active state out from under it.
+///
+/// Issue #2383: `generation` is `DiscoveryContact::resets` as it was when
+/// the pass was queued. A pass queued before the node started over belongs
+/// to the old membership: it does not install itself, open its forwarding
+/// window, or flag a rerun.
+#[allow(clippy::too_many_arguments)]
 async fn run_superseding_rereplication(
     node_context: NodeContext,
+    generation: u64,
     before_ring: Arc<HashRing>,
     after_ring: Arc<HashRing>,
     replication: usize,
@@ -11620,7 +11703,14 @@ async fn run_superseding_rereplication(
             &before_ring,
         ))]),
     });
-    let previous = take_over_rereplication_slot(&node_context.active_rereplication, &state);
+    let Some(previous) = take_over_rereplication_slot(
+        &node_context.active_rereplication,
+        &state,
+        &node_context.discovery_contact,
+        generation,
+    ) else {
+        return;
+    };
     // Issue #1522: the rings the aborted run had not finished from, so
     // the keys its change promoted new owners for, and it had not reached,
     // are still covered. The sends are put-if-absent: a key the aborted
@@ -11660,6 +11750,12 @@ async fn run_superseding_rereplication(
         baselines.extend(own.iter().cloned());
         *own = fold_unfinished_baselines(baselines, &node_context.name);
     }
+    // Issue #2383: a reset during the wait above took this run out of the
+    // slot and aborted it; no window for the old membership.
+    if node_context.discovery_contact.resets() != generation {
+        state.done.store(true, Ordering::SeqCst);
+        return;
+    }
     let baselines = state
         .unfinished_baselines
         .lock()
@@ -11682,7 +11778,7 @@ async fn run_superseding_rereplication(
         grace: FORWARDING_GRACE_BASE,
     });
 
-    let completed = run_rereplication(
+    let end = run_rereplication(
         &node_context,
         &baselines,
         &after_ring,
@@ -11693,6 +11789,7 @@ async fn run_superseding_rereplication(
         &mut shutdown_rx,
     )
     .await;
+    let completed = end.completed();
 
     {
         // Stamp this pass's own window only: a later pass may already
@@ -11736,12 +11833,44 @@ async fn run_superseding_rereplication(
         !own.is_empty()
     };
     state.done.store(true, Ordering::SeqCst);
-    if (!unfinished || *shutdown_rx.borrow())
-        && slot
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &state))
-    {
+    let in_slot = slot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &state));
+    if (!unfinished || *shutdown_rx.borrow()) && in_slot {
         *slot = None;
+    }
+    // Issue #2383: flagged only now, with the run done and still under the
+    // slot lock. The rerun the next acknowledged heartbeat queues takes over
+    // only a run that is done (`rerun_stopped_rereplication`); flagged
+    // before, it could find this one still running, return, and leave the
+    // flag cleared. Not when a later pass has taken the slot over (it runs
+    // these ring changes), nor once the node has started over.
+    if end == PassEnd::StoppedForSilence
+        && in_slot
+        && !*shutdown_rx.borrow()
+        && node_context.discovery_contact.resets() == generation
+    {
+        node_context
+            .discovery_contact
+            .pass_stopped
+            .store(true, Ordering::SeqCst);
+    }
+}
+
+/// Issue #2383: flags the rerun of a pass stopped for a silence from
+/// discovery again (`DiscoveryContact::pass_stopped`), unless the node has
+/// started over since `generation`. Under the slot lock, which
+/// `reset_to_fresh_joiner` holds as it clears the flag.
+fn flag_stopped_pass_again(node_context: &NodeContext, generation: u64) {
+    let _slot = node_context
+        .active_rereplication
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if node_context.discovery_contact.resets() == generation {
+        node_context
+            .discovery_contact
+            .pass_stopped
+            .store(true, Ordering::SeqCst);
     }
 }
 
@@ -11753,11 +11882,22 @@ async fn run_superseding_rereplication(
 /// in a run of its own that is already done. Bounded by
 /// `fold_unfinished_baselines`; nothing reschedules a pass from here, the
 /// next ring change does.
-fn park_rereplication_baseline(node_context: &NodeContext, before_ring: Arc<HashRing>) {
+///
+/// Issue #2383: parks nothing, and returns false, once the node has started
+/// over since `generation` (see `take_over_rereplication_slot`): the ring
+/// change belongs to the old membership.
+fn park_rereplication_baseline(
+    node_context: &NodeContext,
+    before_ring: Arc<HashRing>,
+    generation: u64,
+) -> bool {
     let mut slot = node_context
         .active_rereplication
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if node_context.discovery_contact.resets() != generation {
+        return false;
+    }
     match slot.as_ref() {
         Some(current) => {
             let mut own = current
@@ -11776,6 +11916,7 @@ fn park_rereplication_baseline(node_context: &NodeContext, before_ring: Arc<Hash
             }));
         }
     }
+    true
 }
 
 /// Issue #266: the task `register_with_discovery` hands to
@@ -11795,47 +11936,59 @@ fn park_rereplication_baseline(node_context: &NodeContext, before_ring: Arc<Hash
 /// so that the next acknowledged heartbeat runs the stopped pass's changes,
 /// and this one's parked with them (`rerun_stopped_rereplication`), rather
 /// than leaving them until the next ring change.
-async fn spawn_or_supersede_rereplication(
+///
+/// The reset count (`DiscoveryContact::resets`) is read as the future is
+/// made, which the heartbeat tick does as it queues the pass, not when it
+/// first runs: a pass queued before the node started over, and still
+/// waiting for its turn, its fetch or a join handoff when the reset comes,
+/// belongs to the old membership. It then installs nothing, parks nothing
+/// and flags nothing.
+fn spawn_or_supersede_rereplication(
     node_context: NodeContext,
     discovery_addr: String,
     before_ring: Arc<HashRing>,
     after: Arc<Membership>,
     shutdown_rx: watch::Receiver<bool>,
     takes_over_stopped: bool,
-) {
-    let (addresses, tokens) = match fetch_rereplication_roster(&node_context, &discovery_addr).await
-    {
-        Ok(roster) => roster,
-        Err(error) => {
-            eprintln!(
-                "WARN re-replication: fetching the roster with addresses from {discovery_addr} \
-                 {error} — giving up on this pass; the next ring change's pass covers this \
-                 change too"
-            );
-            park_rereplication_baseline(&node_context, before_ring);
-            if takes_over_stopped && node_context.promoted.load(Ordering::SeqCst) {
-                node_context
-                    .discovery_contact
-                    .pass_stopped
-                    .store(true, Ordering::SeqCst);
-            }
-            return;
-        }
-    };
+) -> impl Future<Output = ()> + Send + 'static {
+    let generation = node_context.discovery_contact.resets();
+    async move {
+        let (addresses, tokens) =
+            match fetch_rereplication_roster(&node_context, &discovery_addr).await {
+                Ok(roster) => roster,
+                Err(error) => {
+                    if node_context.discovery_contact.first_fetch_failure() {
+                        write_failure_line(format!(
+                            "WARN re-replication: fetching the roster with addresses from \
+                             {discovery_addr} {error} — giving up on this pass; the next ring \
+                             change's pass covers this change too (further fetch failures are \
+                             not logged until one succeeds)"
+                        ));
+                    }
+                    if park_rereplication_baseline(&node_context, before_ring, generation)
+                        && takes_over_stopped
+                    {
+                        flag_stopped_pass_again(&node_context, generation);
+                    }
+                    return;
+                }
+            };
 
-    wait_for_migration_to_clear(&node_context).await;
+        wait_for_migration_to_clear(&node_context).await;
 
-    let after_ring = Arc::clone(&after.ring);
-    run_superseding_rereplication(
-        node_context,
-        before_ring,
-        after_ring,
-        after.replication,
-        addresses,
-        tokens,
-        shutdown_rx,
-    )
-    .await;
+        let after_ring = Arc::clone(&after.ring);
+        run_superseding_rereplication(
+            node_context,
+            generation,
+            before_ring,
+            after_ring,
+            after.replication,
+            addresses,
+            tokens,
+            shutdown_rx,
+        )
+        .await;
+    }
 }
 
 /// Issue #2383: the rerun the heartbeat loop queues once a heartbeat is
@@ -11860,68 +12013,72 @@ async fn spawn_or_supersede_rereplication(
 /// before the next ring change. Nothing to rerun when the slot holds no
 /// parked run: a pass that took it over is running or has finished, and a
 /// node that started over (`reset_to_fresh_joiner`) emptied it.
-async fn rerun_stopped_rereplication(
+///
+/// Like `spawn_or_supersede_rereplication`, it reads the reset count as the
+/// future is made, and a rerun queued before the node started over does
+/// nothing more once it sees the count moved.
+fn rerun_stopped_rereplication(
     node_context: NodeContext,
     discovery_addr: String,
     current: Arc<Membership>,
     shutdown_rx: watch::Receiver<bool>,
-) {
-    let newest_parked = || -> Option<Arc<HashRing>> {
-        let slot = node_context
-            .active_rereplication
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let parked = slot
-            .as_ref()
-            .filter(|run| run.done.load(Ordering::SeqCst))?;
-        let baselines = parked
-            .unfinished_baselines
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        baselines.last().map(|baseline| Arc::clone(&baseline.ring))
-    };
-    if newest_parked().is_none() {
-        return;
-    }
-    let (addresses, tokens) = match fetch_rereplication_roster(&node_context, &discovery_addr).await
-    {
-        Ok(roster) => roster,
-        Err(error) => {
-            eprintln!(
-                "WARN re-replication: fetching the roster with addresses from {discovery_addr} \
-                 {error} — the pass stopped for a silence from discovery runs again after the \
-                 next acknowledged heartbeat"
-            );
-            if node_context.promoted.load(Ordering::SeqCst) {
-                node_context
-                    .discovery_contact
-                    .pass_stopped
-                    .store(true, Ordering::SeqCst);
-            }
+) -> impl Future<Output = ()> + Send + 'static {
+    let generation = node_context.discovery_contact.resets();
+    async move {
+        let newest_parked = || -> Option<Arc<HashRing>> {
+            let slot = node_context
+                .active_rereplication
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let parked = slot
+                .as_ref()
+                .filter(|run| run.done.load(Ordering::SeqCst))?;
+            let baselines = parked
+                .unfinished_baselines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            baselines.last().map(|baseline| Arc::clone(&baseline.ring))
+        };
+        if newest_parked().is_none() {
             return;
         }
-    };
+        let (addresses, tokens) =
+            match fetch_rereplication_roster(&node_context, &discovery_addr).await {
+                Ok(roster) => roster,
+                Err(error) => {
+                    if node_context.discovery_contact.first_fetch_failure() {
+                        write_failure_line(format!(
+                            "WARN re-replication: fetching the roster with addresses from \
+                             {discovery_addr} {error} — the pass stopped for a silence from \
+                             discovery runs again after the next acknowledged heartbeat \
+                             (further fetch failures are not logged until one succeeds)"
+                        ));
+                    }
+                    flag_stopped_pass_again(&node_context, generation);
+                    return;
+                }
+            };
 
-    wait_for_migration_to_clear(&node_context).await;
+        wait_for_migration_to_clear(&node_context).await;
 
-    // Read again: the fetch and the wait take time, and a reset or another
-    // pass can have emptied the slot or taken the run over meanwhile.
-    let Some(before_ring) = newest_parked() else {
-        return;
-    };
-    if !node_context.promoted.load(Ordering::SeqCst) {
-        return;
+        // Read again: the fetch and the wait take time, and a reset or
+        // another pass can have emptied the slot or taken the run over
+        // meanwhile. A reset is caught as the rerun installs itself.
+        let Some(before_ring) = newest_parked() else {
+            return;
+        };
+        run_superseding_rereplication(
+            node_context,
+            generation,
+            before_ring,
+            Arc::clone(&current.ring),
+            current.replication,
+            addresses,
+            tokens,
+            shutdown_rx,
+        )
+        .await;
     }
-    run_superseding_rereplication(
-        node_context,
-        before_ring,
-        Arc::clone(&current.ring),
-        current.replication,
-        addresses,
-        tokens,
-        shutdown_rx,
-    )
-    .await;
 }
 
 /// The roster a re-replication pass sends by: name → address and name →
@@ -11948,10 +12105,16 @@ async fn fetch_rereplication_roster(
     )
     .await
     {
-        Ok(Ok((members, _replication))) => Ok(members
-            .into_iter()
-            .map(|(name, addr, token)| ((name.clone(), addr), (name, token)))
-            .unzip()),
+        Ok(Ok((members, _replication))) => {
+            node_context
+                .discovery_contact
+                .fetch_failure_logged
+                .store(false, Ordering::SeqCst);
+            Ok(members
+                .into_iter()
+                .map(|(name, addr, token)| ((name.clone(), addr), (name, token)))
+                .unzip())
+        }
         Ok(Err(error)) => Err(format!("failed: {error}")),
         Err(_) => Err("timed out".to_string()),
     }
@@ -12004,10 +12167,10 @@ async fn run_rereplication(
     tokens: &HashMap<String, String>,
     abort_requested: &AtomicBool,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
+) -> PassEnd {
     let Some(keys) = list_keys(&node_context.request_tx).await else {
         eprintln!("WARN re-replication: cache task is unavailable");
-        return false;
+        return PassEnd::Unfinished;
     };
     // Issue #970: dead copies stay out of this handoff unless their marks are still held.
     let skip_dead = marks_released(&node_context.active_migration);
@@ -12338,10 +12501,6 @@ async fn run_rereplication(
             .gates
             .passes_stopped_for_silence
             .fetch_add(1, Ordering::SeqCst);
-        node_context
-            .discovery_contact
-            .pass_stopped
-            .store(true, Ordering::SeqCst);
     }
     // Issue #2257: what is still failing after the last round.
     skipped += retry
@@ -12357,14 +12516,37 @@ async fn run_rereplication(
     );
     #[cfg(test)]
     node_context.gates.pass_end.wait().await;
-    // False when an abort or a shutdown cut the pass short, or (issue
-    // #2257) a target could not be sent its keys, so a later pass knows
-    // this run's ring change is not fully covered yet.
-    !abort_requested.load(Ordering::SeqCst)
-        && !*shutdown_rx.borrow()
-        && !unhealed
-        && !stopped_for_silence
-        && retry.is_empty()
+    // Not completed when an abort or a shutdown cut the pass short, or
+    // (issue #2257) a target could not be sent its keys, so a later pass
+    // knows this run's ring change is not fully covered yet.
+    let cut_short = abort_requested.load(Ordering::SeqCst) || *shutdown_rx.borrow();
+    if stopped_for_silence && !cut_short {
+        PassEnd::StoppedForSilence
+    } else if !cut_short && !unhealed && !stopped_for_silence && retry.is_empty() {
+        PassEnd::Completed
+    } else {
+        PassEnd::Unfinished
+    }
+}
+
+/// How a `run_rereplication` pass ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PassEnd {
+    /// Every key was considered and every copy delivered.
+    Completed,
+    /// Cut short by an abort or a shutdown, or a target was not sent its
+    /// keys: a later pass covers the ring change again.
+    Unfinished,
+    /// Issue #2383: stopped because no heartbeat had been acknowledged for
+    /// `DISCOVERY_SILENCE_LIMIT`. The caller flags the rerun
+    /// (`DiscoveryContact::pass_stopped`) once the run is marked done.
+    StoppedForSilence,
+}
+
+impl PassEnd {
+    fn completed(self) -> bool {
+        self == PassEnd::Completed
+    }
 }
 
 async fn list_keys(request_tx: &mpsc::Sender<CacheRequest>) -> Option<Vec<Key>> {
@@ -38250,7 +38432,7 @@ mod tests {
             "{lines} failure lines"
         );
         assert!(
-            !completed,
+            !completed.completed(),
             "keys left undelivered leave the pass unfinished"
         );
 
@@ -38557,7 +38739,7 @@ mod tests {
             stored.len(),
             "every key reaches the target once it answers"
         );
-        assert!(completed, "nothing is left undelivered");
+        assert!(completed.completed(), "nothing is left undelivered");
 
         peer_task.abort();
         drop(node_context);
@@ -38624,6 +38806,7 @@ mod tests {
             Duration::from_secs(30),
             run_superseding_rereplication(
                 node_context.clone(),
+                node_context.discovery_contact.resets(),
                 Arc::clone(&before_ring),
                 Arc::clone(&after_ring),
                 replication,
@@ -38657,6 +38840,7 @@ mod tests {
             Duration::from_secs(30),
             run_superseding_rereplication(
                 node_context.clone(),
+                node_context.discovery_contact.resets(),
                 Arc::clone(&after_ring),
                 Arc::clone(&after_ring),
                 replication,
@@ -38789,6 +38973,7 @@ mod tests {
             Duration::from_secs(30),
             run_superseding_rereplication(
                 node_context.clone(),
+                node_context.discovery_contact.resets(),
                 Arc::clone(&after_ring),
                 Arc::clone(&after_ring),
                 2,
@@ -38836,6 +39021,7 @@ mod tests {
         node_context.gates.pass.hold();
         let running = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             Arc::clone(&before_ring),
             Arc::clone(&after_ring),
             2,
@@ -38943,7 +39129,8 @@ mod tests {
                     &abort_requested,
                     &mut shutdown_rx,
                 )
-                .await,
+                .await
+                .completed(),
                 finished,
                 "aborted {aborted}, shut down {shut_down}"
             );
@@ -39214,6 +39401,56 @@ mod tests {
         );
     }
 
+    /// Issue #2383: a discovery that keeps refusing the roster fetch is
+    /// logged once, not once per rerun (one per heartbeat interval).
+    #[tokio::test(flavor = "current_thread")]
+    async fn rerun_fetch_failures_in_a_row_are_logged_once() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        *node_context.active_rereplication.lock().unwrap() = Some(Arc::new(ActiveRereplication {
+            abort_requested: AtomicBool::new(false),
+            done: AtomicBool::new(true),
+            unfinished_baselines: Mutex::new(vec![RereplicationBaseline::plain(Arc::new(
+                HashRing::new(vec!["self".to_string(), "gone".to_string()]),
+            ))]),
+        }));
+        let current = Arc::new(Membership {
+            ring: Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()])),
+            replication: 2,
+        });
+        LOGGED_FAILURES.with(|lines| lines.borrow_mut().clear());
+        for _ in 0..3 {
+            rerun_stopped_rereplication(
+                node_context.clone(),
+                UNREACHABLE_DISCOVERY_ADDR.to_string(),
+                Arc::clone(&current),
+                watch::channel(false).1,
+            )
+            .await;
+        }
+        let logged = || {
+            LOGGED_FAILURES.with(|lines| {
+                lines
+                    .borrow()
+                    .iter()
+                    .filter(|line| line.contains("fetching the roster"))
+                    .count()
+            })
+        };
+        assert_eq!(logged(), 1, "every failure in the row was logged");
+        assert!(
+            node_context
+                .discovery_contact
+                .pass_stopped
+                .load(Ordering::SeqCst),
+            "the rerun is not flagged again"
+        );
+    }
+
     /// Issue #2383: a heartbeat tick that is acknowledged but whose
     /// pending-joiner verdict cannot be read ends the connection before it
     /// queues anything. A pass stopped for a silence from discovery stays
@@ -39355,6 +39592,7 @@ mod tests {
         let after = Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()]));
         let queued = run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             before,
             after,
             2,
@@ -39487,6 +39725,7 @@ mod tests {
         let ring = Arc::new(HashRing::new(vec!["self".to_string()]));
         let run = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             Arc::clone(&ring),
             ring,
             1,
@@ -40758,6 +40997,7 @@ mod tests {
 
         let first = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             Arc::clone(&ring_a),
             Arc::clone(&ring_b),
             2,
@@ -40778,6 +41018,7 @@ mod tests {
 
         let second = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             Arc::clone(&ring_a),
             Arc::clone(&ring_b),
             2,
@@ -40907,6 +41148,7 @@ mod tests {
         node_context.gates.pass.hold();
         let first_pass = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             Arc::clone(&first),
             Arc::clone(&second),
             replication,
@@ -40927,6 +41169,7 @@ mod tests {
         .expect("the first pass installs itself");
         let second_pass = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
+            node_context.discovery_contact.resets(),
             Arc::clone(&second),
             Arc::clone(&third),
             replication,
@@ -41256,6 +41499,7 @@ mod tests {
         for pair in rings.windows(2).take(passes) {
             handles.push(tokio::spawn(run_superseding_rereplication(
                 node_context.clone(),
+                node_context.discovery_contact.resets(),
                 Arc::clone(&pair[0]),
                 Arc::clone(&pair[1]),
                 2,
@@ -41338,7 +41582,8 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    take_over_rereplication_slot(&slot, &state)
+                    take_over_rereplication_slot(&slot, &state, &DiscoveryContact::default(), 0)
+                        .expect("no reset")
                 })
             })
             .collect();
