@@ -2496,6 +2496,8 @@ pub(crate) struct SimGates {
     /// `register_with_discovery`: the heartbeat to the primary. Held, the
     /// node goes silent the way a stopped or partitioned process does — its
     /// connection stays open and it serves what it holds — until released.
+    /// Heartbeats to a standby replica go on, as they do for a node cut off
+    /// from the primary alone.
     pub(crate) heartbeat: Gate,
     /// `run_decommission`: how many entries the drain counted as left
     /// behind, stored when the transfer loop ends.
@@ -2511,6 +2513,9 @@ pub(crate) struct SimGates {
     /// `discard_unfinished_join`: how many unfinished joins the node has
     /// dropped, its cache cleared and its token replaced.
     pub(crate) dropped_joins: AtomicUsize,
+    /// How many of the next roster fetches for a re-replication pass fail
+    /// without reaching discovery, as a dial error would.
+    pub(crate) failed_rereplication_fetches: AtomicUsize,
 }
 
 pub(crate) struct RunHooks {
@@ -7187,7 +7192,9 @@ async fn register_with_discovery(
                                 break;
                             }
                             #[cfg(test)]
-                            node_context.gates.heartbeat.wait().await;
+                            if matches!(role, DiscoveryRole::Primary(_)) {
+                                node_context.gates.heartbeat.wait().await;
+                            }
                             // Rebuilt every tick, not precomputed once:
                             // this node's belief starts unknown and is set
                             // only once it has sent its own first client-side replication
@@ -11801,12 +11808,26 @@ async fn fetch_roster_and_rereplicate(
     after: Arc<Membership>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> bool {
-    let (addresses, tokens): (HashMap<String, String>, HashMap<String, String>) = match timeout(
-        OUTBOUND_IO_TIMEOUT,
-        fetch_roster_once(&node_context, &discovery_addr),
-    )
-    .await
-    {
+    #[cfg(test)]
+    let injected_failure = node_context
+        .gates
+        .failed_rereplication_fetches
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+            left.checked_sub(1)
+        })
+        .is_ok();
+    #[cfg(not(test))]
+    let injected_failure = false;
+    let fetched = if injected_failure {
+        Ok(Err(io::Error::other("injected")))
+    } else {
+        timeout(
+            OUTBOUND_IO_TIMEOUT,
+            fetch_roster_once(&node_context, &discovery_addr),
+        )
+        .await
+    };
+    let (addresses, tokens): (HashMap<String, String>, HashMap<String, String>) = match fetched {
         Ok(Ok((members, _replication))) => members
             .into_iter()
             .map(|(name, addr, token)| ((name.clone(), addr), (name, token)))
@@ -39011,6 +39032,89 @@ mod tests {
             drain: DrainState::default(),
             discovery_contact: Arc::default(),
         }
+    }
+
+    /// Issue #2383: a node that starts over forgets when its last heartbeat
+    /// was acknowledged. Its next membership begins after a join that can
+    /// wait far longer than `DISCOVERY_SILENCE_LIMIT`; the old time would
+    /// stop the first pass of the new membership for a silence that ended
+    /// with its promotion.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn starting_over_forgets_the_last_acknowledged_heartbeat() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.discovery_contact.note_acked(Instant::now());
+        tokio::time::advance(DISCOVERY_SILENCE_LIMIT + Duration::from_secs(1)).await;
+        assert!(node_context.discovery_contact.silent_too_long());
+        reset_to_fresh_joiner(&node_context).await;
+        assert!(
+            !node_context.discovery_contact.silent_too_long(),
+            "a fresh joiner's first pass would stop for the old silence"
+        );
+    }
+
+    /// Issue #2383: the rerun of a stopped pass whose roster fetch fails
+    /// adds nothing to the baselines it would have taken over. Parking the
+    /// current ring (which owes nothing) would count toward
+    /// `MAX_UNFINISHED_BASELINES` and fold real baselines into an
+    /// `every_other_owner` one; the flag alone brings the rerun back.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rerun_whose_fetch_fails_parks_nothing() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        let parked: Vec<RereplicationBaseline> = (0..MAX_UNFINISHED_BASELINES)
+            .map(|i| {
+                RereplicationBaseline::plain(Arc::new(HashRing::new(vec![
+                    "self".to_string(),
+                    format!("gone-{i}"),
+                ])))
+            })
+            .collect();
+        *node_context.active_rereplication.lock().unwrap() = Some(Arc::new(ActiveRereplication {
+            abort_requested: AtomicBool::new(false),
+            done: AtomicBool::new(true),
+            unfinished_baselines: Mutex::new(parked.clone()),
+        }));
+        let current = Arc::new(Membership {
+            ring: Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()])),
+            replication: 2,
+        });
+        // Nothing listens on port 0: the fetch fails at once.
+        rerun_stopped_rereplication(
+            node_context.clone(),
+            "127.0.0.1:0".to_string(),
+            current,
+            watch::channel(false).1,
+        )
+        .await;
+        let slot = node_context.active_rereplication.lock().unwrap();
+        let left = slot
+            .as_ref()
+            .expect("the stopped pass's run stays parked")
+            .unfinished_baselines
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(left.len(), parked.len(), "a baseline was added or folded");
+        for (left, parked) in left.iter().zip(&parked) {
+            assert!(Arc::ptr_eq(&left.ring, &parked.ring));
+            assert!(!left.every_other_owner);
+        }
+        assert!(
+            node_context
+                .discovery_contact
+                .pass_stopped
+                .load(Ordering::SeqCst),
+            "the rerun is not flagged again"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
