@@ -22,8 +22,10 @@
 //!                             `J` on this connection). Only valid for a
 //!                             node already `Joined` (see below) —
 //!                             refreshes its liveness. `token` is the
-//!                             node's per-process membership token
-//!                             (issue #34, see `NodeInfo::token`) and
+//!                             node's membership token (issue #34, see
+//!                             `NodeInfo::token`; per registration,
+//!                             replaced when a joiner drops an
+//!                             unfinished join) and
 //!                             must match the one its registration
 //!                             established. `r` is the
 //!                             replication factor this node currently
@@ -818,8 +820,10 @@ struct NodeInfo {
     /// node reports a matching value again; removed along with the rest
     /// of a departed node's entry.
     reported_replication: Option<usize>,
-    /// The node's per-process membership token (issue #34): a random
-    /// value generated alongside its name (node identity decoupled from address) and presented on
+    /// The node's membership token (issue #34): a random value generated
+    /// alongside its name (node identity decoupled from address), per
+    /// registration — a joiner that drops an unfinished join (`G` to its
+    /// retried `J`) joins again under a new one — and presented on
     /// every `J`/`P`/`H`/`C` naming it. Established by whichever
     /// registration this replica saw first for the name (`J`, or `P` for
     /// a name this replica didn't know — a standby, or an amnesiac
@@ -3752,7 +3756,7 @@ async fn start_join(
                 .filter(|(_, info)| info.state == NodeState::Joined)
                 .map(|(joined_name, info)| (joined_name.clone(), info.address.clone()))
                 .collect();
-            // The `M` recipients' tokens are all per-process UUIDs of the
+            // The `M` recipients' tokens are all UUIDs (one per registration) of the
             // same length as this joining node's own `token`, so it
             // stands in here for an accurate size estimate without
             // looking each recipient up. It also stands in for the real

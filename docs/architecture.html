@@ -133,10 +133,13 @@ unreachable.</p>
   the old copies would win and deleted keys would come back. When the
   joiner asks to join again, it says that an earlier attempt ended without
   its promotion. If discovery no longer has that attempt, it answers
-  <code>G</code> once the abandon has stopped the old sources sending, and
+  <code>G</code> once the abandon has told the old sources to stop, and
   the joiner clears its cache before the join that hands it its keys
-  again. An attempt discovery still holds, because it has not noticed the
-  old connection end, simply carries on.</li>
+  again. It joins again under a new membership token, so whatever an old
+  source still sends (one discovery evicted mid-join is not told to stop)
+  carries the old token and is refused. An attempt discovery still holds,
+  because it has not noticed the old connection end, simply carries
+  on.</li>
   <li>A node that comes back after being evicted <strong>starts over</strong>
   instead of resuming. A process that was stopped, or cut off from
   discovery, for longer than the liveness timeout is evicted while it is
@@ -435,7 +438,8 @@ shared storage:</p>
 Kubernetes) and two replicas make discovery effectively always
 available.</p>
 <p>Membership carries a second, per-node secret alongside the shared
-one: each node registers with a random <em>membership token</em>, and
+one: each node registers with a random <em>membership token</em> (a
+joiner that starts its join over takes a new one), and
 the frames that skip a node's wrong-node check — a join's
 <code>M</code>, a decommission's or re-replication's
 <code>U</code>/<code>u</code> — must present the <em>receiver's</em>

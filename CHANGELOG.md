@@ -95,6 +95,16 @@ with its language's adapters.
   acknowledged before it were forwarded to the joiner on another, and a
   write that lagged landed after the clear and survived it. The clear is now
   forwarded behind those writes as well. (#2320)
+- `nanocached-node`: a joiner whose join was abandoned because discovery
+  evicted one of its sources mid-join could still end up serving that
+  attempt's copies. The evicted source was not told the join was
+  abandoned and went on sending its copies after the joiner had cleared
+  them to join again, and the next join's handoff did not replace them:
+  keys rewritten while the joiner waited came back at the old value, and
+  keys deleted meanwhile came back (about half of the joiner's keys, in a
+  simulated run). A joiner that drops an abandoned attempt now joins again
+  under a new membership token, and refuses whatever any source of the
+  earlier attempt still sends. (#2374)
 - `nanocached-node`: a pipelining client that stopped reading could hold up
   every other connection's misrouted `get`, `set` and `delete` for up to
   10 s. When one of its requests made the node ask discovery for the

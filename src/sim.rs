@@ -4007,3 +4007,187 @@ async fn a_clear_taken_during_a_transfer_is_not_overtaken_by_the_writes_acknowle
         "the joiner holds writes a clear acknowledged after them removed: {out:?}"
     );
 }
+
+/// What one run of the evicted-source scenario saw.
+#[derive(Debug)]
+struct EvictedSourceOutcome {
+    /// Keys the joiner owns once promoted.
+    keys: usize,
+    /// Of those, keys rewritten while the joiner waited that it answers at
+    /// the value from before the rewrite.
+    stale: usize,
+    /// Of those, keys deleted while the joiner waited that it still holds.
+    resurrected: usize,
+    /// Of those, keys at any other value.
+    other: usize,
+}
+
+/// A source discovery evicts mid-join gets no `X` when the join is
+/// abandoned: discovery sends it only to the sources still registered. Cut
+/// off from discovery, it goes on with its handoff, and every copy it sends
+/// is put-if-absent. The joiner asks to join again, is told `G`, clears
+/// what the earlier attempt handed it and joins again; the evicted source's
+/// copies then land in the cleared cache, where the next handoff (which
+/// only fills keys the joiner does not hold) cannot replace them.
+///
+/// A, B and C hold 300 keys at `v1` (R=2). J joins with C's transfer held,
+/// then C's heartbeat is held until discovery evicts it, which abandons the
+/// join. The client rewrites the even keys to `v2` and deletes the odd ones
+/// on the owners it now sees (A and B). With `hold_survivors`, A's and B's
+/// transfers are held as well, so that the evicted source's copy reaches
+/// the joiner before theirs. J's retried `J` is answered `G`, it clears and
+/// joins again, and only then is C's transfer let through (its heartbeat
+/// stays held). Once J is promoted none of its keys may be at `v1`.
+async fn scenario_evicted_source(hold_survivors: bool) -> EvictedSourceOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc, mut pj) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let (dport, j) = (dp.number, pj.number);
+    let keys: Vec<String> = (0..300).map(|i| format!("q{i}")).collect();
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(25)).await;
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_for(Duration::from_secs(25)).await;
+    let r = roster(dport).await;
+    assert_eq!(r.len(), 3, "A, B and C are members: {r:?}");
+    let port_of = |r: &[(String, String)], name: &str| -> u16 {
+        let addr = &r.iter().find(|(n, _)| n == name).unwrap().1;
+        addr.rsplit(':').next().unwrap().parse().unwrap()
+    };
+    let owners = |r: &[(String, String)], key: &str| -> Vec<u16> {
+        let ring = HashRing::new(r.iter().map(|(n, _)| n.clone()).collect());
+        let key = Key::unnamespaced(Bytes::from(key.to_string()));
+        ring.owners(&key, 2)
+            .into_iter()
+            .map(|owner| port_of(r, owner))
+            .collect()
+    };
+    for key in &keys {
+        for port in owners(&r, key) {
+            assert_eq!(client.set(port, key, "v1").await, "S", "{key}");
+        }
+    }
+    run_for(Duration::from_secs(10)).await;
+
+    nc.gates.transfer.hold();
+    let nj = start_node(&mut pj, dport, Some("node-j"));
+    run_for(Duration::from_secs(8)).await;
+    // C goes silent towards discovery while its transfer is still running.
+    nc.gates.heartbeat.hold();
+    if hold_survivors {
+        na.gates.transfer.hold();
+        nb.gates.transfer.hold();
+    }
+    let mut r = roster(dport).await;
+    for _ in 0..200 {
+        if !r.iter().any(|(n, _)| n == "node-c") {
+            break;
+        }
+        run_for(Duration::from_millis(250)).await;
+        r = roster(dport).await;
+    }
+    assert_eq!(r.len(), 2, "discovery evicted C: {r:?}");
+    for (index, key) in keys.iter().enumerate() {
+        for port in owners(&r, key) {
+            if index % 2 == 0 {
+                assert_eq!(client.set(port, key, "v2").await, "S", "{key}");
+            } else {
+                client.delete(port, key).await;
+            }
+        }
+    }
+    // J's retried `J`, the `G`, the clear and the plain `J`. C's transfer
+    // is let through only once J has cleared: before that, the clear would
+    // wipe C's copies and the scenario would check nothing.
+    for _ in 0..240 {
+        if nj.gates.dropped_joins.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        run_for(Duration::from_millis(250)).await;
+    }
+    assert_eq!(
+        nj.gates.dropped_joins.load(Ordering::SeqCst),
+        1,
+        "J dropped the abandoned attempt and cleared"
+    );
+    run_for(Duration::from_secs(2)).await;
+    nc.gates.transfer.release();
+    run_for(Duration::from_secs(5)).await;
+    if hold_survivors {
+        na.gates.transfer.release();
+        nb.gates.transfer.release();
+    }
+    let mut promoted = false;
+    for _ in 0..360 {
+        if roster(dport).await.iter().any(|(n, _)| n == "node-j") {
+            promoted = true;
+            break;
+        }
+        run_for(Duration::from_millis(250)).await;
+    }
+    assert!(promoted, "J was never promoted");
+    run_for(Duration::from_secs(2)).await;
+
+    let r = roster(dport).await;
+    let mut out = EvictedSourceOutcome {
+        keys: 0,
+        stale: 0,
+        resurrected: 0,
+        other: 0,
+    };
+    for (index, key) in keys.iter().enumerate() {
+        if !owners(&r, key).contains(&j) {
+            continue;
+        }
+        out.keys += 1;
+        match (index % 2 == 0, client.value(j, key).await.as_deref()) {
+            (true, Some("v2")) | (false, None) => {}
+            (true, Some("v1")) => out.stale += 1,
+            (false, Some("v1")) => out.resurrected += 1,
+            _ => out.other += 1,
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc, nj] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_source_evicted_mid_join_does_not_hand_its_copies_to_the_joiner_that_cleared_them() {
+    let _spin = spin();
+    let out = scenario_evicted_source(true).await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.stale, out.resurrected, out.other),
+        (0, 0, 0),
+        "the joiner holds copies from the abandoned attempt: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_source_evicted_mid_join_does_not_bring_back_keys_deleted_while_the_joiner_waited() {
+    let _spin = spin();
+    let out = scenario_evicted_source(false).await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.stale, out.resurrected, out.other),
+        (0, 0, 0),
+        "the joiner holds copies from the abandoned attempt: {out:?}"
+    );
+}
