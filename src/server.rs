@@ -1711,6 +1711,75 @@ async fn drain_connection_tasks(
     }
 }
 
+/// This node's membership token (issue #34): presented on `J`/`P`/`H`/`C`,
+/// and the token every `M`/`X`/`U`/`u`/`f` sent to this node must carry.
+///
+/// Issue #2374: it is replaced when an unfinished join is dropped
+/// (`discard_unfinished_join`). Discovery hands the joiner's token to the
+/// sources of a join in their `M`, so every frame the sources of the
+/// abandoned attempt still send — a source evicted mid-join, which gets no
+/// `X`, streaming the rest of its handoff; a join-flip re-replication pass
+/// already under way; a relay of either — carries the old token and is
+/// refused once the cache has been cleared, while the next attempt's `M`
+/// carries the new one. Without this those late put-if-absent copies landed
+/// in the cleared cache, where the next handoff (put-if-absent too) could
+/// not replace them: keys rewritten meanwhile came back at the old value,
+/// keys deleted meanwhile came back.
+///
+/// `admission` orders the token check of those handoff frames against the
+/// replacement: a frame holds it shared from its check until the cache has
+/// applied it, and the replacement holds it exclusively until the cache
+/// has been cleared, so a frame that passed the check under the old token
+/// cannot be applied after the clear.
+#[derive(Clone)]
+struct MembershipToken {
+    current: Arc<std::sync::RwLock<Arc<str>>>,
+    admission: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl MembershipToken {
+    fn new(token: impl Into<Arc<str>>) -> Self {
+        Self {
+            current: Arc::new(std::sync::RwLock::new(token.into())),
+            admission: Arc::default(),
+        }
+    }
+
+    /// The token as it stands now.
+    fn get(&self) -> Arc<str> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Whether `presented` is the current token.
+    fn matches(&self, presented: &str) -> bool {
+        constant_time_eq(presented.as_bytes(), self.get().as_bytes())
+    }
+
+    /// For a handoff frame (`U`/`u`/`f`) that is about to act on the
+    /// cache: the guard to hold until the cache has applied it, or `None`
+    /// if `presented` is not the current token.
+    async fn admit(&self, presented: &str) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.admission.read().await;
+        self.matches(presented).then_some(guard)
+    }
+
+    /// Takes a fresh token and runs `clear` before any handoff frame is
+    /// admitted again (see the type's doc comment).
+    async fn replace_and(&self, clear: impl Future<Output = ()>) {
+        let _exclusive = self.admission.write().await;
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Uuid::new_v4().to_string().into();
+        clear.await;
+    }
+}
+
 /// What an staged node join migration task (triggered by an incoming `M`) needs
 /// beyond the cache itself: this node's own identity, and how to reach
 /// the discovery server to report `C` once the handoff is done.
@@ -1722,12 +1791,13 @@ struct NodeContext {
     /// This node's own random per-process identity (node identity decoupled from address), needed to
     /// identify this node as the sender when it reports `C`.
     name: String,
-    /// This node's per-process membership token (issue #34), generated
-    /// alongside `name` with the same lifetime and never persisted or
-    /// shared with anything but the discovery servers — presented on
-    /// `J`/`P`/`H`/`C` so nothing that merely knows this node's public
-    /// name (every `L` response lists it) can speak for it.
-    token: String,
+    /// This node's membership token (issue #34), generated alongside
+    /// `name` and never persisted or shared with anything but the
+    /// discovery servers — presented on `J`/`P`/`H`/`C` so nothing that
+    /// merely knows this node's public name (every `L` response lists it)
+    /// can speak for it. Unlike `name` it is replaced when an unfinished
+    /// join is dropped, see `MembershipToken`.
+    token: MembershipToken,
     discovery_addr: String,
     /// Set while `run_migration` is active, cleared when it finishes (see
     /// `MigrationGuard`). Serves two purposes: `run_sweep` checks it and
@@ -2485,7 +2555,7 @@ pub(crate) async fn run_with_hooks(
         // A second, independent UUID: the name is public (`L` lists it),
         // so it can't double as the credential proving this node is the
         // one behind it (issue #34).
-        token: Uuid::new_v4().to_string(),
+        token: MembershipToken::new(Uuid::new_v4().to_string()),
         // The primary (discovery HA) — where `C` completion reports go,
         // matching where `J` was sent.
         discovery_addr: config.discovery_addrs[0].clone(),
@@ -4303,7 +4373,7 @@ async fn serve_connection(
                 // discovery server this node registered with knows it (no
                 // client does, and it's never sent back out — per-node membership tokens), so
                 // a mismatch means the sender isn't discovery. Reject loudly.
-                if !constant_time_eq(token.as_bytes(), node_context.token.as_bytes()) {
+                if !node_context.token.matches(&token) {
                     eprintln!(
                         "WARN rejected M from {address}: membership token mismatch \
                          (sender is not this node's discovery server)"
@@ -4462,7 +4532,7 @@ async fn serve_connection(
                 // Same authorization as `M` (see there): without the token
                 // check any client holding the shared secret could abort a
                 // legitimate in-flight handoff just by sending `X`.
-                if !constant_time_eq(token.as_bytes(), node_context.token.as_bytes()) {
+                if !node_context.token.matches(&token) {
                     eprintln!(
                         "WARN rejected X from {address}: membership token mismatch \
                          (sender is not this node's discovery server)"
@@ -4981,7 +5051,10 @@ async fn serve_connection(
                 // close with their own `token` check (see
                 // `Command::HandoffSet::token`'s doc comment). Same
                 // rejection shape as `M`'s.
-                if !constant_time_eq(token.as_bytes(), node_context.token.as_bytes()) {
+                // Issue #2374: held until the cache has applied this frame,
+                // see `MembershipToken`.
+                let admitted = node_context.token.admit(&token).await;
+                if admitted.is_none() {
                     eprintln!(
                         "WARN rejected U from {address}: membership token mismatch \
                          (sender is not a legitimate handoff source for this node)"
@@ -5021,6 +5094,7 @@ async fn serve_connection(
                     },
                 )
                 .await?;
+                drop(admitted);
                 // The relays below count the TTL from the moment it was
                 // applied here (issue #1534).
                 let relay_ttl = ForwardTtl::stamp(ttl);
@@ -5157,7 +5231,10 @@ async fn serve_connection(
 
                 // Issue #295: same authorization gap and fix as `U` —
                 // see that arm's own comment.
-                if !constant_time_eq(token.as_bytes(), node_context.token.as_bytes()) {
+                // Issue #2374: held until the cache has applied this frame,
+                // see `MembershipToken`.
+                let admitted = node_context.token.admit(&token).await;
+                if admitted.is_none() {
                     eprintln!(
                         "WARN rejected u from {address}: membership token mismatch \
                          (sender is not a legitimate handoff source for this node)"
@@ -5184,6 +5261,7 @@ async fn serve_connection(
                     },
                 )
                 .await?;
+                drop(admitted);
                 // If this node has a join still unconfirmed for the key,
                 // propagate there — and only there, see
                 // `unconfirmed_join_target_for`.
@@ -5677,7 +5755,10 @@ async fn serve_connection(
                         "received f but this node isn't configured with a discovery server",
                     ));
                 };
-                if !constant_time_eq(token.as_bytes(), node_context.token.as_bytes()) {
+                // Issue #2374: held until the cache has applied this frame,
+                // see `MembershipToken`.
+                let admitted = node_context.token.admit(&token).await;
+                if admitted.is_none() {
                     eprintln!(
                         "WARN rejected f from {address}: membership token mismatch \
                          (sender is not a legitimate handoff source for this node)"
@@ -5706,6 +5787,7 @@ async fn serve_connection(
                     },
                 )
                 .await?;
+                drop(admitted);
                 // A forwarded clear goes on through this node's join
                 // targets exactly as a client's does — the slot's joiner
                 // (queued behind the transfer, or on the forwarding
@@ -6613,7 +6695,23 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
         "WARN discovery at {discovery_addr} ended this node's earlier join attempt: dropping \
          what that attempt handed it and joining again"
     );
-    reset_to_fresh_joiner(node_context).await;
+    // Issue #2374: under a new token, so that nothing the earlier
+    // attempt's sources still send lands in the cleared cache — see
+    // `MembershipToken`. Discovery's `G` comes once the abandon has sent
+    // `X` to the sources it still has registered, but a source it evicted
+    // mid-join gets none and goes on with its handoff, and a join-flip
+    // re-replication pass is not stopped by `X` at all. Only here, not in
+    // `discard_state_to_rejoin`: an evicted member's `P` to a standby that
+    // still lists it must keep matching there. This node was not promoted
+    // in this attempt, so a standby lists it under the old token only if
+    // an earlier membership of it is still there (it was a member, was
+    // evicted, and this join again was abandoned); that standby refuses the
+    // `P` after the next promotion until it evicts the silent entry, which
+    // delays only its own listing of the node.
+    node_context
+        .token
+        .replace_and(reset_to_fresh_joiner(node_context))
+        .await;
     true
 }
 
@@ -6652,27 +6750,12 @@ async fn register_with_discovery(
     mut role: DiscoveryRole,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let join = registration_message('J', &node_context.name, port, &node_context.token, false);
-    // A `J` sent again after an attempt whose connection ended without `R`
-    // (see `discard_unfinished_join`): discovery answers `G` if that attempt
-    // is gone, and the node clears what it handed it before the plain `J`.
-    let join_retry = registration_message('J', &node_context.name, port, &node_context.token, true);
     // Whether this node may hold copies from a `J` that has not ended in
     // `R`: set by every `J` sent, reset when the cache is cleared.
     let mut unfinished_join = false;
     // Cleared when discovery rejected `J … G` (`Ed`): it predates the field,
     // and plain `J`s are all it takes.
     let mut join_retry_supported = true;
-    // Only the primary's announce can send this node back through a join:
-    // its roster is the one this node adopts and its `J` the one that
-    // stages a handoff. A standby replica just lists the node.
-    let announce = registration_message(
-        'P',
-        &node_context.name,
-        port,
-        &node_context.token,
-        matches!(role, DiscoveryRole::Primary(_)),
-    );
 
     loop {
         // When the last heartbeat on this connection was sent (issue
@@ -6786,12 +6869,33 @@ async fn register_with_discovery(
                     DiscoveryRole::Primary(promoted_tx) if !*promoted_tx.borrow()
                 );
                 let retrying_join = sending_join && unfinished_join && join_retry_supported;
-                let registration = if retrying_join {
-                    &join_retry
-                } else if sending_join {
-                    &join
+                // Built for each connection: the token changes when an
+                // unfinished join is dropped (issue #2374,
+                // `discard_unfinished_join`).
+                let registration = if sending_join {
+                    // A `J` sent again after an attempt whose connection
+                    // ended without `R` (see `discard_unfinished_join`):
+                    // discovery answers `G` if that attempt is gone, and the
+                    // node clears what it handed it before the plain `J`.
+                    registration_message(
+                        'J',
+                        &node_context.name,
+                        port,
+                        &node_context.token.get(),
+                        retrying_join,
+                    )
                 } else {
-                    &announce
+                    // Only the primary's announce can send this node back
+                    // through a join: its roster is the one this node
+                    // adopts and its `J` the one that stages a handoff. A
+                    // standby replica just lists the node.
+                    registration_message(
+                        'P',
+                        &node_context.name,
+                        port,
+                        &node_context.token.get(),
+                        matches!(role, DiscoveryRole::Primary(_)),
+                    )
                 };
                 // Set before the write: a `J` that is cut off mid-write can
                 // still have registered.
@@ -6804,7 +6908,7 @@ async fn register_with_discovery(
                         // Raced with shutdown like the reads below (issue #1533).
                         let written = tokio::select! {
                             _ = shutdown_rx.changed() => return,
-                            result = infra::write_all_within(&mut stream, registration, OUTBOUND_IO_TIMEOUT) => result,
+                            result = infra::write_all_within(&mut stream, &registration, OUTBOUND_IO_TIMEOUT) => result,
                         };
                         written.is_ok()
                     };
@@ -6932,7 +7036,7 @@ async fn register_with_discovery(
                             let heartbeat = heartbeat_message(
                                 &node_context.name,
                                 replication,
-                                &node_context.token,
+                                &node_context.token.get(),
                                 pending_joiner.as_ref().map(|(name, _)| name.as_str()),
                             );
 
@@ -10252,13 +10356,9 @@ async fn hold_writes_until_old_owners_close(node_context: NodeContext, discovery
 /// One member's part of `hold_writes_until_old_owners_close`: `true` once
 /// it answers `A`, `false` for an answer that means it never will.
 async fn ask_to_close_join_window(node_context: &NodeContext, addr: &str) -> bool {
-    let mut frame = format!(
-        "K {} {}\n",
-        node_context.name.len(),
-        node_context.token.len()
-    )
-    .into_bytes();
-    frame.extend_from_slice(node_context.token.as_bytes());
+    let token = node_context.token.get();
+    let mut frame = format!("K {} {}\n", node_context.name.len(), token.len()).into_bytes();
+    frame.extend_from_slice(token.as_bytes());
     frame.extend_from_slice(node_context.name.as_bytes());
     loop {
         let answer = async {
@@ -10407,14 +10507,11 @@ async fn send_leave(
                     Some(&connected),
                 )
                 .await?;
-                let mut frame = format!(
-                    "V {} {}\n",
-                    node_context.name.len(),
-                    node_context.token.len()
-                )
-                .into_bytes();
+                let token = node_context.token.get();
+                let mut frame =
+                    format!("V {} {}\n", node_context.name.len(), token.len()).into_bytes();
                 frame.extend_from_slice(node_context.name.as_bytes());
-                frame.extend_from_slice(node_context.token.as_bytes());
+                frame.extend_from_slice(token.as_bytes());
                 stream.write_all(&frame).await?;
                 stream.flush().await?;
                 let mut ack = [0u8; 2];
@@ -10769,14 +10866,10 @@ async fn fetch_roster_once(
     // line read already buffered past a line's `\n` are still there for the
     // next read, exactly as `read_heartbeat_ack` relies on.
     let mut stream = tokio::io::BufReader::new(stream);
-    let mut request = format!(
-        "T {} {}\n",
-        node_context.name.len(),
-        node_context.token.len()
-    )
-    .into_bytes();
+    let token = node_context.token.get();
+    let mut request = format!("T {} {}\n", node_context.name.len(), token.len()).into_bytes();
     request.extend_from_slice(node_context.name.as_bytes());
-    request.extend_from_slice(node_context.token.as_bytes());
+    request.extend_from_slice(token.as_bytes());
     stream.write_all(&request).await?;
     stream.flush().await?;
 
@@ -14651,7 +14744,7 @@ async fn report_complete(
             .write_all(&complete_message(
                 &node_context.name,
                 joining_name,
-                &node_context.token,
+                &node_context.token.get(),
                 generation,
             ))
             .await?;
@@ -15396,7 +15489,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "reporter".to_string(),
-            token: "tk-reporter".to_string(),
+            token: MembershipToken::new("tk-reporter".to_string()),
             discovery_addr,
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18063,7 +18156,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18161,7 +18254,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18251,7 +18344,7 @@ mod tests {
         let node_context = Arc::new(NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18337,7 +18430,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18417,7 +18510,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18526,7 +18619,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18828,7 +18921,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -18962,7 +19055,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -19101,7 +19194,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -19258,7 +19351,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -22363,7 +22456,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -22478,7 +22571,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -22781,7 +22874,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr,
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -22895,7 +22988,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "self".to_string(),
-            token: "tk-self".to_string(),
+            token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
@@ -22973,7 +23066,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "self".to_string(),
-            token: "tk-self".to_string(),
+            token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
@@ -23082,7 +23175,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "self".to_string(),
-            token: "tk-self".to_string(),
+            token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
@@ -23179,7 +23272,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "test-node".to_string(),
-            token: "tk-self".to_string(),
+            token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(active_migration))),
             known_ring: Arc::new(Mutex::new(None)),
@@ -23256,6 +23349,124 @@ mod tests {
 
         drop(request_tx);
         cache_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_handoff_of_a_dropped_join_attempt_is_refused_once_the_joiner_cleared() {
+        // Issue #2374: a source discovery evicted mid-join gets no `X` and
+        // goes on sending the abandoned attempt's put-if-absent copies,
+        // carrying the token the joiner had then. Once the joiner has
+        // dropped that attempt (`discard_unfinished_join`) they must not
+        // land in its cleared cache: the next handoff would not replace
+        // them. A copy under the token after the drop is taken.
+        let (request_tx, request_rx) = mpsc::channel(4);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let mut node_context = node_context_over(Arc::new(Mutex::new(None)));
+        node_context.request_tx = request_tx.clone();
+        node_context.promoted.store(false, Ordering::SeqCst);
+        let old_token = node_context.token.get();
+
+        // One `U` (put-if-absent, `A`) on its own connection; the reply.
+        let handoff = |token: Arc<str>, name: &'static [u8]| {
+            let node_context = node_context.clone();
+            let request_tx = request_tx.clone();
+            async move {
+                let (mut client, server) = tcp_pair().await;
+                let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+                let connection_task = tokio::spawn(handle_connection(
+                    ServerStream::Plain(server),
+                    test_client_addr(),
+                    request_tx,
+                    ConnectionConfig {
+                        idle_timeout: IDLE_TIMEOUT,
+                        auth_secret: None,
+                        tls_acceptor: None,
+                        node_context: Some(node_context),
+                        migration_tx: mpsc::channel(1).0,
+                        forward_tx: mpsc::channel(1).0,
+                        forward_queues: Arc::new(ForwardQueues::default()),
+                        in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
+                    },
+                    shutdown_rx,
+                ));
+                let mut frame = format!("U 0 {} 2 {} A\n", name.len(), token.len()).into_bytes();
+                frame.extend_from_slice(token.as_bytes());
+                frame.extend_from_slice(name);
+                frame.extend_from_slice(b"v1");
+                client.write_all(&frame).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut response = Vec::new();
+                client.read_to_end(&mut response).await.unwrap();
+                let _ = connection_task.await.unwrap();
+                response
+            }
+        };
+
+        assert_eq!(handoff(Arc::clone(&old_token), b"before").await, b"S\n");
+        assert!(discard_unfinished_join(&node_context, "127.0.0.1:0").await);
+        let new_token = node_context.token.get();
+        assert_ne!(
+            new_token, old_token,
+            "the dropped attempt's token is replaced"
+        );
+        assert_eq!(
+            send_command(
+                &request_tx,
+                Command::Get {
+                    key: key(b"before")
+                }
+            )
+            .await,
+            Response::NotFound,
+            "the dropped attempt's copies are cleared"
+        );
+
+        assert_eq!(handoff(old_token, b"late").await, b"R\n");
+        assert_eq!(
+            send_command(&request_tx, Command::Get { key: key(b"late") }).await,
+            Response::NotFound,
+            "a late copy of the dropped attempt landed in the cleared cache"
+        );
+        assert_eq!(handoff(new_token, b"next").await, b"S\n");
+        assert!(matches!(
+            send_command(&request_tx, Command::Get { key: key(b"next") }).await,
+            Response::Value(_)
+        ));
+
+        drop(node_context);
+        drop(request_tx);
+        cache_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_handoff_admitted_under_the_old_token_is_applied_before_the_clear() {
+        // Issue #2374: a handoff frame that passed the token check before
+        // the token was replaced must reach the cache before the clear
+        // does, or it would be applied to the cleared cache.
+        let token = MembershipToken::new("tk-old");
+        let admitted = token.admit("tk-old").await.expect("the current token");
+        let cleared = Arc::new(AtomicBool::new(false));
+        let replace = tokio::spawn({
+            let token = token.clone();
+            let cleared = Arc::clone(&cleared);
+            async move {
+                token
+                    .replace_and(async move { cleared.store(true, Ordering::SeqCst) })
+                    .await;
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !cleared.load(Ordering::SeqCst),
+            "cleared while a frame admitted under the old token was still being applied"
+        );
+        drop(admitted);
+        replace.await.unwrap();
+        assert!(cleared.load(Ordering::SeqCst));
+        assert!(token.admit("tk-old").await.is_none());
+        assert!(token.admit(&token.get()).await.is_some());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -23367,7 +23578,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "self".to_string(),
-            token: "tk-self".to_string(),
+            token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -24422,7 +24633,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             // The transfer is still running (completed_at: None) — same
             // as `migration_target_for`'s "still moving keys" case, the
@@ -24564,7 +24775,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -24685,7 +24896,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
@@ -24830,7 +25041,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25196,7 +25407,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25314,7 +25525,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25395,7 +25606,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25529,7 +25740,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25650,7 +25861,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25729,7 +25940,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25805,7 +26016,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25872,7 +26083,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -25979,7 +26190,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -26074,7 +26285,7 @@ mod tests {
         NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             // Two members at R = 2: the joiner is in every key's top-R.
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
@@ -26640,7 +26851,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "entrant".to_string(),
-            token: "tk-entrant".to_string(),
+            token: MembershipToken::new("tk-entrant".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -26745,7 +26956,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -26884,7 +27095,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -27058,7 +27269,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -27242,7 +27453,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -27537,7 +27748,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -27858,7 +28069,7 @@ mod tests {
         NodeContext {
             gates: Default::default(),
             name: name.to_string(),
-            token: format!("tk-{name}"),
+            token: MembershipToken::new(format!("tk-{name}")),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -28018,7 +28229,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             // Empty at construction — the relay below installs it after
             // the `MultiSet` has already left `handle_connection`.
@@ -28179,7 +28390,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -28520,7 +28731,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "self".to_string(),
-            token: "tok-self".to_string(),
+            token: MembershipToken::new("tok-self".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -28694,7 +28905,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -29355,7 +29566,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -29459,7 +29670,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -29565,7 +29776,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::clone(&active_migration),
             known_ring: Arc::new(Mutex::new(None)),
@@ -29716,7 +29927,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -29928,7 +30139,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -30004,7 +30215,7 @@ mod tests {
         NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -30897,7 +31108,7 @@ mod tests {
         NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -31075,7 +31286,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "leaver".to_string(),
-            token: "tk-leaver".to_string(),
+            token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -31323,7 +31534,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr,
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -31632,7 +31843,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "node-x".to_string(),
-            token: "tk-node-x".to_string(),
+            token: MembershipToken::new("tk-node-x".to_string()),
             discovery_addr,
             active_migration: Arc::new(Mutex::new(None)),
             // This node's own (stale) belief — still lists "dead-node".
@@ -31879,7 +32090,7 @@ mod tests {
         NodeContext {
             gates: Default::default(),
             name: "me".to_string(),
-            token: "tk-me".to_string(),
+            token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "d".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -32422,7 +32633,7 @@ mod tests {
         let node_context = NodeContext {
             gates: gates_without_join_fence(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -33615,7 +33826,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -34138,7 +34349,7 @@ mod tests {
         NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration: slot,
             known_ring: Arc::new(Mutex::new(None)),
@@ -34575,7 +34786,7 @@ mod tests {
         .await;
 
         let mut node_context = two_node_context("ready-node", request_tx.clone());
-        node_context.token = "tk-ready-node".to_string();
+        node_context.token = MembershipToken::new("tk-ready-node");
         node_context.drain.begin();
         assert!(node_context.leaving.lock().unwrap().is_none());
         let active_migration = Arc::clone(&node_context.active_migration);
@@ -34715,7 +34926,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -34868,7 +35079,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr: "127.0.0.1:1".to_string(),
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -35009,7 +35220,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -35143,7 +35354,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -35336,7 +35547,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -35463,7 +35674,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::clone(&active_migration),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -35650,7 +35861,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -35856,7 +36067,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -36000,7 +36211,7 @@ mod tests {
                 node_context: Some(NodeContext {
                     gates: Default::default(),
                     name: "ready-node".to_string(),
-                    token: "tk-ready-node".to_string(),
+                    token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
                     active_migration: Arc::new(Mutex::new(None)),
                     known_ring: Arc::new(Mutex::new(None)),
@@ -37699,7 +37910,7 @@ mod tests {
         NodeContext {
             gates: gates_without_join_fence(),
             name: name.to_string(),
-            token: token.to_string(),
+            token: MembershipToken::new(token.to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
             active_migration,
             known_ring,
@@ -37983,7 +38194,7 @@ mod tests {
             let node_context = NodeContext {
                 gates: Default::default(),
                 name: "test-node".to_string(),
-                token: "tk-test-node".to_string(),
+                token: MembershipToken::new("tk-test-node".to_string()),
                 discovery_addr: discovery_addr.clone(),
                 active_migration: Arc::new(Mutex::new(None)),
                 known_ring: Arc::new(Mutex::new(None)),
@@ -38932,7 +39143,7 @@ mod tests {
         let node_context = NodeContext {
             gates: gates_without_join_fence(),
             name: "n1".to_string(),
-            token: "tk-n1".to_string(),
+            token: MembershipToken::new("tk-n1".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
@@ -40055,7 +40266,7 @@ mod tests {
         let node_context = NodeContext {
             gates: gates_without_join_fence(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: discovery_addr.clone(),
             active_migration: Arc::new(Mutex::new(Some(ActiveMigration {
                 joining_name: "joiner-0".to_string(),
@@ -40358,7 +40569,7 @@ mod tests {
         let node_context = NodeContext {
             gates: Default::default(),
             name: "ready-node".to_string(),
-            token: "tk-ready-node".to_string(),
+            token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr,
             active_migration: Arc::new(Mutex::new(None)),
             known_ring: Arc::new(Mutex::new(None)),
