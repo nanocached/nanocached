@@ -114,26 +114,26 @@ with its language's adapters.
   The ask now runs while the replies are written. (#2375)
 - `nanocached-node`: during a decommission, a pipelining client that stopped
   reading could make the leaving node forward one of its `set`s or
-  `delete`s to the key's new owner up to about 8 s after the leave, where
-  it replaced a newer value another client had written there since, or
+  `delete`s to the key's new owner up to 10 s after the leave, where it
+  replaced a newer value another client had written there since, or
   deleted it. When the write took more than 1 ms to apply, the node wrote
   the replies queued ahead of it to the full socket and queued the forward
   only once that write ended (up to 10 s later), and the leave stopped
-  waiting for the forward after 2 s. The forward is now queued while
+  waiting for the forward after at most 2 s. The forward is now queued while
   those replies are written. (#2380)
 - `nanocached-node`: a write a decommission waits for (`set`, `delete`,
   `incr`, compare-and-swap, touch, batch set or touch, clear) from a client
   that stopped reading stayed counted as in progress until the node's
   write to the client's socket ended (up to 10 s). The leaving node waited
-  2 s for it, holding every other client's writes meanwhile, and then left
+  up to 2 s for it, holding every other client's writes meanwhile, and then left
   without waiting for its forwards to the new owners to go out; an old
   owner told a joiner its forwarding window was not done yet, and the
   joiner held its own clients' writes until a later ask succeeded. A
   pipelined `set` or `delete` for a key the node checked against
   discovery's node list did the same, before it was applied, when the check
   took more than 1 ms. A write now stops counting as in progress once it is
-  applied and its forwards are queued, or once it is refused, before
-  anything is written to the client. (#2380)
+  applied and its forwards are queued, or once it is refused, without
+  waiting for any write to the client's socket. (#2380)
 - `nanocached-proxy`: a client connection that pipelined expiring batch
   touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
   the proxy record every key of each later request in the same namespace
