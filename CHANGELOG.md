@@ -111,11 +111,15 @@ with its language's adapters.
   brought back keys that clients had deleted on the remaining owners in the
   meantime (73 of 200 deleted keys, in a simulated run); after learning of
   the eviction and starting over, it could still send the one key the pass
-  had read. The pass now stops before any send once no heartbeat has been
-  acknowledged by discovery for 10 s (discovery's smallest liveness timeout
-  less one heartbeat interval), and is stopped when the node starts over. A
-  node that was only slow to heartbeat, and not evicted, runs the pass again
-  after its next acknowledged heartbeat. (#2383)
+  had read. The pass now stops before any send once the primary discovery
+  has acknowledged no heartbeat for 10 s (discovery's smallest liveness
+  timeout less one heartbeat interval), and is stopped when the node starts
+  over. A node that was only slow to heartbeat, and not evicted, runs the
+  pass again, relaying the deletes made meanwhile as the stopped pass did,
+  after the primary acknowledges its next heartbeat. A standby replica's
+  acknowledgement does not count, as each replica evicts on its own: a pass
+  in progress when the primary goes down waits for the primary to return.
+  (#2383)
 - `nanocached-node`: a pipelining client that stopped reading could hold up
   every other connection's misrouted `get`, `set` and `delete` for up to
   10 s. When one of its requests made the node ask discovery for the
