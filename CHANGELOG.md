@@ -95,6 +95,13 @@ with its language's adapters.
   acknowledged before it were forwarded to the joiner on another, and a
   write that lagged landed after the clear and survived it. The clear is now
   forwarded behind those writes as well. (#2320)
+- `nanocached-node`: a pipelining client that stopped reading could hold up
+  every other connection's misrouted `get`, `set` and `delete` for up to
+  10 s. When one of its requests made the node ask discovery for the
+  current node list, that ask was paused while the node tried to write the
+  replies queued ahead of it to the full socket, and other connections that
+  needed the same ask waited for it instead of for the usual at most 1 s.
+  The ask now runs while the replies are written. (#2375)
 - `tests/e2e`: the oracle scripts kept the first `--max-examples` examples of
   any kind, so a frequent accepted kind could fill the list before a rare
   failing one, and a failed check named no key. They now keep the first

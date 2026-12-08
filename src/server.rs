@@ -3253,11 +3253,21 @@ impl ConnStream {
     }
 
     /// Awaits `future`. If replies are queued and it is not done within
-    /// `hold`, they are written first, and it is then awaited to the end.
-    /// Returns how writing the queue went alongside `future`'s output:
-    /// `future` is never dropped part-way, so a write it applied is done
-    /// even when the queue failed to write, and the caller still has to
-    /// forward it before it returns that failure (issue #2279).
+    /// `hold`, they are written while it is still awaited, and it is then
+    /// awaited to the end. Returns how writing the queue went alongside
+    /// `future`'s output: `future` is never dropped part-way, so a write it
+    /// applied is done even when the queue failed to write, and the caller
+    /// still has to forward it before it returns that failure (issue
+    /// #2279).
+    ///
+    /// The write and `future` are polled together, not one after the
+    /// other (issue #2375). A client that does not read keeps the write
+    /// pending for up to `WRITE_TIMEOUT`, and `future` may hold something
+    /// other connections wait for: `refresh_published_roster` holds the
+    /// node-wide `RosterRefresh::in_flight` lock, and its own
+    /// `ROSTER_REFRESH_TIMEOUT` runs only while it is polled. Left parked
+    /// behind the write, it held every other connection's refresh for the
+    /// write's timeout instead of the fetch's.
     async fn wait_for<F: Future>(
         &mut self,
         hold: Duration,
@@ -3276,8 +3286,7 @@ impl ConnStream {
         {
             return (Ok(()), output);
         }
-        let flushed = self.flush().await;
-        (flushed, future.await)
+        tokio::join!(self.flush(), future)
     }
 }
 
@@ -21452,6 +21461,89 @@ mod tests {
                 .as_ref()
                 .is_some_and(|m| m.ring.route(&key(b"any")) != "a")
         );
+        serving.abort();
+    }
+
+    /// Issue #2375: a roster refresh a hot-path frame waits on behind a
+    /// queued reply keeps running while the queue is written. The client
+    /// reads nothing and its socket is full, so the write stays pending
+    /// (up to `WRITE_TIMEOUT`); the refresh holds the node-wide refresh
+    /// lock meanwhile. It used to be parked until the write ended, and a
+    /// second connection's refresh waited on that lock for seconds rather
+    /// than for the one fetch.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_roster_refresh_parked_behind_a_stuck_queue_write_does_not_hold_other_refreshes() {
+        let roster = vec![("b", "127.0.0.1:1", "tk-b"), ("c", "127.0.0.1:2", "tk-c")];
+        let (discovery_addr, asks, serving) =
+            fake_discovery_serving_views(roster.clone(), roster, 2, Duration::from_millis(50))
+                .await;
+        let mut node_context = test_node_context(
+            "c",
+            "tk-c",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.discovery_addr = discovery_addr;
+        let node_context = Arc::new(node_context);
+
+        // Fill the node's send buffer and the client's receive buffer until
+        // the kernel takes no more, whatever their sizes (Linux loopback
+        // buffers are several MiB): any write the queue makes now blocks.
+        let (_client, server) = tcp_pair_with_small_client_buffer().await;
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut filled = 0;
+        let mut stalled = 0;
+        while stalled < 3 {
+            match server.try_write(&chunk) {
+                Ok(n) => {
+                    filled += n;
+                    stalled = 0;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Let a delayed window update or buffer growth land.
+                    stalled += 1;
+                    sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("filling the socket: {e}"),
+            }
+        }
+        assert!(filled > 0);
+        let mut stream = ConnStream::new(ServerStream::Plain(server));
+        stream.queued.extend_from_slice(b"S\n");
+
+        let parked = {
+            let node_context = Arc::clone(&node_context);
+            tokio::spawn(async move {
+                let (flushed, ()) = stream
+                    .wait_for(REPLY_QUEUE_HOLD, refresh_published_roster(&node_context))
+                    .await;
+                flushed
+            })
+        };
+        // The refresh has taken the lock and its fetch is under way; the
+        // queue write is stuck behind the full socket.
+        sleep(Duration::from_millis(10)).await;
+        assert!(!parked.is_finished(), "the queue write is stuck");
+
+        let started = Instant::now();
+        timeout(
+            Duration::from_secs(1),
+            refresh_published_roster(&node_context),
+        )
+        .await
+        .expect("a second refresh waits for the fetch, not the stuck write");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            asks.load(Ordering::SeqCst),
+            1,
+            "the second refresh shared the first's fetch"
+        );
+        assert!(!parked.is_finished(), "the queue write is still stuck");
+        parked.abort();
         serving.abort();
     }
 
