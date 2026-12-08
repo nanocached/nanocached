@@ -95,6 +95,13 @@ with its language's adapters.
   acknowledged before it were forwarded to the joiner on another, and a
   write that lagged landed after the clear and survived it. The clear is now
   forwarded behind those writes as well. (#2320)
+- `nanocached-node`: a pipelining client that stopped reading could hold up
+  every other connection's misrouted `get`, `set` and `delete` for up to
+  10 s. When one of its requests made the node ask discovery for the
+  current node list, that ask was paused while the node tried to write the
+  replies queued ahead of it to the full socket, and other connections that
+  needed the same ask waited for it instead of for the usual at most 1 s.
+  The ask now runs while the replies are written. (#2375)
 - `nanocached-proxy`: a client connection that pipelined expiring batch
   touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
   the proxy record every key of each later request in the same namespace
