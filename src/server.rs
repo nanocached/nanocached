@@ -7432,13 +7432,13 @@ async fn register_with_discovery(
                             // Issue #2383: a pass stopped because no
                             // heartbeat had been acknowledged for
                             // `DISCOVERY_SILENCE_LIMIT`, and this one was:
-                            // the node was not evicted (an evicted one is
-                            // refused its heartbeat), only slow to reach
-                            // discovery. Its ring changes are still owed;
-                            // a pass from the ring held now to itself
-                            // covers nothing of its own and takes them over
-                            // (`run_superseding_rereplication`). Not while
-                            // draining: the drain hands the keys off itself.
+                            // discovery still lists the node under its
+                            // token, so the cluster has not moved on
+                            // without it (a node discovery answers `G`
+                            // starts over instead). Its ring changes are
+                            // still owed: see `rerun_stopped_rereplication`.
+                            // Not while draining: the drain hands the keys
+                            // off itself.
                             if matches!(role, DiscoveryRole::Primary(_))
                                 && !is_leaving(&node_context)
                                 && node_context
@@ -7454,10 +7454,9 @@ async fn register_with_discovery(
                                     .clone();
                                 if let Some(current) = current {
                                     let task: RereplicationTask =
-                                        Box::pin(spawn_or_supersede_rereplication(
+                                        Box::pin(rerun_stopped_rereplication(
                                             node_context.clone(),
                                             discovery_addr.clone(),
-                                            Arc::clone(&current.ring),
                                             current,
                                             shutdown_rx.clone(),
                                         ));
@@ -11750,6 +11749,58 @@ async fn spawn_or_supersede_rereplication(
     after: Arc<Membership>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
+    fetch_roster_and_rereplicate(
+        node_context,
+        discovery_addr,
+        before_ring,
+        after,
+        shutdown_rx,
+    )
+    .await;
+}
+
+/// Issue #2383: the rerun the heartbeat loop queues once a heartbeat is
+/// acknowledged after a pass stopped for the silence before it
+/// (`DiscoveryContact::pass_stopped`). A pass from `current`'s ring to
+/// itself, which owes nothing of its own and takes over the stopped pass's
+/// ring changes. A failed roster fetch flags the rerun again for the next
+/// acknowledged heartbeat: the likeliest silence that is not an eviction is
+/// a restarted discovery, which acknowledges heartbeats during its startup
+/// grace but refuses the fetch until it ends, and nothing else would rerun
+/// the pass before the next ring change. Not once the node has started over
+/// (`reset_to_fresh_joiner`): the changes it owed went with its cache.
+async fn rerun_stopped_rereplication(
+    node_context: NodeContext,
+    discovery_addr: String,
+    current: Arc<Membership>,
+    shutdown_rx: watch::Receiver<bool>,
+) {
+    let contact = Arc::clone(&node_context.discovery_contact);
+    let promoted = Arc::clone(&node_context.promoted);
+    let before_ring = Arc::clone(&current.ring);
+    if !fetch_roster_and_rereplicate(
+        node_context,
+        discovery_addr,
+        before_ring,
+        current,
+        shutdown_rx,
+    )
+    .await
+        && promoted.load(Ordering::SeqCst)
+    {
+        contact.pass_stopped.store(true, Ordering::SeqCst);
+    }
+}
+
+/// `spawn_or_supersede_rereplication`'s body. Returns `false` when the
+/// roster fetch failed and the pass did not run.
+async fn fetch_roster_and_rereplicate(
+    node_context: NodeContext,
+    discovery_addr: String,
+    before_ring: Arc<HashRing>,
+    after: Arc<Membership>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> bool {
     let (addresses, tokens): (HashMap<String, String>, HashMap<String, String>) = match timeout(
         OUTBOUND_IO_TIMEOUT,
         fetch_roster_once(&node_context, &discovery_addr),
@@ -11767,7 +11818,7 @@ async fn spawn_or_supersede_rereplication(
                  this change too"
             );
             park_rereplication_baseline(&node_context, before_ring);
-            return;
+            return false;
         }
         Err(_) => {
             eprintln!(
@@ -11776,7 +11827,7 @@ async fn spawn_or_supersede_rereplication(
                  change too"
             );
             park_rereplication_baseline(&node_context, before_ring);
-            return;
+            return false;
         }
     };
 
@@ -11793,6 +11844,7 @@ async fn spawn_or_supersede_rereplication(
         shutdown_rx,
     )
     .await;
+    true
 }
 
 /// Issue #266: after a ring change dropped a member, streams every key

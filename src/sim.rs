@@ -4210,6 +4210,11 @@ enum EvictedPass {
     /// pass to stop for the silence (see `DISCOVERY_SILENCE_LIMIT`), and is
     /// then let through. Nothing is deleted.
     SlowHeartbeat,
+    /// No eviction: discovery is stopped for long enough for the pass to
+    /// stop for the silence, and restarts. Through its startup grace it
+    /// acknowledges heartbeats but refuses the roster fetch the rerun needs.
+    /// Nothing is deleted.
+    DiscoveryRestart,
 }
 
 #[derive(Debug)]
@@ -4217,7 +4222,8 @@ struct EvictPassOutcome {
     /// Deleted keys that B (or A) holds again at the end.
     resurrected_on_b: usize,
     resurrected_on_a: usize,
-    /// For `SlowHeartbeat`: keys B is missing at the end.
+    /// For `SlowHeartbeat` and `DiscoveryRestart`: keys B is missing at the
+    /// end.
     missing_on_b: usize,
 }
 
@@ -4234,7 +4240,7 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
     let keys: Vec<String> = (0..200).map(|i| format!("p{i}")).collect();
     let Trio {
         dport,
-        disc,
+        mut disc,
         a,
         b,
         names: _,
@@ -4278,6 +4284,10 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
             na.gates.heartbeat.hold();
             run_for(Duration::from_secs(11)).await;
         }
+        EvictedPass::DiscoveryRestart => {
+            disc.abort();
+            run_for(Duration::from_secs(11)).await;
+        }
     }
     run_for(Duration::from_secs(1)).await;
 
@@ -4315,6 +4325,28 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
             assert_eq!(roster(dport).await.len(), 2, "A was evicted");
             na.gates.heartbeat.release();
         }
+        EvictedPass::DiscoveryRestart => {
+            na.gates.pass.release();
+            run_for(Duration::from_millis(500)).await;
+            // A new discovery process on the same port. `roster` cannot be
+            // asked until its startup grace (one liveness window) is over.
+            let listener = TcpListener::bind(("127.0.0.1", dport)).await.unwrap();
+            disc = tokio::spawn(async move {
+                let r = discovery::run_on_listener(
+                    listener,
+                    Duration::from_secs(15),
+                    Duration::from_secs(15),
+                    2,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
+                eprintln!("discovery (restarted) ended: {r:?}");
+            });
+            run_for(Duration::from_secs(20)).await;
+        }
     }
     run_until_members(dport, 2).await;
     run_for(Duration::from_secs(20)).await;
@@ -4326,7 +4358,10 @@ async fn scenario_evicted_pass(case: EvictedPass) -> EvictPassOutcome {
     };
     for key in &keys {
         let on_b = client.holds(b, key).await;
-        if case == EvictedPass::SlowHeartbeat {
+        if matches!(
+            case,
+            EvictedPass::SlowHeartbeat | EvictedPass::DiscoveryRestart
+        ) {
             if !on_b {
                 out.missing_on_b += 1;
             }
@@ -4385,6 +4420,14 @@ async fn a_pass_held_without_an_eviction_brings_back_no_key_deleted_on_both_owne
 async fn a_pass_stopped_for_a_slow_heartbeat_runs_again_once_one_is_acknowledged() {
     let _spin = spin();
     let out = scenario_evicted_pass(EvictedPass::SlowHeartbeat).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_pass_stopped_while_discovery_restarts_runs_again_once_its_startup_grace_ends() {
+    let _spin = spin();
+    let out = scenario_evicted_pass(EvictedPass::DiscoveryRestart).await;
     eprintln!("{out:?}");
     assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
 }
