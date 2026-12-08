@@ -2027,10 +2027,10 @@ impl Default for LeaveFence {
 
 /// A client write past the fence: counted in `LeaveFence::in_flight`
 /// until dropped, which the write's arm does once the write is applied
-/// and its forwards are queued, before it writes the reply (issue #2380:
-/// a reply to a client that does not read can take up to `WRITE_TIMEOUT`,
-/// and nothing that waits on the fence needs it); and, once let through,
-/// in the epoch parity it entered in.
+/// and its forwards are queued (or it is refused), before it writes the
+/// reply (issue #2380: a reply to a client that does not read can take up
+/// to `WRITE_TIMEOUT`, and nothing that waits on the fence needs it); and,
+/// once let through, in the epoch parity it entered in.
 struct LeaveFenceGuard {
     fence: Arc<LeaveFence>,
     parity: Option<usize>,
@@ -3382,7 +3382,11 @@ impl ConnStream {
     ///   forward waits only for room in the entrant's queue, which its
     ///   drainer makes whatever the client does. The future also releases
     ///   the write's fence guards once the forward is queued, so neither a
-    ///   leave nor a join window's close waits for the queue's write.
+    ///   leave nor a join window's close waits for the queue's write. The
+    ///   write's roster refresh runs in the same future, before the apply,
+    ///   and a `W` it decides releases the guards there too: run on its
+    ///   own ahead of the apply, a refresh slower than the hold kept the
+    ///   guards through the queue's write.
     ///
     /// The other futures stay with `wait_for`: a fence entry completed
     /// during a stuck write would count the write as in flight for as long
@@ -4307,8 +4311,9 @@ async fn serve_connection(
         // anything to the client: held through a write to a client that
         // does not read, they kept the leave waiting `LEAVE_FENCE_HOLD`
         // (and then leaving without draining the entrants' queues) and an
-        // old owner's join window open, for up to `WRITE_TIMEOUT`. A frame
-        // that ends in error drops them with the iteration.
+        // old owner's join window open, for up to `WRITE_TIMEOUT`. A write
+        // refused `W` releases them before its reply too. A frame that
+        // ends in error drops them with the iteration.
         let mut fences = match (&parsed, &config.node_context) {
             (Ok((command, _)), Some(node_context)) if fenced_by_leave(command) => {
                 let (flushed, guards) = stream
@@ -5013,54 +5018,42 @@ async fn serve_connection(
                 continue;
             }
             Ok((Command::Set { key, value, ttl }, tag)) => {
-                if let Some(node_context) = &config.node_context
-                    && {
-                        let (flushed, wrong) = stream
-                            .wait_for_polling(
-                                REPLY_QUEUE_HOLD,
-                                wrong_node_refreshed(node_context, &key),
-                            )
-                            .await;
-                        flushed?;
-                        wrong
-                    }
-                {
-                    trace!(
-                        &key.name,
-                        "set_request_w key={} from={}",
-                        crate::trace::name(&key.name),
-                        address
-                    );
-                    drop(fences.take());
-                    queue_response(
-                        &mut *stream,
-                        &config,
-                        &encode_response(&Response::WrongNode, tag),
-                        frame_overdraft.is_some(),
-                    )
-                    .await?;
-                    continue;
-                }
-                trace!(
-                    &key.name,
-                    "set_request key={} from={} value={}",
-                    crate::trace::name(&key.name),
-                    address,
-                    crate::trace::name(&value[..value.len().min(24)])
-                );
-
-                // Issue #2380: the set and its forward run as one future,
-                // polled while the queue is written (`wait_for_polling`),
-                // so nothing waits on the client's socket between the
-                // cache applying the set and its forward being queued, and
-                // the future releases the fence guards as soon as the
-                // forward is queued, not once the queue is out.
+                // Issue #2380: the wrong-node check, the set and its
+                // forward run as one future, polled while the queue is
+                // written (`wait_for_polling`), so nothing waits on the
+                // client's socket between the cache applying the set and
+                // its forward being queued, and the future releases the
+                // fence guards as soon as the set is refused or its
+                // forward is queued, not once the queue is out. A roster
+                // refresh slower than `REPLY_QUEUE_HOLD` writes the queue
+                // too; the guards are not held through that write either.
                 // Issue #2279: the set is applied even when the queue
                 // failed to write, so it is forwarded before that failure
-                // ends the connection.
+                // ends the connection. A failed write of the queue during
+                // the refresh is reported once the set is applied and
+                // forwarded (or refused), as for one during the apply.
                 let fences = fences.take();
                 let (flushed, response) = stream
                     .wait_for_polling(REPLY_QUEUE_HOLD, async {
+                        if let Some(node_context) = &config.node_context
+                            && wrong_node_refreshed(node_context, &key).await
+                        {
+                            trace!(
+                                &key.name,
+                                "set_request_w key={} from={}",
+                                crate::trace::name(&key.name),
+                                address
+                            );
+                            drop(fences);
+                            return Ok(Response::WrongNode);
+                        }
+                        trace!(
+                            &key.name,
+                            "set_request key={} from={} value={}",
+                            crate::trace::name(&key.name),
+                            address,
+                            crate::trace::name(&value[..value.len().min(24)])
+                        );
                         let response = execute_command(
                             &request_tx,
                             Command::Set {
@@ -5375,37 +5368,21 @@ async fn serve_connection(
                 continue;
             }
             Ok((Command::Delete { key }, tag)) => {
-                if let Some(node_context) = &config.node_context
-                    && {
-                        let (flushed, wrong) = stream
-                            .wait_for_polling(
-                                REPLY_QUEUE_HOLD,
-                                wrong_node_refreshed(node_context, &key),
-                            )
-                            .await;
-                        flushed?;
-                        wrong
-                    }
-                {
-                    drop(fences.take());
-                    queue_response(
-                        &mut *stream,
-                        &config,
-                        &encode_response(&Response::WrongNode, tag),
-                        frame_overdraft.is_some(),
-                    )
-                    .await?;
-                    continue;
-                }
-
-                // Issues #2279 and #2380: as for `S`, the delete and its
-                // forward run as one future polled while the queue is
-                // written, which releases the fence guards once the
-                // forward is queued, and an applied delete is forwarded
-                // before a failed write of the queue ends the connection.
+                // Issues #2279 and #2380: as for `S`, the wrong-node check,
+                // the delete and its forward run as one future polled
+                // while the queue is written, which releases the fence
+                // guards once the delete is refused or its forward is
+                // queued, and an applied delete is forwarded before a
+                // failed write of the queue ends the connection.
                 let fences = fences.take();
                 let (flushed, response) = stream
                     .wait_for_polling(REPLY_QUEUE_HOLD, async {
+                        if let Some(node_context) = &config.node_context
+                            && wrong_node_refreshed(node_context, &key).await
+                        {
+                            drop(fences);
+                            return Ok(Response::WrongNode);
+                        }
                         let response =
                             execute_command(&request_tx, Command::Delete { key: key.clone() })
                                 .await?;
