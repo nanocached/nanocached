@@ -41815,8 +41815,21 @@ mod tests {
         // The first attempt's connection ends without `R`; the retry says
         // so, discovery answers that the attempt is gone, and the cache is
         // cleared before the plain `J` that stages the next handoff.
+        // Issue #2374: under a new token, so that nothing the earlier
+        // attempt's sources still send is taken (see `MembershipToken`).
         let events = registrations_against(vec![None, Some(b"G\n"), Some(b"R\n")], |_| {}).await;
-        assert_eq!(events, vec![PLAIN_J, RETRIED_J, "clear", PLAIN_J]);
+        assert_eq!(events[..3], [PLAIN_J, RETRIED_J, "clear"]);
+        assert_eq!(events.len(), 4, "{events:?}");
+        let (header, body) = events[3].split_once('\n').unwrap();
+        let fields: Vec<&str> = header.split(' ').collect();
+        assert_eq!(fields[..3], ["J", "9", "8356"], "a plain J: {header}");
+        assert_eq!(fields.len(), 4, "a plain J: {header}");
+        let token = body.strip_prefix("test-node").unwrap();
+        assert_eq!(fields[3], token.len().to_string());
+        assert!(
+            !token.is_empty() && token != "tk-test-node",
+            "the J after the clear carries a new token: {body}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
