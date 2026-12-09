@@ -10159,6 +10159,10 @@ async fn run_decommission(
     forward_queues: Arc<ForwardQueues>,
 ) {
     let deadline = Instant::now() + drain_budget;
+    // Issue #2396: a gap in the primary's acknowledgements from here on,
+    // through the roster fetch, stops the transfer
+    // (`DiscoveryContact::gaps_past_min_liveness`).
+    let gaps_at_start = node_context.discovery_contact.silence_and_gaps().1;
     // Tenth-pass audit (2026-09-02), issue #407 follow-up: this node's own
     // shutdown signal, so the operator-override path (a second Ctrl-C/
     // SIGTERM while draining) can actually cut this run short instead of
@@ -10341,9 +10345,6 @@ async fn run_decommission(
     // When each entrant address last used up every attempt on one key —
     // the drain's counterpart of `run_rereplication`'s `failed_targets`.
     let mut failed_targets: HashMap<String, Instant> = HashMap::new();
-    // Issue #2396: a gap in the primary's acknowledgements from here on
-    // stops the drain (`DiscoveryContact::gaps_past_min_liveness`).
-    let gaps_at_start = node_context.discovery_contact.silence_and_gaps().1;
     // Issue #2396: the keys left behind because the drain stopped on its
     // eviction or the silence, out of `left_behind`.
     let mut left_behind_stopped = 0usize;
