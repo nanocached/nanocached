@@ -142,7 +142,10 @@ with its language's adapters.
   not handed off are left behind as when the drain budget runs out, and
   the survivors' re-replication restores their copies; the leaver's
   summary line says how many were left because of the eviction or the
-  silence. A drain under way while the primary discovery is down
+  silence and how many within the drain budget. Neither that count nor
+  the one after a second shutdown signal includes entries deleted or
+  expired by then, or entries the drain had no new owner to send to,
+  any more. A drain under way while the primary discovery is down
   therefore leaves the rest of its keys behind, about 15 s into the outage,
   and then leaves the cluster as usual. (#2396)
 - `nanocached-node`: a pipelining client that stopped reading could hold up

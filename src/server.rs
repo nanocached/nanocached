@@ -6165,7 +6165,7 @@ async fn serve_connection(
             }
             Ok((command, _)) => {
                 // `ListEntries`/`MarkMigrated`/`UnmarkMigratedMany`/`Sweep`/
-                // `PeekEntry`: internal-only, constructed directly by
+                // `PeekEntry`/`LiveKeys`: internal-only, constructed directly by
                 // server-side tasks, never by `parse()` — this arm exists
                 // only so the match stays exhaustive.
                 let response = execute_command(&request_tx, command).await?;
@@ -10339,6 +10339,14 @@ async fn run_decommission(
     };
     // Issue #970: dead copies stay out of this handoff unless their marks are still held.
     let skip_dead = marks_released(&node_context.active_migration);
+    let plan = DrainPlan {
+        self_name: &self_name,
+        before_ring: &before_ring,
+        after_ring: &after_ring,
+        replication,
+        addresses: &addresses,
+        tokens: &tokens,
+    };
     let mut streams: HashMap<String, ClientStream> = HashMap::new();
     let mut sent = 0usize;
     let mut left_behind = 0usize;
@@ -10365,13 +10373,13 @@ async fn run_decommission(
                 "INFO decommission: second shutdown signal received during key transfer — \
                  stopping early"
             );
-            let mut hasher = KeyHasher::default();
-            left_behind += std::iter::once(key)
-                .chain(keys_iter)
-                .filter(|key| {
-                    before_ring.is_owner_hashed(hasher.hash(key), &self_name, replication)
-                })
-                .count();
+            left_behind += plan
+                .left_on_stop(
+                    std::iter::once(key).chain(keys_iter),
+                    &node_context.request_tx,
+                    skip_dead,
+                )
+                .await;
             break;
         }
         let key_hash = hasher.hash(&key);
@@ -10403,13 +10411,13 @@ async fn run_decommission(
                 continue;
             }
             stop @ (DrainContact::Evicted | DrainContact::Silenced | DrainContact::Overridden) => {
-                let mut hasher = KeyHasher::default();
-                let rest = std::iter::once(key)
-                    .chain(keys_iter)
-                    .filter(|key| {
-                        before_ring.is_owner_hashed(hasher.hash(key), &self_name, replication)
-                    })
-                    .count();
+                let rest = plan
+                    .left_on_stop(
+                        std::iter::once(key).chain(keys_iter),
+                        &node_context.request_tx,
+                        skip_dead,
+                    )
+                    .await;
                 left_behind += rest;
                 if stop != DrainContact::Overridden {
                     left_behind_stopped += rest;
@@ -10418,18 +10426,7 @@ async fn run_decommission(
                 break;
             }
         }
-        let Some(entrant) = after_ring
-            .owners_hashed(key_hash, replication)
-            .into_iter()
-            .find(|owner| !before_ring.is_owner_hashed(key_hash, owner, replication))
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let Some(addr) = addresses.get(&entrant) else {
-            continue;
-        };
-        let Some(entrant_token) = tokens.get(&entrant) else {
+        let Some((addr, entrant_token)) = plan.entrant(key_hash) else {
             continue;
         };
 
@@ -10598,14 +10595,14 @@ async fn run_decommission(
         }
         if let Some(stop) = stop {
             // Same accounting as the top-of-loop check: this key and every
-            // still-owned one after it are left behind.
-            let mut hasher = KeyHasher::default();
-            let rest = std::iter::once(key)
-                .chain(keys_iter)
-                .filter(|key| {
-                    before_ring.is_owner_hashed(hasher.hash(key), &self_name, replication)
-                })
-                .count();
+            // one after it the drain would still have sent are left behind.
+            let rest = plan
+                .left_on_stop(
+                    std::iter::once(key).chain(keys_iter),
+                    &node_context.request_tx,
+                    skip_dead,
+                )
+                .await;
             left_behind += rest;
             if stop != DrainContact::Overridden {
                 left_behind_stopped += rest;
@@ -10726,6 +10723,78 @@ async fn run_decommission(
     }
 }
 
+/// What a decommission drain sends each of its keys by: the ring before
+/// and after its leave, and each member's address and membership token.
+struct DrainPlan<'a> {
+    self_name: &'a str,
+    before_ring: &'a HashRing,
+    after_ring: &'a HashRing,
+    replication: usize,
+    addresses: &'a HashMap<String, String>,
+    tokens: &'a HashMap<String, String>,
+}
+
+impl DrainPlan<'_> {
+    /// The address and membership token of the key's entrant — the owner
+    /// after the leave that was not one before it — or `None` if it has
+    /// none, and the drain has no one to send the key to.
+    fn entrant(&self, key_hash: KeyHash) -> Option<(&String, &String)> {
+        let entrant = self
+            .after_ring
+            .owners_hashed(key_hash, self.replication)
+            .into_iter()
+            .find(|owner| {
+                !self
+                    .before_ring
+                    .is_owner_hashed(key_hash, owner, self.replication)
+            })?;
+        Some((self.addresses.get(entrant)?, self.tokens.get(entrant)?))
+    }
+
+    /// Issue #2396: how many of `keys` a drain that stops here leaves
+    /// behind — the ones it would still have tried to send: owned by this
+    /// node, with an entrant, and with a live entry to send (one deleted,
+    /// expired, or held dead since is not left behind, as at its turn).
+    /// Counting every owned key made a stop, or a second shutdown signal,
+    /// report keys there was nothing to hand off for. The entries are
+    /// checked in one request (`Command::LiveKeys`), not one per key, so a
+    /// second shutdown signal still reaches the leave within
+    /// `DECOMMISSION_OVERRIDE_GRACE`. If the cache task cannot answer,
+    /// every key with an entrant is counted.
+    async fn left_on_stop(
+        &self,
+        keys: impl Iterator<Item = Key>,
+        request_tx: &mpsc::Sender<CacheRequest>,
+        skip_dead: bool,
+    ) -> usize {
+        let mut hasher = KeyHasher::default();
+        let candidates: Vec<Key> = keys
+            .filter(|key| {
+                let key_hash = hasher.hash(key);
+                self.before_ring
+                    .is_owner_hashed(key_hash, self.self_name, self.replication)
+                    && self.entrant(key_hash).is_some()
+            })
+            .collect();
+        if candidates.is_empty() {
+            return 0;
+        }
+        let count = candidates.len();
+        match execute_command(
+            request_tx,
+            Command::LiveKeys {
+                keys: candidates,
+                skip_dead,
+            },
+        )
+        .await
+        {
+            Ok(Response::Keys(live)) => live.len(),
+            _ => count,
+        }
+    }
+}
+
 /// The decommission drain's summary of the keys it left behind.
 /// tests/e2e/chaos.sh reads the count from this line, the only one with
 /// these words.
@@ -10735,13 +10804,20 @@ fn drain_left_behind_warning(
     stopped_on: Option<DrainContact>,
     replication: usize,
 ) -> String {
-    let why = match stopped_on {
-        Some(DrainContact::Evicted) => {
-            format!(" ({left_behind_stopped} of them because discovery evicted this node)")
+    // Issue #2396: a stop leaves the rest of the keys behind, on top of
+    // any the budget or a written-off entrant left before it; both are
+    // named, a part with no keys left out.
+    let stop_reason = match stopped_on {
+        Some(DrainContact::Evicted) => Some("because discovery evicted this node"),
+        Some(DrainContact::Silenced) => Some("because discovery may have evicted this node"),
+        _ => None,
+    };
+    let earlier = left_behind - left_behind_stopped;
+    let why = match stop_reason {
+        Some(reason) if left_behind_stopped > 0 && earlier > 0 => {
+            format!(" ({earlier} within the drain budget, {left_behind_stopped} {reason})")
         }
-        Some(DrainContact::Silenced) => {
-            format!(" ({left_behind_stopped} of them because discovery may have evicted this node)")
-        }
+        Some(reason) if left_behind_stopped > 0 => format!(" ({left_behind_stopped} {reason})"),
         _ => " within the drain budget".to_string(),
     };
     format!(
@@ -31450,6 +31526,85 @@ mod tests {
         discovery_task.abort();
         peer_task.abort();
         drop(node_context);
+        drop(request_tx);
+        cache_task.await.unwrap();
+    }
+
+    /// Issue #2396 follow-up: what a stopped drain counts as left behind is
+    /// what it would still have sent. A key with no entrant (at R=2 with
+    /// one survivor, the survivor already holds every key) and a dead copy
+    /// are not; a key this node does not own is not either.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stopped_drain_leaves_behind_only_keys_it_would_have_sent() {
+        let (request_tx, request_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let keys: Vec<Key> = (0..40u8)
+            .map(|index| key(format!("key-{index}").as_bytes()))
+            .collect();
+        for k in &keys {
+            send_command(
+                &request_tx,
+                Command::Set {
+                    key: k.clone(),
+                    value: Bytes::from_static(b"v"),
+                    ttl: None,
+                },
+            )
+            .await;
+        }
+        let addresses: HashMap<String, String> = ["leaver", "a", "b"]
+            .iter()
+            .map(|name| (name.to_string(), format!("{name}:1")))
+            .collect();
+        let tokens = addresses.clone();
+        let count = |before: Vec<&str>, after: Vec<&str>, replication, skip_dead| {
+            let before = HashRing::new(before.into_iter().map(String::from).collect());
+            let after = HashRing::new(after.into_iter().map(String::from).collect());
+            let (keys, request_tx, addresses, tokens) = (&keys, &request_tx, &addresses, &tokens);
+            async move {
+                DrainPlan {
+                    self_name: "leaver",
+                    before_ring: &before,
+                    after_ring: &after,
+                    replication,
+                    addresses,
+                    tokens,
+                }
+                .left_on_stop(keys.iter().cloned(), request_tx, skip_dead)
+                .await
+            }
+        };
+
+        // R=2, one survivor: no key has an entrant.
+        assert_eq!(count(vec!["leaver", "a"], vec!["a"], 2, true).await, 0);
+        // R=1: the leaver's keys, every one with an entrant.
+        let ring = HashRing::new(vec!["leaver".into(), "a".into()]);
+        let owned: Vec<&Key> = keys
+            .iter()
+            .filter(|k| ring.is_owner(k, "leaver", 1))
+            .collect();
+        assert!(owned.len() >= 4, "{}", owned.len());
+        assert_eq!(
+            count(vec!["leaver", "a"], vec!["a"], 1, true).await,
+            owned.len()
+        );
+        // A dead copy is left out unless its mark is still held.
+        send_command(
+            &request_tx,
+            Command::MarkMigrated {
+                key: owned[0].clone(),
+            },
+        )
+        .await;
+        assert_eq!(
+            count(vec!["leaver", "a"], vec!["a"], 1, true).await,
+            owned.len() - 1
+        );
+        assert_eq!(
+            count(vec!["leaver", "a"], vec!["a"], 1, false).await,
+            owned.len()
+        );
+
         drop(request_tx);
         cache_task.await.unwrap();
     }
