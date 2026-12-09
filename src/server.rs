@@ -10673,20 +10673,9 @@ async fn run_decommission(
         .drain_left_behind
         .store(left_behind, Ordering::SeqCst);
     if left_behind > 0 {
-        // tests/e2e/chaos.sh reads the count from this line, the only one
-        // with these words.
-        let why = match stopped_on {
-            Some(DrainContact::Evicted) => {
-                format!(" ({left_behind_stopped} of them because discovery evicted this node)")
-            }
-            Some(DrainContact::Silenced) => format!(
-                " ({left_behind_stopped} of them because discovery may have evicted this node)"
-            ),
-            _ => " within the drain budget".to_string(),
-        };
         eprintln!(
-            "WARN decommission: {left_behind} entr(ies) could not be handed off{why} — the \
-             surviving replicas (R={replication}) are their only copies now"
+            "{}",
+            drain_left_behind_warning(left_behind, left_behind_stopped, stopped_on, replication)
         );
     }
     println!("INFO decommission: handed off {sent} entr(ies)");
@@ -10735,6 +10724,30 @@ async fn run_decommission(
         }
         _ = sleep(grace) => {}
     }
+}
+
+/// The decommission drain's summary of the keys it left behind.
+/// tests/e2e/chaos.sh reads the count from this line, the only one with
+/// these words.
+fn drain_left_behind_warning(
+    left_behind: usize,
+    left_behind_stopped: usize,
+    stopped_on: Option<DrainContact>,
+    replication: usize,
+) -> String {
+    let why = match stopped_on {
+        Some(DrainContact::Evicted) => {
+            format!(" ({left_behind_stopped} of them because discovery evicted this node)")
+        }
+        Some(DrainContact::Silenced) => {
+            format!(" ({left_behind_stopped} of them because discovery may have evicted this node)")
+        }
+        _ => " within the drain budget".to_string(),
+    };
+    format!(
+        "WARN decommission: {left_behind} entr(ies) could not be handed off{why} — the \
+         surviving replicas (R={replication}) are their only copies now"
+    )
 }
 
 /// How `await_drain_contact` let the drain's next send go, or did not.
@@ -39795,6 +39808,57 @@ mod tests {
         )
         .await;
         assert_eq!(verdict, DrainContact::Silenced);
+    }
+
+    /// Issue #2396: a drain that stopped on an eviction or the silence names
+    /// both reasons its keys were left behind — the ones the budget or a
+    /// written-off entrant left earlier, and the ones the stop left — and
+    /// leaves a part out when nothing was left for it. The leading count and
+    /// "could not be handed off" stay as tests/e2e/chaos.sh reads them.
+    #[test]
+    fn a_stopped_drains_warning_names_both_reasons_it_left_keys() {
+        let tail = " — the surviving replicas (R=2) are their only copies now";
+        let line = |left, stopped, on| drain_left_behind_warning(left, stopped, on, 2);
+        assert_eq!(
+            line(7, 0, None),
+            format!(
+                "WARN decommission: 7 entr(ies) could not be handed off within the drain budget{tail}"
+            )
+        );
+        assert_eq!(
+            line(7, 0, Some(DrainContact::Overridden)),
+            format!(
+                "WARN decommission: 7 entr(ies) could not be handed off within the drain budget{tail}"
+            )
+        );
+        assert_eq!(
+            line(7, 4, Some(DrainContact::Evicted)),
+            format!(
+                "WARN decommission: 7 entr(ies) could not be handed off (3 within the drain \
+                 budget, 4 because discovery evicted this node){tail}"
+            )
+        );
+        assert_eq!(
+            line(7, 4, Some(DrainContact::Silenced)),
+            format!(
+                "WARN decommission: 7 entr(ies) could not be handed off (3 within the drain \
+                 budget, 4 because discovery may have evicted this node){tail}"
+            )
+        );
+        assert_eq!(
+            line(4, 4, Some(DrainContact::Silenced)),
+            format!(
+                "WARN decommission: 4 entr(ies) could not be handed off (4 because discovery \
+                 may have evicted this node){tail}"
+            )
+        );
+        // Stopped with nothing left for the stop to leave.
+        assert_eq!(
+            line(3, 0, Some(DrainContact::Evicted)),
+            format!(
+                "WARN decommission: 3 entr(ies) could not be handed off within the drain budget{tail}"
+            )
+        );
     }
 
     /// Issue #2383: the rerun of a stopped pass whose roster fetch fails

@@ -4909,6 +4909,20 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
             .collect()
     };
     let a_keys: Vec<&String> = keys.iter().filter(|k| owners3(k).contains(&a)).collect();
+    // Ten more keys of A's with an 8 s TTL: alive when the drain lists its
+    // keys (at most 6 s from here, after the heartbeat phase wait below)
+    // and expired by every stop and pause, 12 s or more after the listing.
+    // A key gone by its turn is not left behind, and neither is it when the
+    // drain stops before its turn: `left_behind` must not count them.
+    let expiring: Vec<String> = (0..)
+        .map(|i| format!("e{i}"))
+        .filter(|k| owners3(k).contains(&a))
+        .take(10)
+        .collect();
+    for key in &expiring {
+        assert_eq!(client.set(a, key, "v1").await, "S", "{key}");
+        assert_eq!(client.touch(a, key, Some(8)).await, "S", "{key}");
+    }
 
     na.gates.drain_send.hold();
     if case != EvictedDrain::Control {
