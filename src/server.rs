@@ -31454,6 +31454,89 @@ mod tests {
         cache_task.await.unwrap();
     }
 
+    /// Issue #2396 follow-up: a drain stopped mid-transfer (here by a
+    /// second shutdown signal while stalled on the entrant's handshake)
+    /// counts as left behind only the keys it would still have sent. Keys
+    /// deleted from its cache since the listing are not: at their turn the
+    /// drain would have skipped them. It used to count every key it still
+    /// owned.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_overridden_mid_transfer_does_not_count_deleted_keys_as_left_behind() {
+        let (request_tx, request_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let ring = HashRing::new(vec!["leaver".into(), "peer".into()]);
+        let mut owned = Vec::new();
+        for index in 0..40u8 {
+            let k = key(format!("key-{index}").as_bytes());
+            send_command(
+                &request_tx,
+                Command::Set {
+                    key: k.clone(),
+                    value: Bytes::from_static(b"v"),
+                    ttl: None,
+                },
+            )
+            .await;
+            if ring.is_owner(&k, "leaver", 1) {
+                owned.push(k);
+            }
+        }
+        assert!(owned.len() >= 6, "{}", owned.len());
+
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let peer_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((connection, _)) = peer_listener.accept().await else {
+                    return;
+                };
+                // Never answers: the drain stalls on its first key.
+                held.push(connection);
+            }
+        });
+        let discovery_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery_listener.local_addr().unwrap().to_string();
+        let (left, discovery_task) =
+            spawn_mock_discovery(discovery_listener, peer_addr.clone(), None);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut node_context = drain_test_context(&discovery_addr, &request_tx);
+        node_context.shutdown_rx = shutdown_rx;
+
+        let decommission = tokio::spawn(run_decommission(
+            node_context.clone(),
+            vec![discovery_addr.clone()],
+            Duration::from_secs(120),
+            None,
+            Arc::default(),
+        ));
+        sleep(Duration::from_millis(300)).await;
+        assert!(left.lock().unwrap().is_empty(), "not stalled on the peer");
+        // Every other owned key is deleted while the drain is stalled.
+        let mut deleted = 0;
+        for k in owned.iter().step_by(2) {
+            send_command(&request_tx, Command::Delete { key: k.clone() }).await;
+            deleted += 1;
+        }
+        shutdown_tx.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(3), decommission)
+            .await
+            .expect("run_decommission did not return after the override")
+            .unwrap();
+
+        assert_eq!(
+            node_context.gates.drain_left_behind.load(Ordering::SeqCst),
+            owned.len() - deleted,
+            "only the owned keys still held are left behind"
+        );
+
+        discovery_task.abort();
+        peer_task.abort();
+        drop(node_context);
+        drop(request_tx);
+        cache_task.await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_decommissions_migration_wait_is_capped_so_the_handoff_still_gets_its_budget() {
         // Tenth-pass audit (2026-09-02): `run_decommission`'s own wait for
