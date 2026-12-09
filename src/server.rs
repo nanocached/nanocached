@@ -1924,8 +1924,11 @@ struct NodeContext {
 /// retrying that fetch (issue #1281) while its heartbeat `P` is answered
 /// `G`. The node is leaving either way: dropping its cache and joining
 /// again would only start a join that is abandoned seconds later, so `G`
-/// is not acted on once the drain has begun, and the roster fetch, which
-/// a node discovery no longer lists cannot win, stops retrying.
+/// does not reset the node once the drain has begun, and the roster fetch,
+/// which a node discovery no longer lists cannot win, stops retrying. Nor
+/// does the transfer, once it has started (issue #2396): its copies are
+/// plain writes, and the cluster has taken writes and deletes for those
+/// keys without this node since the eviction.
 #[derive(Clone, Default)]
 struct DrainState(Arc<AtomicU8>);
 
@@ -1963,13 +1966,14 @@ impl DrainState {
 
 /// Issue #2383: how long this node may have gone without a heartbeat the
 /// primary discovery acknowledged before it stops sending re-replication
-/// copies. Discovery evicts a node it has not heard from for its
-/// `--liveness-timeout`, which only discovery knows: the node is not told
-/// the value. Discovery refuses a timeout shorter than three heartbeat
-/// intervals, 15 s with the node's 5 s interval (also the default), and
-/// records a heartbeat no earlier than the node sent it, so a node whose
-/// last acknowledged heartbeat was sent less than 15 s ago cannot have been
-/// evicted under any timeout discovery accepts.
+/// copies (and, issue #2396, pauses its decommission drain). Discovery
+/// evicts a node it has not heard from for its `--liveness-timeout`, which
+/// only discovery knows: the node is not told the value. Discovery refuses
+/// a timeout shorter than three heartbeat intervals, 15 s with the node's
+/// 5 s interval (also the default), and records a heartbeat no earlier
+/// than the node sent it, so a node whose last acknowledged heartbeat was
+/// sent less than 15 s ago cannot have been evicted under any timeout
+/// discovery accepts.
 ///
 /// The bound, from the send time `t` of the last acknowledged heartbeat,
 /// with heartbeats sent at a fixed rate (`register_with_discovery`) and `L`
@@ -2613,6 +2617,15 @@ pub(crate) struct SimGates {
     /// `run_rereplication`: how many passes stopped because no heartbeat
     /// had been acknowledged for `DISCOVERY_SILENCE_LIMIT`.
     pub(crate) passes_stopped_for_silence: AtomicUsize,
+    /// `run_decommission`: held at each key the drain owns, before it
+    /// picks the entrant and reads the value.
+    pub(crate) drain_send: Gate,
+    /// `run_decommission`: how many times the drain paused because no
+    /// heartbeat had been acknowledged for `DISCOVERY_SILENCE_LIMIT`.
+    pub(crate) drain_pauses_for_silence: AtomicUsize,
+    /// `run_decommission`: whether the drain stopped because the node
+    /// learnt of its eviction (`DrainState::evicted`).
+    pub(crate) drain_stopped_for_eviction: AtomicBool,
 }
 
 pub(crate) struct RunHooks {
@@ -6890,23 +6903,32 @@ async fn send_heartbeats(
 /// empty cache. The cache has to go, not only be refilled: a join's handoff
 /// is put-if-absent, so an old value would win over the survivors' newer
 /// one, and a key deleted meanwhile is not in the handoff at all. The
-/// caller then sends `J`. Returns `false`, touching nothing, while the node
-/// is draining, from the shutdown signal on (`DrainState`): its cache is
-/// what the drain hands to the entrants, and the node is on its way out.
+/// caller then sends `J`. Returns `false` while the node is draining, from
+/// the shutdown signal on (`DrainState`), keeping its cache: the node is on
+/// its way out. It only marks the drain evicted, which stops the handoff
+/// (issue #2396): the cluster has taken writes and deletes for those keys
+/// without this node, and the drain's copies would overwrite them.
 async fn discard_state_to_rejoin(node_context: &NodeContext, discovery_addr: &str) -> bool {
     let leaving = node_context
         .leaving
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .is_some();
-    if leaving {
+    // Issue #2396: marked before the `leaving` check, so that a drain
+    // already handing off sees the eviction (`run_decommission` stops on
+    // it). Every heartbeat is answered `G` from here to the leave, so only
+    // the first is logged.
+    let already_evicted = node_context.drain.evicted();
+    if node_context.drain.note_evicted() {
+        if !already_evicted {
+            eprintln!(
+                "WARN discovery at {discovery_addr} evicted this node earlier; it is draining, \
+                 so it keeps its cache, does not join again, and hands off nothing more"
+            );
+        }
         return false;
     }
-    if node_context.drain.note_evicted() {
-        eprintln!(
-            "WARN discovery at {discovery_addr} evicted this node earlier; it is draining, so it \
-             keeps its cache and does not join again"
-        );
+    if leaving {
         return false;
     }
     eprintln!(
@@ -10269,6 +10291,8 @@ async fn run_decommission(
     // When each entrant address last used up every attempt on one key —
     // the drain's counterpart of `run_rereplication`'s `failed_targets`.
     let mut failed_targets: HashMap<String, Instant> = HashMap::new();
+    // Issue #2396: the drain's pause for a silence was logged.
+    let mut pause_logged = false;
 
     // Tenth-pass audit (2026-09-02): consumed by hand (not a `for` over
     // `keys` directly) so that on a shutdown override mid-transfer the
@@ -10309,6 +10333,8 @@ async fn run_decommission(
             }
             DecommissionKeyOutcome::Owned => {}
         }
+        #[cfg(test)]
+        node_context.gates.drain_send.wait().await;
         let Some(entrant) = after_ring
             .owners_hashed(key_hash, replication)
             .into_iter()
@@ -10357,6 +10383,7 @@ async fn run_decommission(
 
         let mut delivered = false;
         let mut overridden = false;
+        let mut evicted = false;
         let mut failed_attempts = 0u32;
         let mut refused_by_address = false;
         for attempt in 0..KEY_TRANSFER_ATTEMPTS {
@@ -10395,6 +10422,29 @@ async fn run_decommission(
                 }
             }
             if connected && let Some(stream) = streams.get_mut(addr) {
+                // Issue #2396: last before the send, after the dial and
+                // the backoff; only the value's read, from this node's own
+                // cache, comes between.
+                match await_drain_contact(
+                    &node_context,
+                    deadline,
+                    &mut shutdown_rx,
+                    &mut pause_logged,
+                )
+                .await
+                {
+                    DrainContact::Clear => {}
+                    DrainContact::Resumed => peeked = None,
+                    DrainContact::Evicted => {
+                        evicted = true;
+                        break;
+                    }
+                    DrainContact::DeadlinePassed => break,
+                    DrainContact::Overridden => {
+                        overridden = true;
+                        break;
+                    }
+                }
                 let (value, ttl) = match peeked.take() {
                     Some(entry) => entry,
                     None => match peek_entry_for_handoff(&node_context.request_tx, &key, skip_dead)
@@ -10458,13 +10508,26 @@ async fn run_decommission(
                 }
             }
         }
-        if overridden {
+        if overridden || evicted {
             // Same accounting as the top-of-loop check: this key and every
             // still-owned one after it are left behind.
-            println!(
-                "INFO decommission: second shutdown signal received mid-handoff — stopping \
-                 early"
-            );
+            if evicted {
+                eprintln!(
+                    "WARN decommission: discovery evicted this node during the handoff — \
+                     stopping it; the cluster has taken writes and deletes for these keys \
+                     without this node, and its copies would overwrite them"
+                );
+                #[cfg(test)]
+                node_context
+                    .gates
+                    .drain_stopped_for_eviction
+                    .store(true, Ordering::SeqCst);
+            } else {
+                println!(
+                    "INFO decommission: second shutdown signal received mid-handoff — \
+                     stopping early"
+                );
+            }
             let mut hasher = KeyHasher::default();
             left_behind += std::iter::once(key)
                 .chain(keys_iter)
@@ -10502,9 +10565,15 @@ async fn run_decommission(
         .drain_left_behind
         .store(left_behind, Ordering::SeqCst);
     if left_behind > 0 {
+        // tests/e2e/chaos.sh reads the count from this line.
+        let why = if node_context.drain.evicted() {
+            "before discovery evicted this node"
+        } else {
+            "within the drain budget"
+        };
         eprintln!(
-            "WARN decommission: {left_behind} entr(ies) could not be handed off within the \
-             drain budget — the surviving replicas (R={replication}) are their only copies now"
+            "WARN decommission: {left_behind} entr(ies) could not be handed off {why} — the \
+             surviving replicas (R={replication}) are their only copies now"
         );
     }
     println!("INFO decommission: handed off {sent} entr(ies)");
@@ -10552,6 +10621,96 @@ async fn run_decommission(
             );
         }
         _ = sleep(grace) => {}
+    }
+}
+
+/// How `await_drain_contact` let the drain's next send go, or did not.
+#[derive(Debug, PartialEq)]
+enum DrainContact {
+    /// Discovery lists the node, as far as it can tell: send.
+    Clear,
+    /// As `Clear`, after a pause: the value read before it is stale, so it
+    /// is read again before the send.
+    Resumed,
+    /// The node learnt of its eviction: the drain stops.
+    Evicted,
+    /// The drain budget ran out during the pause: this key is left behind,
+    /// and so are the ones after it (`DecommissionKeyOutcome::DeadlinePassed`).
+    DeadlinePassed,
+    /// A second shutdown signal came during the pause.
+    Overridden,
+}
+
+/// How often a paused drain looks at the heartbeat acknowledgements again.
+const DRAIN_CONTACT_POLL: Duration = Duration::from_millis(100);
+
+/// Issue #2396: whether the drain may send its next copy. Its copies are
+/// plain writes (`U` with `if_absent` false) under the entrant's token, which
+/// the entrant checks against its own membership only; once discovery has
+/// evicted this node, clients route by the node list without it and write
+/// and delete on the entrants directly, and the drain, which reads this
+/// node's own cache, would bring back the keys deleted there and overwrite
+/// the newer values with older ones.
+///
+/// - Evicted, as discovery told this node (`G`, `discard_state_to_rejoin`):
+///   the drain stops. The keys it has not sent are left behind, as when the
+///   budget runs out.
+/// - No heartbeat the primary acknowledged for `DISCOVERY_SILENCE_LIMIT`
+///   (`DiscoveryContact::silent_too_long`): discovery may have evicted the
+///   node without it knowing. The drain pauses until either the primary
+///   acknowledges a heartbeat (a node discovery evicted gets `G` instead, so
+///   an ack says it is still listed under its token; the drain goes on), or
+///   the node learns of the eviction, or the budget runs out, or a second
+///   signal comes. Pausing rather than stopping keeps a node that was only
+///   slow to heartbeat from leaving keys behind; one that never hears from
+///   the primary again leaves them behind at the deadline, which it would
+///   reach anyway. Only the primary's acknowledgements count, as for the
+///   re-replication pass: see `DiscoveryContact`. So a drain during a
+///   primary outage leaves its remaining keys behind.
+///
+/// Logs the first pause of the drain (`pause_logged`).
+async fn await_drain_contact(
+    node_context: &NodeContext,
+    deadline: Instant,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    pause_logged: &mut bool,
+) -> DrainContact {
+    let mut paused = false;
+    loop {
+        if node_context.drain.evicted() {
+            return DrainContact::Evicted;
+        }
+        if !node_context.discovery_contact.silent_too_long() {
+            return if paused {
+                DrainContact::Resumed
+            } else {
+                DrainContact::Clear
+            };
+        }
+        if Instant::now() >= deadline {
+            return DrainContact::DeadlinePassed;
+        }
+        if !paused {
+            paused = true;
+            #[cfg(test)]
+            node_context
+                .gates
+                .drain_pauses_for_silence
+                .fetch_add(1, Ordering::SeqCst);
+            if !std::mem::replace(pause_logged, true) {
+                eprintln!(
+                    "WARN decommission: the primary discovery has acknowledged no heartbeat for \
+                     over {}s, so it may have evicted this node: pausing the handoff until it \
+                     does (keys still to send are left behind at the drain deadline)",
+                    DISCOVERY_SILENCE_LIMIT.as_secs()
+                );
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown_requested(shutdown_rx) => return DrainContact::Overridden,
+            _ = sleep(DRAIN_CONTACT_POLL) => {}
+        }
     }
 }
 

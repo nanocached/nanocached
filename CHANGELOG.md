@@ -125,6 +125,20 @@ with its language's adapters.
   acknowledgement does not count, as each replica evicts on its own: a pass
   in progress when the primary goes down waits for the primary to return.
   (#2383)
+- `nanocached-node`: a decommissioning node that discovery evicted while
+  its drain was still handing keys off (a drain longer than the liveness
+  timeout, on a node cut off from discovery but not from its peers) went on
+  with the drain, whether or not it had learnt of the eviction. The drain's
+  copies overwrite, so they brought back keys that clients had deleted on
+  the remaining owners and put older values back over newer ones (every
+  such key, 65 deleted and 64 rewritten, in a simulated run). The drain now
+  pauses before its next copy once the primary discovery has acknowledged
+  no heartbeat for 12 s, as the re-replication pass stops, and goes on
+  once one is acknowledged; it stops once the node learns of the eviction.
+  Keys it has not handed off by then are left behind as when the drain
+  budget runs out, and the survivors' re-replication restores their copies.
+  A drain under way while the primary discovery is down therefore leaves
+  the rest of its keys behind. (#2396)
 - `nanocached-node`: a pipelining client that stopped reading could hold up
   every other connection's misrouted `get`, `set` and `delete` for up to
   10 s. When one of its requests made the node ask discovery for the

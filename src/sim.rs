@@ -111,10 +111,28 @@ fn a_reserved_port_cannot_be_bound_by_anyone_else() {
 }
 
 fn start_discovery(port: &mut Port, liveness: Duration) -> JoinHandle<()> {
+    start_discovery_with(port, liveness, liveness)
+}
+
+/// `start_discovery` with a startup grace of its own.
+fn start_discovery_with(
+    port: &mut Port,
+    liveness: Duration,
+    startup_grace: Duration,
+) -> JoinHandle<()> {
     let listener = port.take_listener();
     tokio::spawn(async move {
-        let r = discovery::run_on_listener(listener, liveness, liveness, 2, None, None, None, None)
-            .await;
+        let r = discovery::run_on_listener(
+            listener,
+            liveness,
+            startup_grace,
+            2,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
         eprintln!("discovery ended: {r:?}");
     })
 }
@@ -1364,11 +1382,25 @@ async fn trio_with(
     pc: &mut Port,
     keys: &[String],
 ) -> (Trio, Option<JoinHandle<()>>) {
+    trio_with_liveness(dp, standby, Duration::from_secs(15), pa, pb, pc, keys).await
+}
+
+/// `trio_with`, the primary discovery evicting a node after `liveness`
+/// of silence (its startup grace stays 15 s).
+async fn trio_with_liveness(
+    dp: &mut Port,
+    standby: Option<&mut Port>,
+    liveness: Duration,
+    pa: &mut Port,
+    pb: &mut Port,
+    pc: &mut Port,
+    keys: &[String],
+) -> (Trio, Option<JoinHandle<()>>) {
     use crate::hash_ring::HashRing;
     use crate::key::Key;
 
     let (dport, a, b, c) = (dp.number, pa.number, pb.number, pc.number);
-    let disc = start_discovery(dp, Duration::from_secs(15));
+    let disc = start_discovery_with(dp, liveness, Duration::from_secs(15));
     let mut discovery_ports = vec![dport];
     let standby = standby.map(|port| {
         discovery_ports.push(port.number);
@@ -4763,4 +4795,327 @@ async fn a_stopped_pass_runs_again_when_the_pass_that_took_it_over_fails_its_fet
     eprintln!("{out:?}");
     assert!(out.passes_stopped > 0, "the pass did not stop: {out:?}");
     assert_eq!(out.missing_on_b, 0, "B was left without copies: {out:?}");
+}
+
+/// What `scenario_evicted_drain` sets A's held decommission drain going
+/// against.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EvictedDrain {
+    /// A's heartbeat is held until discovery evicts it, and the client
+    /// deletes or rewrites each of A's keys on B and C; the drain is let
+    /// through while A has not been told yet.
+    Unaware,
+    /// As `Unaware`, but A's heartbeat is let through once discovery has
+    /// evicted A, and its redial is answered `G`, seconds before the drain
+    /// is let through.
+    Told,
+    /// No eviction: the client deletes or rewrites each of A's keys on
+    /// every owner it has in the three-node ring while the drain is held.
+    Control,
+    /// No eviction, but A's heartbeat is held long enough for the drain to
+    /// pause for the silence (see `DISCOVERY_SILENCE_LIMIT`), and is then
+    /// let through before discovery's 15 s liveness window ends. Nothing is
+    /// deleted.
+    SlowHeartbeat,
+    /// No eviction: discovery's liveness window is 60 s, and A's heartbeat
+    /// is held from before the drain is let through until A has left, so
+    /// the drain pauses until its budget runs out and leaves its keys
+    /// behind. Nothing is deleted.
+    SilentUntilDeadline,
+}
+
+#[derive(Debug)]
+struct EvictedDrainOutcome {
+    /// Keys A owns in the three-node ring.
+    a_keys: usize,
+    deleted: usize,
+    rewritten: usize,
+    /// Deleted keys B or C holds at the end.
+    resurrected: usize,
+    /// Rewritten keys B or C answers with the old `v1` at the end.
+    reverted: usize,
+    /// The same two, just before the drain is let through.
+    pre_resurrected: usize,
+    pre_reverted: usize,
+    /// For `SlowHeartbeat` and `SilentUntilDeadline`: keys missing on B or
+    /// C at the end. B and C are the whole ring then, at R=2.
+    missing: usize,
+    /// Members discovery listed when the drain was let through.
+    members_at_release: usize,
+    left_behind: usize,
+    pauses: usize,
+    stopped_for_eviction: bool,
+}
+
+/// Issue #2396: A, B, C, 200 keys, replication 2. A is asked to leave and
+/// its drain is held at its first key. For the eviction cases A's heartbeat
+/// is held until discovery evicts it, and the client deletes half of A's
+/// keys and rewrites the other half to `v2` on B and C, their owners by
+/// then; A's cache never sees those writes. The drain's copies are plain
+/// writes under the entrant's own token, so once let through they would
+/// bring the deleted keys back and put `v1` back over `v2`.
+async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let keys: Vec<String> = (0..200).map(|i| format!("d{i}")).collect();
+    let liveness = if case == EvictedDrain::SilentUntilDeadline {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(15)
+    };
+    let (
+        Trio {
+            dport,
+            disc,
+            a,
+            b,
+            names,
+            nodes: [na, nb, nc],
+            mut client,
+        },
+        _,
+    ) = trio_with_liveness(&mut dp, None, liveness, &mut pa, &mut pb, &mut pc, &keys).await;
+    let c = {
+        let r = roster(dport).await;
+        let addr = &r.iter().find(|(n, _)| *n == names[2]).unwrap().1;
+        addr.rsplit(':').next().unwrap().parse::<u16>().unwrap()
+    };
+    let ports = [a, b, c];
+    let ring3 = HashRing::new(names.to_vec());
+    let owners3 = |key: &str| -> Vec<u16> {
+        ring3
+            .owners(&Key::unnamespaced(Bytes::from(key.to_string())), 2)
+            .into_iter()
+            .map(|o| ports[names.iter().position(|n| n == o).unwrap()])
+            .collect()
+    };
+    let a_keys: Vec<&String> = keys.iter().filter(|k| owners3(k).contains(&a)).collect();
+
+    na.gates.drain_send.hold();
+    if case != EvictedDrain::Control {
+        // Held half a second after a heartbeat (the nodes share the 5 s
+        // phase, see `trio`): A's last acknowledged heartbeat was sent
+        // half a second earlier.
+        let heartbeat_phase = na.started;
+        while (tokio::time::Instant::now() - heartbeat_phase).as_millis() % 5000 != 500 {
+            run_for(Duration::from_millis(250)).await;
+        }
+        na.gates.heartbeat.hold();
+    }
+    na.leave.notify_one();
+    run_for(Duration::from_secs(1)).await;
+
+    let mut deleted = Vec::new();
+    let mut rewritten = Vec::new();
+    match case {
+        EvictedDrain::Unaware | EvictedDrain::Told => {
+            run_until_members(dport, 2).await;
+            if case == EvictedDrain::Told {
+                // A's next heartbeat is refused, and its redial is answered
+                // `G`.
+                na.gates.heartbeat.release();
+            }
+            run_for(Duration::from_secs(2)).await;
+            for (i, key) in a_keys.iter().enumerate() {
+                for port in [b, c] {
+                    if i % 2 == 0 {
+                        assert_ne!(client.delete(port, key).await, "W", "{key} on {port}");
+                    } else {
+                        assert_eq!(client.set(port, key, "v2").await, "S", "{key} on {port}");
+                    }
+                }
+            }
+        }
+        EvictedDrain::Control => {
+            for (i, key) in a_keys.iter().enumerate() {
+                for port in owners3(key) {
+                    if i % 2 == 0 {
+                        assert_ne!(client.delete(port, key).await, "W", "{key} on {port}");
+                    } else {
+                        assert_eq!(client.set(port, key, "v2").await, "S", "{key} on {port}");
+                    }
+                }
+            }
+        }
+        EvictedDrain::SlowHeartbeat | EvictedDrain::SilentUntilDeadline => {
+            // 12.5 s without an acknowledged heartbeat once let through,
+            // past `DISCOVERY_SILENCE_LIMIT`.
+            run_for(Duration::from_secs(11)).await;
+        }
+    }
+    let mutated = matches!(
+        case,
+        EvictedDrain::Unaware | EvictedDrain::Told | EvictedDrain::Control
+    );
+    if mutated {
+        for (i, key) in a_keys.iter().enumerate() {
+            if i % 2 == 0 {
+                deleted.push((*key).clone());
+            } else {
+                rewritten.push((*key).clone());
+            }
+        }
+    }
+    let mut pre_resurrected = 0;
+    let mut pre_reverted = 0;
+    if matches!(case, EvictedDrain::Unaware | EvictedDrain::Told) {
+        for key in &deleted {
+            if client.holds(b, key).await || client.holds(c, key).await {
+                pre_resurrected += 1;
+            }
+        }
+        for key in &rewritten {
+            if client.value(b, key).await.as_deref() == Some("v1")
+                || client.value(c, key).await.as_deref() == Some("v1")
+            {
+                pre_reverted += 1;
+            }
+        }
+    }
+    if case == EvictedDrain::Told {
+        run_for(Duration::from_secs(4)).await;
+    }
+    let members_at_release = roster(dport).await.len();
+    na.gates.drain_send.release();
+    match case {
+        EvictedDrain::SlowHeartbeat => {
+            // The drain pauses; the heartbeat let through now is the first
+            // discovery hears from A in 13 s, inside its 15 s window.
+            run_for(Duration::from_millis(500)).await;
+            assert_eq!(roster(dport).await.len(), 3, "A was evicted");
+            na.gates.heartbeat.release();
+        }
+        EvictedDrain::SilentUntilDeadline => {
+            // Silent until A has left: discovery, with its 60 s window,
+            // lists A until its leave.
+            run_for(Duration::from_secs(1)).await;
+            assert_eq!(roster(dport).await.len(), 3, "A was evicted");
+            run_until_members(dport, 2).await;
+            na.gates.heartbeat.release();
+        }
+        _ => {
+            run_for(Duration::from_secs(1)).await;
+            na.gates.heartbeat.release();
+        }
+    }
+    run_for(Duration::from_secs(40)).await;
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(5)).await;
+
+    let mut out = EvictedDrainOutcome {
+        a_keys: a_keys.len(),
+        deleted: deleted.len(),
+        rewritten: rewritten.len(),
+        resurrected: 0,
+        reverted: 0,
+        pre_resurrected,
+        pre_reverted,
+        missing: 0,
+        members_at_release,
+        left_behind: na.gates.drain_left_behind.load(Ordering::SeqCst),
+        pauses: na.gates.drain_pauses_for_silence.load(Ordering::SeqCst),
+        stopped_for_eviction: na.gates.drain_stopped_for_eviction.load(Ordering::SeqCst),
+    };
+    for key in &deleted {
+        if client.holds(b, key).await || client.holds(c, key).await {
+            out.resurrected += 1;
+        }
+    }
+    for key in &rewritten {
+        if client.value(b, key).await.as_deref() == Some("v1")
+            || client.value(c, key).await.as_deref() == Some("v1")
+        {
+            out.reverted += 1;
+        }
+    }
+    if !mutated {
+        for key in &keys {
+            if !client.holds(b, key).await || !client.holds(c, key).await {
+                out.missing += 1;
+            }
+        }
+    }
+    disc.abort();
+    na.abort();
+    nb.abort();
+    nc.abort();
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_leaver_not_yet_told_does_not_bring_back_deleted_keys_with_its_drain() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::Unaware).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.deleted + out.rewritten, out.a_keys, "{out:?}");
+    assert_eq!(out.members_at_release, 2, "A was not evicted: {out:?}");
+    assert_eq!((out.pre_resurrected, out.pre_reverted), (0, 0), "{out:?}");
+    // The silence paused the drain before its first send.
+    assert!(out.pauses > 0, "the drain did not pause: {out:?}");
+    assert_eq!(
+        (out.resurrected, out.reverted),
+        (0, 0),
+        "the drain brought back deleted keys or old values: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_leaver_that_was_told_does_not_bring_back_deleted_keys_with_its_drain() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::Told).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.deleted + out.rewritten, out.a_keys, "{out:?}");
+    assert_eq!(out.members_at_release, 2, "A was not evicted: {out:?}");
+    assert_eq!((out.pre_resurrected, out.pre_reverted), (0, 0), "{out:?}");
+    // The `G` stopped the drain at its first key, before any pause.
+    assert!(out.stopped_for_eviction, "the drain did not stop: {out:?}");
+    assert_eq!(out.pauses, 0, "the drain paused instead: {out:?}");
+    assert_eq!(out.left_behind, out.a_keys, "{out:?}");
+    assert_eq!(
+        (out.resurrected, out.reverted),
+        (0, 0),
+        "the drain brought back deleted keys or old values: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_drain_held_without_an_eviction_brings_back_no_key_deleted_on_every_owner() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::Control).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.deleted + out.rewritten, out.a_keys, "{out:?}");
+    assert_eq!(out.members_at_release, 3, "{out:?}");
+    assert_eq!((out.pauses, out.left_behind), (0, 0), "{out:?}");
+    assert_eq!(
+        (out.resurrected, out.reverted),
+        (0, 0),
+        "the drain brought back deleted keys or old values: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_drain_paused_for_a_slow_heartbeat_goes_on_once_one_is_acknowledged() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::SlowHeartbeat).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.members_at_release, 3, "{out:?}");
+    assert!(out.pauses > 0, "the drain did not pause: {out:?}");
+    assert!(!out.stopped_for_eviction, "{out:?}");
+    assert_eq!(out.left_behind, 0, "the drain left keys behind: {out:?}");
+    assert_eq!(out.missing, 0, "keys short of R copies: {out:?}");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn keys_a_drain_paused_until_its_deadline_left_behind_get_their_copies_back() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::SilentUntilDeadline).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.members_at_release, 3, "{out:?}");
+    assert!(out.pauses > 0, "the drain did not pause: {out:?}");
+    assert!(!out.stopped_for_eviction, "{out:?}");
+    assert_eq!(out.left_behind, out.a_keys, "{out:?}");
+    assert_eq!(out.missing, 0, "keys short of R copies: {out:?}");
 }
