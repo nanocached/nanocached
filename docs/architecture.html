@@ -426,7 +426,10 @@ shared storage:</p>
   <li>Losing any replica — including the first-listed primary — costs
   neither cache traffic nor client bootstrap. Only <em>joins</em>
   pause until the primary is back, because exactly one orchestrator
-  keeps handoffs simple.</li>
+  keeps handoffs simple, and so does the re-replication that follows a
+  member&rsquo;s eviction: nodes adopt only the primary&rsquo;s node list,
+  and a pass in progress stops once the primary has not acknowledged the
+  node for 12 s (see the accepted behaviour below).</li>
   <li>A restarted replica answers <code>B</code> (busy) during a startup
   grace while live members re-announce, so clients never bootstrap from
   a half-recovered list; SDKs skip a busy replica like a dead one. A
@@ -812,7 +815,30 @@ here.</p>
   on a connection of their own, so a copy read before the clear can land
   after it. A delete or an expiry is not exposed: the window passes it on
   ahead of the copy and the receiver keeps a tombstone that refuses the
-  copy, and a clear has no counterpart of that. Measured on three nodes
+  copy, and a clear has no counterpart of that. That holds while the
+  sender is a member. A sender discovery has evicted, and that has not
+  learnt of it yet, sees none of the deletes clients send the remaining
+  owners, which keep no tombstone for them; so a pass stops before its
+  next copy once the primary discovery has acknowledged no heartbeat of
+  the node for 12 s (3 s inside the smallest liveness timeout discovery
+  accepts). Heartbeats go out at a fixed rate, so a slow ack does not
+  stretch that silence: with no ack lost it stays under 10 s. One lost
+  ack, which the node redials at once, does not stop the pass as long as
+  the redial and the next ack take under 2 s together. The pass also
+  stops when the node learns of the eviction and starts over. A node that was only slow to heartbeat runs the pass
+  again, with the same forwarding window, after the primary acknowledges
+  its next heartbeat. A standby replica&rsquo;s acknowledgement does not
+  count: each replica evicts on its own, so a node cut off from the
+  primary alone is evicted there while a standby still lists it. The
+  price is that a pass in progress when the primary goes down stays
+  stopped, however many standbys are up, until the primary is back (no
+  new pass starts meanwhile either, since nodes adopt only the
+  primary&rsquo;s node list). Still exposed: a copy already on its
+  way when the silence began; a node whose own clock did not advance
+  through the silence (a suspended machine); a node evicted by a standby
+  only, while clients that cannot reach the primary route by that
+  standby&rsquo;s list; and the drain, which does not
+  stop this way and sends its copies as plain writes. Measured on three nodes
   with the pass held at its first key while the client changed every key
   on both owners: a delete, an expiry, a rewrite and a TTL removal left
   nothing behind; a clear left that one key with its old value (the pass;

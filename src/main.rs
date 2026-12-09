@@ -599,6 +599,83 @@ mod tests {
         assert!(interval + server::HEARTBEAT_EXCHANGE_TIMEOUT < 3 * interval);
     }
 
+    /// The node's heartbeat schedule, as `register_with_discovery` runs it:
+    /// each heartbeat goes out one interval after the one before it was
+    /// sent, at once when that time has already passed. An answered one is
+    /// `Some(latency)`, the time from its send to its ack; a lost one is
+    /// given up on at `HEARTBEAT_EXCHANGE_TIMEOUT` and the node redials, its
+    /// next heartbeat going out `redial` after that. Returns the longest
+    /// time from the send of an acknowledged heartbeat to the next ack,
+    /// which is what `DISCOVERY_SILENCE_LIMIT` is measured against.
+    fn longest_silence(acks: &[Option<Duration>], redial: Duration) -> Duration {
+        let interval = Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS);
+        let mut sent_at = Duration::ZERO;
+        let mut last_acked_sent = None;
+        let mut longest = Duration::ZERO;
+        for ack in acks {
+            match ack {
+                Some(latency) => {
+                    assert!(*latency < server::HEARTBEAT_EXCHANGE_TIMEOUT);
+                    if let Some(last) = last_acked_sent {
+                        longest = longest.max(sent_at + *latency - last);
+                    }
+                    last_acked_sent = Some(sent_at);
+                    sent_at = (sent_at + interval).max(sent_at + *latency);
+                }
+                None => sent_at += server::HEARTBEAT_EXCHANGE_TIMEOUT + redial,
+            }
+        }
+        longest
+    }
+
+    #[test]
+    fn discovery_silence_limit_tolerates_ack_latency_and_one_lost_ack() {
+        // Issue #2383: a re-replication pass stops once no heartbeat has
+        // been acknowledged for `DISCOVERY_SILENCE_LIMIT`, which stays 3 s
+        // inside the three-interval liveness minimum discovery enforces
+        // (for a copy on its way when it passes).
+        let interval = Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS);
+        assert!(server::DISCOVERY_SILENCE_LIMIT + Duration::from_secs(3) <= 3 * interval);
+        let limit = server::DISCOVERY_SILENCE_LIMIT;
+        let step = Duration::from_millis(250);
+        // No ack lost: any latency the exchange allows keeps the silence at
+        // the interval plus that latency, under the limit.
+        let mut latency = Duration::ZERO;
+        while latency < server::HEARTBEAT_EXCHANGE_TIMEOUT {
+            let silence = longest_silence(&[Some(latency); 6], Duration::ZERO);
+            assert_eq!(silence, interval + latency);
+            assert!(silence <= limit, "{latency:?} latency: {silence:?}");
+            latency += step;
+        }
+        // One ack lost: the redial and the next ack's latency together get
+        // what the limit leaves past the interval and the exchange timeout
+        // (2 s); within it the pass goes on, past it it stops.
+        let tolerated = limit - interval - server::HEARTBEAT_EXCHANGE_TIMEOUT;
+        assert_eq!(tolerated, Duration::from_secs(2));
+        let mut latency = Duration::ZERO;
+        while latency <= tolerated {
+            let redial = tolerated - latency;
+            let silence =
+                longest_silence(&[Some(latency), None, Some(latency), Some(latency)], redial);
+            assert!(
+                silence <= limit,
+                "{latency:?} latency, {redial:?} redial: {silence:?}"
+            );
+            latency += step;
+        }
+        let silence = longest_silence(
+            &[Some(Duration::ZERO), None, Some(tolerated + step)],
+            Duration::ZERO,
+        );
+        assert!(silence > limit);
+        // Two in a row: stopped whatever the latency.
+        let silence = longest_silence(
+            &[Some(Duration::ZERO), None, None, Some(Duration::ZERO)],
+            Duration::ZERO,
+        );
+        assert!(silence > limit);
+    }
+
     #[test]
     fn port_0_is_refused_with_discovery_in_either_flag_order() {
         for flags in [

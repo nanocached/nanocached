@@ -105,6 +105,26 @@ with its language's adapters.
   simulated run). A joiner that drops an abandoned attempt now joins again
   under a new membership token, and refuses whatever any source of the
   earlier attempt still sends. (#2374)
+- `nanocached-node`: a node that discovery had evicted for missed heartbeats
+  (a paused process, or one cut off from discovery only), but that had not
+  yet learnt of it, went on with the re-replication pass it had started and
+  brought back keys that clients had deleted on the remaining owners in the
+  meantime (73 of 200 deleted keys, in a simulated run); after learning of
+  the eviction and starting over, it could still send the one key the pass
+  had read. The pass now stops before any send once the primary discovery
+  has acknowledged no heartbeat for 12 s (3 s inside discovery's smallest
+  liveness timeout), and is stopped when the node starts over, including a
+  pass that was still fetching its node list. Heartbeats now go out at a
+  fixed rate, one interval after the previous one was sent rather than
+  after its ack, so a slow ack no longer delays the next heartbeat: with
+  no ack lost the silence stays under 10 s, and one lost ack does not stop
+  the pass as long as the redial and the next ack take under 2 s. A node
+  that was only slow to heartbeat, and not evicted, runs the pass again,
+  relaying the deletes made meanwhile as the stopped pass did, after the
+  primary acknowledges its next heartbeat. A standby replica's
+  acknowledgement does not count, as each replica evicts on its own: a pass
+  in progress when the primary goes down waits for the primary to return.
+  (#2383)
 - `nanocached-node`: a pipelining client that stopped reading could hold up
   every other connection's misrouted `get`, `set` and `delete` for up to
   10 s. When one of its requests made the node ask discovery for the
