@@ -4818,10 +4818,20 @@ enum EvictedDrain {
     /// deleted.
     SlowHeartbeat,
     /// No eviction: discovery's liveness window is 60 s, and A's heartbeat
-    /// is held from before the drain is let through until A has left, so
-    /// the drain pauses until its budget runs out and leaves its keys
-    /// behind. Nothing is deleted.
-    SilentUntilDeadline,
+    /// is held from before the drain is let through until A has left, as
+    /// through an outage of the primary discovery. Nothing is deleted.
+    SilentPastBound,
+    /// As `Unaware`, with the drain let through into its pause before the
+    /// eviction. Once the client has deleted and rewritten A's keys on B
+    /// and C, discovery restarts, and A's heartbeat is let through: the new
+    /// process, which has no record of the eviction, registers A again and
+    /// acknowledges its heartbeats while the drain still has budget left.
+    RestartWhilePaused,
+    /// As `RestartWhilePaused`, but the drain is held at its first key
+    /// through the whole silence and let through only once the restarted
+    /// discovery has acknowledged A's heartbeat: the drain never sees the
+    /// silence itself.
+    RestartWhileHeld,
 }
 
 #[derive(Debug)]
@@ -4837,14 +4847,20 @@ struct EvictedDrainOutcome {
     /// The same two, just before the drain is let through.
     pre_resurrected: usize,
     pre_reverted: usize,
-    /// For `SlowHeartbeat` and `SilentUntilDeadline`: keys missing on B or
-    /// C at the end. B and C are the whole ring then, at R=2.
+    /// For `SlowHeartbeat` and `SilentPastBound`: keys missing on B or C
+    /// at the end. B and C are the whole ring then, at R=2.
     missing: usize,
+    /// For `SilentPastBound`: the drain's left-behind count 4 s after it
+    /// was let through (16.5 s into the silence), and how long after its
+    /// release discovery stopped listing A.
+    left_behind_early: usize,
+    left_after_release: Duration,
     /// Members discovery listed when the drain was let through.
     members_at_release: usize,
     left_behind: usize,
     pauses: usize,
     stopped_for_eviction: bool,
+    stopped_for_silence: bool,
 }
 
 /// Issue #2396: A, B, C, 200 keys, replication 2. A is asked to leave and
@@ -4861,7 +4877,7 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
     let mut dp = Port::reserve();
     let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
     let keys: Vec<String> = (0..200).map(|i| format!("d{i}")).collect();
-    let liveness = if case == EvictedDrain::SilentUntilDeadline {
+    let liveness = if case == EvictedDrain::SilentPastBound {
         Duration::from_secs(60)
     } else {
         Duration::from_secs(15)
@@ -4869,7 +4885,7 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
     let (
         Trio {
             dport,
-            disc,
+            mut disc,
             a,
             b,
             names,
@@ -4910,8 +4926,27 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
 
     let mut deleted = Vec::new();
     let mut rewritten = Vec::new();
+    let mut members_at_release = 0;
+    let restart = matches!(
+        case,
+        EvictedDrain::RestartWhilePaused | EvictedDrain::RestartWhileHeld
+    );
     match case {
-        EvictedDrain::Unaware | EvictedDrain::Told => {
+        EvictedDrain::Unaware
+        | EvictedDrain::Told
+        | EvictedDrain::RestartWhilePaused
+        | EvictedDrain::RestartWhileHeld => {
+            if case == EvictedDrain::RestartWhilePaused {
+                // 12.5 s without an acknowledged heartbeat: the drain
+                // pauses at its first key.
+                run_for(Duration::from_secs(11)).await;
+                na.gates.drain_send.release();
+                run_for(Duration::from_millis(500)).await;
+                assert!(
+                    na.gates.drain_pauses_for_silence.load(Ordering::SeqCst) > 0,
+                    "the drain did not pause"
+                );
+            }
             run_until_members(dport, 2).await;
             if case == EvictedDrain::Told {
                 // A's next heartbeat is refused, and its redial is answered
@@ -4919,6 +4954,13 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
                 na.gates.heartbeat.release();
             }
             run_for(Duration::from_secs(2)).await;
+            if restart {
+                // Discovery stops before A hears of the eviction: A's held
+                // heartbeat fails, and A redials one interval after it.
+                members_at_release = 2;
+                disc.abort();
+                na.gates.heartbeat.release();
+            }
             for (i, key) in a_keys.iter().enumerate() {
                 for port in [b, c] {
                     if i % 2 == 0 {
@@ -4940,15 +4982,15 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
                 }
             }
         }
-        EvictedDrain::SlowHeartbeat | EvictedDrain::SilentUntilDeadline => {
+        EvictedDrain::SlowHeartbeat | EvictedDrain::SilentPastBound => {
             // 12.5 s without an acknowledged heartbeat once let through,
             // past `DISCOVERY_SILENCE_LIMIT`.
             run_for(Duration::from_secs(11)).await;
         }
     }
-    let mutated = matches!(
+    let mutated = !matches!(
         case,
-        EvictedDrain::Unaware | EvictedDrain::Told | EvictedDrain::Control
+        EvictedDrain::SlowHeartbeat | EvictedDrain::SilentPastBound
     );
     if mutated {
         for (i, key) in a_keys.iter().enumerate() {
@@ -4961,7 +5003,7 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
     }
     let mut pre_resurrected = 0;
     let mut pre_reverted = 0;
-    if matches!(case, EvictedDrain::Unaware | EvictedDrain::Told) {
+    if mutated && case != EvictedDrain::Control {
         for key in &deleted {
             if client.holds(b, key).await || client.holds(c, key).await {
                 pre_resurrected += 1;
@@ -4978,8 +5020,20 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
     if case == EvictedDrain::Told {
         run_for(Duration::from_secs(4)).await;
     }
-    let members_at_release = roster(dport).await.len();
+    if restart {
+        // A new discovery process on the same port, with no record of A's
+        // eviction. `roster` cannot be asked until its startup grace (one
+        // liveness window) is over. A's redial registers A again, and its
+        // heartbeats are acknowledged.
+        disc = restart_discovery(dport).await;
+        run_for(Duration::from_secs(5)).await;
+    } else {
+        members_at_release = roster(dport).await.len();
+    }
+    let released = tokio::time::Instant::now();
     na.gates.drain_send.release();
+    let mut left_behind_early = 0;
+    let mut left_after_release = Duration::ZERO;
     match case {
         EvictedDrain::SlowHeartbeat => {
             // The drain pauses; the heartbeat let through now is the first
@@ -4988,14 +5042,18 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
             assert_eq!(roster(dport).await.len(), 3, "A was evicted");
             na.gates.heartbeat.release();
         }
-        EvictedDrain::SilentUntilDeadline => {
+        EvictedDrain::SilentPastBound => {
             // Silent until A has left: discovery, with its 60 s window,
             // lists A until its leave.
             run_for(Duration::from_secs(1)).await;
             assert_eq!(roster(dport).await.len(), 3, "A was evicted");
+            run_for(Duration::from_secs(3)).await;
+            left_behind_early = na.gates.drain_left_behind.load(Ordering::SeqCst);
             run_until_members(dport, 2).await;
+            left_after_release = released.elapsed();
             na.gates.heartbeat.release();
         }
+        EvictedDrain::RestartWhilePaused | EvictedDrain::RestartWhileHeld => {}
         _ => {
             run_for(Duration::from_secs(1)).await;
             na.gates.heartbeat.release();
@@ -5015,9 +5073,12 @@ async fn scenario_evicted_drain(case: EvictedDrain) -> EvictedDrainOutcome {
         pre_reverted,
         missing: 0,
         members_at_release,
+        left_behind_early,
+        left_after_release,
         left_behind: na.gates.drain_left_behind.load(Ordering::SeqCst),
         pauses: na.gates.drain_pauses_for_silence.load(Ordering::SeqCst),
         stopped_for_eviction: na.gates.drain_stopped_for_eviction.load(Ordering::SeqCst),
+        stopped_for_silence: na.gates.drain_stopped_for_silence.load(Ordering::SeqCst),
     };
     for key in &deleted {
         if client.holds(b, key).await || client.holds(c, key).await {
@@ -5053,8 +5114,11 @@ async fn an_evicted_leaver_not_yet_told_does_not_bring_back_deleted_keys_with_it
     assert_eq!(out.deleted + out.rewritten, out.a_keys, "{out:?}");
     assert_eq!(out.members_at_release, 2, "A was not evicted: {out:?}");
     assert_eq!((out.pre_resurrected, out.pre_reverted), (0, 0), "{out:?}");
-    // The silence paused the drain before its first send.
-    assert!(out.pauses > 0, "the drain did not pause: {out:?}");
+    // Let through past `DISCOVERY_MIN_LIVENESS` of silence, the drain
+    // stopped at its first key without pausing.
+    assert!(out.stopped_for_silence, "the drain did not stop: {out:?}");
+    assert_eq!(out.pauses, 0, "the drain paused instead: {out:?}");
+    assert_eq!(out.left_behind, out.a_keys, "{out:?}");
     assert_eq!(
         (out.resurrected, out.reverted),
         (0, 0),
@@ -5108,14 +5172,69 @@ async fn a_drain_paused_for_a_slow_heartbeat_goes_on_once_one_is_acknowledged() 
     assert_eq!(out.missing, 0, "keys short of R copies: {out:?}");
 }
 
+/// A drain through an outage of the primary discovery pauses only until
+/// `DISCOVERY_MIN_LIVENESS` of silence, then stops and leaves at once,
+/// well inside its 25 s budget, so the leave keeps its fence and its
+/// forwarding window; it used to pause until the deadline.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn keys_a_drain_paused_until_its_deadline_left_behind_get_their_copies_back() {
+async fn a_drain_silent_past_the_liveness_minimum_stops_and_its_keys_get_their_copies_back() {
     let _spin = spin();
-    let out = scenario_evicted_drain(EvictedDrain::SilentUntilDeadline).await;
+    let out = scenario_evicted_drain(EvictedDrain::SilentPastBound).await;
     eprintln!("{out:?}");
     assert_eq!(out.members_at_release, 3, "{out:?}");
     assert!(out.pauses > 0, "the drain did not pause: {out:?}");
     assert!(!out.stopped_for_eviction, "{out:?}");
+    assert!(out.stopped_for_silence, "the drain did not stop: {out:?}");
     assert_eq!(out.left_behind, out.a_keys, "{out:?}");
+    // Stopped 15 s into the silence, 2.5 s after its release.
+    assert_eq!(
+        out.left_behind_early, out.a_keys,
+        "the drain was still paused 16.5 s into the silence: {out:?}"
+    );
+    assert!(
+        out.left_after_release < Duration::from_secs(8),
+        "A left only at its drain deadline: {out:?}"
+    );
     assert_eq!(out.missing, 0, "keys short of R copies: {out:?}");
+}
+
+/// A restarted discovery has no record of A's eviction and registers it
+/// again; the heartbeat ack that follows comes after `DISCOVERY_MIN_LIVENESS`
+/// of silence and must not let the paused drain go on.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_paused_drain_does_not_go_on_after_a_restarted_discovery_registers_the_leaver_again() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::RestartWhilePaused).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.deleted + out.rewritten, out.a_keys, "{out:?}");
+    assert_eq!(out.members_at_release, 2, "A was not evicted: {out:?}");
+    assert_eq!((out.pre_resurrected, out.pre_reverted), (0, 0), "{out:?}");
+    assert!(out.stopped_for_silence, "the drain did not stop: {out:?}");
+    assert_eq!(out.left_behind, out.a_keys, "{out:?}");
+    assert_eq!(
+        (out.resurrected, out.reverted),
+        (0, 0),
+        "the drain brought back deleted keys or old values: {out:?}"
+    );
+}
+
+/// As above, with the drain held through the whole silence: the ack from
+/// the restarted discovery has already ended the silence when the drain
+/// looks, and the gap before it must still stop the drain.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_drain_held_through_the_silence_does_not_go_on_after_a_restarted_discovery_acks() {
+    let _spin = spin();
+    let out = scenario_evicted_drain(EvictedDrain::RestartWhileHeld).await;
+    eprintln!("{out:?}");
+    assert_eq!(out.deleted + out.rewritten, out.a_keys, "{out:?}");
+    assert_eq!(out.members_at_release, 2, "A was not evicted: {out:?}");
+    assert_eq!((out.pre_resurrected, out.pre_reverted), (0, 0), "{out:?}");
+    assert!(out.stopped_for_silence, "the drain did not stop: {out:?}");
+    assert_eq!(out.pauses, 0, "the drain paused instead: {out:?}");
+    assert_eq!(out.left_behind, out.a_keys, "{out:?}");
+    assert_eq!(
+        (out.resurrected, out.reverted),
+        (0, 0),
+        "the drain brought back deleted keys or old values: {out:?}"
+    );
 }

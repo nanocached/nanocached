@@ -2626,6 +2626,10 @@ pub(crate) struct SimGates {
     /// `run_decommission`: whether the drain stopped because the node
     /// learnt of its eviction (`DrainState::evicted`).
     pub(crate) drain_stopped_for_eviction: AtomicBool,
+    /// `run_decommission`: whether the drain stopped because no heartbeat
+    /// had been acknowledged for `DISCOVERY_MIN_LIVENESS`, or had not been
+    /// for that long at some point since the drain began.
+    pub(crate) drain_stopped_for_silence: AtomicBool,
 }
 
 pub(crate) struct RunHooks {
