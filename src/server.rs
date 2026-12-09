@@ -39615,6 +39615,473 @@ mod tests {
         );
     }
 
+    /// How `a_reset_during_the_join_flips_report_leaves_no_pass_behind`'s
+    /// fake discovery answers the join-flip trigger's roster fetch.
+    #[derive(Clone, Copy, Debug)]
+    enum JoinFlipFetch {
+        Answered,
+        Refused,
+    }
+
+    /// Issue #2383: a reset that lands while a join handoff reports its
+    /// completion (`report_complete_while_current`, after the `known_ring`
+    /// flip) makes the join flip's re-replication a pass of the old
+    /// membership. It neither installs itself and its forwarding window nor,
+    /// when its roster fetch fails, parks its ring change for the new
+    /// membership's passes.
+    async fn a_reset_during_the_join_flips_report_leaves_no_pass_behind(fetch: JoinFlipFetch) {
+        let (request_tx, request_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        for index in 0..60u32 {
+            send_command(
+                &request_tx,
+                Command::Set {
+                    key: key(format!("key-{index}").as_bytes()),
+                    value: Bytes::from_static(b"v"),
+                    ttl: None,
+                },
+            )
+            .await;
+        }
+        let replication = 2;
+        let stale_belief = HashRing::new(vec![
+            "dead-node".to_string(),
+            "node-x".to_string(),
+            "node-y".to_string(),
+        ]);
+
+        let y_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let y_addr = y_listener.local_addr().unwrap().to_string();
+        let (_y_frames, y_task) = spawn_rereplication_recording_peer(y_listener);
+        let joining_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let joining_addr = joining_listener.local_addr().unwrap().to_string();
+        let (_joiner_frames, joining_task) = spawn_recording_joiner(joining_listener);
+
+        let discovery_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery_listener.local_addr().unwrap().to_string();
+        let (rereplication_tx, mut rereplication_rx) = mpsc::channel::<RereplicationTask>(4);
+        let node_context = NodeContext {
+            gates: Default::default(),
+            name: "node-x".to_string(),
+            token: MembershipToken::new("tk-node-x".to_string()),
+            discovery_addr,
+            active_migration: Arc::new(Mutex::new(None)),
+            known_ring: Arc::new(Mutex::new(Some(Arc::new(Membership {
+                ring: Arc::new(stale_belief),
+                replication,
+            })))),
+            latest_published: Arc::new(Mutex::new(None)),
+            leave_fence: Arc::default(),
+            join_fence: Arc::default(),
+            roster_refresh: Arc::default(),
+            promoted: Arc::new(AtomicBool::new(true)),
+            auth_secret: None,
+            tls_connector: None,
+            request_tx: request_tx.clone(),
+            leaving: Arc::new(Mutex::new(None)),
+            active_rereplication: Arc::new(Mutex::new(None)),
+            ring_history: RingHistory::default(),
+            rereplication_tx,
+            rereplication_forward: Arc::new(Mutex::new(None)),
+            shutdown_rx: watch::channel(false).1,
+            drain: DrainState::default(),
+            discovery_contact: Arc::default(),
+        };
+
+        // Fake discovery: the node starts over while its `C` is being
+        // answered, as it does when a heartbeat ack in that time answers
+        // `G`. Then the join flip's `T` fetch, if it comes.
+        let y_addr_for_discovery = y_addr.clone();
+        let joining_addr_for_discovery = joining_addr.clone();
+        let resetting = node_context.clone();
+        let discovery_task = tokio::spawn(async move {
+            let (mut connection, _) = discovery_listener.accept().await.unwrap();
+            let mut buffer = [0u8; 256];
+            let _ = connection.read(&mut buffer).await.unwrap();
+            reset_to_fresh_joiner(&resetting).await;
+            resetting.promoted.store(true, Ordering::SeqCst);
+            connection.write_all(b"A\n").await.unwrap();
+            drop(connection);
+
+            let (mut connection, _) = discovery_listener.accept().await.unwrap();
+            let _ = connection.read(&mut buffer).await.unwrap();
+            if let JoinFlipFetch::Refused = fetch {
+                return;
+            }
+            let entries = [
+                ("node-y", y_addr_for_discovery.as_str(), "tok-node-y"),
+                (
+                    "joiner-w",
+                    joining_addr_for_discovery.as_str(),
+                    "tok-joiner-w",
+                ),
+            ];
+            let mut response = format!("N {} 2\n", entries.len()).into_bytes();
+            for (name, addr, token) in entries {
+                response.extend_from_slice(
+                    format!(
+                        "{} {} {}\n{name}{addr}{token}\n",
+                        name.len(),
+                        addr.len(),
+                        token.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+            connection.write_all(&response).await.unwrap();
+        });
+
+        let joined = vec![
+            ("node-x".to_string(), "127.0.0.1:1".to_string()),
+            ("node-y".to_string(), y_addr.clone()),
+        ];
+        let (before_ring, after_ring) = migration_rings(&node_context, "joiner-w", &joined);
+        let after_ring = Arc::new(after_ring);
+        let migration_guard = MigrationGuard::new(
+            Arc::clone(&node_context.active_migration),
+            "joiner-w".to_string(),
+            joining_addr.clone(),
+            "tok-joiner-w".to_string(),
+            Arc::clone(&after_ring),
+            replication,
+            None,
+            &joined,
+            &node_context.known_ring,
+            &node_context.ring_history,
+        )
+        .unwrap_new();
+        let keys = list_keys(&request_tx).await;
+
+        timeout(
+            Duration::from_secs(30),
+            run_migration(
+                node_context.clone(),
+                "joiner-w".to_string(),
+                joining_addr,
+                "tok-joiner-w".to_string(),
+                None,
+                replication,
+                before_ring,
+                after_ring,
+                migration_guard,
+                keys,
+            ),
+        )
+        .await
+        .expect("the handoff returns");
+        // Whatever the join flip queued runs, as `send_heartbeats` would.
+        if let Ok(Some(task)) = timeout(Duration::from_secs(2), rereplication_rx.recv()).await {
+            timeout(Duration::from_secs(30), task)
+                .await
+                .expect("the queued pass returns");
+        }
+
+        assert!(
+            node_context.rereplication_forward.lock().unwrap().is_none(),
+            "{fetch:?}: the old membership's pass opened a forwarding window"
+        );
+        assert!(
+            node_context.active_rereplication.lock().unwrap().is_none(),
+            "{fetch:?}: the old membership's ring change was installed or parked"
+        );
+
+        joining_task.abort();
+        y_task.abort();
+        discovery_task.abort();
+        drop(node_context);
+        drop(request_tx);
+        cache_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reset_during_the_join_flips_report_opens_no_window() {
+        a_reset_during_the_join_flips_report_leaves_no_pass_behind(JoinFlipFetch::Answered).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reset_during_the_join_flips_report_parks_nothing() {
+        a_reset_during_the_join_flips_report_leaves_no_pass_behind(JoinFlipFetch::Refused).await;
+    }
+
+    /// Issue #2383: a heartbeat ack that takes 4 s to arrive (inside
+    /// `HEARTBEAT_EXCHANGE_TIMEOUT`, no ack lost) does not stretch the
+    /// silence `DiscoveryContact` measures past `DISCOVERY_SILENCE_LIMIT`.
+    /// Heartbeats go out at a fixed rate, one interval after the last was
+    /// sent, so the silence before an ack is the interval plus that ack's
+    /// latency (9 s). Counted from the ack instead, it was the interval
+    /// plus twice the latency (13 s), and a pass stopped with no ack lost.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn slow_heartbeat_acks_keep_the_silence_under_the_limit() {
+        let spin = tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        });
+        let ack_latency = Duration::from_secs(4);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = listener.local_addr().unwrap().to_string();
+        let fake_discovery = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            connection.write_all(b"R\n").await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let n = connection.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                let heartbeats = buf[..n].windows(2).filter(|w| w == b"H ").count();
+                for _ in 0..heartbeats {
+                    sleep(ack_latency).await;
+                    connection.write_all(b"A\n").await.unwrap();
+                }
+            }
+        });
+
+        let node_context = test_node_context(
+            "test-node",
+            "tk-test-node",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let heartbeat_task = tokio::spawn(send_heartbeats(
+            HeartbeatConfig {
+                discovery_addrs: vec![discovery_addr],
+                port: 8356,
+                interval: Duration::from_secs(5),
+                auth_secret: None,
+                tls_connector: None,
+            },
+            node_context.clone(),
+            mpsc::channel::<RereplicationTask>(4).1,
+            shutdown_rx,
+            mpsc::channel(1).0,
+        ));
+
+        let mut silent_at = None;
+        let mut elapsed = Duration::ZERO;
+        while elapsed < Duration::from_secs(40) {
+            tokio::time::advance(Duration::from_millis(250)).await;
+            for _ in 0..300 {
+                tokio::task::yield_now().await;
+            }
+            elapsed += Duration::from_millis(250);
+            if node_context.discovery_contact.silent_too_long() {
+                silent_at = Some(elapsed);
+                break;
+            }
+        }
+        let acked = node_context
+            .discovery_contact
+            .last_acked_heartbeat_sent
+            .lock()
+            .unwrap()
+            .is_some();
+        shutdown_tx.send_replace(true);
+        for _ in 0..300 {
+            tokio::task::yield_now().await;
+        }
+        heartbeat_task.abort();
+        fake_discovery.abort();
+        spin.abort();
+        assert!(acked, "no heartbeat was acknowledged");
+        assert_eq!(
+            silent_at, None,
+            "a pass would stop with no ack lost, only a {ack_latency:?} ack latency"
+        );
+    }
+
+    /// Issue #2383: a ring-change pass whose roster fetch fails is logged
+    /// even right after a rerun's failed fetch was: only the rerun's own
+    /// repeated retries are logged once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ring_change_pass_logs_its_failed_fetch_after_a_reruns() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        *node_context.active_rereplication.lock().unwrap() = Some(Arc::new(ActiveRereplication {
+            abort_requested: AtomicBool::new(false),
+            done: AtomicBool::new(true),
+            unfinished_baselines: Mutex::new(vec![RereplicationBaseline::plain(Arc::new(
+                HashRing::new(vec!["self".to_string(), "gone".to_string()]),
+            ))]),
+        }));
+        let current = Arc::new(Membership {
+            ring: Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()])),
+            replication: 2,
+        });
+        LOGGED_FAILURES.with(|lines| lines.borrow_mut().clear());
+        rerun_stopped_rereplication(
+            node_context.clone(),
+            UNREACHABLE_DISCOVERY_ADDR.to_string(),
+            Arc::clone(&current),
+            watch::channel(false).1,
+        )
+        .await;
+        spawn_or_supersede_rereplication(
+            node_context.clone(),
+            UNREACHABLE_DISCOVERY_ADDR.to_string(),
+            Arc::new(HashRing::new(vec![
+                "self".to_string(),
+                "peer".to_string(),
+                "other".to_string(),
+            ])),
+            current,
+            watch::channel(false).1,
+            false,
+        )
+        .await;
+        let giving_up = LOGGED_FAILURES.with(|lines| {
+            lines
+                .borrow()
+                .iter()
+                .filter(|line| line.contains("giving up on this pass"))
+                .count()
+        });
+        assert_eq!(
+            giving_up, 1,
+            "the ring-change pass's failed fetch was not logged"
+        );
+    }
+
+    /// Issue #2383: a node that starts over closes the forwarding window of
+    /// the pass it aborts. The window relays client writes to the owners of
+    /// the old membership under their old tokens.
+    #[tokio::test(flavor = "current_thread")]
+    async fn starting_over_closes_the_rereplication_window() {
+        let node_context = test_node_context(
+            "me",
+            "tk-me",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        *node_context.rereplication_forward.lock().unwrap() =
+            Some(rereplication_window("127.0.0.1:1", None));
+        reset_to_fresh_joiner(&node_context).await;
+        assert!(
+            node_context.rereplication_forward.lock().unwrap().is_none(),
+            "the old membership's window is still open"
+        );
+    }
+
+    /// The `WARN` lines `stopped_pass_warns_only_when_it_will_run_again`
+    /// counts.
+    fn stopped_pass_warnings() -> usize {
+        LOGGED_FAILURES.with(|lines| {
+            lines
+                .borrow()
+                .iter()
+                .filter(|line| line.contains("may have been evicted"))
+                .count()
+        })
+    }
+
+    /// Issue #2383: the "stopping this pass, which runs again once the
+    /// primary acknowledges a heartbeat" warning is written when the rerun
+    /// is actually flagged, and not for a pass that stopped for the silence
+    /// but ends with the node shutting down (nothing runs it again).
+    #[tokio::test(flavor = "current_thread")]
+    async fn stopped_pass_warns_only_when_it_will_run_again() {
+        let (before_ring, after_ring, _stored, request_tx, cache_task) =
+            rereplication_fixture().await;
+        let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap().to_string();
+        let (_frames, peer_task) = spawn_recording_peer(peer_listener);
+        let mut node_context = test_node_context(
+            "node-a",
+            "tok-a",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.request_tx = request_tx.clone();
+        node_context.discovery_contact.note_acked(
+            Instant::now()
+                .checked_sub(DISCOVERY_SILENCE_LIMIT + Duration::from_secs(1))
+                .unwrap(),
+        );
+        let pass = |shutdown_rx| {
+            run_superseding_rereplication(
+                node_context.clone(),
+                node_context.discovery_contact.resets(),
+                Arc::clone(&before_ring),
+                Arc::clone(&after_ring),
+                2,
+                HashMap::from([("node-b".to_string(), peer_addr.clone())]),
+                HashMap::from([("node-b".to_string(), "tok-b".to_string())]),
+                shutdown_rx,
+            )
+        };
+
+        // Stopped, and flagged to run again.
+        LOGGED_FAILURES.with(|lines| lines.borrow_mut().clear());
+        timeout(Duration::from_secs(30), pass(watch::channel(false).1))
+            .await
+            .expect("the pass returns");
+        assert!(
+            node_context
+                .discovery_contact
+                .pass_stopped
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            stopped_pass_warnings(),
+            1,
+            "the flagged stop was not logged"
+        );
+
+        // Stopped, and shutdown lands before the pass ends.
+        node_context
+            .discovery_contact
+            .pass_stopped
+            .store(false, Ordering::SeqCst);
+        *node_context.active_rereplication.lock().unwrap() = None;
+        LOGGED_FAILURES.with(|lines| lines.borrow_mut().clear());
+        node_context.gates.pass_end.hold();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let stopped_before = node_context
+            .gates
+            .passes_stopped_for_silence
+            .load(Ordering::SeqCst);
+        let running = tokio::spawn(pass(shutdown_rx));
+        timeout(Duration::from_secs(30), async {
+            while node_context
+                .gates
+                .passes_stopped_for_silence
+                .load(Ordering::SeqCst)
+                == stopped_before
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pass stops for the silence");
+        shutdown_tx.send_replace(true);
+        node_context.gates.pass_end.release();
+        timeout(Duration::from_secs(30), running)
+            .await
+            .expect("the pass returns")
+            .unwrap();
+        assert!(
+            !node_context
+                .discovery_contact
+                .pass_stopped
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            stopped_pass_warnings(),
+            0,
+            "a stop nothing runs again was logged as one that does"
+        );
+
+        peer_task.abort();
+        drop(node_context);
+        drop(request_tx);
+        cache_task.await.unwrap();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn wait_for_rereplication_to_clear_returns_immediately_once_this_handoffs_own_abort_is_requested()
      {
