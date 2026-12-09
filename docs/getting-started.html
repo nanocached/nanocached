@@ -101,9 +101,10 @@ cargo run --bin nanocached-node -- --port 8356 \
   --discovery 127.0.0.1:8357,127.0.0.1:8358</code></pre>
 <p>Losing any one replica — including the first-listed primary — costs
 neither cache traffic nor client bootstrap; only <em>joins</em>, and the
-re-replication that follows a node&rsquo;s eviction, need the primary up. A restarted replica answers <code>B</code> (busy) for the
-liveness-timeout window while live members re-announce, so a
-bootstrapping client never sees a half-recovered node list.</p>
+re-replication that follows a node&rsquo;s eviction, need the primary up.
+A restarted replica answers <code>B</code> (busy) for the liveness-timeout
+window while live members re-announce, so a bootstrapping client never
+sees a half-recovered node list.</p>
 <p><strong>Each replica needs its own stable, individually addressable
 name (or a stable IP)</strong> — an operational requirement the system
 does not verify. Every node and client must hold the <em>same list in the

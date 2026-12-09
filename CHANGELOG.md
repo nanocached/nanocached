@@ -113,11 +113,15 @@ with its language's adapters.
   the eviction and starting over, it could still send the one key the pass
   had read. The pass now stops before any send once the primary discovery
   has acknowledged no heartbeat for 12 s (3 s inside discovery's smallest
-  liveness timeout, and long enough that one lost heartbeat ack, which the
-  node redials at once, does not stop it), and is stopped when the node
-  starts over, including a pass that was still fetching its node list. A node that was only slow to heartbeat, and not evicted, runs the
-  pass again, relaying the deletes made meanwhile as the stopped pass did,
-  after the primary acknowledges its next heartbeat. A standby replica's
+  liveness timeout), and is stopped when the node starts over, including a
+  pass that was still fetching its node list. Heartbeats now go out at a
+  fixed rate, one interval after the previous one was sent rather than
+  after its ack, so a slow ack no longer delays the next heartbeat: with
+  no ack lost the silence stays under 10 s, and one lost ack does not stop
+  the pass as long as the redial and the next ack take under 2 s. A node
+  that was only slow to heartbeat, and not evicted, runs the pass again,
+  relaying the deletes made meanwhile as the stopped pass did, after the
+  primary acknowledges its next heartbeat. A standby replica's
   acknowledgement does not count, as each replica evicts on its own: a pass
   in progress when the primary goes down waits for the primary to return.
   (#2383)

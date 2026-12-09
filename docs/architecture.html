@@ -821,9 +821,11 @@ here.</p>
   owners, which keep no tombstone for them; so a pass stops before its
   next copy once the primary discovery has acknowledged no heartbeat of
   the node for 12 s (3 s inside the smallest liveness timeout discovery
-  accepts, and more than one lost heartbeat ack, which the node redials at
-  once, takes), and stops when the node learns of the eviction
-  and starts over. A node that was only slow to heartbeat runs the pass
+  accepts). Heartbeats go out at a fixed rate, so a slow ack does not
+  stretch that silence: with no ack lost it stays under 10 s. One lost
+  ack, which the node redials at once, does not stop the pass as long as
+  the redial and the next ack take under 2 s together. The pass also
+  stops when the node learns of the eviction and starts over. A node that was only slow to heartbeat runs the pass
   again, with the same forwarding window, after the primary acknowledges
   its next heartbeat. A standby replica&rsquo;s acknowledgement does not
   count: each replica evicts on its own, so a node cut off from the

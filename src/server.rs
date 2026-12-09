@@ -1971,17 +1971,23 @@ impl DrainState {
 /// last acknowledged heartbeat was sent less than 15 s ago cannot have been
 /// evicted under any timeout discovery accepts.
 ///
-/// The bound, from the send time `t` of the last acknowledged heartbeat:
+/// The bound, from the send time `t` of the last acknowledged heartbeat,
+/// with heartbeats sent at a fixed rate (`register_with_discovery`) and `L`
+/// the latency of an ack (send to ack handled):
 ///
-/// - The next heartbeat goes out at `t` + 5 s (the interval). If its ack is
-///   lost, the exchange is given up at `t` + 10 s
-///   (`HEARTBEAT_EXCHANGE_TIMEOUT`, 5 s) and the node redials at once
-///   (issue #2253): dial, register with `P`, and send a heartbeat right
-///   away. That heartbeat's ack makes the silence end a little after
-///   `t` + 10 s. 12 s leaves 2 s for that redial, so one lost ack does not
-///   stop a pass, which would then list and send every key again.
-/// - Two lost acks in a row, or a redial that does not get through, keep
-///   the node silent past `t` + 12 s, and the pass stops there.
+/// - No ack lost: the next heartbeat goes out at `t` + 5 s (the interval)
+///   and its ack ends the silence at `t` + 5 s + `L`. An exchange is given
+///   up on past `HEARTBEAT_EXCHANGE_TIMEOUT` (5 s), so `L` < 5 s and the
+///   silence stays under 10 s whatever the latency.
+/// - One ack lost: that exchange is given up on at `t` + 10 s and the node
+///   redials at once (issue #2253): dial, TLS, auth, register with `P`,
+///   and send a heartbeat right away. Its ack ends the silence at
+///   `t` + 10 s + the redial + its `L`. 12 s leaves 2 s for those two
+///   together, so one lost ack does not stop a pass, which would then list
+///   and send every key again; a redial and ack that take longer than 2 s
+///   do stop it, and it runs again after the next acknowledged heartbeat.
+/// - Two lost acks in a row keep the node silent past `t` + 12 s, and the
+///   pass stops there.
 /// - 12 s is 3 s inside the 15 s minimum. The check comes right before each
 ///   copy is sent, so that margin is for a copy already on its way when the
 ///   limit passes, and for the two clocks' rates.
@@ -1992,8 +1998,8 @@ impl DrainState {
 ///
 /// A constant, like `HEARTBEAT_EXCHANGE_TIMEOUT`, not derived from the
 /// configured interval: tests run the loop on a 20 ms interval.
-/// `discovery_silence_limit_tolerates_one_lost_ack_inside_the_liveness_minimum`
-/// (src/main.rs) ties it to the node's interval and exchange timeout.
+/// `discovery_silence_limit_tolerates_ack_latency_and_one_lost_ack`
+/// (src/main.rs) checks these bounds on a model of the schedule.
 pub(crate) const DISCOVERY_SILENCE_LIMIT: Duration = Duration::from_secs(12);
 
 /// Issue #2383: this node's own view of whether discovery may have evicted
@@ -2049,9 +2055,13 @@ struct DiscoveryContact {
     /// old membership: once it sees the count moved, it neither installs
     /// itself, parks a ring change, nor flags a rerun.
     resets: AtomicU64,
-    /// A re-replication roster fetch failed and was logged, and none has
-    /// succeeded since: a discovery that keeps refusing the fetch would
-    /// otherwise log one line per heartbeat interval through the reruns.
+    /// The rerun of a stopped pass (`rerun_stopped_rereplication`) logged
+    /// its failed roster fetch, and no fetch has succeeded since: a
+    /// discovery that keeps refusing the fetch would otherwise log one line
+    /// per heartbeat interval through the reruns. Only the rerun reads it,
+    /// so a ring change's own pass still logs its failure; cleared when a
+    /// pass is newly stopped (`flag_stopped_pass`), so each stop logs its
+    /// first failed rerun.
     fetch_failure_logged: AtomicBool,
 }
 
@@ -2090,9 +2100,17 @@ impl DiscoveryContact {
         self.resets.load(Ordering::SeqCst)
     }
 
-    /// A re-replication roster fetch failed: whether it is the first since
-    /// the last that succeeded, and so to be logged.
-    fn first_fetch_failure(&self) -> bool {
+    /// A pass stopped for the silence and its rerun is owed: the next
+    /// acknowledged heartbeat queues it. A new stop, so the rerun's first
+    /// failed fetch is logged again.
+    fn flag_stopped_pass(&self) {
+        self.fetch_failure_logged.store(false, Ordering::SeqCst);
+        self.pass_stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// The rerun's roster fetch failed: whether it is the first since the
+    /// pass stopped or a fetch last succeeded, and so to be logged.
+    fn first_rerun_fetch_failure(&self) -> bool {
         !self.fetch_failure_logged.swap(true, Ordering::SeqCst)
     }
 
@@ -6984,6 +7002,15 @@ async fn reset_to_fresh_joiner(node_context: &NodeContext) {
             active.abort_requested.store(true, Ordering::SeqCst);
         }
         node_context.discovery_contact.forget();
+        // The aborted pass's forwarding window would relay client writes
+        // to the old membership's owners under their old tokens once the
+        // node serves again. Under the slot lock, which a pass holds as it
+        // opens its window (slot, then window: the same order there), so
+        // none of the old membership opens one after this.
+        *node_context
+            .rereplication_forward
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
     for ring in [&node_context.known_ring, &node_context.latest_published] {
         *ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
@@ -6996,8 +7023,8 @@ async fn reset_to_fresh_joiner(node_context: &NodeContext) {
 
 /// Holds one long-lived connection to a single discovery replica:
 /// registers (`J` for the primary's first time, `P` otherwise — see
-/// `DiscoveryRole`), then sends a heartbeat on it every `interval`,
-/// reconnecting (and re-registering under the same name) on any I/O
+/// `DiscoveryRole`), then sends a heartbeat on it every `interval`, counted
+/// from one send to the next (issue #2383), reconnecting (and re-registering under the same name) on any I/O
 /// error. The redial waits out the interval, counted from the last
 /// heartbeat sent on the connection when there was one (issue #2253): a
 /// heartbeat given up on after `HEARTBEAT_EXCHANGE_TIMEOUT` is redialed at
@@ -7580,7 +7607,18 @@ async fn register_with_discovery(
                                 }
                             }
 
-                            if wait_or_shutdown(interval, &mut shutdown_rx).await {
+                            // Issue #2383: at a fixed rate, one interval
+                            // after this heartbeat was sent, not after its
+                            // ack: counted from the ack, every heartbeat
+                            // went out its ack's latency (and this tick's
+                            // work) late, and the silence discovery and
+                            // `DiscoveryContact` see before the next ack
+                            // grew to the interval plus twice that latency.
+                            // A tick that ran past the time sends at once,
+                            // without catching up on the ones it missed.
+                            let next_in =
+                                (sent_at + interval).saturating_duration_since(Instant::now());
+                            if wait_or_shutdown(next_in, &mut shutdown_rx).await {
                                 return;
                             }
                         }
@@ -9357,6 +9395,11 @@ async fn run_migration(
     keys: Option<Vec<Key>>,
 ) {
     println!("INFO migration started: handoff to {joining_name} at {joining_addr}");
+    // Issue #2383: the membership this handoff, and the join-flip pass at
+    // its end, belong to. Read before anything awaits: a reset
+    // (`reset_to_fresh_joiner`) any time after, up to the `C` report and
+    // the flip's roster fetch, makes that pass one of the old membership.
+    let resets_at_start = node_context.discovery_contact.resets();
 
     let keys = match keys {
         Some(keys) => keys,
@@ -9617,9 +9660,16 @@ async fn run_migration(
     // #2258).
     if let Some(previous_membership) = pre_completion_ring {
         let previous_ring = Arc::clone(&previous_membership.ring);
-        if ring_dropped_a_member(&previous_ring, &after_ring) {
-            // Issue #2383: a reset during the fetch drops this pass.
-            let generation = node_context.discovery_contact.resets();
+        // Issue #2383: not once the node has started over since the
+        // handoff began (`resets_at_start`): the flip, the clear replay
+        // and the `C` report above all wait on the network, and a pass of
+        // the old membership must not install itself, open its window or
+        // park its ring change in the slot the reset emptied. Checked again
+        // under the slot lock as the pass installs or parks, for a reset
+        // during the fetch below.
+        if ring_dropped_a_member(&previous_ring, &after_ring)
+            && node_context.discovery_contact.resets() == resets_at_start
+        {
             let (addresses, tokens): (HashMap<String, String>, HashMap<String, String>) =
                 match timeout(
                     OUTBOUND_IO_TIMEOUT,
@@ -9637,7 +9687,7 @@ async fn run_migration(
                              join-flip trigger failed: {error} — giving up on this pass; the \
                              next ring change's pass covers this change too"
                         );
-                        park_rereplication_baseline(&node_context, previous_ring, generation);
+                        park_rereplication_baseline(&node_context, previous_ring, resets_at_start);
                         return;
                     }
                     Err(_) => {
@@ -9646,13 +9696,13 @@ async fn run_migration(
                              join-flip trigger timed out — giving up on this pass; the next \
                              ring change's pass covers this change too"
                         );
-                        park_rereplication_baseline(&node_context, previous_ring, generation);
+                        park_rereplication_baseline(&node_context, previous_ring, resets_at_start);
                         return;
                     }
                 };
             let task: RereplicationTask = Box::pin(run_superseding_rereplication(
                 node_context.clone(),
-                generation,
+                resets_at_start,
                 previous_ring,
                 Arc::clone(&after_ring),
                 replication,
@@ -11750,12 +11800,6 @@ async fn run_superseding_rereplication(
         baselines.extend(own.iter().cloned());
         *own = fold_unfinished_baselines(baselines, &node_context.name);
     }
-    // Issue #2383: a reset during the wait above took this run out of the
-    // slot and aborted it; no window for the old membership.
-    if node_context.discovery_contact.resets() != generation {
-        state.done.store(true, Ordering::SeqCst);
-        return;
-    }
     let baselines = state
         .unfinished_baselines
         .lock()
@@ -11764,19 +11808,35 @@ async fn run_superseding_rereplication(
 
     // The forwarding window opens with the pass — a later ring change's
     // pass replaces it with its own, newer, snapshot.
-    *node_context
-        .rereplication_forward
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RereplicationForward {
-        before_ring: Arc::clone(&before_ring),
-        after_ring: Arc::clone(&after_ring),
-        replication,
-        addresses: addresses.clone(),
-        tokens: tokens.clone(),
-        connections: Mutex::new(HashMap::new()),
-        completed_at: None,
-        grace: FORWARDING_GRACE_BASE,
-    });
+    //
+    // Issue #2383: not once a reset (during the wait above) has taken this
+    // run out of the slot and aborted it: no window for the old membership.
+    // Checked and opened under the slot lock, which `reset_to_fresh_joiner`
+    // holds as it bumps the count and closes the window, so a window is
+    // either opened before the reset, and closed by it, or not at all.
+    {
+        let _slot = node_context
+            .active_rereplication
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if node_context.discovery_contact.resets() != generation {
+            state.done.store(true, Ordering::SeqCst);
+            return;
+        }
+        *node_context
+            .rereplication_forward
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RereplicationForward {
+            before_ring: Arc::clone(&before_ring),
+            after_ring: Arc::clone(&after_ring),
+            replication,
+            addresses: addresses.clone(),
+            tokens: tokens.clone(),
+            connections: Mutex::new(HashMap::new()),
+            completed_at: None,
+            grace: FORWARDING_GRACE_BASE,
+        });
+    }
 
     let end = run_rereplication(
         &node_context,
@@ -11845,15 +11905,25 @@ async fn run_superseding_rereplication(
     // before, it could find this one still running, return, and leave the
     // flag cleared. Not when a later pass has taken the slot over (it runs
     // these ring changes), nor once the node has started over.
-    if end == PassEnd::StoppedForSilence
+    //
+    // The warning goes with the flag: a pass that stopped and is not
+    // flagged (shutting down, taken over, or the node started over) does
+    // not run again from here.
+    let flagged = end == PassEnd::StoppedForSilence
         && in_slot
         && !*shutdown_rx.borrow()
-        && node_context.discovery_contact.resets() == generation
-    {
-        node_context
-            .discovery_contact
-            .pass_stopped
-            .store(true, Ordering::SeqCst);
+        && node_context.discovery_contact.resets() == generation;
+    if flagged {
+        node_context.discovery_contact.flag_stopped_pass();
+    }
+    drop(slot);
+    if flagged {
+        write_failure_line(format!(
+            "WARN re-replication: no heartbeat acknowledged by the primary discovery for over \
+             {}s, so this node may have been evicted without knowing yet; stopping this pass, \
+             which runs again once the primary acknowledges a heartbeat",
+            DISCOVERY_SILENCE_LIMIT.as_secs()
+        ));
     }
 }
 
@@ -11957,14 +12027,11 @@ fn spawn_or_supersede_rereplication(
             match fetch_rereplication_roster(&node_context, &discovery_addr).await {
                 Ok(roster) => roster,
                 Err(error) => {
-                    if node_context.discovery_contact.first_fetch_failure() {
-                        write_failure_line(format!(
-                            "WARN re-replication: fetching the roster with addresses from \
-                             {discovery_addr} {error} — giving up on this pass; the next ring \
-                             change's pass covers this change too (further fetch failures are \
-                             not logged until one succeeds)"
-                        ));
-                    }
+                    write_failure_line(format!(
+                        "WARN re-replication: fetching the roster with addresses from \
+                         {discovery_addr} {error} — giving up on this pass; the next ring \
+                         change's pass covers this change too"
+                    ));
                     if park_rereplication_baseline(&node_context, before_ring, generation)
                         && takes_over_stopped
                     {
@@ -12046,7 +12113,7 @@ fn rerun_stopped_rereplication(
             match fetch_rereplication_roster(&node_context, &discovery_addr).await {
                 Ok(roster) => roster,
                 Err(error) => {
-                    if node_context.discovery_contact.first_fetch_failure() {
+                    if node_context.discovery_contact.first_rerun_fetch_failure() {
                         write_failure_line(format!(
                             "WARN re-replication: fetching the roster with addresses from \
                              {discovery_addr} {error} — the pass stopped for a silence from \
@@ -12489,14 +12556,10 @@ async fn run_rereplication(
             }
         }
     }
+    // The warning is the caller's, once it has flagged the rerun
+    // (`run_superseding_rereplication`).
+    #[cfg(test)]
     if stopped_for_silence && !abort_requested.load(Ordering::SeqCst) {
-        eprintln!(
-            "WARN re-replication: no heartbeat acknowledged by the primary discovery for over \
-             {}s, so this node may have been evicted without knowing yet; stopping this pass, \
-             which runs again once the primary acknowledges a heartbeat",
-            DISCOVERY_SILENCE_LIMIT.as_secs()
-        );
-        #[cfg(test)]
         node_context
             .gates
             .passes_stopped_for_silence
