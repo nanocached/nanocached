@@ -272,6 +272,21 @@ in that window loses them. If the line appears, raise
 <code>--drain-timeout</code> (and the stop grace with it) so the handoff
 completes with room to spare, and let the cluster settle after a leave
 before the next membership change.</p>
+<p>The handoff also depends on the primary discovery server (the first in
+<code>--discovery</code>). Its copies overwrite, so once discovery may
+have evicted the node they could undo writes and deletes the cluster took
+without it. After 12&nbsp;s without an acknowledged heartbeat from the
+primary the handoff pauses, and it goes on only if one is acknowledged
+before 15&nbsp;s (the shortest liveness timeout discovery accepts). If none
+is, or the node learns it was evicted, the handoff stops: the rest of its
+entries are left behind for the survivors&rsquo; re-replication, and the
+node leaves as usual. The log line then gives the reason, for example
+<code>N entr(ies) could not be handed off (M within the drain budget, K
+because discovery may have evicted this node)</code>, or
+<code>(K because discovery evicted this node)</code> after an eviction.
+A larger <code>--drain-timeout</code> does not help with that part: check
+that the primary discovery server is up and reachable from the node
+instead.</p>
 <p><code>--drain-timeout 0</code> skips the handoff (the old
 crash-equivalent shutdown) — acceptable for fast restarts at
 R&nbsp;≥&nbsp;2, where replicas cover the gap.</p>

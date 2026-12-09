@@ -391,6 +391,16 @@ pub enum Command {
     PeekLiveEntry {
         key: Key,
     },
+    /// Internal-only (issue #2396): of `keys`, the ones `PeekEntry` — or,
+    /// with `skip_dead`, `PeekLiveEntry` — would answer an entry for, in
+    /// one request. A decommission drain that stops counts with it the
+    /// keys it still had to send, which can be most of the cache: one
+    /// round trip each would hold up a stop past
+    /// `DECOMMISSION_OVERRIDE_GRACE`. Answered with `Response::Keys`.
+    LiveKeys {
+        keys: Vec<Key>,
+        skip_dead: bool,
+    },
     /// Internal-only (staged node join): marks a key as handed off to another
     /// node during a migration this node was the source for. `Sweep`
     /// reclaims marked entries later.
@@ -770,6 +780,18 @@ impl Command {
             Self::PeekLiveEntry { key } => {
                 Response::Entries(cache.peek_live_entry(&key).into_iter().collect())
             }
+
+            Self::LiveKeys { keys, skip_dead } => Response::Keys(
+                keys.into_iter()
+                    .filter(|key| {
+                        if skip_dead {
+                            cache.peek_live_entry(key).is_some()
+                        } else {
+                            cache.peek_entry(key).is_some()
+                        }
+                    })
+                    .collect(),
+            ),
 
             Self::MarkMigrated { key } => {
                 cache.mark_migrated(&key);

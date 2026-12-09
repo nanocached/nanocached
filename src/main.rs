@@ -636,6 +636,10 @@ mod tests {
         // (for a copy on its way when it passes).
         let interval = Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL_SECS);
         assert!(server::DISCOVERY_SILENCE_LIMIT + Duration::from_secs(3) <= 3 * interval);
+        // Issue #2396: the decommission drain stops for good at the
+        // three-interval minimum itself, and pauses in between.
+        assert_eq!(server::DISCOVERY_MIN_LIVENESS, 3 * interval);
+        assert!(server::DISCOVERY_SILENCE_LIMIT < server::DISCOVERY_MIN_LIVENESS);
         let limit = server::DISCOVERY_SILENCE_LIMIT;
         let step = Duration::from_millis(250);
         // No ack lost: any latency the exchange allows keeps the silence at
