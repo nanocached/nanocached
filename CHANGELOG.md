@@ -134,11 +134,17 @@ with its language's adapters.
   such key, 65 deleted and 64 rewritten, in a simulated run). The drain now
   pauses before its next copy once the primary discovery has acknowledged
   no heartbeat for 12 s, as the re-replication pass stops, and goes on
-  once one is acknowledged; it stops once the node learns of the eviction.
-  Keys it has not handed off by then are left behind as when the drain
-  budget runs out, and the survivors' re-replication restores their copies.
-  A drain under way while the primary discovery is down therefore leaves
-  the rest of its keys behind. (#2396)
+  only if a heartbeat sent within 15 s (discovery's shortest liveness
+  timeout) of the last acknowledged one is acknowledged. It stops once the
+  node learns of the eviction, or once 15 s pass without such an
+  acknowledgement: a later one does not count, since a restarted discovery
+  has no record of the eviction and registers the node again. Keys it has
+  not handed off are left behind as when the drain budget runs out, and
+  the survivors' re-replication restores their copies; the leaver's
+  summary line says how many were left because of the eviction or the
+  silence. A drain under way while the primary discovery is down
+  therefore leaves the rest of its keys behind, about 15 s into the outage,
+  and then leaves the cluster as usual. (#2396)
 - `nanocached-node`: a pipelining client that stopped reading could hold up
   every other connection's misrouted `get`, `set` and `delete` for up to
   10 s. When one of its requests made the node ask discovery for the

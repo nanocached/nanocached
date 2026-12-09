@@ -2006,6 +2006,25 @@ impl DrainState {
 /// (src/main.rs) checks these bounds on a model of the schedule.
 pub(crate) const DISCOVERY_SILENCE_LIMIT: Duration = Duration::from_secs(12);
 
+/// Issue #2396: the shortest liveness timeout discovery accepts, three of
+/// the node's 5 s heartbeat intervals (`MIN_LIVENESS_TIMEOUT_SECS` in
+/// src/bin/nanocached-discovery.rs), the bound `DISCOVERY_SILENCE_LIMIT`
+/// keeps its 3 s margin inside. A heartbeat the primary acknowledged, sent
+/// less than this after the one acknowledged before it, shows that
+/// discovery could not have evicted the node in between: it last heard
+/// from the node no earlier than the first was sent and heard again no
+/// earlier than the second was. Once the node has gone this long without
+/// one, no later acknowledgement says that: discovery may have evicted it
+/// meanwhile, and a restarted discovery, which has no record of the
+/// eviction, registers the node again and acknowledges its heartbeats
+/// (`announce_needs_rejoin`). The decommission drain stops for good there
+/// (`await_drain_contact`).
+///
+/// A constant, as `DISCOVERY_SILENCE_LIMIT`, not derived from the
+/// configured interval; `discovery_silence_limit_tolerates_ack_latency_and_one_lost_ack`
+/// (src/main.rs) ties the two to the default interval.
+pub(crate) const DISCOVERY_MIN_LIVENESS: Duration = Duration::from_secs(15);
+
 /// Issue #2383: this node's own view of whether discovery may have evicted
 /// it. An evicted node learns of it only on its next contact with the
 /// primary (`P` answered `G`, `discard_state_to_rejoin`); until then it
@@ -2067,6 +2086,16 @@ struct DiscoveryContact {
     /// pass is newly stopped (`flag_stopped_pass`), so each stop logs its
     /// first failed rerun.
     fetch_failure_logged: AtomicBool,
+    /// Issue #2396: how many acknowledged heartbeats were sent
+    /// `DISCOVERY_MIN_LIVENESS` or more after the one acknowledged before
+    /// them, so that discovery may have evicted the node in between, though
+    /// it lists the node now. Bumped and read under the
+    /// `last_acked_heartbeat_sent` lock, so a reader that sees the new time
+    /// also sees the gap before it. The decommission drain compares it with
+    /// its value when the drain began: an acknowledgement that ended the
+    /// silence while the drain was not looking (in a dial, a send, a
+    /// suspended process) does not hide it.
+    gaps_past_min_liveness: AtomicU64,
 }
 
 impl DiscoveryContact {
@@ -2077,8 +2106,25 @@ impl DiscoveryContact {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if last.is_none_or(|last| last < sent_at) {
+            if last.is_some_and(|last| sent_at - last >= DISCOVERY_MIN_LIVENESS) {
+                self.gaps_past_min_liveness.fetch_add(1, Ordering::SeqCst);
+            }
             *last = Some(sent_at);
         }
+    }
+
+    /// Issue #2396: how long since the last acknowledged heartbeat was sent
+    /// (`None` before the first), and `gaps_past_min_liveness`, read
+    /// together.
+    fn silence_and_gaps(&self) -> (Option<Duration>, u64) {
+        let last = self
+            .last_acked_heartbeat_sent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            last.map(|sent_at| sent_at.elapsed()),
+            self.gaps_past_min_liveness.load(Ordering::SeqCst),
+        )
     }
 
     /// The node starts over (`reset_to_fresh_joiner`): its next
@@ -10295,8 +10341,13 @@ async fn run_decommission(
     // When each entrant address last used up every attempt on one key —
     // the drain's counterpart of `run_rereplication`'s `failed_targets`.
     let mut failed_targets: HashMap<String, Instant> = HashMap::new();
-    // Issue #2396: the drain's pause for a silence was logged.
-    let mut pause_logged = false;
+    // Issue #2396: a gap in the primary's acknowledgements from here on
+    // stops the drain (`DiscoveryContact::gaps_past_min_liveness`).
+    let gaps_at_start = node_context.discovery_contact.silence_and_gaps().1;
+    // Issue #2396: the keys left behind because the drain stopped on its
+    // eviction or the silence, out of `left_behind`.
+    let mut left_behind_stopped = 0usize;
+    let mut stopped_on: Option<DrainContact> = None;
 
     // Tenth-pass audit (2026-09-02): consumed by hand (not a `for` over
     // `keys` directly) so that on a shutdown override mid-transfer the
@@ -10339,6 +10390,33 @@ async fn run_decommission(
         }
         #[cfg(test)]
         node_context.gates.drain_send.wait().await;
+        // Issue #2396: before anything for this key, the dial included.
+        // Checked again right before the send below.
+        match await_drain_contact(&node_context, deadline, &mut shutdown_rx, gaps_at_start).await {
+            DrainContact::Clear => {}
+            // The streams sat idle through the pause, past what an entrant
+            // may keep them open for: dialed again.
+            DrainContact::Resumed => streams.clear(),
+            DrainContact::DeadlinePassed => {
+                left_behind += 1;
+                continue;
+            }
+            stop @ (DrainContact::Evicted | DrainContact::Silenced | DrainContact::Overridden) => {
+                let mut hasher = KeyHasher::default();
+                let rest = std::iter::once(key)
+                    .chain(keys_iter)
+                    .filter(|key| {
+                        before_ring.is_owner_hashed(hasher.hash(key), &self_name, replication)
+                    })
+                    .count();
+                left_behind += rest;
+                if stop != DrainContact::Overridden {
+                    left_behind_stopped += rest;
+                }
+                stopped_on = Some(stop);
+                break;
+            }
+        }
         let Some(entrant) = after_ring
             .owners_hashed(key_hash, replication)
             .into_iter()
@@ -10386,11 +10464,11 @@ async fn run_decommission(
         }
 
         let mut delivered = false;
-        let mut overridden = false;
-        let mut evicted = false;
+        let mut stop: Option<DrainContact> = None;
         let mut failed_attempts = 0u32;
         let mut refused_by_address = false;
-        for attempt in 0..KEY_TRANSFER_ATTEMPTS {
+        let mut attempt = 0;
+        while attempt < KEY_TRANSFER_ATTEMPTS {
             // The budget is checked between attempts too: a key whose
             // entrant is unreachable costs up to
             // `KEY_TRANSFER_ATTEMPTS` x `OUTBOUND_IO_TIMEOUT`, which must
@@ -10412,7 +10490,7 @@ async fn run_decommission(
                 peeked = None;
                 match outcome {
                     None => {
-                        overridden = true;
+                        stop = Some(DrainContact::Overridden);
                         break;
                     }
                     Some(Ok(stream)) => {
@@ -10425,30 +10503,34 @@ async fn run_decommission(
                     }
                 }
             }
-            if connected && let Some(stream) = streams.get_mut(addr) {
+            if connected {
                 // Issue #2396: last before the send, after the dial and
                 // the backoff; only the value's read, from this node's own
                 // cache, comes between.
-                match await_drain_contact(
-                    &node_context,
-                    deadline,
-                    &mut shutdown_rx,
-                    &mut pause_logged,
-                )
-                .await
+                match await_drain_contact(&node_context, deadline, &mut shutdown_rx, gaps_at_start)
+                    .await
                 {
                     DrainContact::Clear => {}
-                    DrainContact::Resumed => peeked = None,
-                    DrainContact::Evicted => {
-                        evicted = true;
-                        break;
+                    DrainContact::Resumed => {
+                        // As at the top of the key: the streams sat idle
+                        // through the pause. Dialed again, and the value read
+                        // again, without spending an attempt: a send on a
+                        // stream the entrant has dropped would fail and,
+                        // on the last attempt, leave the key behind.
+                        streams.clear();
+                        peeked = None;
+                        continue;
                     }
                     DrainContact::DeadlinePassed => break,
-                    DrainContact::Overridden => {
-                        overridden = true;
+                    other @ (DrainContact::Evicted
+                    | DrainContact::Silenced
+                    | DrainContact::Overridden) => {
+                        stop = Some(other);
                         break;
                     }
                 }
+            }
+            if connected && let Some(stream) = streams.get_mut(addr) {
                 let (value, ttl) = match peeked.take() {
                     Some(entry) => entry,
                     None => match peek_entry_for_handoff(&node_context.request_tx, &key, skip_dead)
@@ -10472,7 +10554,7 @@ async fn run_decommission(
                 };
                 match outcome {
                     None => {
-                        overridden = true;
+                        stop = Some(DrainContact::Overridden);
                         break;
                     }
                     Some(Ok(())) => {
@@ -10511,34 +10593,23 @@ async fn run_decommission(
                     _ = shutdown_rx.changed() => {}
                 }
             }
+            attempt += 1;
         }
-        if overridden || evicted {
+        if let Some(stop) = stop {
             // Same accounting as the top-of-loop check: this key and every
             // still-owned one after it are left behind.
-            if evicted {
-                eprintln!(
-                    "WARN decommission: discovery evicted this node during the handoff — \
-                     stopping it; the cluster has taken writes and deletes for these keys \
-                     without this node, and its copies would overwrite them"
-                );
-                #[cfg(test)]
-                node_context
-                    .gates
-                    .drain_stopped_for_eviction
-                    .store(true, Ordering::SeqCst);
-            } else {
-                println!(
-                    "INFO decommission: second shutdown signal received mid-handoff — \
-                     stopping early"
-                );
-            }
             let mut hasher = KeyHasher::default();
-            left_behind += std::iter::once(key)
+            let rest = std::iter::once(key)
                 .chain(keys_iter)
                 .filter(|key| {
                     before_ring.is_owner_hashed(hasher.hash(key), &self_name, replication)
                 })
                 .count();
+            left_behind += rest;
+            if stop != DrainContact::Overridden {
+                left_behind_stopped += rest;
+            }
+            stopped_on = Some(stop);
             break;
         }
         if gone {
@@ -10563,20 +10634,57 @@ async fn run_decommission(
         }
     }
 
+    match stopped_on {
+        Some(DrainContact::Evicted) => {
+            eprintln!(
+                "WARN decommission: discovery evicted this node during the handoff — stopped \
+                 it; the cluster has taken writes and deletes for these keys without this \
+                 node, and its copies would overwrite them"
+            );
+            #[cfg(test)]
+            node_context
+                .gates
+                .drain_stopped_for_eviction
+                .store(true, Ordering::SeqCst);
+        }
+        Some(DrainContact::Silenced) => {
+            eprintln!(
+                "WARN decommission: the primary discovery went {}s (its shortest liveness \
+                 timeout) without acknowledging a heartbeat, so it may have evicted this node \
+                 — stopped the handoff; its copies could overwrite writes and deletes the \
+                 cluster took without this node",
+                DISCOVERY_MIN_LIVENESS.as_secs()
+            );
+            #[cfg(test)]
+            node_context
+                .gates
+                .drain_stopped_for_silence
+                .store(true, Ordering::SeqCst);
+        }
+        Some(DrainContact::Overridden) => println!(
+            "INFO decommission: second shutdown signal received mid-handoff — stopping early"
+        ),
+        _ => {}
+    }
     #[cfg(test)]
     node_context
         .gates
         .drain_left_behind
         .store(left_behind, Ordering::SeqCst);
     if left_behind > 0 {
-        // tests/e2e/chaos.sh reads the count from this line.
-        let why = if node_context.drain.evicted() {
-            "before discovery evicted this node"
-        } else {
-            "within the drain budget"
+        // tests/e2e/chaos.sh reads the count from this line, the only one
+        // with these words.
+        let why = match stopped_on {
+            Some(DrainContact::Evicted) => {
+                format!(" ({left_behind_stopped} of them because discovery evicted this node)")
+            }
+            Some(DrainContact::Silenced) => format!(
+                " ({left_behind_stopped} of them because discovery may have evicted this node)"
+            ),
+            _ => " within the drain budget".to_string(),
         };
         eprintln!(
-            "WARN decommission: {left_behind} entr(ies) could not be handed off {why} — the \
+            "WARN decommission: {left_behind} entr(ies) could not be handed off{why} — the \
              surviving replicas (R={replication}) are their only copies now"
         );
     }
@@ -10629,15 +10737,20 @@ async fn run_decommission(
 }
 
 /// How `await_drain_contact` let the drain's next send go, or did not.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DrainContact {
     /// Discovery lists the node, as far as it can tell: send.
     Clear,
-    /// As `Clear`, after a pause: the value read before it is stale, so it
-    /// is read again before the send.
+    /// As `Clear`, after a pause: the value read before it is stale, and the
+    /// streams sat idle through it, so both are got again before the send.
     Resumed,
     /// The node learnt of its eviction: the drain stops.
     Evicted,
+    /// No heartbeat the primary acknowledged for `DISCOVERY_MIN_LIVENESS`,
+    /// now or at some point since the drain began: discovery may have
+    /// evicted the node, and no later acknowledgement says it did not. The
+    /// drain stops.
+    Silenced,
     /// The drain budget ran out during the pause: this key is left behind,
     /// and so are the ones after it (`DecommissionKeyOutcome::DeadlinePassed`).
     DeadlinePassed,
@@ -10657,58 +10770,72 @@ const DRAIN_CONTACT_POLL: Duration = Duration::from_millis(100);
 /// the newer values with older ones.
 ///
 /// - Evicted, as discovery told this node (`G`, `discard_state_to_rejoin`):
-///   the drain stops. The keys it has not sent are left behind, as when the
-///   budget runs out.
-/// - No heartbeat the primary acknowledged for `DISCOVERY_SILENCE_LIMIT`
-///   (`DiscoveryContact::silent_too_long`): discovery may have evicted the
-///   node without it knowing. The drain pauses until either the primary
-///   acknowledges a heartbeat (a node discovery evicted gets `G` instead, so
-///   an ack says it is still listed under its token; the drain goes on), or
-///   the node learns of the eviction, or the budget runs out, or a second
-///   signal comes. Pausing rather than stopping keeps a node that was only
-///   slow to heartbeat from leaving keys behind; one that never hears from
-///   the primary again leaves them behind at the deadline, which it would
-///   reach anyway. Only the primary's acknowledgements count, as for the
-///   re-replication pass: see `DiscoveryContact`. So a drain during a
-///   primary outage leaves its remaining keys behind.
+///   the drain stops.
+/// - No heartbeat the primary acknowledged for `DISCOVERY_MIN_LIVENESS`, or
+///   an acknowledged heartbeat sent that long or longer after the one before
+///   it since the drain began (`gaps_at_start`, see
+///   `DiscoveryContact::gaps_past_min_liveness`): discovery may have evicted
+///   the node, and an acknowledgement after that proves nothing, as a
+///   restarted discovery registers an evicted node again. The drain stops.
+/// - No acknowledged heartbeat for `DISCOVERY_SILENCE_LIMIT`, short of the
+///   above: discovery may be about to evict the node. The drain pauses, and
+///   goes on once the primary acknowledges a heartbeat sent less than
+///   `DISCOVERY_MIN_LIVENESS` after the last one (discovery could not have
+///   evicted the node before it), so a node that was only slow to heartbeat
+///   does not leave keys behind. The pause lasts 3 s at most: past that the
+///   drain stops, and the leave keeps its fence and forwarding window
+///   instead of running into the drain deadline. Only the primary's
+///   acknowledgements count, as for the re-replication pass: see
+///   `DiscoveryContact`. So a drain during a primary outage stops there.
 ///
-/// Logs the first pause of the drain (`pause_logged`).
+/// The keys a stopped drain has not sent are left behind, as when the budget
+/// runs out, for the survivors' re-replication. Logs each pause and each
+/// resume: a pause takes `DISCOVERY_SILENCE_LIMIT` of silence after the
+/// acknowledgement that ended the last one, so there are few.
 async fn await_drain_contact(
     node_context: &NodeContext,
     deadline: Instant,
     shutdown_rx: &mut watch::Receiver<bool>,
-    pause_logged: &mut bool,
+    gaps_at_start: u64,
 ) -> DrainContact {
-    let mut paused = false;
+    let mut paused_at: Option<Instant> = None;
     loop {
         if node_context.drain.evicted() {
             return DrainContact::Evicted;
         }
-        if !node_context.discovery_contact.silent_too_long() {
-            return if paused {
-                DrainContact::Resumed
-            } else {
-                DrainContact::Clear
+        let (silence, gaps) = node_context.discovery_contact.silence_and_gaps();
+        if gaps != gaps_at_start || silence.is_some_and(|silence| silence >= DISCOVERY_MIN_LIVENESS)
+        {
+            return DrainContact::Silenced;
+        }
+        if !silence.is_some_and(|silence| silence > DISCOVERY_SILENCE_LIMIT) {
+            let Some(paused_at) = paused_at else {
+                return DrainContact::Clear;
             };
+            println!(
+                "INFO decommission: the primary discovery acknowledged a heartbeat again; the \
+                 handoff goes on after a {:.1}s pause",
+                paused_at.elapsed().as_secs_f64()
+            );
+            return DrainContact::Resumed;
         }
         if Instant::now() >= deadline {
             return DrainContact::DeadlinePassed;
         }
-        if !paused {
-            paused = true;
+        if paused_at.is_none() {
+            paused_at = Some(Instant::now());
             #[cfg(test)]
             node_context
                 .gates
                 .drain_pauses_for_silence
                 .fetch_add(1, Ordering::SeqCst);
-            if !std::mem::replace(pause_logged, true) {
-                eprintln!(
-                    "WARN decommission: the primary discovery has acknowledged no heartbeat for \
-                     over {}s, so it may have evicted this node: pausing the handoff until it \
-                     does (keys still to send are left behind at the drain deadline)",
-                    DISCOVERY_SILENCE_LIMIT.as_secs()
-                );
-            }
+            eprintln!(
+                "WARN decommission: the primary discovery has acknowledged no heartbeat for \
+                 over {}s, so it may be about to evict this node: pausing the handoff until it \
+                 acknowledges one (stopping it at {}s)",
+                DISCOVERY_SILENCE_LIMIT.as_secs(),
+                DISCOVERY_MIN_LIVENESS.as_secs()
+            );
         }
         tokio::select! {
             biased;
@@ -39566,6 +39693,107 @@ mod tests {
             !node_context.discovery_contact.silent_too_long(),
             "a fresh joiner's first pass would stop for the old silence"
         );
+    }
+
+    /// Issue #2396: an acknowledged heartbeat sent `DISCOVERY_MIN_LIVENESS`
+    /// or more after the one before it is counted as a gap, which the drain
+    /// stops on even once the ack has ended the silence. One sent just
+    /// inside the bound, or older than the last, is not.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_ack_sent_past_the_liveness_minimum_counts_as_a_gap() {
+        let contact = DiscoveryContact::default();
+        let first = Instant::now();
+        contact.note_acked(first);
+        assert_eq!(contact.silence_and_gaps(), (Some(Duration::ZERO), 0));
+        tokio::time::advance(DISCOVERY_MIN_LIVENESS - Duration::from_millis(1)).await;
+        contact.note_acked(Instant::now());
+        assert_eq!(contact.silence_and_gaps().1, 0);
+        tokio::time::advance(DISCOVERY_MIN_LIVENESS).await;
+        contact.note_acked(first);
+        assert_eq!(contact.silence_and_gaps().1, 0, "an older ack");
+        contact.note_acked(Instant::now());
+        assert_eq!(contact.silence_and_gaps(), (Some(Duration::ZERO), 1));
+    }
+
+    /// Issue #2396: `await_drain_contact` against a silence of the primary
+    /// that ends with an ack at `ack_after` of silence (`None`: never), for
+    /// a heartbeat sent then. Returns the verdict and how long into the
+    /// silence it came.
+    async fn drain_contact_through_a_silence(
+        ack_after: Option<Duration>,
+    ) -> (DrainContact, Duration) {
+        let node_context = Arc::new(test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        ));
+        let start = Instant::now();
+        node_context.discovery_contact.note_acked(start);
+        let gaps_at_start = node_context.discovery_contact.silence_and_gaps().1;
+        if let Some(ack_after) = ack_after {
+            let acker = Arc::clone(&node_context);
+            tokio::spawn(async move {
+                tokio::time::sleep_until(start + ack_after).await;
+                acker.discovery_contact.note_acked(Instant::now());
+            });
+        }
+        tokio::time::advance(DISCOVERY_SILENCE_LIMIT + Duration::from_millis(500)).await;
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let verdict = await_drain_contact(
+            &node_context,
+            start + Duration::from_secs(60),
+            &mut shutdown_rx,
+            gaps_at_start,
+        )
+        .await;
+        (verdict, start.elapsed())
+    }
+
+    /// Issue #2396: a drain paused for a short silence goes on once a
+    /// heartbeat sent inside `DISCOVERY_MIN_LIVENESS` is acknowledged.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_paused_drain_goes_on_after_an_ack_inside_the_liveness_minimum() {
+        let (verdict, at) = drain_contact_through_a_silence(Some(Duration::from_secs(14))).await;
+        assert_eq!(verdict, DrainContact::Resumed);
+        assert!(at < DISCOVERY_MIN_LIVENESS, "{at:?}");
+    }
+
+    /// Issue #2396: a drain paused through an outage of the primary stops
+    /// at `DISCOVERY_MIN_LIVENESS` of silence, not at its deadline.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_paused_drain_stops_at_the_liveness_minimum() {
+        let (verdict, at) = drain_contact_through_a_silence(None).await;
+        assert_eq!(verdict, DrainContact::Silenced);
+        assert!(
+            at >= DISCOVERY_MIN_LIVENESS && at < DISCOVERY_MIN_LIVENESS + DRAIN_CONTACT_POLL * 2,
+            "{at:?}"
+        );
+    }
+
+    /// Issue #2396: an ack that ended a silence past `DISCOVERY_MIN_LIVENESS`
+    /// before the drain looked stops it all the same.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_drain_stops_on_a_gap_it_did_not_see() {
+        let node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.discovery_contact.note_acked(Instant::now());
+        let gaps_at_start = node_context.discovery_contact.silence_and_gaps().1;
+        tokio::time::advance(DISCOVERY_MIN_LIVENESS + Duration::from_secs(1)).await;
+        node_context.discovery_contact.note_acked(Instant::now());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let verdict = await_drain_contact(
+            &node_context,
+            Instant::now() + Duration::from_secs(60),
+            &mut shutdown_rx,
+            gaps_at_start,
+        )
+        .await;
+        assert_eq!(verdict, DrainContact::Silenced);
     }
 
     /// Issue #2383: the rerun of a stopped pass whose roster fetch fails

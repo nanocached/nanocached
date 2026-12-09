@@ -429,8 +429,8 @@ shared storage:</p>
   keeps handoffs simple, and so does the re-replication that follows a
   member&rsquo;s eviction: nodes adopt only the primary&rsquo;s node list,
   and a pass in progress stops once the primary has not acknowledged the
-  node for 12 s, and a decommission&rsquo;s drain pauses (see the accepted
-  behaviour below).</li>
+  node for 12 s, and a decommission&rsquo;s drain pauses, then stops at
+  15 s (see the accepted behaviour below).</li>
   <li>A restarted replica answers <code>B</code> (busy) during a startup
   grace while live members re-announce, so clients never bootstrap from
   a half-recovered list; SDKs skip a busy replica like a dead one. A
@@ -841,11 +841,15 @@ here.</p>
   standby&rsquo;s list. A decommission&rsquo;s drain, whose copies are
   plain writes and would also put an old value back over a newer one,
   pauses before its next copy on the same silence, and goes on once the
-  primary acknowledges a heartbeat; once the node learns of its eviction
-  the drain stops. What a paused drain has not handed off by its deadline,
-  or a stopped one at all, is left behind as when the budget runs out (see
-  below), so a drain under way while the primary is down leaves the rest
-  of its keys behind. The same exposures hold for the drain, where a copy
+  primary acknowledges a heartbeat sent within 15 s (the shortest liveness
+  timeout discovery accepts) of the last acknowledged one: discovery could
+  not have evicted the node before it. The drain stops once the node
+  learns of its eviction, or once 15 s pass without such an
+  acknowledgement; a later one proves nothing, as a restarted discovery,
+  which keeps no record of the eviction, registers the node again. What a
+  stopped drain has not handed off is left behind as when the budget runs
+  out (see below), so a drain under way while the primary is down leaves
+  the rest of its keys behind about 15 s into the outage. The same exposures hold for the drain, where a copy
   already on its way is an overwrite. Measured on three nodes
   with the pass held at its first key while the client changed every key
   on both owners: a delete, an expiry, a rewrite and a TTL removal left
@@ -960,11 +964,11 @@ here.</p>
   nodes one at a time and the case does not arise.</li>
   <li>A drain that runs out of its budget leaves the keys it could not hand
   off at R=1 (the leaver logs how many: <code>could not be handed off
-  within the drain budget</code>, or <code>before discovery evicted this
-  node</code> when the drain stopped on its eviction) until the
-  survivors&rsquo; re-replication
-  pass for the leave (or the eviction) has run, which takes seconds to tens of seconds for
-  tens of thousands of entries. A crash of the remaining owner inside that
+  within the drain budget</code>, or, when the drain stopped on its
+  eviction or on the silence above, how many of them it left for that
+  reason) until the survivors&rsquo; re-replication pass for the leave (or
+  the eviction) has run, which takes seconds to tens of seconds for tens
+  of thousands of entries. A crash of the remaining owner inside that
   window loses those keys for good: at R=2 that is two copy losses. The
   budget is a soft limit by design (the leaver must exit), so the operator
   side is to size <code>--drain-timeout</code> so the WARN does not appear,
