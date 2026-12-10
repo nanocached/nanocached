@@ -41,6 +41,9 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: lts/*
+          # Take the newest LTS patch, not the runner image's cached one, which
+          # lags a security release by days.
+          check-latest: true
           cache: pnpm
           cache-dependency-path: sdk/typescript/pnpm-lock.yaml
 
