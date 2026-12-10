@@ -55,7 +55,7 @@ jobs:
           ver="${GITHUB_REF_NAME#sdk/python/v}"
           grep -q "^version = \"$ver\"$" sdk/python/pyproject.toml
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build
         working-directory: sdk/python
@@ -336,7 +336,7 @@ jobs:
           grep -q "^version = \"$ver\"$" adapters/django/pyproject.toml
           grep -q "\"nanocached>=$ver\"" adapters/django/pyproject.toml
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Build
         working-directory: adapters/django
