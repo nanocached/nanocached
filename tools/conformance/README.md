@@ -153,7 +153,12 @@ new.** `ACCEPTED` in `member_read.py` lists what `docs/architecture.html`
 ("Accepted behaviour") allows and the workload does produce: increments of one
 counter issued in parallel during a join's forwarding window can lose a few
 (the owners end below the expected total, never above it, and never by more
-than six; one to three is usual, five was the most seen). The other accepted items need a shape this workload does not
+than six; one to three is usual, five was the most seen), and a key set right
+after `clear()` returned can be missing on some or all of its owners, dropped
+by a forwarded copy of the clear that landed after it (only keys set after the
+clear, at their value wherever present, and no key set before it back on any;
+since the join fence, two to six of fifteen clears around two joins in a
+dense local run, and six of 36 nightly cells over nine nights). The other accepted items need a shape this workload does not
 produce (two callers racing one key, a client whose node list is older than
 two membership changes, two membership changes inside one drain window) and
 are not tolerated here: if one of them fails a cell, that is the point to
