@@ -46,9 +46,16 @@ with its language's adapters.
   discovery's published list, so it answers `W` for the keys it gave up; it
   waits for the writes already past it and sends what it had queued for the
   joiner, then answers. After a join is confirmed a member forwards no client
-  write to the joiner, unless the join displaced no owner (a ring of fewer
-  than R nodes before it), where the forward is the only way a client with the
-  older list reaches the joiner. A member that does not answer in time, or
+  write and no clear to the joiner, unless the join displaced no owner (a ring
+  of fewer than R nodes before it), where the forward is the only way a client
+  with the older list reaches the joiner. (A forwarded clear that kept going
+  after the confirmation landed behind the writes a client made on the joiner
+  right after its clear returned and dropped them, with no forward left to
+  put them back: in a local membership run, two to six of fifteen clears
+  around two joins each left keys missing on the joiner.) A clear that a
+  client with the older list sends only to the old owners no longer reaches
+  the joiner either; the next write such a client makes to a key the joiner
+  took is answered `W` and refreshes its list. A member that does not answer in time, or
   runs an earlier version (it answers `K` with an error), is not waited for:
   joins are fenced only against members already upgraded. The SDK caveat
   above applies to the owner a join displaces. (#2289) A member whose wait for

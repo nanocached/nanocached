@@ -4344,7 +4344,11 @@ fn route_clear(node_context: &NodeContext, scope: &ClearScope) -> ClearRoute {
         });
     }
 
-    if !active.forwarding_open() {
+    // Once the join is confirmed, a clear goes to the joiner only while
+    // client writes still do (see `lingering_clear_targets`).
+    if !active.forwarding_open()
+        || (active.confirmed && !join_displaced_nobody(&active.after_ring, active.replication))
+    {
         return ClearRoute::None;
     }
 
@@ -6105,8 +6109,9 @@ async fn serve_connection(
                 // A forwarded clear goes on through this node's join
                 // targets exactly as a client's does — the slot's joiner
                 // (queued behind the transfer, or on the forwarding
-                // connection) and the joiners still inside their grace —
-                // whether or not discovery has confirmed them: the client
+                // connection) and the joiners still inside their grace,
+                // up to their confirmation (after it, only one whose join
+                // displaced nobody, as for client writes): the client
                 // writes this node relayed to a joiner sit on that
                 // joiner's queue, and the clear must follow them there
                 // (the ordering #688 arranged), and a client whose list
@@ -15477,8 +15482,13 @@ fn join_displaced_nobody(after_ring: &HashRing, replication: usize) -> bool {
 }
 
 /// Issue #564: where a clear must also go for the earlier joiners that are
-/// still inside their forwarding grace. Always every one of them — a clear
-/// is not tied to a key.
+/// still inside their forwarding grace. Every one of them — a clear is not
+/// tied to a key — whose join displaced no owner: a lingering joiner is
+/// confirmed, and the join fence forwards a confirmed joiner no client
+/// write unless its join displaced nobody (`migration_targets_for_hashed`).
+/// Clients write it directly, the client's own clear included, so a
+/// forwarded copy has no write to follow there; it can only land after
+/// the client's next writes and drop them.
 fn lingering_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
     let mut slot = node_context
         .active_migration
@@ -15493,6 +15503,7 @@ fn lingering_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
     active
         .lingering
         .iter()
+        .filter(|lingering| lingering.displaced_nobody)
         .map(LingeringForward::target)
         .collect()
 }

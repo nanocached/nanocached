@@ -809,7 +809,13 @@ here.</p>
   delivery signal on the forward path. Not passing a forwarded clear on
   again was tried and rejected: it removed nearly all of the
   whole-namespace misses but let a cleared key come back with its old value
-  on a join followed by a decommission, which is the worse outcome.</li>
+  on a join followed by a decommission, which is the worse outcome.
+  Since the join fence, a member forwards a confirmed joiner no clear, as
+  it forwards it no client write, unless the join displaced no owner; a
+  clear that a client whose node list predates the join sends only to the
+  old owners then leaves the joiner&rsquo;s copies of the namespace in
+  place, as a decommissioning node&rsquo;s clear after its leave leaves
+  the survivors&rsquo;.</li>
   <li>During an eviction&rsquo;s re-replication pass or a decommission&rsquo;s
   drain, a <code>clear()</code> can leave one key per sender connection
   back with its old value. Both read each key just before they send it,
@@ -918,7 +924,9 @@ here.</p>
   only when it displaced no owner, so the case also needs two such joins
   (each into a ring of fewer than R nodes); after a join that displaced
   one, the owner it displaced answers <code>W</code> and the client refreshes onto both
-  joiners. A clear still chains through every joiner.</li>
+  joiners. A clear chains through every joiner up to its confirmation,
+  and after it only through one whose join displaced no owner, as client
+  writes do.</li>
   <li>During a re-replication&rsquo;s forwarding window (the pass and
   60&nbsp;s after it), a second eviction replaces the window with its
   own snapshot, so a client still routing by the first eviction&rsquo;s
