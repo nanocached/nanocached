@@ -4070,6 +4070,122 @@ async fn a_clear_taken_during_a_transfer_is_not_overtaken_by_the_writes_acknowle
     );
 }
 
+/// What one run of the clear-after-confirmed-join scenario saw.
+#[derive(Debug)]
+struct ClearAfterConfirmedJoinOutcome {
+    /// Keys the joiner owns, written by a client with the current list
+    /// right after its clear of their namespace returned.
+    keys: usize,
+    /// Of those, keys the joiner no longer holds once every forward has
+    /// landed: an acknowledged write dropped by a clear that came before it.
+    dropped: usize,
+}
+
+/// Once a join is confirmed, an owner it displaced forwards no client write
+/// to the joiner (the join fence): a client with the current list writes to
+/// the joiner itself. A clear forwarded to the joiner then has nothing to
+/// order behind, and a copy that lags lands after the client's next writes
+/// there and drops them; no forward comes after it to put them back.
+///
+/// A and B hold the keys (R=2); C joins, is promoted and confirmed. A and
+/// B's forward queues are held; a client with the new list clears `cn` on
+/// A, B and C, then writes `n<m>` to each key's new owners. The forward
+/// queues go through `FORWARD_LAG` later. Every key C owns must still be
+/// on C.
+async fn scenario_clear_after_confirmed_join() -> ClearAfterConfirmedJoinOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let (dport, a, b, c) = (dp.number, pa.number, pb.number, pc.number);
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(25)).await;
+    let roster2 = roster(dport).await;
+    assert_eq!(roster2.len(), 2, "A and B are members: {roster2:?}");
+    let (name_a, name_b) = (name_at(&roster2, a), name_at(&roster2, b));
+
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_until_members(dport, 3).await;
+    // Past C's confirmation and A and B's adoption of the new ring (one
+    // heartbeat), well inside the forwarding grace.
+    run_for(Duration::from_secs(10)).await;
+    let roster3 = roster(dport).await;
+    let name_c = name_at(&roster3, c);
+    let ring3 = HashRing::new(vec![name_a.clone(), name_b.clone(), name_c.clone()]);
+    let port_of = |name: &str| {
+        [
+            (name_a.as_str(), a),
+            (name_b.as_str(), b),
+            (name_c.as_str(), c),
+        ]
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, p)| *p)
+        .unwrap()
+    };
+
+    na.gates.forward.hold();
+    nb.gates.forward.hold();
+    for port in [a, b, c] {
+        assert_eq!(client.clear(port, "cn").await, "C", "the clear on {port}");
+    }
+    let mut on_c = Vec::new();
+    for m in 0..60 {
+        let key = format!("n{m}");
+        let owners = ring3.owners(
+            &Key::new(Bytes::from_static(b"cn"), Bytes::from(key.clone())),
+            2,
+        );
+        for owner in &owners {
+            assert_eq!(
+                client.set_in(port_of(owner), "cn", &key, "new").await,
+                "S",
+                "{key} on {owner}"
+            );
+        }
+        if owners.contains(&name_c.as_str()) {
+            on_c.push(key);
+        }
+    }
+    run_for(FORWARD_LAG).await;
+    na.gates.forward.release();
+    nb.gates.forward.release();
+    run_for(Duration::from_secs(3)).await;
+
+    let mut out = ClearAfterConfirmedJoinOutcome {
+        keys: on_c.len(),
+        dropped: 0,
+    };
+    for key in &on_c {
+        if client.value_in(c, "cn", key).await.is_none() {
+            out.dropped += 1;
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_clear_forwarded_to_a_confirmed_joiner_does_not_drop_the_writes_made_after_it() {
+    let _spin = spin();
+    let out = scenario_clear_after_confirmed_join().await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        out.dropped, 0,
+        "the joiner lost writes acknowledged after the clear: {out:?}"
+    );
+}
+
 /// What one run of the evicted-source scenario saw.
 #[derive(Debug)]
 struct EvictedSourceOutcome {
