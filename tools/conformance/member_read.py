@@ -38,10 +38,23 @@ def _parallel_counter_lost_a_few(detail):
     return bool(held) and all(want - MAX_PARALLEL_LOSS <= n < want for n in held)
 
 
+def _clear_new_key_missing(detail):
+    """Writes a client makes right after clear() returned can be missing on one or more owners during a forwarding
+    window, every owner included: a forwarded copy of the clear lands after them and drops them (a miss, not a stale
+    read). Only keys set after the clear, and any owner that answers one answers its value; a key set before the
+    clear back on any owner is a resurrection and is never accepted."""
+    if not detail.get("bad_keys"):
+        return False
+    if any(not bad_key.startswith("b") for bad_key in detail["bad_keys"]):
+        return False
+    return all(v == detail["want"] for st, v in detail.get("owners", {}).values() if st == "V")
+
+
 # The most increments a parallel counter was seen to lose (five, in eight joinjoin cells at R=2; a rewind loses
 # every increment issued since the stale write), plus one. A bound, not a derivation: a higher loss is read as new.
 MAX_PARALLEL_LOSS = 6
-ACCEPTED = {("incrpar", "counter"): _parallel_counter_lost_a_few}
+ACCEPTED = {("incrpar", "counter"): _parallel_counter_lost_a_few, ("clear", "partial"): _clear_new_key_missing,
+            ("clear", "lost"): _clear_new_key_missing}
 # A run where more than this share of the sequences raised, or none was judged, proves nothing.
 MAX_ERR_SHARE = 0.25
 EDGES = [0, 5, 15, 30, 65]
