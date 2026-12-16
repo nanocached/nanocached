@@ -1,0 +1,32 @@
+# Test layers of the server
+
+The node, discovery and proxy binaries are checked by the layers below. Each
+row says which kind of bug the layer is there to catch and when it runs. A
+layer that only runs nightly or by hand finds a bug after it is merged; a new
+test goes into the cheapest layer that can show the bug.
+
+| Layer | Where | Catches | Runs |
+|---|---|---|---|
+| Unit tests | `#[cfg(test)]` modules in `src/` and `src/bin/` | a wrong result of one function or one connection handler, given its inputs | every push (`make test`) |
+| Simulation scenarios | `src/sim.rs` | a wrong outcome for one chosen ordering of membership and client events: discovery and several real nodes over loopback under a paused clock | every push (`make test`) |
+| Binary tests | `tests/*.rs` | behaviour visible only on a built binary: its log lines, startup warnings, command-line handling, the protocol page's examples | every push (`make test`) |
+| Staged join check | `src/bin/verify-staged-join.rs` | a join that does not hand over its keys or is promoted too early, on real processes | every push (CI) |
+| Kani harnesses | `spec/kani/`, `#[cfg(kani)]` modules | an input of a pure parsing or hashing helper, within stated bounds, that breaks its contract | every push (CI) |
+| TLA+ model | `spec/tla/` | an interleaving of the join handoff, within the model's bounds, that breaks an invariant | every push (CI) |
+| Mutation testing | `make mutants`, `make mutants-diff` | code whose change no test notices | by hand |
+| SDK conformance | `tools/conformance/` | the six SDKs observing different outcomes for the same case, or one off the protocol | by hand; the hostile cases nightly |
+| Membership matrix | `tools/conformance/member.sh` | a writing command losing or resurrecting a value across a join, leave or eviction on a real cluster | nightly |
+| Chaos run with oracles | `tests/e2e/chaos.sh` | data loss, stale values and resurrections under rounds of join, decommission and kill-restart with mixed load | nightly; the release criteria are in `e2e/README.md` |
+| Hostile load | `tests/e2e/hostile/` | unbounded memory under hostile input on the real binaries | nightly |
+| Docker scenarios | `tests/e2e/` | one cluster-level behaviour each, reproduced on demand | by hand |
+
+## Where a new test goes
+
+- A bug that depends on the order of membership and client events: a scenario
+  in `src/sim.rs` that fails with the fix reverted. The Docker scenarios and
+  the nightly runs are for what the simulation cannot reproduce (an SDK,
+  TLS, a real network fault, real memory limits).
+- A bug in a pure function: a unit test next to it; a Kani harness when the
+  property should hold for every input within a bound.
+- A new protocol state or transition around a join: the TLA+ model, with a
+  configuration that shows the invariant broken without the fix.
