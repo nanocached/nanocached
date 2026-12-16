@@ -800,7 +800,25 @@ impl Cache {
         promote: bool,
         max_value_bytes: usize,
     ) -> Vec<Option<Bytes>> {
-        let now = Instant::now();
+        self.touch_many_at(
+            namespace,
+            names,
+            ttl,
+            promote,
+            max_value_bytes,
+            Instant::now(),
+        )
+    }
+
+    fn touch_many_at(
+        &mut self,
+        namespace: &Bytes,
+        names: &[Bytes],
+        ttl: Option<Duration>,
+        promote: bool,
+        max_value_bytes: usize,
+        now: Instant,
+    ) -> Vec<Option<Bytes>> {
         let id = self.find_namespace(namespace);
         let bounded = max_value_bytes != usize::MAX;
         let mut value_bytes: usize = 0;
@@ -930,9 +948,19 @@ impl Cache {
         ttl: Option<Duration>,
         ahead_of_ring: bool,
     ) -> bool {
+        self.handoff_set_at(key, value, ttl, ahead_of_ring, Instant::now())
+    }
+
+    fn handoff_set_at(
+        &mut self,
+        key: Key,
+        value: Bytes,
+        ttl: Option<Duration>,
+        ahead_of_ring: bool,
+        now: Instant,
+    ) -> bool {
         // Same TTL-overflow stance as `set_with_ttl`: too far out to
         // represent is "never expires", not a panic.
-        let now = Instant::now();
         self.note_handoff(now, ahead_of_ring);
         trace!(
             &key.name,
@@ -1542,8 +1570,18 @@ impl Cache {
         items: impl IntoIterator<Item = (Bytes, Bytes)>,
         ttl: Option<Duration>,
     ) {
+        self.set_many_at(namespace, items, ttl, Instant::now());
+    }
+
+    fn set_many_at(
+        &mut self,
+        namespace: &Bytes,
+        items: impl IntoIterator<Item = (Bytes, Bytes)>,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) {
         // Same TTL-overflow stance as `set_with_ttl`.
-        let expires_at = ttl.and_then(|ttl| Instant::now().checked_add(ttl));
+        let expires_at = ttl.and_then(|ttl| now.checked_add(ttl));
         let mut id = None;
 
         for (name, value) in items {
@@ -1571,7 +1609,16 @@ impl Cache {
         names: &[Bytes],
         max_value_bytes: usize,
     ) -> Vec<Option<Bytes>> {
-        let now = Instant::now();
+        self.get_many_at(namespace, names, max_value_bytes, Instant::now())
+    }
+
+    fn get_many_at(
+        &mut self,
+        namespace: &Bytes,
+        names: &[Bytes],
+        max_value_bytes: usize,
+        now: Instant,
+    ) -> Vec<Option<Bytes>> {
         let id = self.find_namespace(namespace);
         let mut value_bytes: usize = 0;
         let mut results = Vec::with_capacity(names.len());
@@ -2321,6 +2368,9 @@ impl Cache {
         removed
     }
 }
+
+#[cfg(test)]
+mod properties;
 
 #[cfg(test)]
 mod tests {
