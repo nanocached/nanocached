@@ -8,6 +8,7 @@ test goes into the cheapest layer that can show the bug.
 | Layer | Where | Catches | Runs |
 |---|---|---|---|
 | Unit tests | `#[cfg(test)]` modules in `src/` and `src/bin/` | a wrong result of one function or one connection handler, given its inputs | every push (`make test`) |
+| Property tests | `properties` modules in `src/` (proptest) | an input, among many generated ones, for which a stated property fails: a frame chunked differently parsing differently, an encoded command not parsing back | every push (`make test`, 256 cases, fixed seed); nightly with 200,000 cases and a new seed |
 | Simulation scenarios | `src/sim.rs` | a wrong outcome for one chosen ordering of membership and client events: discovery and several real nodes over loopback under a paused clock | every push (`make test`) |
 | Binary tests | `tests/*.rs` | behaviour visible only on a built binary: its log lines, startup warnings, command-line handling, the protocol page's examples | every push (`make test`) |
 | Staged join check | `src/bin/verify-staged-join.rs` | a join that does not hand over its keys or is promoted too early, on real processes | every push (CI) |
@@ -26,7 +27,8 @@ test goes into the cheapest layer that can show the bug.
   in `src/sim.rs` that fails with the fix reverted. The Docker scenarios and
   the nightly runs are for what the simulation cannot reproduce (an SDK,
   TLS, a real network fault, real memory limits).
-- A bug in a pure function: a unit test next to it; a Kani harness when the
-  property should hold for every input within a bound.
+- A bug in a pure function: a unit test next to it; a property test when
+  the property should hold for generated inputs of any size; a Kani harness
+  when it should hold for every input within a small bound.
 - A new protocol state or transition around a join: the TLA+ model, with a
   configuration that shows the invariant broken without the fix.
