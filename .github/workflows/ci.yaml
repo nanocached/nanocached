@@ -25,6 +25,48 @@ jobs:
       - name: Run tests
         run: make test
 
+  tla:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Shellcheck the check script
+        run: shellcheck spec/tla/check.sh
+
+      - name: Download TLC
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+
+      - name: Check every configuration against spec/tla/README.md
+        run: spec/tla/check.sh "$RUNNER_TEMP/tla2tools.jar"
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Run every harness
+        run: cargo kani --bin nanocached-node -j --output-format terse
+
   typescript-client:
     runs-on: ubuntu-latest
     timeout-minutes: 10

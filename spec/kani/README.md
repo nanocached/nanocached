@@ -13,7 +13,13 @@ code that calls these functions.
 
 With Kani 0.68.0
 (`cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`),
-one harness at a time:
+every harness in parallel (what CI runs on every push):
+
+```sh
+cargo kani --bin nanocached-node -j --output-format terse
+```
+
+or one harness at a time:
 
 ```sh
 cargo kani --bin nanocached-node --exact \
