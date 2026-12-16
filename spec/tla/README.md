@@ -23,6 +23,10 @@ java -cp /path/to/tla2tools.jar tlc2.TLC -deadlock \
 client has made its last op. `-metadir` keeps TLC's state files out of the
 tree.
 
+`check.sh /path/to/tla2tools.jar` runs every configuration and fails when an
+outcome differs from the Expected column below, or when a configuration and
+this table do not match one to one. CI runs it on every push.
+
 ## Configurations
 
 | Config | Expected | What it checks |
