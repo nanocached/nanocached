@@ -2284,6 +2284,9 @@ fn parse_length(input: &[u8]) -> Result<usize, ParseError> {
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
