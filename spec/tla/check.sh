@@ -8,10 +8,13 @@ trap 'rm -rf "$meta"' EXIT
 
 expected=$(
   sed -n '/^## Configurations/,$p' "$dir/README.md" |
-    awk -F'|' 'NR > 4 && NF > 3 {
-      outcome = $3; gsub(/^ +| +$|`/, "", outcome)
-      n = split($2, names, ",")
-      for (i = 1; i <= n; i++) { name = names[i]; gsub(/[ `]/, "", name); print name "\t" outcome }
+    awk -F'|' 'NR > 4 && NF > 4 {
+      spec = $2; gsub(/[ `]/, "", spec)
+      outcome = $4; gsub(/^ +| +$|`/, "", outcome)
+      n = split($3, names, ",")
+      for (i = 1; i <= n; i++) {
+        name = names[i]; gsub(/[ `]/, "", name); print name "\t" outcome "\t" spec
+      }
     }'
 )
 
@@ -19,13 +22,14 @@ status=0
 for cfg in "$dir"/*.cfg; do
   name=$(basename "$cfg" .cfg)
   want=$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' <<<"$expected")
+  spec=$(awk -F'\t' -v n="$name" '$1 == n { print $3 }' <<<"$expected")
   if [[ -z $want ]]; then
     echo "FAIL $name: not in the Configurations table of README.md"
     status=1
     continue
   fi
   out=$(java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 \
-    -metadir "$meta/$name" -config "$cfg" "$dir/JoinHandoff.tla" 2>&1 || true)
+    -metadir "$meta/$name" -config "$cfg" "$dir/$spec.tla" 2>&1 || true)
   if grep -q 'Model checking completed. No error has been found.' <<<"$out"; then
     got="no violation"
   elif got=$(grep -oE 'Invariant [A-Za-z]+ is violated' <<<"$out"); then
@@ -42,7 +46,7 @@ for cfg in "$dir"/*.cfg; do
   fi
 done
 
-while IFS=$'\t' read -r name _; do
+while IFS=$'\t' read -r name _ _; do
   if [[ ! -f "$dir/$name.cfg" ]]; then
     echo "FAIL $name: listed in README.md but $name.cfg does not exist"
     status=1
