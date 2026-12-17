@@ -40,7 +40,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crate::server::{self, ConnectionLimits, HeartbeatConfig, RunHooks, SimGates};
+use crate::server::{
+    self, ConnectionLimits, HeartbeatConfig, Observed, Observer, RunHooks, SimGates,
+};
 
 /// A task that is always ready keeps the runtime from ever being idle, so
 /// the paused clock never auto-advances while real loopback I/O is in
@@ -111,7 +113,7 @@ fn a_reserved_port_cannot_be_bound_by_anyone_else() {
 }
 
 fn start_discovery(port: &mut Port, liveness: Duration) -> JoinHandle<()> {
-    start_discovery_with(port, liveness, liveness)
+    start_discovery_with(port, liveness, liveness, discovery::Observer::default())
 }
 
 /// `start_discovery` with a startup grace of its own.
@@ -119,6 +121,7 @@ fn start_discovery_with(
     port: &mut Port,
     liveness: Duration,
     startup_grace: Duration,
+    observer: discovery::Observer,
 ) -> JoinHandle<()> {
     let listener = port.take_listener();
     tokio::spawn(async move {
@@ -131,10 +134,76 @@ fn start_discovery_with(
             None,
             None,
             None,
+            observer,
         )
         .await;
         eprintln!("discovery ended: {r:?}");
     })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Node(String, Observed),
+    Discovery(discovery::Observed),
+}
+
+impl Event {
+    fn restated_by(&self, later: &Event) -> Option<bool> {
+        match (self, later) {
+            (Event::Node(n, Observed::View { .. }), Event::Node(m, Observed::View { .. }))
+                if n == m =>
+            {
+                Some(self == later)
+            }
+            (
+                Event::Discovery(discovery::Observed::Published { members: a, .. }),
+                Event::Discovery(discovery::Observed::Published { members: b, .. }),
+            ) => Some(a == b),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Events(Arc<std::sync::Mutex<Vec<Event>>>);
+
+impl Events {
+    fn push(&self, event: Event) {
+        let mut log = self.0.lock().unwrap();
+        if log
+            .iter()
+            .rev()
+            .find_map(|earlier| earlier.restated_by(&event))
+            != Some(true)
+        {
+            log.push(event);
+        }
+    }
+
+    fn node(&self, name: &str, keys: &[&str]) -> Observer {
+        let events = self.clone();
+        let name = name.to_string();
+        Observer {
+            keys: keys
+                .iter()
+                .map(|key| Bytes::copy_from_slice(key.as_bytes()))
+                .collect(),
+            sink: Some(Arc::new(move |observed| {
+                events.push(Event::Node(name.clone(), observed));
+            })),
+        }
+    }
+
+    fn discovery(&self) -> discovery::Observer {
+        let events = self.clone();
+        discovery::Observer(Some(Arc::new(move |observed| {
+            events.push(Event::Discovery(observed));
+        })))
+    }
+
+    fn take(&self) -> Vec<Event> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
 }
 
 /// A node running in this process: abort it to kill it, `leave` to ask it to
@@ -160,7 +229,13 @@ fn start_node(port: &mut Port, discovery_port: u16, name: Option<&str>) -> Node 
 
 /// `start_node` with several discovery replicas, the first the primary.
 fn start_node_with(port: &mut Port, discovery_ports: &[u16], name: Option<&str>) -> Node {
-    start_node_gated(port, discovery_ports, name, Arc::new(SimGates::default()))
+    start_node_gated(
+        port,
+        discovery_ports,
+        name,
+        Arc::new(SimGates::default()),
+        Observer::default(),
+    )
 }
 
 /// `start_node_with` on hold points made before the node starts, so a
@@ -170,6 +245,7 @@ fn start_node_gated(
     discovery_ports: &[u16],
     name: Option<&str>,
     gates: Arc<SimGates>,
+    observer: Observer,
 ) -> Node {
     let discovery_addrs: Vec<String> = discovery_ports
         .iter()
@@ -208,6 +284,7 @@ fn start_node_gated(
             node_name: name,
             listener: Some(listener),
             gates: node_gates,
+            observer,
         };
         let r = server::run_with_hooks(
             &address,
@@ -1427,7 +1504,12 @@ async fn trio_with_liveness(
     use crate::key::Key;
 
     let (dport, a, b, c) = (dp.number, pa.number, pb.number, pc.number);
-    let disc = start_discovery_with(dp, liveness, Duration::from_secs(15));
+    let disc = start_discovery_with(
+        dp,
+        liveness,
+        Duration::from_secs(15),
+        discovery::Observer::default(),
+    );
     let mut discovery_ports = vec![dport];
     let standby = standby.map(|port| {
         discovery_ports.push(port.number);
@@ -2210,6 +2292,241 @@ async fn scenario_1276() -> EvictedReturnOutcome {
     out
 }
 
+struct Recorded {
+    events: Vec<Event>,
+    key: String,
+    displaced: String,
+    silenced: String,
+    promoted: String,
+    address: std::collections::HashMap<String, String>,
+}
+
+async fn recorded_join_and_eviction() -> Recorded {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let names = ["node-a", "node-b", "node-c", "node-d"];
+    let owners = |members: &[&str], key: &str| -> Vec<String> {
+        HashRing::new(members.iter().map(|n| n.to_string()).collect())
+            .owners(&Key::unnamespaced(Bytes::from(key.to_string())), 2)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    };
+    let key = (0..)
+        .map(|i| format!("k{i}"))
+        .find(|key| {
+            let after = owners(&names, key);
+            after.contains(&"node-d".to_string()) && owners(&names[..3], key) != after
+        })
+        .unwrap();
+    let before = owners(&names[..3], &key);
+    let after = owners(&names, &key);
+    let displaced = before.iter().find(|n| !after.contains(n)).unwrap().clone();
+    let silenced = after.iter().find(|n| *n != "node-d").unwrap().clone();
+    let survivors: Vec<&str> = names.into_iter().filter(|n| *n != silenced).collect();
+    let promoted = owners(&survivors, &key)
+        .into_iter()
+        .find(|n| !after.contains(n))
+        .unwrap();
+
+    let events = Events::default();
+    let mut dp = Port::reserve();
+    let dport = dp.number;
+    let _disc = start_discovery_with(
+        &mut dp,
+        Duration::from_secs(15),
+        Duration::from_secs(15),
+        events.discovery(),
+    );
+    settle().await;
+    let mut client = Client::new();
+    let mut ports = Vec::new();
+    let mut nodes: Vec<Node> = Vec::new();
+    let index = |name: &str| names.iter().position(|n| *n == name).unwrap();
+    for (i, name) in names.iter().enumerate() {
+        if *name == "node-d" {
+            nodes[index(&displaced)].gates.transfer.hold();
+        }
+        let mut port = Port::reserve();
+        ports.push(port.number);
+        nodes.push(start_node_gated(
+            &mut port,
+            &[dport],
+            Some(name),
+            Arc::new(SimGates::default()),
+            events.node(name, &[&key]),
+        ));
+        run_for(Duration::from_secs(25)).await;
+        if *name == "node-d" {
+            for owner in &before {
+                assert_eq!(client.set(ports[index(owner)], &key, "v2").await, "S");
+            }
+            nodes[index(&displaced)].gates.transfer.release();
+        }
+        run_until_members(dport, i + 1).await;
+        if i == 2 {
+            for owner in &before {
+                assert_eq!(client.set(ports[index(owner)], &key, "v1").await, "S");
+            }
+            run_for(Duration::from_secs(70)).await;
+        }
+    }
+    run_for(Duration::from_secs(70)).await;
+    nodes[index(&silenced)].gates.heartbeat.hold();
+    run_until_members(dport, 3).await;
+    run_for(Duration::from_secs(10)).await;
+    for owner in ["node-d", promoted.as_str()] {
+        assert_eq!(client.set(ports[index(owner)], &key, "v3").await, "S");
+    }
+    run_for(Duration::from_secs(70)).await;
+    nodes[index(&silenced)].gates.heartbeat.release();
+    run_until_members(dport, 4).await;
+    run_for(Duration::from_secs(30)).await;
+    Recorded {
+        events: events.take(),
+        key,
+        displaced,
+        silenced,
+        promoted,
+        address: names
+            .iter()
+            .zip(&ports)
+            .map(|(name, port)| (name.to_string(), format!("127.0.0.1:{port}")))
+            .collect(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn nodes_and_discovery_record_a_join_and_an_eviction_in_order() {
+    let _spin = spin();
+    let Recorded {
+        events,
+        key,
+        displaced,
+        silenced,
+        promoted,
+        address,
+    } = recorded_join_and_eviction().await;
+    let key = Bytes::from(key);
+    let copy = |node: &str, cause: &str, value: Option<&str>, marked: bool| {
+        let (node, cause, key) = (node.to_string(), cause.to_string(), key.clone());
+        let value = value.map(|v| Bytes::from(v.to_string()));
+        move |event: &Event| {
+            *event
+                == Event::Node(
+                    node.clone(),
+                    Observed::Copy {
+                        key: key.clone(),
+                        cause: cause.clone(),
+                        value: value.clone(),
+                        marked,
+                    },
+                )
+        }
+    };
+    let published = |cause: &'static str, without: Option<&str>| {
+        let members: Vec<String> = ["node-a", "node-b", "node-c", "node-d"]
+            .into_iter()
+            .filter(|n| Some(*n) != without)
+            .map(str::to_string)
+            .collect();
+        move |event: &Event| {
+            *event
+                == Event::Discovery(discovery::Observed::Published {
+                    cause,
+                    members: members.clone(),
+                })
+        }
+    };
+    let routed = |node: Option<&str>, forwards: Vec<&str>, mirrors: Vec<&str>| {
+        let node = node.map(str::to_string);
+        let forwards: Vec<String> = forwards.iter().map(|n| address[*n].clone()).collect();
+        let mirrors: Vec<String> = mirrors.iter().map(|n| address[*n].clone()).collect();
+        let key = key.clone();
+        move |event: &Event| {
+            matches!(event, Event::Node(at, Observed::Routed { key: k, forwards: f, mirrors: m })
+                if node.as_ref().is_none_or(|node| node == at)
+                    && *k == key && *f == forwards && *m == mirrors)
+        }
+    };
+    type Expected<'a> = (&'a str, Box<dyn Fn(&Event) -> bool + 'a>);
+    let expected: Vec<Expected> = vec![
+        (
+            "join started",
+            Box::new(|e: &Event| {
+                *e == Event::Discovery(discovery::Observed::JoinStarted {
+                    joiner: "node-d".to_string(),
+                })
+            }),
+        ),
+        (
+            "transfer",
+            Box::new(copy("node-d", "HandoffSet", Some("v1"), false)),
+        ),
+        (
+            "write forwarded to the joiner",
+            Box::new(routed(None, vec!["node-d"], vec![])),
+        ),
+        (
+            "forwarded copy",
+            Box::new(copy("node-d", "HandoffSet", Some("v2"), false)),
+        ),
+        (
+            "source marked",
+            Box::new(copy(&displaced, "MarkMigrated", Some("v2"), true)),
+        ),
+        ("promoted", Box::new(published("promoted", None))),
+        ("swept", Box::new(copy(&displaced, "Sweep", None, false))),
+        ("evicted", Box::new(published("evicted", Some(&silenced)))),
+        (
+            "pass",
+            Box::new(copy(&promoted, "HandoffSet", Some("v2"), false)),
+        ),
+        (
+            "write mirrored",
+            Box::new(routed(Some("node-d"), vec![], vec![&promoted])),
+        ),
+        (
+            "mirrored copy",
+            Box::new(copy(&promoted, "HandoffSet", Some("v3"), false)),
+        ),
+        (
+            "rejoined",
+            Box::new(|e: &Event| *e == Event::Node(silenced.clone(), Observed::Rejoined)),
+        ),
+        (
+            "cleared",
+            Box::new(copy(&silenced, "ClearAll", None, false)),
+        ),
+    ];
+    let mut rest = events.iter();
+    for (what, matches) in &expected {
+        assert!(
+            rest.any(matches),
+            "{what}: missing or out of order in {events:#?}"
+        );
+    }
+    for (at, event) in events.iter().enumerate() {
+        if let Event::Node(
+            _,
+            Observed::View {
+                cause: "adopted",
+                members,
+            },
+        ) = event
+        {
+            assert!(
+                events[..at].iter().any(|e| matches!(
+                    e,
+                    Event::Discovery(discovery::Observed::Published { members: m, .. }) if m == members
+                )),
+                "{event:?} before discovery published it: {events:#?}"
+            );
+        }
+    }
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_node_that_comes_back_after_its_eviction_does_not_serve_what_it_held_before() {
     let _spin = spin();
@@ -2654,6 +2971,7 @@ async fn scenario_leave_during_pending_join(replication: usize) -> PendingJoinLe
             None,
             None,
             None,
+            discovery::Observer::default(),
         )
         .await;
         eprintln!("discovery ended: {r:?}");
@@ -2814,6 +3132,7 @@ async fn scenario_restart_then_leave(leave_after: Duration) -> RestartLeaveOutco
             None,
             None,
             None,
+            discovery::Observer::default(),
         )
         .await;
         eprintln!("discovery ended: {r:?}");
@@ -2857,6 +3176,7 @@ async fn scenario_restart_then_leave(leave_after: Duration) -> RestartLeaveOutco
             None,
             None,
             None,
+            discovery::Observer::default(),
         )
         .await;
         eprintln!("discovery (restarted) ended: {r:?}");
@@ -4359,6 +4679,7 @@ async fn restart_discovery(dport: u16) -> JoinHandle<()> {
             None,
             None,
             None,
+            discovery::Observer::default(),
         )
         .await;
         eprintln!("discovery (restarted) ended: {r:?}");

@@ -1549,6 +1549,20 @@ async fn forward_result(config: &ConnectionConfig, key: &Key, result: ForwardedR
     let Some(node_context) = &config.node_context else {
         return;
     };
+    #[cfg(test)]
+    if node_context.observer.watches(key) {
+        node_context.observer.record(Observed::Routed {
+            key: key.name.clone(),
+            forwards: migration_targets_for(node_context, key)
+                .iter()
+                .map(|t| t.addr.clone())
+                .collect(),
+            mirrors: handoff_targets_for(node_context, key)
+                .iter()
+                .map(|t| t.addr.clone())
+                .collect(),
+        });
+    }
     trace!(
         &key.name,
         "forward key={} result={} migration_targets={:?} handoff_targets={:?}",
@@ -1788,6 +1802,8 @@ struct NodeContext {
     /// Test-only hold points (`RunHooks::gates`).
     #[cfg(test)]
     gates: Arc<SimGates>,
+    #[cfg(test)]
+    observer: Observer,
     /// This node's own random per-process identity (node identity decoupled from address), needed to
     /// identify this node as the sender when it reports `C`.
     name: String,
@@ -2678,6 +2694,100 @@ pub(crate) struct SimGates {
     pub(crate) drain_stopped_for_silence: AtomicBool,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Observed {
+    Copy {
+        key: Bytes,
+        cause: String,
+        value: Option<Bytes>,
+        marked: bool,
+    },
+    View {
+        cause: &'static str,
+        members: Vec<String>,
+    },
+    Routed {
+        key: Bytes,
+        forwards: Vec<String>,
+        mirrors: Vec<String>,
+    },
+    Rejoined,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Observer {
+    pub(crate) keys: Arc<[Bytes]>,
+    pub(crate) sink: Option<Arc<dyn Fn(Observed) + Send + Sync>>,
+}
+
+#[cfg(test)]
+impl NodeContext {
+    fn view(&self) -> Vec<String> {
+        let mut members = self
+            .known_ring
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|membership| membership.ring.nodes().to_vec())
+            .unwrap_or_default();
+        members.sort_unstable();
+        members
+    }
+
+    fn observe_view(&self, cause: &'static str) {
+        self.observer.record(Observed::View {
+            cause,
+            members: self.view(),
+        });
+    }
+}
+
+#[cfg(test)]
+impl Observer {
+    fn watches(&self, key: &Key) -> bool {
+        self.sink.is_some() && key.namespace.is_empty() && self.keys.contains(&key.name)
+    }
+
+    fn record(&self, event: Observed) {
+        if let Some(sink) = &self.sink {
+            sink(event);
+        }
+    }
+
+    fn record_changes(&self, cache: &Cache, before: Vec<(Option<Bytes>, bool)>, cause: &str) {
+        for ((key, (value, marked)), earlier) in
+            self.keys.iter().zip(self.copies(cache)).zip(before)
+        {
+            if (&value, marked) != (&earlier.0, earlier.1) {
+                self.record(Observed::Copy {
+                    key: key.clone(),
+                    cause: cause.to_string(),
+                    value,
+                    marked,
+                });
+            }
+        }
+    }
+
+    fn copies(&self, cache: &Cache) -> Vec<(Option<Bytes>, bool)> {
+        self.keys
+            .iter()
+            .map(|name| {
+                let key = Key {
+                    namespace: Bytes::new(),
+                    name: name.clone(),
+                };
+                (
+                    cache.peek_entry(&key).map(|(_, value, _)| value),
+                    cache.is_marked(&key),
+                )
+            })
+            .collect()
+    }
+}
+
 pub(crate) struct RunHooks {
     /// Called for the first signal and again each time one is taken (a
     /// second signal while draining overrides the drain, issue #407), so it
@@ -2692,6 +2802,8 @@ pub(crate) struct RunHooks {
     /// Hold points for a simulator scenario; open unless it holds one.
     #[cfg(test)]
     pub(crate) gates: Arc<SimGates>,
+    #[cfg(test)]
+    pub(crate) observer: Observer,
 }
 
 impl Default for RunHooks {
@@ -2702,6 +2814,8 @@ impl Default for RunHooks {
             listener: None,
             #[cfg(test)]
             gates: Arc::default(),
+            #[cfg(test)]
+            observer: Observer::default(),
         }
     }
 }
@@ -2762,7 +2876,13 @@ pub(crate) async fn run_with_hooks(
     let mut connection_tasks = JoinSet::new();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    let cache_task = tokio::spawn(run_cache(request_rx, max_memory_bytes, namespace_budgets));
+    let cache_task = tokio::spawn(serve_cache(
+        request_rx,
+        max_memory_bytes,
+        namespace_budgets,
+        #[cfg(test)]
+        hooks.observer.clone(),
+    ));
 
     // Shared with `node_context` (when this node has one) so `run_sweep`
     // can tell whether an staged node join handoff this node is the source for is
@@ -2795,6 +2915,8 @@ pub(crate) async fn run_with_hooks(
     let node_context = heartbeat.as_ref().map(|config| NodeContext {
         #[cfg(test)]
         gates: Arc::clone(&gates),
+        #[cfg(test)]
+        observer: hooks.observer.clone(),
         name: node_name
             .take()
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -4703,6 +4825,8 @@ async fn serve_connection(
                 // `MigrationRejected` on the same ack, instead of telling
                 // the sender `MigrationAccepted` and then silently doing
                 // nothing.
+                #[cfg(test)]
+                let view_before = node_context.view();
                 let migration_guard = match MigrationGuard::new(
                     Arc::clone(&node_context.active_migration),
                     joining_name.clone(),
@@ -4716,6 +4840,10 @@ async fn serve_connection(
                     &node_context.ring_history,
                 ) {
                     MigrationOutcome::New { guard, restore } => {
+                        #[cfg(test)]
+                        if node_context.view() != view_before {
+                            node_context.observe_view("reverted");
+                        }
                         // Issue #62: before the key snapshot below, so
                         // the restored copies are listed — and re-sent
                         // if this joiner owns them. One round trip for
@@ -6467,15 +6595,44 @@ fn merge_permit(
     }
 }
 
+#[cfg(test)]
 async fn run_cache(
+    request_rx: mpsc::Receiver<CacheRequest>,
+    max_memory_bytes: usize,
+    namespace_budgets: Vec<(Bytes, usize)>,
+) {
+    serve_cache(
+        request_rx,
+        max_memory_bytes,
+        namespace_budgets,
+        Observer::default(),
+    )
+    .await;
+}
+
+async fn serve_cache(
     mut request_rx: mpsc::Receiver<CacheRequest>,
     max_memory_bytes: usize,
     namespace_budgets: Vec<(Bytes, usize)>,
+    #[cfg(test)] observer: Observer,
 ) {
     let mut cache = Cache::with_budgets(max_memory_bytes, namespace_budgets);
 
     while let Some(request) = request_rx.recv().await {
+        #[cfg(test)]
+        let before = observer.sink.is_some().then(|| {
+            let cause = format!("{:?}", request.command);
+            let cause = cause.split(|c: char| !c.is_alphanumeric()).next();
+            (
+                observer.copies(&cache),
+                cause.unwrap_or_default().to_string(),
+            )
+        });
         let response = request.command.execute(&mut cache);
+        #[cfg(test)]
+        if let Some((before, cause)) = before {
+            observer.record_changes(&cache, before, &cause);
+        }
 
         let _ = request.response_tx.send(response);
     }
@@ -6732,6 +6889,9 @@ fn revert_known_ring_after_abandon(node_context: &NodeContext, taken: &ActiveMig
     {
         *guard = taken.pre_completion_ring.clone();
         node_context.ring_history.touch();
+        drop(guard);
+        #[cfg(test)]
+        node_context.observe_view("reverted");
     }
 }
 
@@ -7046,6 +7206,8 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
 /// Puts the node back where a fresh joiner starts: not promoted, no
 /// membership view, an empty cache. The caller then sends `J`.
 async fn reset_to_fresh_joiner(node_context: &NodeContext) {
+    #[cfg(test)]
+    node_context.observer.record(Observed::Rejoined);
     // First, so that nothing is served from what is about to go.
     node_context.promoted.store(false, Ordering::SeqCst);
     // Issue #2383: and nothing sent. The cache is cleared below, but a
@@ -7541,6 +7703,8 @@ async fn register_with_discovery(
                                     replication,
                                 );
                                 node_context.roster_refresh.note_heartbeat();
+                                #[cfg(test)]
+                                let mut published = members.clone();
                                 let change = adopt_membership(
                                     &node_context.known_ring,
                                     &node_context.active_migration,
@@ -7548,6 +7712,14 @@ async fn register_with_discovery(
                                     members,
                                     replication,
                                 );
+                                #[cfg(test)]
+                                {
+                                    published.sort_unstable();
+                                    published.dedup();
+                                    if node_context.view() == published {
+                                        node_context.observe_view("adopted");
+                                    }
+                                }
                                 // Issue #582: this is the only place a
                                 // discovery-published membership enters
                                 // the reclaim pass's history. No change
@@ -9651,6 +9823,8 @@ async fn run_migration(
             replication,
         }))
     };
+    #[cfg(test)]
+    node_context.observe_view("handoff");
 
     println!(
         "INFO migration completed: {joining_name} (sent {sent_count} keys, marked {} dead \
@@ -16544,6 +16718,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "reporter".to_string(),
             token: MembershipToken::new("tk-reporter".to_string()),
             discovery_addr,
@@ -19212,6 +19387,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -19311,6 +19487,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -19402,6 +19579,7 @@ mod tests {
 
         let node_context = Arc::new(NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -19489,6 +19667,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -19570,6 +19749,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -19680,6 +19860,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -19983,6 +20164,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -20118,6 +20300,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -20258,6 +20441,7 @@ mod tests {
         ]));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -20416,6 +20600,7 @@ mod tests {
         ]));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -23623,6 +23808,7 @@ mod tests {
         ]));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -23739,6 +23925,7 @@ mod tests {
         ]));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -24043,6 +24230,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr,
@@ -24158,6 +24346,7 @@ mod tests {
         // A membership view where some other node owns everything.
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "self".to_string(),
             token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -24237,6 +24426,7 @@ mod tests {
         tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "self".to_string(),
             token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -24347,6 +24537,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "self".to_string(),
             token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -24445,6 +24636,7 @@ mod tests {
         active_migration.joining_addr = joiner_addr;
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "test-node".to_string(),
             token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -24752,6 +24944,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "self".to_string(),
             token: MembershipToken::new("tk-self".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -25808,6 +26001,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -25951,6 +26145,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -26671,6 +26866,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -26817,6 +27013,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27184,6 +27381,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27303,6 +27501,7 @@ mod tests {
         // peer-c: no token in the roster — not a target.
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27385,6 +27584,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27520,6 +27720,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27642,6 +27843,7 @@ mod tests {
     fn rereplication_targets_for_follow_the_window_and_clear_it_once_the_grace_has_passed() {
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27702,6 +27904,7 @@ mod tests {
         // A node that was not an old owner of the key is no sender for it.
         let other = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "peer".to_string(),
             rereplication_forward: Arc::new(Mutex::new(Some(rereplication_window(
                 "127.0.0.1:2",
@@ -27722,6 +27925,7 @@ mod tests {
         // owns under the adopted ring is forwarded as before.
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27799,6 +28003,7 @@ mod tests {
     fn rereplication_clear_targets_name_every_other_member_while_the_window_is_open() {
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27867,6 +28072,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -27975,6 +28181,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -28071,6 +28278,7 @@ mod tests {
     ) -> NodeContext {
         NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -28638,6 +28846,7 @@ mod tests {
         let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "entrant".to_string(),
             token: MembershipToken::new("tk-entrant".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -28744,6 +28953,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -28884,6 +29094,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -29059,6 +29270,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -29244,6 +29456,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -29540,6 +29753,7 @@ mod tests {
         ]));
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -29862,6 +30076,7 @@ mod tests {
     fn two_node_context(name: &str, request_tx: mpsc::Sender<CacheRequest>) -> NodeContext {
         NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: name.to_string(),
             token: MembershipToken::new(format!("tk-{name}")),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -30023,6 +30238,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -30185,6 +30401,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -30527,6 +30744,7 @@ mod tests {
         // from.
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "self".to_string(),
             token: MembershipToken::new("tok-self".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
@@ -30702,6 +30920,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -30977,6 +31196,7 @@ mod tests {
                 node_name: Some("leaver".to_string()),
                 listener: Some(node_listener),
                 gates: Default::default(),
+                observer: Observer::default(),
             };
             let node = tokio::spawn(run_with_hooks(
                 "127.0.0.1:0",
@@ -31364,6 +31584,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -31469,6 +31690,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -31738,6 +31960,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -31890,6 +32113,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -32103,6 +32327,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -32180,6 +32405,7 @@ mod tests {
     ) -> NodeContext {
         NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.to_string(),
@@ -33074,6 +33300,7 @@ mod tests {
     fn roster_fetch_context(discovery_addr: &str, promoted: bool) -> NodeContext {
         NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.to_string(),
@@ -33253,6 +33480,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "leaver".to_string(),
             token: MembershipToken::new("tk-leaver".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -33502,6 +33730,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr,
@@ -33812,6 +34041,7 @@ mod tests {
         let (rereplication_tx, mut rereplication_rx) = mpsc::channel::<RereplicationTask>(4);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "node-x".to_string(),
             token: MembershipToken::new("tk-node-x".to_string()),
             discovery_addr,
@@ -34060,6 +34290,7 @@ mod tests {
     fn reclaim_test_context(request_tx: mpsc::Sender<CacheRequest>) -> NodeContext {
         NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "me".to_string(),
             token: MembershipToken::new("tk-me".to_string()),
             discovery_addr: "d".to_string(),
@@ -34604,6 +34835,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: gates_without_join_fence(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
@@ -35798,6 +36030,7 @@ mod tests {
         let (request_tx, _request_rx) = mpsc::channel(1);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
@@ -36322,6 +36555,7 @@ mod tests {
     fn node_context_over(slot: Arc<Mutex<Option<ActiveMigration>>>) -> NodeContext {
         NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -36900,6 +37134,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -37054,6 +37289,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr: "127.0.0.1:1".to_string(),
@@ -37196,6 +37432,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -37331,6 +37568,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -37525,6 +37763,7 @@ mod tests {
         let (request_tx, _request_rx) = mpsc::channel(1);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: "127.0.0.1:1".to_string(),
@@ -37653,6 +37892,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -37841,6 +38081,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -38048,6 +38289,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -38193,6 +38435,7 @@ mod tests {
                 tls_acceptor: None,
                 node_context: Some(NodeContext {
                     gates: Default::default(),
+                    observer: Observer::default(),
                     name: "ready-node".to_string(),
                     token: MembershipToken::new("tk-ready-node".to_string()),
                     discovery_addr,
@@ -39900,6 +40143,7 @@ mod tests {
     ) -> NodeContext {
         NodeContext {
             gates: gates_without_join_fence(),
+            observer: Observer::default(),
             name: name.to_string(),
             token: MembershipToken::new(token.to_string()),
             discovery_addr: "127.0.0.1:0".to_string(),
@@ -40419,6 +40663,7 @@ mod tests {
         let (rereplication_tx, mut rereplication_rx) = mpsc::channel::<RereplicationTask>(4);
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "node-x".to_string(),
             token: MembershipToken::new("tk-node-x".to_string()),
             discovery_addr,
@@ -41101,6 +41346,7 @@ mod tests {
 
             let node_context = NodeContext {
                 gates: Default::default(),
+                observer: Observer::default(),
                 name: "test-node".to_string(),
                 token: MembershipToken::new("tk-test-node".to_string()),
                 discovery_addr: discovery_addr.clone(),
@@ -42051,6 +42297,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: gates_without_join_fence(),
+            observer: Observer::default(),
             name: "n1".to_string(),
             token: MembershipToken::new("tk-n1".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -43181,6 +43428,7 @@ mod tests {
         });
         let node_context = NodeContext {
             gates: gates_without_join_fence(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr: discovery_addr.clone(),
@@ -43485,6 +43733,7 @@ mod tests {
 
         let node_context = NodeContext {
             gates: Default::default(),
+            observer: Observer::default(),
             name: "ready-node".to_string(),
             token: MembershipToken::new("tk-ready-node".to_string()),
             discovery_addr,
@@ -45777,6 +46026,7 @@ mod tests {
             node_name: Some("n".to_string()),
             listener: Some(node_listener),
             gates: Default::default(),
+            observer: Observer::default(),
         };
         let node = tokio::spawn(run_with_hooks(
             "127.0.0.1:0",
