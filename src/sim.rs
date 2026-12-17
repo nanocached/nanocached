@@ -160,6 +160,17 @@ fn start_node(port: &mut Port, discovery_port: u16, name: Option<&str>) -> Node 
 
 /// `start_node` with several discovery replicas, the first the primary.
 fn start_node_with(port: &mut Port, discovery_ports: &[u16], name: Option<&str>) -> Node {
+    start_node_gated(port, discovery_ports, name, Arc::new(SimGates::default()))
+}
+
+/// `start_node_with` on hold points made before the node starts, so a
+/// scenario can hold one of them from the moment it is running.
+fn start_node_gated(
+    port: &mut Port,
+    discovery_ports: &[u16],
+    name: Option<&str>,
+    gates: Arc<SimGates>,
+) -> Node {
     let discovery_addrs: Vec<String> = discovery_ports
         .iter()
         .map(|port| format!("127.0.0.1:{port}"))
@@ -168,7 +179,6 @@ fn start_node_with(port: &mut Port, discovery_ports: &[u16], name: Option<&str>)
     let port = port.number;
     let leave = Arc::new(Notify::new());
     let signal = Arc::clone(&leave);
-    let gates = Arc::new(SimGates::default());
     let node_gates = Arc::clone(&gates);
     let name = name.map(str::to_string);
     let handle = tokio::spawn(async move {
@@ -639,6 +649,12 @@ struct Client {
     conns: std::collections::HashMap<u16, BufReader<TcpStream>>,
 }
 
+enum Reply {
+    Line(String, Vec<u8>),
+    NotSent(std::io::Error),
+    Lost,
+}
+
 impl Client {
     fn new() -> Client {
         Client {
@@ -648,27 +664,38 @@ impl Client {
 
     async fn request(&mut self, port: u16, req: &[u8]) -> (String, Vec<u8>) {
         for _ in 0..2 {
-            let conn = match self.conns.entry(port) {
-                std::collections::hash_map::Entry::Occupied(conn) => conn.into_mut(),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    let stream = within_real_time(
-                        REAL_TIME_LIMIT,
-                        "connect",
-                        TcpStream::connect(("127.0.0.1", port)),
-                    )
-                    .await
-                    .unwrap_or_else(|e| panic!("connect to {port}: {e}"));
-                    slot.insert(BufReader::new(stream))
-                }
-            };
-            match within_real_time(REAL_TIME_LIMIT, "request", Self::exchange(conn, req)).await {
-                Ok(reply) => return reply,
-                Err(_) => {
-                    self.conns.remove(&port);
-                }
+            match self.attempt(port, req).await {
+                Reply::Line(line, body) => return (line, body),
+                Reply::NotSent(e) => panic!("connect to {port}: {e}"),
+                Reply::Lost => {}
             }
         }
         panic!("no reply from {port} on a fresh connection either");
+    }
+
+    async fn attempt(&mut self, port: u16, req: &[u8]) -> Reply {
+        let conn = match self.conns.entry(port) {
+            std::collections::hash_map::Entry::Occupied(conn) => conn.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                match within_real_time(
+                    REAL_TIME_LIMIT,
+                    "connect",
+                    TcpStream::connect(("127.0.0.1", port)),
+                )
+                .await
+                {
+                    Ok(stream) => slot.insert(BufReader::new(stream)),
+                    Err(e) => return Reply::NotSent(e),
+                }
+            }
+        };
+        match within_real_time(REAL_TIME_LIMIT, "request", Self::exchange(conn, req)).await {
+            Ok((line, body)) => Reply::Line(line, body),
+            Err(_) => {
+                self.conns.remove(&port);
+                Reply::Lost
+            }
+        }
     }
 
     async fn exchange(
@@ -5252,3 +5279,5 @@ async fn a_drain_held_through_the_silence_does_not_go_on_after_a_restarted_disco
         "the drain brought back deleted keys or old values: {out:?}"
     );
 }
+
+mod schedules;

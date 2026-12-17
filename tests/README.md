@@ -10,6 +10,7 @@ test goes into the cheapest layer that can show the bug.
 | Unit tests | `#[cfg(test)]` modules in `src/` and `src/bin/` | a wrong result of one function or one connection handler, given its inputs | every push (`make test`) |
 | Property tests | `properties` modules in `src/` (proptest) | an input, among many generated ones, for which a stated property fails: a frame chunked differently parsing differently, an encoded command not parsing back, the cache answering or keeping something a plain map with LRU order and TTLs would not, or its byte accounting drifting, a key's owners differing from the top scores of the distinct members, or a join or leave moving more than one owner | every push (`make test`, 256 cases, fixed seed); nightly with 200,000 cases and a new seed |
 | Simulation scenarios | `src/sim.rs` | a wrong outcome for one chosen ordering of membership and client events: discovery and several real nodes over loopback under a paused clock | every push (`make test`) |
+| Simulation schedules | `src/sim/schedules.rs` | a deleted or cleared key coming back, an acknowledged value missing on an owner, or a counter short of its acknowledged increments, after a generated sequence of joins, leaves, kills and evictions with nodes held at their send points and clients writing through them; the checks leave out what `docs/architecture.html` lists as accepted for the overlaps a run contains | every push (`make test`, 32 fixed seeds); nightly with 800 new seeds |
 | Binary tests | `tests/*.rs` | behaviour visible only on a built binary: its log lines, startup warnings, command-line handling, the protocol page's examples | every push (`make test`) |
 | Staged join check | `src/bin/verify-staged-join.rs` | a join that does not hand over its keys or is promoted too early, on real processes | every push (CI) |
 | Kani harnesses | `spec/kani/`, `#[cfg(kani)]` modules | an input of a pure parsing or hashing helper, within stated bounds, that breaks its contract | every push (CI) |
@@ -26,7 +27,11 @@ test goes into the cheapest layer that can show the bug.
 - A bug that depends on the order of membership and client events: a scenario
   in `src/sim.rs` that fails with the fix reverted. The Docker scenarios and
   the nightly runs are for what the simulation cannot reproduce (an SDK,
-  TLS, a real network fault, real memory limits).
+  TLS, a real network fault, real memory limits). A failing seed of the
+  simulation schedules ends in the same state and verdict when run again with
+  `SIM_SCHEDULE_SEED=<seed> SIM_SCHEDULES=1` on
+  `sim::schedules::schedules_from_the_environment`; replies along the way can
+  differ under load.
 - A bug in a pure function: a unit test next to it; a property test when
   the property should hold for generated inputs of any size; a Kani harness
   when it should hold for every input within a small bound.
