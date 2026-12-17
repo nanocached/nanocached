@@ -14,7 +14,7 @@ test goes into the cheapest layer that can show the bug.
 | Binary tests | `tests/*.rs` | behaviour visible only on a built binary: its log lines, startup warnings, command-line handling, the protocol page's examples | every push (`make test`) |
 | Staged join check | `src/bin/verify-staged-join.rs` | a join that does not hand over its keys or is promoted too early, on real processes | every push (CI) |
 | Kani harnesses | `spec/kani/`, `#[cfg(kani)]` modules | an input of a pure parsing or hashing helper, within stated bounds, that breaks its contract | every push (CI) |
-| TLA+ model | `spec/tla/` | an interleaving of the join handoff, within the model's bounds, that breaks an invariant | every push (CI) |
+| TLA+ models | `spec/tla/` | an interleaving of the join handoff, or of joins, abandons, kills, evictions and re-replication passes, within the model's bounds, that breaks an invariant | every push (CI) |
 | Mutation testing | `make mutants`, `make mutants-diff` | code whose change no test notices | by hand |
 | SDK conformance | `tools/conformance/` | the six SDKs observing different outcomes for the same case, or one off the protocol | by hand; the hostile cases nightly |
 | Membership matrix | `tools/conformance/member.sh` | a writing command losing or resurrecting a value across a join, leave or eviction on a real cluster | nightly |
@@ -36,4 +36,6 @@ test goes into the cheapest layer that can show the bug.
   the property should hold for generated inputs of any size; a Kani harness
   when it should hold for every input within a small bound.
 - A new protocol state or transition around a join: the TLA+ model, with a
-  configuration that shows the invariant broken without the fix.
+  configuration that shows the invariant broken without the fix
+  (`JoinHandoff.tla` for the order of one join's transfer and forwards,
+  `Membership.tla` for what happens across membership changes).
