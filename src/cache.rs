@@ -1914,7 +1914,7 @@ impl Cache {
     }
 
     /// Whether `key` is currently `migrated`-marked.
-    fn is_marked(&self, key: &Key) -> bool {
+    pub(crate) fn is_marked(&self, key: &Key) -> bool {
         self.find_namespace(&key.namespace)
             .and_then(|id| self.slots.get(&id))
             .is_some_and(|namespace| namespace.migrated.contains(&key.name[..]))

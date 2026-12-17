@@ -1038,6 +1038,8 @@ struct ProxyInfo {
 
 struct RegistryState {
     nodes: Mutex<FxHashMap<String, NodeInfo>>,
+    #[cfg(test)]
+    observer: Observer,
     /// Issue #122 — keyed by proxy name, swept by `sweep_expired` on the
     /// same liveness timeout as heartbeats.
     proxies: Mutex<FxHashMap<String, ProxyInfo>>,
@@ -1215,6 +1217,8 @@ impl Default for RegistryState {
             departed: Mutex::new(Departed::default()),
             abandoning: Mutex::new(FxHashMap::default()),
             abandon_finished: Notify::new(),
+            #[cfg(test)]
+            observer: Observer::default(),
         }
     }
 }
@@ -1239,8 +1243,50 @@ type Registry = Arc<RegistryState>;
 /// invalidate the `L`/`H` caches for nothing, but that's the documented
 /// "generous" tradeoff above; membership churn stays far rarer than the
 /// requests the caches serve.
-fn bump_roster(registry: &Registry) {
+#[cfg_attr(not(test), allow(unused_variables))]
+fn bump_roster(registry: &Registry, nodes: &FxHashMap<String, NodeInfo>, cause: &'static str) {
     registry.generation.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    registry.observer.record(Observed::Published {
+        cause,
+        members: {
+            let mut members: Vec<String> = nodes
+                .iter()
+                .filter(|(_, info)| info.state == NodeState::Joined)
+                .map(|(name, _)| name.clone())
+                .collect();
+            members.sort_unstable();
+            members
+        },
+    });
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Observed {
+    Published {
+        cause: &'static str,
+        members: Vec<String>,
+    },
+    JoinStarted {
+        joiner: String,
+    },
+    JoinAbandoned {
+        joiner: String,
+    },
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct Observer(pub(crate) Option<Arc<dyn Fn(Observed) + Send + Sync>>);
+
+#[cfg(test)]
+impl Observer {
+    fn record(&self, event: Observed) {
+        if let Some(sink) = &self.0 {
+            sink(event);
+        }
+    }
 }
 
 /// Marks the proxy registry changed, so the next `Q` re-renders
@@ -2893,6 +2939,10 @@ async fn try_begin_next_join(
         );
     };
 
+    #[cfg(test)]
+    registry.observer.record(Observed::JoinStarted {
+        joiner: name.clone(),
+    });
     println!(
         "INFO join started: {name} (handoff from {} members)",
         joined.len()
@@ -3534,7 +3584,7 @@ fn promote_to_joined(registry: &Registry, name: &str) {
             // #95). Issue #279: bumped here, still under `guard`, matching
             // `bump_roster`'s documented invariant — not after the guard
             // below drops.
-            bump_roster(registry);
+            bump_roster(registry, &guard, "promoted");
         }
         let members = guard
             .values()
@@ -3579,7 +3629,7 @@ fn rejoin_of_a_promoted_node(registry: &Registry, name: &str, addr: &str, token:
     note_contact(info, name, Instant::now());
     // Bumped under `guard`, per `bump_roster`'s invariant.
     if address_changed {
-        bump_roster(registry);
+        bump_roster(registry, &guard, "readdressed");
     }
     true
 }
@@ -3881,12 +3931,6 @@ async fn start_join(
         if info.state == NodeState::Waiting {
             info.address = address;
         }
-        // Issue #356: a `Waiting` entry appearing (or moving address) is
-        // invisible to `L`/`H` but not to `T`'s every-state roster —
-        // bumped here, still under `guard`, per `bump_roster`'s invariant.
-        if newly_registered || address_changed || !replaced.is_empty() {
-            bump_roster(registry);
-        }
         // Issue #3/#9: unconditionally overwritten on every accepted `J`
         // for this name — including a duplicate reusing an existing
         // Waiting/Joining entry — so this always names the most recently
@@ -3899,7 +3943,14 @@ async fn start_join(
                 old_names: held,
             });
         }
-        (Arc::clone(&info.promoted), replaced)
+        let promoted = Arc::clone(&info.promoted);
+        // Issue #356: a `Waiting` entry appearing (or moving address) is
+        // invisible to `L`/`H` but not to `T`'s every-state roster —
+        // bumped here, still under `guard`, per `bump_roster`'s invariant.
+        if newly_registered || address_changed || !replaced.is_empty() {
+            bump_roster(registry, &guard, "registered");
+        }
+        (promoted, replaced)
     };
 
     drop_replaced_from_current_join(registry, current_join, &replaced);
@@ -4028,7 +4079,7 @@ fn settle_address_holds(registry: &Registry, now: Instant) -> HoldOutcome {
             );
         }
         if !to_replace.is_empty() {
-            bump_roster(registry);
+            bump_roster(registry, &guard, "readdressed");
         }
         outcome.replaced.extend(to_replace);
         if undecided.is_empty() {
@@ -4372,7 +4423,7 @@ async fn on_node_connection_ended(
         // Waiting/Joining entry leaving the registry only matters to `T`,
         // whose cache keys off this generation.
         if removed.is_some() {
-            bump_roster(registry);
+            bump_roster(registry, &guard, "disconnected");
         }
         (removed, owns_entry)
     };
@@ -4470,6 +4521,10 @@ async fn abandon_current_join(
         .joins_abandoned_total
         .fetch_add(1, Ordering::Relaxed);
 
+    #[cfg(test)]
+    registry.observer.record(Observed::JoinAbandoned {
+        joiner: pending.joining_name.clone(),
+    });
     eprintln!(
         "WARN join abandoned: {} (reason={reason})",
         pending.joining_name
@@ -4490,7 +4545,7 @@ async fn abandon_current_join(
         // to `L`/`H` but not to `T`'s every-state roster — bumped under
         // `guard`, per `bump_roster`'s invariant.
         if stranded.is_some() {
-            bump_roster(registry);
+            bump_roster(registry, &guard, "abandoned");
         }
         stranded
     };
@@ -4737,6 +4792,8 @@ pub(crate) async fn run(
         tls_acceptor,
         tls_connector,
         metrics_address,
+        #[cfg(test)]
+        Observer::default(),
     )
     .await
 }
@@ -4753,6 +4810,7 @@ pub(crate) async fn run_on_listener(
     tls_acceptor: Option<TlsAcceptor>,
     tls_connector: Option<TlsConnector>,
     metrics_address: Option<String>,
+    #[cfg(test)] observer: Observer,
 ) -> io::Result<()> {
     nanocached::infra::warn_if_exposed_without_secret(
         "discovery",
@@ -4760,7 +4818,11 @@ pub(crate) async fn run_on_listener(
         auth_secret.is_some(),
     );
     let cluster_state = ClusterState {
-        registry: Arc::new(RegistryState::default()),
+        registry: Arc::new(RegistryState {
+            #[cfg(test)]
+            observer,
+            ..RegistryState::default()
+        }),
         current_join: Arc::new(Mutex::new(None)),
     };
     let connection_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -5811,7 +5873,7 @@ async fn sweep_expired(
                     // generation (issue #356). Issue #279: bumped here,
                     // still under `guard`, rather than after it drops.
                     if !heartbeat_evicted.is_empty() || !waiting_evicted.is_empty() {
-                        bump_roster(&registry);
+                        bump_roster(&registry, &guard, "evicted");
                     }
                 }
                 if stalled {
@@ -6209,7 +6271,7 @@ async fn handle_connection(
                             // heartbeat-ack cache.
                             if info.reported_replication != replication {
                                 info.reported_replication = replication;
-                                bump_roster(&registry);
+                                bump_roster(&registry, &guard, "heartbeat");
                             }
                             true
                         }
@@ -6421,7 +6483,7 @@ async fn handle_connection(
                             removed.promoted.notify_one();
                             // Issue #279: bumped here, still under `reg`,
                             // rather than after it drops below.
-                            bump_roster(&registry);
+                            bump_roster(&registry, &reg, "left");
                             record_departed(&registry, &name);
                             Ok(Some(removed.state))
                         }
@@ -6865,7 +6927,7 @@ async fn handle_connection(
                         // bumped here, still under `guard`, rather than
                         // after it drops below.
                         if let Some(Ok(true)) = outcome {
-                            bump_roster(&registry);
+                            bump_roster(&registry, &guard, "announced");
                         }
                         outcome
                     };
@@ -6929,7 +6991,7 @@ async fn handle_connection(
                             // A refreshed existing entry — bump only if its
                             // address actually moved (issue #95).
                             if address_changed {
-                                bump_roster(&registry);
+                                bump_roster(&registry, &guard, "announced");
                             }
                             break 'decide Ok(false);
                         }
@@ -6949,7 +7011,7 @@ async fn handle_connection(
                         NodeInfo::new(addr.clone(), NodeState::Joined, token.clone()),
                     );
                     // A newly (re-)admitted `Joined` node changes the roster.
-                    bump_roster(&registry);
+                    bump_roster(&registry, &guard, "announced");
                     Ok(true)
                 };
 
@@ -8467,7 +8529,7 @@ mod tests {
                 joined_node_reporting("127.0.0.1:9003", "tk-c", Some(2)),
             );
         }
-        bump_roster(&registry);
+        bump_roster(&registry, &lock(&registry), "test");
         let third = cached_heartbeat_ack(&registry, 2);
         assert!(
             !Arc::ptr_eq(&second, &third),
@@ -8542,7 +8604,7 @@ mod tests {
                 joined_node_reporting("127.0.0.1:9003", "tk-c", Some(2)),
             );
         }
-        bump_roster(&registry);
+        bump_roster(&registry, &lock(&registry), "test");
         let third = cached_list_response(&registry, 2);
         assert!(
             !Arc::ptr_eq(&second, &third),
@@ -8688,7 +8750,7 @@ mod tests {
             let mut guard = lock(&registry);
             guard.remove("node-c");
         }
-        bump_roster(&registry);
+        bump_roster(&registry, &lock(&registry), "test");
         let third = cached_node_roster(&registry, 2);
         assert!(
             !Arc::ptr_eq(&second, &third),

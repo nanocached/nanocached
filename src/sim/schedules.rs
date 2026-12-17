@@ -381,7 +381,13 @@ impl Cluster {
     fn join(&mut self, gates: Arc<SimGates>) -> Option<usize> {
         let mut port = self.spares.pop()?;
         let name = NAMES[self.slots.len()];
-        let node = start_node_gated(&mut port, &[self.dport], Some(name), gates);
+        let node = start_node_gated(
+            &mut port,
+            &[self.dport],
+            Some(name),
+            gates,
+            Observer::default(),
+        );
         self.slots.push(Slot {
             name,
             port: port.number,
