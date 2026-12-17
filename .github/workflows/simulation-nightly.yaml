@@ -1,0 +1,32 @@
+name: Simulation nightly
+
+on:
+  schedule:
+    - cron: "47 16 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  schedules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the simulation schedules
+        env:
+          SHARD: ${{ matrix.shard }}
+          SIM_SCHEDULES: "200"
+        run: |
+          SIM_SCHEDULE_SEED=$(( (GITHUB_RUN_ID * 1000 + GITHUB_RUN_ATTEMPT) * 1000 + SHARD * SIM_SCHEDULES ))
+          export SIM_SCHEDULE_SEED
+          echo "SIM_SCHEDULE_SEED=$SIM_SCHEDULE_SEED SIM_SCHEDULES=$SIM_SCHEDULES"
+          cargo test --bin nanocached-node -- sim::schedules::schedules_from_the_environment --ignored --nocapture
