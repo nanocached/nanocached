@@ -2682,6 +2682,9 @@ pub(crate) struct SimGates {
     /// `run_decommission`: held at each key the drain owns, before it
     /// picks the entrant and reads the value.
     pub(crate) drain_send: Gate,
+    /// `run_migration`'s rollback: held after the marks are restored and
+    /// before the guard clears the slot.
+    pub(crate) rollback: Gate,
     /// `run_decommission`: how many times the drain paused because no
     /// heartbeat had been acknowledged for `DISCOVERY_SILENCE_LIMIT`.
     pub(crate) drain_pauses_for_silence: AtomicUsize,
@@ -2714,6 +2717,16 @@ pub(crate) enum Observed {
     },
     Rejoined,
     ConfirmedByFence,
+    WindowClosed {
+        joiner: String,
+    },
+    Lingering {
+        joiner: String,
+    },
+    RollbackStarted,
+    SlotDropped,
+    JoinFence(&'static str),
+    LeaveFence(&'static str),
 }
 
 #[cfg(test)]
@@ -4828,6 +4841,14 @@ async fn serve_connection(
                 // nothing.
                 #[cfg(test)]
                 let view_before = node_context.view();
+                #[cfg(test)]
+                let slot_joiner = node_context
+                    .active_migration
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .filter(|active| !active.remnant)
+                    .map(|active| active.joining_name.clone());
                 let migration_guard = match MigrationGuard::new(
                     Arc::clone(&node_context.active_migration),
                     joining_name.clone(),
@@ -4842,8 +4863,28 @@ async fn serve_connection(
                 ) {
                     MigrationOutcome::New { guard, restore } => {
                         #[cfg(test)]
-                        if node_context.view() != view_before {
-                            node_context.observe_view("reverted");
+                        let mut guard = guard;
+                        #[cfg(test)]
+                        {
+                            if node_context.view() != view_before {
+                                node_context.observe_view("reverted");
+                            }
+                            guard.observer = node_context.observer.clone();
+                            if let Some(joiner) = slot_joiner.filter(|joiner| {
+                                node_context
+                                    .active_migration
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .as_ref()
+                                    .is_some_and(|active| {
+                                        active
+                                            .lingering
+                                            .iter()
+                                            .any(|lingering| lingering.joining_name == *joiner)
+                                    })
+                            }) {
+                                node_context.observer.record(Observed::Lingering { joiner });
+                            }
                         }
                         // Issue #62: before the key snapshot below, so
                         // the restored copies are listed — and re-sent
@@ -5040,6 +5081,10 @@ async fn serve_connection(
                 flushed?;
                 match outcome {
                     JoinWindowClose::Closed | JoinWindowClose::NotMine => {
+                        #[cfg(test)]
+                        node_context.observer.record(Observed::WindowClosed {
+                            joiner: joining_name.clone(),
+                        });
                         write_response(&mut *stream, b"A\n").await?;
                     }
                     JoinWindowClose::NotYet => write_response(&mut *stream, b"N\n").await?,
@@ -6816,6 +6861,11 @@ fn take_abandoned_slot(
         }
         _ => return TakenSlot::NoMatch,
     }
+    #[cfg(test)]
+    {
+        node_context.observer.record(Observed::RollbackStarted);
+        node_context.observer.record(Observed::SlotDropped);
+    }
     TakenSlot::Completed(Box::new(
         take_slot_keeping_lingering(&mut slot)
             .expect("the matched arm above saw a `Some` completed slot"),
@@ -7513,6 +7563,8 @@ async fn register_with_discovery(
                                 && !node_context.gates.no_join_fence.load(Ordering::SeqCst);
                             if sending_join {
                                 node_context.join_fence.set(LEAVE_FENCE_HOLDING);
+                                #[cfg(test)]
+                                node_context.observer.record(Observed::JoinFence("holding"));
                                 tokio::spawn(hold_writes_until_old_owners_close(
                                     node_context.clone(),
                                     discovery_addr.clone(),
@@ -8991,6 +9043,8 @@ struct MigrationGuard {
     /// Set by `completed()` so `Drop` leaves the slot's completion info
     /// (stamped by `completed()` itself) intact instead of clearing it.
     completed: bool,
+    #[cfg(test)]
+    observer: Observer,
 }
 
 /// What `MigrationGuard::new` found when it tried to reserve `slot` for
@@ -9345,6 +9399,8 @@ impl MigrationGuard {
                 slot,
                 abort_requested,
                 completed: false,
+                #[cfg(test)]
+                observer: Observer::default(),
             },
             restore,
         }
@@ -9384,6 +9440,8 @@ impl MigrationGuard {
         self.abort_requested.store(true, Ordering::SeqCst);
         match slot.as_mut() {
             Some(active) if Arc::ptr_eq(&active.abort_requested, &self.abort_requested) => {
+                #[cfg(test)]
+                self.observer.record(Observed::RollbackStarted);
                 std::mem::take(&mut active.marked_keys)
             }
             _ => Vec::new(),
@@ -9445,6 +9503,8 @@ impl Drop for MigrationGuard {
         // zero, so setting it costs nothing.
         if let Some(taken) = take_slot_keeping_lingering(&mut slot) {
             taken.forward_revoked.store(true, Ordering::SeqCst);
+            #[cfg(test)]
+            self.observer.record(Observed::SlotDropped);
         }
     }
 }
@@ -9544,6 +9604,22 @@ async fn entries_to_send_count(
         tokio::task::yield_now().await;
     }
     count
+}
+
+async fn roll_back_join(
+    node_context: &NodeContext,
+    migration_guard: &MigrationGuard,
+    marked_this_run: Vec<Key>,
+) {
+    // One round trip for the lot: one per key kept the migration slot
+    // occupied for the whole restore.
+    let restore: Vec<Key> = marked_this_run
+        .into_iter()
+        .chain(migration_guard.take_join_marks())
+        .collect();
+    unmark_migrated_many(&node_context.request_tx, restore).await;
+    #[cfg(test)]
+    node_context.gates.rollback.wait().await;
 }
 
 /// Staged node join (generalized by client-side replication): triggered by an incoming `M`.
@@ -9711,13 +9787,7 @@ async fn run_migration(
         // races this key's peek is caught by the next iteration's drain,
         // which then lands after the stale key and wipes it.)
         if !drain_pending_clears(&node_context, &joining_addr, &mut stream).await {
-            // One round trip for the lot: one per key kept the migration slot
-            // occupied for the whole restore.
-            let restore: Vec<Key> = marked_this_run
-                .into_iter()
-                .chain(migration_guard.take_join_marks())
-                .collect();
-            unmark_migrated_many(&node_context.request_tx, restore).await;
+            roll_back_join(&node_context, &migration_guard, marked_this_run).await;
 
             return;
         }
@@ -9748,13 +9818,7 @@ async fn run_migration(
         .await;
 
         if !sent {
-            // One round trip for the lot: one per key kept the migration slot
-            // occupied for the whole restore.
-            let restore: Vec<Key> = marked_this_run
-                .into_iter()
-                .chain(migration_guard.take_join_marks())
-                .collect();
-            unmark_migrated_many(&node_context.request_tx, restore).await;
+            roll_back_join(&node_context, &migration_guard, marked_this_run).await;
 
             return;
         }
@@ -9782,25 +9846,13 @@ async fn run_migration(
     if !migration_guard.abort_requested.load(Ordering::SeqCst)
         && !drain_pending_clears(&node_context, &joining_addr, &mut stream).await
     {
-        // One round trip for the lot: one per key kept the migration slot
-        // occupied for the whole restore.
-        let restore: Vec<Key> = marked_this_run
-            .into_iter()
-            .chain(migration_guard.take_join_marks())
-            .collect();
-        unmark_migrated_many(&node_context.request_tx, restore).await;
+        roll_back_join(&node_context, &migration_guard, marked_this_run).await;
 
         return;
     }
 
     if migration_guard.abort_requested.load(Ordering::SeqCst) {
-        // One round trip for the lot: one per key kept the migration slot
-        // occupied for the whole restore.
-        let restore: Vec<Key> = marked_this_run
-            .into_iter()
-            .chain(migration_guard.take_join_marks())
-            .collect();
-        unmark_migrated_many(&node_context.request_tx, restore).await;
+        roll_back_join(&node_context, &migration_guard, marked_this_run).await;
 
         eprintln!("WARN migration to {joining_addr} cancelled by discovery; rolled back its marks");
 
@@ -11287,6 +11339,13 @@ async fn hold_writes_until_old_owners_close(node_context: NodeContext, discovery
     })
     .await;
     node_context.join_fence.set(LEAVE_FENCE_OPEN);
+    #[cfg(test)]
+    node_context
+        .observer
+        .record(Observed::JoinFence(match outcome {
+            Ok((closed, asked)) if closed == asked => "closed",
+            _ => "gave_up",
+        }));
     match outcome {
         Ok((closed, asked)) if closed == asked => {}
         Ok((closed, asked)) => eprintln!(
@@ -11348,6 +11407,10 @@ async fn fence_and_leave(
     let fence = &node_context.leave_fence;
     let hold_until = (Instant::now() + LEAVE_FENCE_HOLD).min(deadline.max(Instant::now()));
     fence.set(LEAVE_FENCE_HOLDING);
+    #[cfg(test)]
+    node_context
+        .observer
+        .record(Observed::LeaveFence("holding"));
     let flushed = tokio::select! {
         biased;
         _ = shutdown_requested(shutdown_rx) => false,
@@ -11375,6 +11438,10 @@ async fn fence_and_leave(
     };
     if !flushed {
         fence.set(LEAVE_FENCE_OPEN);
+        #[cfg(test)]
+        node_context
+            .observer
+            .record(Observed::LeaveFence("gave_up"));
         eprintln!(
             "WARN decommission: the forwards to the entrants were not drained (hold bound, \
              drain budget or a second shutdown signal); leaving with them still queued, and \
@@ -11395,6 +11462,8 @@ async fn fence_and_leave(
             () = tokio::time::sleep_until(hold_until) => {
                 // The leave is slow to be acknowledged: stop holding.
                 fence.set(LEAVE_FENCE_OPEN);
+                #[cfg(test)]
+                node_context.observer.record(Observed::LeaveFence("gave_up"));
                 leave.await
             }
         }
@@ -11403,6 +11472,8 @@ async fn fence_and_leave(
     };
     if taken.delisted() {
         fence.set(LEAVE_FENCE_LEFT);
+        #[cfg(test)]
+        node_context.observer.record(Observed::LeaveFence("left"));
     } else {
         // A discovery replica clients can reach may still list this node
         // (none took the leave, or one took the connection and did not
@@ -11410,6 +11481,8 @@ async fn fence_and_leave(
         // would send those clients back here with the same list. Serve
         // and forward as before the fence.
         fence.set(LEAVE_FENCE_OPEN);
+        #[cfg(test)]
+        node_context.observer.record(Observed::LeaveFence("listed"));
         eprintln!(
             "WARN decommission: {} discovery replica(s) acknowledged the leave and {} took \
              it without acknowledging; serving and forwarding writes for the rest of the budget",
