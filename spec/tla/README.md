@@ -34,6 +34,30 @@ its Spec column and fails when an outcome differs from the Expected column
 below, or when a configuration and this table do not match one to one. CI runs
 it on every push.
 
+## Trace validation
+
+`MembershipTrace.tla` checks a run of the code against `Membership.tla`. The
+tests in `src/sim/trace.rs` run a scenario on the simulation, record one
+key's events as the nodes, discovery and the client see them (copies of the
+key changing, members published and adopted, joins started, confirmed and
+abandoned, writes and where they were forwarded or mirrored, kills,
+silences), and ask TLC whether some behaviour of the model takes the same
+steps in the same order. A trace no behaviour explains fails the test with
+the first event left unexplained. The model closes a forwarding or mirroring
+window in a step the trace does not name, so a forward or mirror missing
+from the trace is explained by an early close; only one the model has
+already closed fails.
+
+```sh
+TLA2TOOLS=/path/to/tla2tools.jar \
+  cargo test --bin nanocached-node sim::trace:: -- --ignored
+```
+
+CI runs them on every push. Each scenario is aimed at a fix whose bug leaves a
+trace the model cannot explain: an abandoned joiner joining again with the
+copies of that attempt, a re-replication pass sending after its node was
+evicted, a write forwarded to a joiner after the join was confirmed.
+
 ## Configurations
 
 | Spec | Config | Expected | What it checks |
