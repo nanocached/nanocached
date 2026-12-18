@@ -48,7 +48,7 @@
 (*                 starts over as a new node.                             *)
 (*   Kill          the process ends.                                       *)
 (*                                                                         *)
-(* Left out: everything JoinHandoff.tla covers about the join's ordering   *)
+(* Left out: everything CopyLifecycle.tla covers about the join's ordering *)
 (* (a transfer copy read before a delete and landing after it, lagging     *)
 (* forwards, tombstones), the joiner holding client writes while members  *)
 (* confirm the join, decommission, lingering joiners,                     *)

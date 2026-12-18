@@ -1,14 +1,16 @@
-# TLA+ models of the join handoff and of membership
+# TLA+ models of a copy's lifecycle and of membership
 
-`JoinHandoff.tla` models one key during a staged join: the key's old owners,
-the joiner, one client writing one op at a time, the join's put-if-absent
-transfer and each old owner's forward queue to the joiner.
+`CopyLifecycle.tla` models one key while one membership change moves it, a
+join or a decommission: the key's old owners, the node it moves to, one client
+writing one op at a time, the join's put-if-absent transfer or the leaver's
+drain, each old owner's forward queue, the fences that hold client writes
+around the change, clears, tombstones, dead-copy marks and the sweep.
 
 `Membership.tla` models one key while the membership changes: discovery's
 published members and each node's own view of them, joins (with abandon and
 joining again), kills, heartbeat silences, evictions and nodes coming back, and
-the re-replication pass a survivor runs after a departure. It leaves the join's
-ordering to `JoinHandoff.tla`.
+the re-replication pass a survivor runs after a departure. It leaves the
+ordering of one change's copies and forwards to `CopyLifecycle.tla`.
 
 The header of each spec maps its actions to the code they stand for and lists
 what is left out. A run that finds no violation means only that this model,
@@ -22,7 +24,7 @@ TLC from the `tla2tools.jar` of the v1.7.4 release of tlaplus/tlaplus
 
 ```sh
 java -cp /path/to/tla2tools.jar tlc2.TLC -deadlock \
-  -metadir /tmp/tlc-meta -config fixed_r2.cfg JoinHandoff.tla
+  -metadir /tmp/tlc-meta -config copy_join_r2.cfg CopyLifecycle.tla
 ```
 
 `-deadlock` turns off the deadlock check: the model stops on purpose once the
@@ -62,13 +64,23 @@ evicted, a write forwarded to a joiner after the join was confirmed.
 
 | Spec | Config | Expected | What it checks |
 |---|---|---|---|
-| `JoinHandoff` | `fixed_r1`, `fixed_r2` | no violation | all fixes in, R = 1 and R = 2, ops start only before the promotion (their legs may land after it) |
-| `JoinHandoff` | `post_confirm_r1`, `post_confirm_r2` | no violation | the same, with writes by the old or the new list after the promotion |
-| `JoinHandoff` | `bug_no_delete_tombstone` | `TransferCopyNotStale` violated | a transfer copy read before a delete lands after the forwarded delete |
-| `JoinHandoff` | `bug_no_expiry_tombstone` | `TransferCopyNotStale` violated | the same with a touch to TTL 0 |
-| `JoinHandoff` | `bug_sweep_before_confirm` | `AbandonKeepsCopies` violated | a dead copy swept at completion, then the join abandoned |
-| `JoinHandoff` | `accepted_lagging_forward` | `JoinerHoldsFinalStrict` violated | accepted: a queued forward overwrites a newer direct write on the joiner |
-| `JoinHandoff` | `accepted_swallowed_replica_w` | `JoinerHoldsFinal` violated | accepted: a replica leg refused with W is dropped, and another old owner's older forward lands last |
+| `CopyLifecycle` | `copy_join_r1`, `copy_join_r2` | no violation | a join with all fixes in, R = 1 and R = 2, ops start only before the promotion (their legs may land after it) |
+| `CopyLifecycle` | `copy_join_writes_after_r1`, `copy_join_writes_after_r2` | no violation | the same, with writes by the old or the new list after the promotion |
+| `CopyLifecycle` | `copy_join_clear_r2` | no violation | the same with clears, before and after the promotion |
+| `CopyLifecycle` | `copy_join_lingering_r2` | no violation | the next join reaching the sources while the joiner's fence asks them to close |
+| `CopyLifecycle` | `copy_join_arrivals_r2` | no violation | a re-replication copy reaching a displaced source that held nothing, during the join or its rollback |
+| `CopyLifecycle` | `copy_leave_r2` | no violation | a decommission with all fixes in, the leaver possibly evicted mid-drain |
+| `CopyLifecycle` | `copy_bug_no_delete_tombstone` | `TransferCopyNotStale` violated | a transfer copy read before a delete lands after the forwarded delete |
+| `CopyLifecycle` | `copy_bug_no_expiry_tombstone` | `TransferCopyNotStale` violated | the same with a touch to TTL 0 |
+| `CopyLifecycle` | `copy_bug_sweep_before_confirm` | `AbandonKeepsCopies` violated | a dead copy swept at completion, then the join abandoned |
+| `CopyLifecycle` | `copy_bug_clear_not_forwarded` | `TargetHoldsFinal` violated | a clear taken during the transfer goes only on the transfer's stream, and a write forwarded before it lands on the joiner after it |
+| `CopyLifecycle` | `copy_bug_k_lingering` | `TargetHoldsFinal` violated | a source that the next join made keep the joiner as a lingering one answers its K at once, and a write still queued replaces a newer one made on the joiner |
+| `CopyLifecycle` | `copy_bug_mark_after_rollback` | `AbandonKeepsCopies` violated | a copy arriving during a rollback is marked after the marks were restored, and the sweep removes it |
+| `CopyLifecycle` | `copy_bug_drain_after_eviction` | `TargetHoldsFinal` violated | the drain goes on after discovery evicted the leaver and replaces a write made on the new owners |
+| `CopyLifecycle` | `copy_accepted_fence_gives_up` | `TargetHoldsFinalStrict` violated | accepted: the join fence gives up after 2 s and a queued forward replaces a newer write on the joiner |
+| `CopyLifecycle` | `copy_accepted_swallowed_replica_w` | `TargetHoldsFinal` violated | accepted: a write by the old list after the promotion has its leg refused with W by the displaced source and dropped, so the joiner misses it |
+| `CopyLifecycle` | `copy_overtaken_forwards` | `WithOvertakenForwards` violated | not listed as accepted: one source's older forward lands on the joiner after another source's newer one, and the first source, having closed its window, forwards nothing newer |
+| `CopyLifecycle` | `copy_stale_drain_copies` | `WithStaleDrainCopies` violated | not listed as accepted: the drain reads a copy, the leaver forwards a newer write, and the drain's plain write lands after it |
 | `Membership` | `membership_fixed` | no violation | all fixes in: 3 members and a joiner, R = 2, up to 2 writes and 3 membership changes |
 | `Membership` | `membership_bug_rejoin_keeps_copies` | `OwnersNotStale` violated | a joiner whose join was abandoned joins again with what that attempt handed it, and the put-if-absent transfer leaves the older copy |
 | `Membership` | `membership_bug_pass_after_eviction` | `OwnersNotStale` violated | a re-replication pass keeps sending after discovery evicted its node, and brings back a key deleted on the remaining owner |
