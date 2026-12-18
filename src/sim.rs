@@ -160,6 +160,9 @@ enum Step {
         node: String,
         line: String,
     },
+    Clear {
+        to: Vec<String>,
+    },
     Kill(String),
     Silence(String),
     Heard(String),
