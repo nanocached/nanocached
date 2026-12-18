@@ -36,7 +36,7 @@ test goes into the cheapest layer that can show the bug.
 - A bug in a pure function: a unit test next to it; a property test when
   the property should hold for generated inputs of any size; a Kani harness
   when it should hold for every input within a small bound.
-- A new protocol state or transition around a join: the TLA+ model, with a
-  configuration that shows the invariant broken without the fix
-  (`JoinHandoff.tla` for the order of one join's transfer and forwards,
-  `Membership.tla` for what happens across membership changes).
+- A new protocol state or transition around a join or a decommission: the
+  TLA+ model, with a configuration that shows the invariant broken without
+  the fix (`CopyLifecycle.tla` for the order of one change's copies and
+  forwards, `Membership.tla` for what happens across membership changes).
