@@ -50,6 +50,14 @@ window in a step the trace does not name, so a forward or mirror missing
 from the trace is explained by an early close; only one the model has
 already closed fails.
 
+`CopyLifecycleTrace.tla` does the same against `CopyLifecycle.tla` for a run
+in which one join or one decommission moves the key. Its traces hold only
+the key's old owners and the node it moves to, and add the client's clears,
+a source answering the joiner's `K`, a source keeping the joiner as a
+lingering one, the join and leave fences, and a join's rollback. A trace
+ends only once no forward or replayed clear is still queued in the model,
+so a forward the code never delivers fails at the end of the trace.
+
 ```sh
 TLA2TOOLS=/path/to/tla2tools.jar \
   cargo test --bin nanocached-node sim::trace:: -- --ignored
@@ -58,7 +66,10 @@ TLA2TOOLS=/path/to/tla2tools.jar \
 CI runs them on every push. Each scenario is aimed at a fix whose bug leaves a
 trace the model cannot explain: an abandoned joiner joining again with the
 copies of that attempt, a re-replication pass sending after its node was
-evicted, a write forwarded to a joiner after the join was confirmed.
+evicted, a write forwarded to a joiner after the join was confirmed, a clear
+taken during a transfer not forwarded behind the writes before it, a lingering
+joiner's `K` answered before its queue drained, a drain sending after its
+leaver was evicted, and a copy arriving during a rollback being marked.
 
 ## Configurations
 
