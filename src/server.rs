@@ -2713,6 +2713,7 @@ pub(crate) enum Observed {
         mirrors: Vec<String>,
     },
     Rejoined,
+    ConfirmedByFence,
 }
 
 #[cfg(test)]
@@ -11234,6 +11235,8 @@ async fn close_join_window(
         }
     };
     if let Some(marked_len) = confirmed {
+        #[cfg(test)]
+        node_context.observer.record(Observed::ConfirmedByFence);
         println!(
             "INFO join of {joining_name} confirmed by discovery at {} (asked by the joiner's \
              fence); {marked_len} dead copies released to the sweep",

@@ -145,6 +145,25 @@ fn start_discovery_with(
 enum Event {
     Node(String, Observed),
     Discovery(discovery::Observed),
+    Harness(Step),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Step {
+    Start,
+    Write {
+        delete: bool,
+        value: String,
+        to: Vec<String>,
+    },
+    Reply {
+        node: String,
+        line: String,
+    },
+    Kill(String),
+    Silence(String),
+    Heard(String),
+    End,
 }
 
 impl Event {
@@ -203,6 +222,10 @@ impl Events {
 
     fn take(&self) -> Vec<Event> {
         std::mem::take(&mut self.0.lock().unwrap())
+    }
+
+    fn step(&self, step: Step) {
+        self.push(Event::Harness(step));
     }
 }
 
@@ -2290,241 +2313,6 @@ async fn scenario_1276() -> EvictedReturnOutcome {
     nb.abort();
     nc.abort();
     out
-}
-
-struct Recorded {
-    events: Vec<Event>,
-    key: String,
-    displaced: String,
-    silenced: String,
-    promoted: String,
-    address: std::collections::HashMap<String, String>,
-}
-
-async fn recorded_join_and_eviction() -> Recorded {
-    use crate::hash_ring::HashRing;
-    use crate::key::Key;
-
-    let names = ["node-a", "node-b", "node-c", "node-d"];
-    let owners = |members: &[&str], key: &str| -> Vec<String> {
-        HashRing::new(members.iter().map(|n| n.to_string()).collect())
-            .owners(&Key::unnamespaced(Bytes::from(key.to_string())), 2)
-            .into_iter()
-            .map(str::to_string)
-            .collect()
-    };
-    let key = (0..)
-        .map(|i| format!("k{i}"))
-        .find(|key| {
-            let after = owners(&names, key);
-            after.contains(&"node-d".to_string()) && owners(&names[..3], key) != after
-        })
-        .unwrap();
-    let before = owners(&names[..3], &key);
-    let after = owners(&names, &key);
-    let displaced = before.iter().find(|n| !after.contains(n)).unwrap().clone();
-    let silenced = after.iter().find(|n| *n != "node-d").unwrap().clone();
-    let survivors: Vec<&str> = names.into_iter().filter(|n| *n != silenced).collect();
-    let promoted = owners(&survivors, &key)
-        .into_iter()
-        .find(|n| !after.contains(n))
-        .unwrap();
-
-    let events = Events::default();
-    let mut dp = Port::reserve();
-    let dport = dp.number;
-    let _disc = start_discovery_with(
-        &mut dp,
-        Duration::from_secs(15),
-        Duration::from_secs(15),
-        events.discovery(),
-    );
-    settle().await;
-    let mut client = Client::new();
-    let mut ports = Vec::new();
-    let mut nodes: Vec<Node> = Vec::new();
-    let index = |name: &str| names.iter().position(|n| *n == name).unwrap();
-    for (i, name) in names.iter().enumerate() {
-        if *name == "node-d" {
-            nodes[index(&displaced)].gates.transfer.hold();
-        }
-        let mut port = Port::reserve();
-        ports.push(port.number);
-        nodes.push(start_node_gated(
-            &mut port,
-            &[dport],
-            Some(name),
-            Arc::new(SimGates::default()),
-            events.node(name, &[&key]),
-        ));
-        run_for(Duration::from_secs(25)).await;
-        if *name == "node-d" {
-            for owner in &before {
-                assert_eq!(client.set(ports[index(owner)], &key, "v2").await, "S");
-            }
-            nodes[index(&displaced)].gates.transfer.release();
-        }
-        run_until_members(dport, i + 1).await;
-        if i == 2 {
-            for owner in &before {
-                assert_eq!(client.set(ports[index(owner)], &key, "v1").await, "S");
-            }
-            run_for(Duration::from_secs(70)).await;
-        }
-    }
-    run_for(Duration::from_secs(70)).await;
-    nodes[index(&silenced)].gates.heartbeat.hold();
-    run_until_members(dport, 3).await;
-    run_for(Duration::from_secs(10)).await;
-    for owner in ["node-d", promoted.as_str()] {
-        assert_eq!(client.set(ports[index(owner)], &key, "v3").await, "S");
-    }
-    run_for(Duration::from_secs(70)).await;
-    nodes[index(&silenced)].gates.heartbeat.release();
-    run_until_members(dport, 4).await;
-    run_for(Duration::from_secs(30)).await;
-    Recorded {
-        events: events.take(),
-        key,
-        displaced,
-        silenced,
-        promoted,
-        address: names
-            .iter()
-            .zip(&ports)
-            .map(|(name, port)| (name.to_string(), format!("127.0.0.1:{port}")))
-            .collect(),
-    }
-}
-
-#[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn nodes_and_discovery_record_a_join_and_an_eviction_in_order() {
-    let _spin = spin();
-    let Recorded {
-        events,
-        key,
-        displaced,
-        silenced,
-        promoted,
-        address,
-    } = recorded_join_and_eviction().await;
-    let key = Bytes::from(key);
-    let copy = |node: &str, cause: &str, value: Option<&str>, marked: bool| {
-        let (node, cause, key) = (node.to_string(), cause.to_string(), key.clone());
-        let value = value.map(|v| Bytes::from(v.to_string()));
-        move |event: &Event| {
-            *event
-                == Event::Node(
-                    node.clone(),
-                    Observed::Copy {
-                        key: key.clone(),
-                        cause: cause.clone(),
-                        value: value.clone(),
-                        marked,
-                    },
-                )
-        }
-    };
-    let published = |cause: &'static str, without: Option<&str>| {
-        let members: Vec<String> = ["node-a", "node-b", "node-c", "node-d"]
-            .into_iter()
-            .filter(|n| Some(*n) != without)
-            .map(str::to_string)
-            .collect();
-        move |event: &Event| {
-            *event
-                == Event::Discovery(discovery::Observed::Published {
-                    cause,
-                    members: members.clone(),
-                })
-        }
-    };
-    let routed = |node: Option<&str>, forwards: Vec<&str>, mirrors: Vec<&str>| {
-        let node = node.map(str::to_string);
-        let forwards: Vec<String> = forwards.iter().map(|n| address[*n].clone()).collect();
-        let mirrors: Vec<String> = mirrors.iter().map(|n| address[*n].clone()).collect();
-        let key = key.clone();
-        move |event: &Event| {
-            matches!(event, Event::Node(at, Observed::Routed { key: k, forwards: f, mirrors: m })
-                if node.as_ref().is_none_or(|node| node == at)
-                    && *k == key && *f == forwards && *m == mirrors)
-        }
-    };
-    type Expected<'a> = (&'a str, Box<dyn Fn(&Event) -> bool + 'a>);
-    let expected: Vec<Expected> = vec![
-        (
-            "join started",
-            Box::new(|e: &Event| {
-                *e == Event::Discovery(discovery::Observed::JoinStarted {
-                    joiner: "node-d".to_string(),
-                })
-            }),
-        ),
-        (
-            "transfer",
-            Box::new(copy("node-d", "HandoffSet", Some("v1"), false)),
-        ),
-        (
-            "write forwarded to the joiner",
-            Box::new(routed(None, vec!["node-d"], vec![])),
-        ),
-        (
-            "forwarded copy",
-            Box::new(copy("node-d", "HandoffSet", Some("v2"), false)),
-        ),
-        (
-            "source marked",
-            Box::new(copy(&displaced, "MarkMigrated", Some("v2"), true)),
-        ),
-        ("promoted", Box::new(published("promoted", None))),
-        ("swept", Box::new(copy(&displaced, "Sweep", None, false))),
-        ("evicted", Box::new(published("evicted", Some(&silenced)))),
-        (
-            "pass",
-            Box::new(copy(&promoted, "HandoffSet", Some("v2"), false)),
-        ),
-        (
-            "write mirrored",
-            Box::new(routed(Some("node-d"), vec![], vec![&promoted])),
-        ),
-        (
-            "mirrored copy",
-            Box::new(copy(&promoted, "HandoffSet", Some("v3"), false)),
-        ),
-        (
-            "rejoined",
-            Box::new(|e: &Event| *e == Event::Node(silenced.clone(), Observed::Rejoined)),
-        ),
-        (
-            "cleared",
-            Box::new(copy(&silenced, "ClearAll", None, false)),
-        ),
-    ];
-    let mut rest = events.iter();
-    for (what, matches) in &expected {
-        assert!(
-            rest.any(matches),
-            "{what}: missing or out of order in {events:#?}"
-        );
-    }
-    for (at, event) in events.iter().enumerate() {
-        if let Event::Node(
-            _,
-            Observed::View {
-                cause: "adopted",
-                members,
-            },
-        ) = event
-        {
-            assert!(
-                events[..at].iter().any(|e| matches!(
-                    e,
-                    Event::Discovery(discovery::Observed::Published { members: m, .. }) if m == members
-                )),
-                "{event:?} before discovery published it: {events:#?}"
-            );
-        }
-    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -5602,3 +5390,4 @@ async fn a_drain_held_through_the_silence_does_not_go_on_after_a_restarted_disco
 }
 
 mod schedules;
+mod trace;

@@ -19,18 +19,24 @@
 (*                 joiner whose earlier attempt was abandoned clears its  *)
 (*                 cache first (CLEAR_ON_REJOIN).                          *)
 (*   Transfer      run_migration: a put-if-absent copy from one source;   *)
-(*                 a displaced source marks its copy dead.                *)
+(*                 a displaced source marks its copy dead, and the source *)
+(*                 takes the members with the joiner as its own view.     *)
 (*   Promote       discovery adds the joiner to the published members.    *)
 (*   Abandon       the join is given up (migration timeout, the joiner's  *)
 (*                 connection, a source evicted): marks restored,         *)
-(*                 forwards stopped.                                       *)
-(*   Adopt         a node takes the members from a heartbeat ack. A       *)
+(*                 forwards stopped, the sources' views put back.         *)
+(*   Adopt         a node takes the members from a heartbeat ack, unless  *)
+(*                 it forwards for a join still in progress. A            *)
 (*                 joiner appearing confirms its join (dead copies are    *)
 (*                 swept, and the forward stops if the join displaced an  *)
 (*                 owner: the join fence); a member gone starts the       *)
 (*                 re-replication pass on the highest-ranked surviving    *)
 (*                 old owner, and that node mirrors the client writes it  *)
 (*                 accepts to the promoted owners until the window closes.*)
+(*   Confirm       close_join_window: the promoted joiner's fence asks a  *)
+(*                 member (K) to close its window, and the member         *)
+(*                 confirms the join as Adopt would, before it adopts the *)
+(*                 members.                                               *)
 (*   PassSend      run_rereplication: a put-if-absent copy to a promoted  *)
 (*                 owner. With PASS_STOPS_ON_SILENCE a node discovery may *)
 (*                 have evicted sends nothing (the code stops after 12 s  *)
@@ -44,8 +50,8 @@
 (*                                                                         *)
 (* Left out: everything JoinHandoff.tla covers about the join's ordering   *)
 (* (a transfer copy read before a delete and landing after it, lagging     *)
-(* forwards, tombstones), the join fence (the joiner holding client writes *)
-(* while members confirm the join), decommission, lingering joiners,       *)
+(* forwards, tombstones), the joiner holding client writes while members  *)
+(* confirm the join, decommission, lingering joiners,                     *)
 (* clears, TTLs, the ownership reclaim pass, discovery replicas, and a     *)
 (* write whose owner is down when it starts (a client starts a write only  *)
 (* when every owner on its list is running).                               *)
@@ -303,8 +309,9 @@ Transfer(s) ==
                                 ELSE revived
     /\ marked' = [marked EXCEPT ![s] =
                     store[s] /= Absent /\ s \notin Owners(ring \cup {joiner})]
+    /\ view' = [view EXCEPT ![s] = ring \cup {joiner}]
     /\ xfer' = xfer \ {s}
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, fwd, pass,
+    /\ UNCHANGED <<members, evicted, alive, contact, status, fwd, pass,
                  mirror, joiner, ring, cview, ops, legs, sent, cur, final,
                  swallowed, orphaned, leftover, changes, untimed, overlapped>>
 
@@ -329,6 +336,9 @@ AbandonEffects ==
     /\ leftover' = [s \in Nodes |->
                       IF fwd[s] = joiner THEN FALSE ELSE leftover[s]]
     /\ fwd' = [s \in Nodes |-> IF fwd[s] = joiner THEN None ELSE fwd[s]]
+    /\ view' = [s \in Nodes |->
+                  IF s \in ring /\ view[s] = ring \cup {joiner} THEN ring
+                  ELSE view[s]]
     /\ joiner' = None
     /\ ring' = {}
     /\ xfer' = {}
@@ -337,7 +347,7 @@ Abandon ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ joiner /= None
     /\ AbandonEffects
-    /\ UNCHANGED <<members, evicted, alive, contact, view, store, pass,
+    /\ UNCHANGED <<members, evicted, alive, contact, store, pass,
                  mirror, cview, ops, legs, sent, cur, final, swallowed,
                  orphaned, revived, changes, overlapped>>
 
@@ -347,7 +357,8 @@ Adopt(n) ==
     /\ alive[n] /\ contact[n]
     /\ status[n] = "member"
     /\ n \in members
-    /\ view[n] /= members
+    /\ ~(joiner /= None /\ fwd[n] = joiner)
+    /\ view[n] /= members \/ fwd[n] \in members
     /\ LET old       == view[n]
            confirms  == fwd[n] /= None /\ fwd[n] \in members
            survivors == Owners(old) \cap members
@@ -371,6 +382,18 @@ Adopt(n) ==
                  xfer, cview, ops, legs, sent, cur, final, swallowed,
                  orphaned, leftover, changes, overlapped>>
 
+Confirm(n) ==
+    /\ untimed' = (untimed \/ ~Landed)
+    /\ alive[n]
+    /\ fwd[n] /= None /\ fwd[n] \in members
+    /\ fwd' = IF Cardinality(members) > R THEN [fwd EXCEPT ![n] = None] ELSE fwd
+    /\ store' = IF marked[n] THEN [store EXCEPT ![n] = Absent] ELSE store
+    /\ marked' = [marked EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<members, evicted, alive, contact, status, view, pass,
+                 mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
+                 final, swallowed, orphaned, leftover, revived, changes,
+                 overlapped>>
+
 PassSend(n, t) ==
     /\ t \in pass[n]
     /\ alive[n]
@@ -392,6 +415,7 @@ PassSend(n, t) ==
 CloseForward(n) ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ fwd[n] \in members
+    /\ Cardinality(members) <= R
     /\ view[n] = members
     /\ cview = members
     /\ fwd' = [fwd EXCEPT ![n] = None]
@@ -445,8 +469,9 @@ Evict(n) ==
     /\ evicted' = evicted \cup {n}
     /\ IF joiner /= None /\ n \in ring
          THEN AbandonEffects
-         ELSE UNCHANGED <<status, marked, leftover, fwd, joiner, ring, xfer>>
-    /\ UNCHANGED <<alive, contact, view, store, pass, mirror, cview, ops,
+         ELSE UNCHANGED <<status, marked, leftover, fwd, view, joiner, ring,
+                          xfer>>
+    /\ UNCHANGED <<alive, contact, store, pass, mirror, cview, ops,
                  legs, sent, cur, final, swallowed, orphaned, revived,
                  changes, overlapped>>
 
@@ -476,7 +501,8 @@ Next ==
     \/ \E j \in Nodes : StartJoin(j)
     \/ \E s \in Nodes : Transfer(s)
     \/ Promote \/ Abandon
-    \/ \E n \in Nodes : Adopt(n) \/ CloseMirror(n) \/ CloseForward(n)
+    \/ \E n \in Nodes : Adopt(n) \/ Confirm(n) \/ CloseMirror(n)
+                        \/ CloseForward(n)
                         \/ Silence(n) \/ Kill(n)
                         \/ Evict(n) \/ Resume(n)
     \/ \E n, t \in Nodes : PassSend(n, t)

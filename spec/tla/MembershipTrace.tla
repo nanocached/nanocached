@@ -1,0 +1,168 @@
+-------------------------- MODULE MembershipTrace --------------------------
+(***************************************************************************)
+(* Checks a trace the simulation (src/sim/trace.rs) recorded for one key  *)
+(* against Membership.tla: TLC looks for a behaviour of the model that    *)
+(* explains every event in the order the trace has them.                  *)
+(*                                                                        *)
+(* Each record of Trace names its event in the field ev:                  *)
+(*                                                                        *)
+(*   write    the client starts a write (kind, val) to the nodes in to:   *)
+(*            StartOp, after a Refresh if the model's list is older.      *)
+(*   reply    node answered a leg (ok: TRUE for S, FALSE for W).          *)
+(*   copy     node's copy of the key changed to val (Absent when gone)    *)
+(*            with the dead-copy mark marked.                             *)
+(*   routed   node served a write and forwarded it to forwards and        *)
+(*            mirrored it to mirrors: they must be fwd and mirror. The    *)
+(*            model closes a window in a step the trace does not name, so *)
+(*            a window missing here is explained by an early close; one   *)
+(*            the model has closed is not.                                *)
+(*   adopted  node adopted members from a heartbeat ack: Adopt, or        *)
+(*            nothing when its view is already those members and it has   *)
+(*            no join to confirm.                                         *)
+(*   published discovery published members: Promote, Evict or nothing.    *)
+(*   started  discovery started node's join: StartJoin.                   *)
+(*   abandoned discovery gave up node's join: Abandon.                    *)
+(*   confirmed the promoted joiner's fence had node confirm the join:     *)
+(*            Confirm, or nothing for a node that does not forward the    *)
+(*            key.                                                        *)
+(*   rejoined node starts over as a new node, its cache cleared.          *)
+(*   kill, silence, heard  the harness ended node's process, held its     *)
+(*            heartbeats, or let them through again: Kill, Silence,       *)
+(*            Resume.                                                     *)
+(*   end      the trace is over: every change the model made to a copy    *)
+(*            was observed.                                               *)
+(*                                                                        *)
+(* Between events the model may take the steps the trace does not name    *)
+(* (a leg applied, a transfer or re-replication send, a refresh, a        *)
+(* window closing). Every change such a step, or a named one, makes to a  *)
+(* node's copy is owed to that node, in order, and a copy event must pay  *)
+(* the oldest change owed to its node. A node's copies change in the      *)
+(* order the node made them, but a write forwarded or mirrored to another *)
+(* node lands there after the writing node's own copy, while the model    *)
+(* writes both in one step.                                               *)
+(*                                                                        *)
+(* An abandoned joiner clears its cache right before it asks to join      *)
+(* again, so its clear is observed before discovery starts the join; the  *)
+(* model clears inside StartJoin. Such a clear is paid by taking          *)
+(* StartJoin then, and the started event that follows only checks it.     *)
+(*                                                                        *)
+(* The configuration declares INVARIANT Unfinished: TLC reports it        *)
+(* violated when a behaviour explains the whole trace (accepted), and     *)
+(* finds no error when none does (the code diverged from the model).      *)
+(***************************************************************************)
+EXTENDS Membership, TLC
+
+CONSTANT Trace
+
+VARIABLES pos, owed
+
+traceVars == <<vars, pos, owed>>
+
+Changed(n) == store'[n] /= store[n] \/ marked'[n] /= marked[n]
+
+Owe(paid) ==
+    owed' = [m \in Nodes |->
+               IF Changed(m) /\ m /= paid
+                 THEN Append(owed[m], [val |-> store'[m], marked |-> marked'[m]])
+                 ELSE owed[m]]
+
+Unnamed ==
+    \/ \E n \in Nodes : ApplyLeg(n) \/ CloseForward(n) \/ CloseMirror(n)
+    \/ \E s \in Nodes : Transfer(s)
+    \/ \E n, t \in Nodes : PassSend(n, t)
+    \/ Refresh
+
+Check == UNCHANGED <<vars, owed>>
+
+Furthest ==
+    pos <= TLCGet(1) \/ (TLCSet(1, pos) /\ PrintT(<<"explained up to", pos - 1>>))
+
+TraceInit ==
+    /\ Init
+    /\ pos = 1
+    /\ owed = [n \in Nodes |-> <<>>]
+    /\ TLCSet(1, 1)
+
+Silent ==
+    /\ pos <= Len(Trace)
+    /\ Unnamed
+    /\ Owe("none")
+    /\ UNCHANGED pos
+
+Explain(e) ==
+    CASE e.ev = "write" ->
+           /\ \E k \in Kinds : StartOp(k)
+           /\ cur'.kind = e.kind /\ cur'.val = e.val
+           /\ legs' = e.to
+           /\ UNCHANGED owed
+      [] e.ev = "reply" ->
+           /\ e.node \notin legs
+           /\ e.ok \/ cview = members
+           /\ Check
+      [] e.ev = "copy" ->
+           \/ /\ owed[e.node] /= <<>>
+              /\ Head(owed[e.node]) = [val |-> e.val, marked |-> e.marked]
+              /\ owed' = [owed EXCEPT ![e.node] = Tail(@)]
+              /\ UNCHANGED vars
+           \/ /\ owed[e.node] = <<>>
+              /\ status[e.node] = "abandoned"
+              /\ StartJoin(e.node)
+              /\ store'[e.node] = e.val /\ marked'[e.node] = e.marked
+              /\ Owe(e.node)
+      [] e.ev = "routed" ->
+           /\ {fwd[e.node]} \ {None} = e.forwards
+           /\ mirror[e.node] = e.mirrors
+           /\ Check
+      [] e.ev = "adopted" ->
+           \/ /\ Adopt(e.node)
+              /\ members = e.members
+              /\ Owe("none")
+           \/ /\ view[e.node] = e.members
+              /\ fwd[e.node] \notin members
+              /\ Check
+      [] e.ev = "published" ->
+           \/ /\ members = e.members
+              /\ Check
+           \/ /\ Promote
+              /\ members' = e.members
+              /\ Owe("none")
+           \/ /\ \E n \in Nodes : Evict(n)
+              /\ members' = e.members
+              /\ Owe("none")
+      [] e.ev = "started" ->
+           \/ /\ StartJoin(e.node)
+              /\ Owe("none")
+           \/ /\ joiner = e.node
+              /\ Check
+      [] e.ev = "abandoned" ->
+           \/ /\ joiner = e.node
+              /\ Abandon
+              /\ Owe("none")
+           \/ /\ joiner = None
+              /\ status[e.node] = "abandoned"
+              /\ Check
+      [] e.ev = "confirmed" ->
+           \/ Confirm(e.node) /\ Owe("none")
+           \/ fwd[e.node] = None /\ Check
+      [] e.ev = "rejoined" ->
+           /\ status[e.node] \in {"out", "abandoned"}
+           /\ Check
+      [] e.ev = "kill" -> Kill(e.node) /\ Owe("none")
+      [] e.ev = "silence" -> Silence(e.node) /\ Owe("none")
+      [] e.ev = "heard" -> Resume(e.node) /\ Owe("none")
+      [] e.ev = "end" ->
+           /\ \A n \in Nodes : owed[n] = <<>>
+           /\ Check
+
+Named ==
+    /\ pos <= Len(Trace)
+    /\ Explain(Trace[pos])
+    /\ pos' = pos + 1
+
+TraceNext == Silent \/ Named
+
+TraceSpec == TraceInit /\ [][TraceNext]_traceVars
+
+Unfinished == pos <= Len(Trace)
+
+=============================================================================
