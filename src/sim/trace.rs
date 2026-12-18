@@ -94,7 +94,16 @@ fn tla_trace(recording: &Recording) -> TlaTrace {
                 model[node],
                 names(members)
             ),
-            Event::Node(_, Observed::View { .. }) => continue,
+            Event::Node(
+                _,
+                Observed::View { .. }
+                | Observed::WindowClosed { .. }
+                | Observed::Lingering { .. }
+                | Observed::RollbackStarted
+                | Observed::SlotDropped
+                | Observed::JoinFence(_)
+                | Observed::LeaveFence(_),
+            ) => continue,
             Event::Node(
                 node,
                 Observed::Routed {
