@@ -2934,6 +2934,133 @@ async fn an_eviction_before_a_join_is_promoted_does_not_sweep_the_keys_the_sourc
     );
 }
 
+/// What one run of the #2442 scenario saw.
+#[derive(Debug)]
+struct UnconfirmedJoinRefusalOutcome {
+    /// Keys D takes from neither A nor anyone A stands in for: A owns them
+    /// in neither {A, B, C} nor {A, B, C, D}, and D owns them in the latter.
+    not_a_keys: usize,
+    /// Of those, the deletes A answered other than `W`.
+    not_a_accepted: usize,
+    /// Keys D takes from A.
+    a_keys: usize,
+    /// Of those, the reads A answered other than with the value: A refused
+    /// a key it is the listed owner for in D's place.
+    a_refused: usize,
+}
+
+/// #2442: while A's handoff to D is complete but the join unconfirmed, A
+/// serves the keys D took from it, since no client can route to D yet. It
+/// must still refuse the keys it never owned: a client with an old list
+/// that sends A a delete it does not own takes an `N` for an acknowledgement
+/// and never retries on the real owner. C's transfer is held so the join
+/// stays unconfirmed.
+async fn scenario_unconfirmed_join_refusal() -> UnconfirmedJoinRefusalOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc, mut pd) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let (dport, a, b, c) = (dp.number, pa.number, pb.number, pc.number);
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(25)).await;
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_for(Duration::from_secs(25)).await;
+    let roster3 = roster(dport).await;
+    assert_eq!(roster3.len(), 3, "A, B and C are members: {roster3:?}");
+    let names = [
+        name_at(&roster3, a),
+        name_at(&roster3, b),
+        name_at(&roster3, c),
+    ];
+    let ring3 = HashRing::new(names.to_vec());
+    let ports = [a, b, c];
+    let keys: Vec<String> = (0..300).map(|i| format!("u{i}")).collect();
+    for key in &keys {
+        for owner in ring3.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2) {
+            let port = ports[names.iter().position(|n| n == owner).unwrap()];
+            assert_eq!(client.set(port, key, "v1").await, "S", "{key} on {owner}");
+        }
+    }
+    run_for(Duration::from_secs(70)).await;
+
+    nc.gates.transfer.hold();
+    let nd = start_node(&mut pd, dport, Some("node-d"));
+    run_for(Duration::from_secs(10)).await;
+    assert_eq!(
+        roster(dport).await.len(),
+        3,
+        "D is not promoted while C's transfer is held"
+    );
+    let name_d = "node-d".to_string();
+    let ring4 = HashRing::new(vec![
+        names[0].clone(),
+        names[1].clone(),
+        names[2].clone(),
+        name_d.clone(),
+    ]);
+    let mut out = UnconfirmedJoinRefusalOutcome {
+        not_a_keys: 0,
+        not_a_accepted: 0,
+        a_keys: 0,
+        a_refused: 0,
+    };
+    for key in &keys {
+        let k = Key::unnamespaced(Bytes::from(key.clone()));
+        let before = ring3.owners(&k, 2);
+        let after = ring4.owners(&k, 2);
+        if !after.contains(&name_d.as_str()) {
+            continue;
+        }
+        if before.contains(&names[0].as_str()) && !after.contains(&names[0].as_str()) {
+            out.a_keys += 1;
+            if client.value(a, key).await.as_deref() != Some("v1") {
+                out.a_refused += 1;
+            }
+        } else if !before.contains(&names[0].as_str()) && !after.contains(&names[0].as_str()) {
+            out.not_a_keys += 1;
+            if client.delete(a, key).await != "W" {
+                out.not_a_accepted += 1;
+            }
+        }
+    }
+    nc.gates.transfer.release();
+    disc.abort();
+    for node in [na, nb, nc, nd] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_node_does_not_serve_keys_it_never_owned_while_a_join_is_unconfirmed() {
+    let _spin = spin();
+    let out = scenario_unconfirmed_join_refusal().await;
+    eprintln!("{out:?}");
+    assert!(
+        out.not_a_keys > 0 && out.a_keys > 0,
+        "nothing to check: {out:?}"
+    );
+    assert_eq!(
+        out.not_a_accepted, 0,
+        "a node answered a delete for a key it never owned: {out:?}"
+    );
+    assert_eq!(
+        out.a_refused, 0,
+        "a node refused a key the unconfirmed join took from it: {out:?}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // A node asked to leave while another node's join is still pending.
 // ---------------------------------------------------------------------
