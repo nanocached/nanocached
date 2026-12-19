@@ -719,6 +719,79 @@ async fn a_joiner_that_left_within_a_heartbeat_is_no_longer_forwarded_to() {
     assert_eq!(attempts, 0, "the sender kept dialling the departed joiner");
 }
 
+/// What one run of the lingering-across-a-departed-joiner scenario saw.
+#[derive(Debug)]
+struct LingeringOutcome {
+    accepted: usize,
+    b_lacks: usize,
+}
+
+/// A slot dropped because its joiner left before the sender saw it in a
+/// roster (#571) must keep the forwarding window of the joiner before it.
+/// B joins A; while A's window for B is open, C joins, is promoted and
+/// leaves within a heartbeat, so A drops C's slot. Writes a client sends A
+/// alone after that must still reach B, which owns every key with R=2.
+async fn scenario_lingering_after_a_departed_joiner() -> LingeringOutcome {
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc) = (Port::reserve(), Port::reserve(), Port::reserve());
+    let (dport, a, b) = (dp.number, pa.number, pb.number);
+    let d = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(10)).await;
+    assert_eq!(roster(dport).await.len(), 2, "A and B are members");
+
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    let mut waited = Duration::ZERO;
+    while roster(dport).await.len() < 3 {
+        assert!(waited < Duration::from_secs(30), "C was never promoted");
+        run_for(Duration::from_millis(250)).await;
+        waited += Duration::from_millis(250);
+    }
+    run_for(Duration::from_secs(1)).await;
+    nc.leave.notify_one();
+    let mut waited = Duration::ZERO;
+    while !nc.handle.is_finished() {
+        assert!(waited < Duration::from_secs(90), "C never finished leaving");
+        run_for(Duration::from_millis(250)).await;
+        waited += Duration::from_millis(250);
+    }
+    run_for(Duration::from_secs(6)).await;
+
+    let mut accepted_keys = Vec::new();
+    for i in 0..60 {
+        let key = format!("l{i}");
+        if raw_set(a, &key, "v").await == "S" {
+            accepted_keys.push(key);
+        }
+    }
+    run_for(Duration::from_secs(2)).await;
+    let mut out = LingeringOutcome {
+        accepted: accepted_keys.len(),
+        b_lacks: 0,
+    };
+    for key in &accepted_keys {
+        if !raw_get(b, key).await.0.starts_with('V') {
+            out.b_lacks += 1;
+        }
+    }
+    d.abort();
+    na.abort();
+    nb.abort();
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_slot_dropped_for_a_departed_joiner_keeps_the_earlier_joiners_forwarding() {
+    let _spin = spin();
+    let out = scenario_lingering_after_a_departed_joiner().await;
+    eprintln!("{out:?}");
+    assert!(out.accepted > 0, "nothing to check: {out:?}");
+    assert_eq!(out.b_lacks, 0, "B never received writes sent to A: {out:?}");
+}
+
 /// The gap between B's promotion and its leave, against the 5 s heartbeat.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 #[ignore]
