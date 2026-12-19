@@ -73,6 +73,12 @@
 
 レビューで起票した 7 件のうち「既存手法の延長で再現できそうなもの」を検証。資材（スクリプト実体）はこのディレクトリ（`tests/e2e/`、リポジトリ管理）。第 1・2 ラウンドの `scratchpad/e2e/` 記載は当時のセッション揮発パスの歴史的表記。
 
+E1〜E4 のスクリプトは削除した。同じ回帰は、修正に付いた単体テストが毎 push で守る。
+- E1: 各 SDK の cooldown 削除とトレースバックのテスト（Python では `test_refresh_purges_cooldowns_for_departed_addresses` と `test_cooldown_reraise_does_not_grow_the_traceback`）
+- E2: `server::tests::abandoning_a_completed_join_reverts_known_ring`
+- E3: `server::tests::read_heartbeat_ack_caps_an_unterminated_line`
+- E4: 各 SDK の hedge leg 登録のテスト（Python では `test_a_hedge_leg_racing_close_is_refused_not_registered`）
+
 | # | シナリオ | 目的 | 結果 |
 |---|---|---|---|
 | E1 | アドレス churn 20 ラウンド（毎回**新しいポート**で node 追加 → kill → eviction → 削除、Python client 常駐、`i96.sh` + `churn96.py`） | cooldown map の残留と client メモリ | **再現**: `_redial_cooldowns` 0→20 件（白箱）、RSS +12 MB/8 分。tracemalloc で成長源は map ではなく **cooldown ヒットごとの `raise error` によるトレースバック肥大**（traceback 9.7k・frame 6.8k 残留、Python 固有）。注意: Docker は削除コンテナの IP を即再利用するため、ポートを変えないと同一キーで再現しない（C6 / v0.3.0 ロングランが拾えなかった理由） |

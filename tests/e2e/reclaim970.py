@@ -1,6 +1,6 @@
 """reclaim970.py seed|apply|check <host:port> <n> [node,node,...]
 
-The phases of reclaim970.sh (issue #970): `seed` writes r<i>, e<i>, k<i>
+The phases abandon.sh runs: `seed` writes r<i>, e<i>, k<i>
 (value v1, no TTL); `apply` expires every r key with touch(key, 0),
 deletes every e key and rewrites every k key to v2 through the SDK;
 `check` reads every key from every listed node raw (G; a non-owner
