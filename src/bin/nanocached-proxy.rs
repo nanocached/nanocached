@@ -2131,6 +2131,10 @@ enum Observed {
         command: String,
         holds: Option<Vec<u8>>,
     },
+    Refused {
+        node: String,
+        command: String,
+    },
 }
 
 #[cfg(test)]
@@ -13491,6 +13495,13 @@ mod tests {
         }
     }
 
+    fn record_refusal(node: &str, command: &str) {
+        record(Observed::Refused {
+            node: node.to_string(),
+            command: command.to_string(),
+        });
+    }
+
     struct MockNodeState {
         addr: String,
         store: Store,
@@ -13694,6 +13705,7 @@ mod tests {
                             saw_pipelined.store(true, Ordering::SeqCst);
                         }
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -13853,6 +13865,7 @@ mod tests {
                             if !pause.is_zero() {
                                 sleep(pause).await;
                             }
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -13880,6 +13893,7 @@ mod tests {
                         let namespace = body[..ns_length].to_vec();
                         let key = body[ns_length..].to_vec();
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -13989,6 +14003,7 @@ mod tests {
                             if !pause.is_zero() {
                                 sleep(pause).await;
                             }
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -14035,6 +14050,7 @@ mod tests {
                         let namespace = body[..ns_length].to_vec();
                         let key = body[ns_length..].to_vec();
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -14081,6 +14097,7 @@ mod tests {
                         let namespace = body[..ns_length].to_vec();
                         let key = body[ns_length..].to_vec();
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -14252,6 +14269,7 @@ mod tests {
                         };
                         deletes.fetch_add(1, Ordering::SeqCst);
                         if wrong_once.swap(false, Ordering::SeqCst) {
+                            record_refusal(&addr, &command);
                             stream
                                 .write_all(format!("W {}\n", tag(&fields)).as_bytes())
                                 .await?;
@@ -23423,5 +23441,389 @@ mod tests {
             .await
             .expect("a roster of exactly 65,536 entries is within the bound");
         assert_eq!(ring.nodes.len(), MAX_ROSTER_ENTRIES);
+    }
+
+    mod order_trace {
+        use super::*;
+
+        struct OrderRun {
+            primary: MockNode,
+            replica: MockNode,
+            added: Option<MockNode>,
+            discovery: MockDiscoveryHandle,
+            drain: watch::Sender<bool>,
+            context: Arc<ProxyContext>,
+            key: String,
+            log: ObservedLog,
+            stream: TcpStream,
+            buf: BytesMut,
+        }
+
+        impl OrderRun {
+            async fn start(with_added: bool) -> OrderRun {
+                let primary = MockNode::start().await;
+                let replica = MockNode::start().await;
+                let added = if with_added {
+                    Some(MockNode::start().await)
+                } else {
+                    None
+                };
+                let roster = vec![
+                    ("node-a".to_string(), primary.addr.clone()),
+                    ("node-b".to_string(), replica.addr.clone()),
+                ];
+                let old = RingView::new(roster.clone(), 2);
+                let new = added.as_ref().map(|added| {
+                    RingView::new(
+                        vec![
+                            ("node-a".to_string(), primary.addr.clone()),
+                            ("node-added".to_string(), added.addr.clone()),
+                        ],
+                        2,
+                    )
+                });
+                let key = (0..)
+                    .map(|i| format!("order{i}"))
+                    .find(|key| {
+                        old.owners(b"", key.as_bytes())
+                            == [primary.addr.clone(), replica.addr.clone()]
+                            && new.as_ref().is_none_or(|new| {
+                                new.owners(b"", key.as_bytes())[0] == primary.addr
+                            })
+                    })
+                    .unwrap();
+                for node in [&primary, &replica] {
+                    node.store
+                        .lock()
+                        .unwrap()
+                        .insert((Vec::new(), key.clone().into_bytes()), b"0".to_vec());
+                }
+                let log = observe_on_this_thread(key.as_bytes());
+                let discovery = start_mock_discovery_handle(roster, 2).await;
+                let (proxy, drain, context) =
+                    start_proxy_with_drain(&discovery.addr, None, 64, None).await;
+                sleep(Duration::from_millis(250)).await;
+                let (stream, buf) = connect_and_auth(&proxy).await;
+                OrderRun {
+                    primary,
+                    replica,
+                    added,
+                    discovery,
+                    drain,
+                    context,
+                    key,
+                    log,
+                    stream,
+                    buf,
+                }
+            }
+
+            fn swap_in_added(&self) {
+                let added = self.added.as_ref().expect("started with an added node");
+                *self.discovery.roster.lock().unwrap() = vec![
+                    ("node-a".to_string(), self.primary.addr.clone()),
+                    ("node-added".to_string(), added.addr.clone()),
+                ];
+            }
+
+            fn set(&self, value: u64) -> String {
+                let (key, value) = (&self.key, value.to_string());
+                format!("S {} {}\n{key}{value}", key.len(), value.len())
+            }
+
+            fn cas_set(&self, value: u64) -> String {
+                let (key, value) = (&self.key, value.to_string());
+                format!("k 0 {} {} P\n{key}{value}", key.len(), value.len())
+            }
+
+            fn touch(&self, ttl: u64) -> String {
+                format!("t 0 {} {ttl}\n{}", self.key.len(), self.key)
+            }
+
+            fn delete(&self) -> String {
+                format!("D {}\n{}", self.key.len(), self.key)
+            }
+
+            fn get(&self) -> String {
+                format!("G {}\n{}", self.key.len(), self.key)
+            }
+
+            async fn send(&mut self, requests: &[String]) {
+                self.stream
+                    .write_all(requests.concat().as_bytes())
+                    .await
+                    .unwrap();
+            }
+
+            async fn reply(&mut self) -> String {
+                let line = read_line(&mut self.stream, &mut self.buf).await.unwrap();
+                if let Some(length) = line.strip_prefix("V ") {
+                    let length: usize = length.split(' ').next().unwrap().parse().unwrap();
+                    read_exact_into(&mut self.stream, &mut self.buf, length)
+                        .await
+                        .unwrap();
+                    let _ = self.buf.split_to(length);
+                }
+                line
+            }
+
+            fn names(&self) -> Vec<(String, &'static str)> {
+                let mut names = vec![
+                    (self.primary.addr.clone(), "P"),
+                    (self.replica.addr.clone(), "R"),
+                ];
+                if let Some(added) = &self.added {
+                    names.push((added.addr.clone(), "A"));
+                }
+                names
+            }
+
+            async fn trace(&self, displace: &[&str], drain: bool) -> RecordedTrace {
+                sleep(Duration::from_millis(300)).await;
+                recorded_trace(&self.log.snapshot(), &self.names(), displace, drain)
+            }
+        }
+
+        struct RecordedTrace {
+            module: String,
+            config: String,
+        }
+
+        fn recorded_trace(
+            events: &[Observed],
+            names: &[(String, &'static str)],
+            displace: &[&str],
+            drain: bool,
+        ) -> RecordedTrace {
+            let name = |addr: &String| -> &'static str {
+                names
+                    .iter()
+                    .find(|(known, _)| known == addr)
+                    .unwrap_or_else(|| panic!("{addr} is not a node of the model"))
+                    .1
+            };
+            let quoted = |names: Vec<&str>| {
+                names
+                    .iter()
+                    .map(|name| format!("{name:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut records = Vec::new();
+            let mut kinds = std::collections::BTreeSet::new();
+            let mut reads = 0;
+            let mut draining = false;
+            for event in events {
+                let record = match event {
+                    Observed::Read {
+                        request,
+                        kind,
+                        deferred,
+                    } => {
+                        let kind = match *kind {
+                            "cas_set" | "cas_delete" => "incr",
+                            kind => kind,
+                        };
+                        kinds.insert(kind);
+                        reads += 1;
+                        format!(
+                            "[ev |-> \"read\", req |-> {request}, kind |-> {kind:?}, deferred |-> {}]",
+                            if *deferred { "TRUE" } else { "FALSE" }
+                        )
+                    }
+                    Observed::Released { request } => {
+                        format!("[ev |-> \"released\", req |-> {request}]")
+                    }
+                    Observed::Replied { request } => {
+                        format!("[ev |-> \"replied\", req |-> {request}]")
+                    }
+                    Observed::Ring { owners } => format!(
+                        "[ev |-> \"ring\", owners |-> <<{}>>]",
+                        quoted(owners.iter().map(name).collect())
+                    ),
+                    Observed::Draining => {
+                        draining = true;
+                        "[ev |-> \"draining\"]".to_string()
+                    }
+                    Observed::Closed if draining => "[ev |-> \"closed\"]".to_string(),
+                    Observed::Closed => continue,
+                    Observed::Applied { node, holds, .. } => {
+                        let holds: i64 = match holds {
+                            None => -1,
+                            Some(value) => std::str::from_utf8(value)
+                                .ok()
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or_else(|| panic!("{node} holds {value:?}")),
+                        };
+                        format!(
+                            "[ev |-> \"applied\", node |-> {:?}, holds |-> {holds}]",
+                            name(node)
+                        )
+                    }
+                    Observed::Refused { node, .. } => {
+                        format!("[ev |-> \"refused\", node |-> {:?}]", name(node))
+                    }
+                };
+                records.push(record);
+            }
+            records.push("[ev |-> \"end\"]".to_string());
+            let module = format!(
+                "---- MODULE Recorded ----\nEXTENDS ProxyOrderTrace\nRecorded == <<\n  {}\n>>\n====\n",
+                records.join(",\n  ")
+            );
+            let config = format!(
+                "CONSTANTS\n  MaxReqs = {reads}\n  Kinds = {{{}}}\n  DISPLACE = {{{}}}\n  \
+                 DRAIN = {}\n  RESULT_ORDER = TRUE\n  AFTER_WAITS = TRUE\n  EXPIRE_ORDER = TRUE\n  \
+                 SIGNAL_AT_ENQUEUE = TRUE\n  FOLLOW_UP_GATE = TRUE\n  Trace <- Recorded\n\
+                 INIT TraceInit\nNEXT TraceNext\nCONSTRAINT Furthest\nINVARIANT Unfinished\n",
+                quoted(kinds.into_iter().collect()),
+                quoted(displace.to_vec()),
+                if drain { "TRUE" } else { "FALSE" }
+            );
+            RecordedTrace { module, config }
+        }
+
+        fn tlc_explains(name: &str, trace: &RecordedTrace) -> Result<(), usize> {
+            let jar = std::env::var("TLA2TOOLS")
+                .expect("TLA2TOOLS must name tla2tools.jar (v1.7.4) to check traces");
+            let dir =
+                std::env::temp_dir().join(format!("tla-proxy-trace-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Recorded.tla"), &trace.module).unwrap();
+            std::fs::write(dir.join("Recorded.cfg"), &trace.config).unwrap();
+            let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/tla");
+            let output = std::process::Command::new("java")
+                .arg(format!("-DTLA-Library={}", spec.display()))
+                .arg(format!("-Djava.io.tmpdir={}", dir.display()))
+                .args(["-XX:+UseParallelGC", "-cp", &jar, "tlc2.TLC", "-deadlock"])
+                .args(["-workers", "1", "-metadir"])
+                .arg(dir.join("meta"))
+                .args(["-config", "Recorded.cfg", "Recorded.tla"])
+                .current_dir(&dir)
+                .output()
+                .expect("run java");
+            let out = String::from_utf8_lossy(&output.stdout);
+            if out.contains("Invariant Unfinished is violated") {
+                std::fs::remove_dir_all(&dir).unwrap();
+                Ok(())
+            } else if out.contains("Model checking completed. No error has been found.") {
+                eprintln!("trace and TLC files kept in {}", dir.display());
+                let explained = out
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("<<\"explained up to\", "))
+                    .filter_map(|rest| rest.trim_end_matches(">>").parse::<usize>().ok())
+                    .max()
+                    .unwrap_or(0);
+                Err(explained + 1)
+            } else {
+                panic!(
+                    "TLC gave no verdict on {}:\n{out}\n{}",
+                    dir.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+
+        fn assert_explained(name: &str, trace: &RecordedTrace) {
+            if let Err(at) = tlc_explains(name, trace) {
+                let event = trace
+                    .module
+                    .lines()
+                    .skip_while(|line| !line.starts_with("Recorded =="))
+                    .nth(at)
+                    .unwrap_or("(past the end)");
+                panic!(
+                    "no behaviour of ProxyOrder.tla explains event {at} of the trace: {event}\n{}",
+                    trace.module
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs TLA2TOOLS"]
+        async fn a_set_behind_an_incrs_result() {
+            let mut run = OrderRun::start(false).await;
+            let requests = [run.cas_set(1), run.set(2)];
+            run.send(&requests).await;
+            assert_eq!(run.reply().await, "S");
+            assert_eq!(run.reply().await, "S");
+            assert_explained("set_behind_result", &run.trace(&[], false).await);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs TLA2TOOLS"]
+        async fn incrs_pipelined_inline() {
+            let mut run = OrderRun::start(false).await;
+            let requests = [run.cas_set(1), run.cas_set(2), run.set(3)];
+            run.send(&requests).await;
+            for _ in 0..3 {
+                assert_eq!(run.reply().await, "S");
+            }
+            assert_explained("incrs_inline", &run.trace(&[], false).await);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs TLA2TOOLS"]
+        async fn a_plain_touch_behind_an_incrs_result() {
+            let mut run = OrderRun::start(false).await;
+            let requests = [run.cas_set(1), run.touch(30), run.get()];
+            run.send(&requests).await;
+            assert_eq!(run.reply().await, "S");
+            assert_eq!(run.reply().await, "S");
+            assert_eq!(run.reply().await, "V 1");
+            assert_explained("touch_behind_result", &run.trace(&[], false).await);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs TLA2TOOLS"]
+        async fn a_set_behind_an_expiring_touch() {
+            let mut run = OrderRun::start(false).await;
+            let requests = [run.touch(0), run.set(2)];
+            run.send(&requests).await;
+            assert_eq!(run.reply().await, "S");
+            assert_eq!(run.reply().await, "S");
+            assert_explained("set_behind_expire", &run.trace(&[], false).await);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs TLA2TOOLS"]
+        async fn a_delete_behind_an_incr_result_the_old_replica_refuses() {
+            let mut run = OrderRun::start(true).await;
+            run.replica.wrong_node_once.store(true, Ordering::SeqCst);
+            *run.replica.wrong_node_delay.lock().unwrap() = Duration::from_millis(400);
+            run.swap_in_added();
+            let request = run.cas_set(1);
+            run.send(&[request]).await;
+            timeout(Duration::from_secs(5), async {
+                while run.primary.cas_sets() == 0 {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the primary applies the incr");
+            force_refresh(&run.context).await;
+            let request = run.delete();
+            run.send(&[request]).await;
+            assert_eq!(run.reply().await, "S");
+            assert_eq!(run.reply().await, "D");
+            assert_explained(
+                "delete_behind_refused_result",
+                &run.trace(&["R"], false).await,
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[ignore = "needs TLA2TOOLS"]
+        async fn a_drain_with_a_read_in_flight() {
+            let mut run = OrderRun::start(false).await;
+            *run.primary.get_delay.lock().unwrap() = Duration::from_millis(200);
+            let request = run.get();
+            run.send(&[request]).await;
+            sleep(Duration::from_millis(50)).await;
+            run.drain.send(true).unwrap();
+            assert_eq!(run.reply().await, "V 1");
+            assert!(read_line(&mut run.stream, &mut run.buf).await.is_err());
+            assert_explained("drain", &run.trace(&[], true).await);
+        }
     }
 }
