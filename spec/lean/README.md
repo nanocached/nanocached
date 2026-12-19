@@ -14,6 +14,7 @@ With [elan](https://github.com/leanprover/elan) installed (it reads
 lake exe cache get Mathlib.Data.List.Lex Mathlib.Data.List.Sort Mathlib.Order.Prod.Lex.Basic
 lake build
 lake exe hrw-vectors | diff hrw-vectors.tsv -
+lake exe proxy-order-states 1 2 | diff proxy-order-states.txt -
 ```
 
 `cache get` with module names fetches the prebuilt Mathlib modules these
@@ -90,3 +91,30 @@ Not modelled:
 
 Kani checks the code's header-line scan up to 6 bytes; these theorems are about
 the model, at any length.
+
+`Nanocached/ProxyOrder/Model.lean` transcribes `spec/tla/ProxyOrder.tla`, the
+order of one proxy connection's requests, as a function from a state and an
+action to the next state. It fixes every fix flag to `TRUE`, as
+`proxy_order.cfg` does, leaves the displaceable owners and whether the client
+drains as parameters, and puts no bound on the number of requests. Where the
+TLA+ model gives a request's `waits` and `after` as sets, the transcription
+holds at most one earlier request. `proxy-order-states` explores the
+transcription breadth first with `MaxReqs` requests and prints how many
+distinct states it reaches; `proxy-order-states.txt` records the counts TLC
+reported for `proxy_order.cfg` with `MaxReqs` set to 1 and 2, and at
+`MaxReqs = 3` both reached 1,530,742. CI checks the transcription against
+that record, so it catches a change to the Lean model; a change to
+`ProxyOrder.tla` needs the counts taken from TLC again by hand.
+
+`Nanocached/ProxyOrder/InOrder.lean` proves, for every state reachable in any
+number of steps:
+
+| Theorem | Statement |
+|---|---|
+| `reachable_invariant` | the inductive invariant `Invariant` holds |
+| `in_order` | `InOrder`: if a write ever landed on a node below the last write it applied, one of the two was a retry |
+| `next_apply_in_order` | a non-retry write at the head of a node's queue is not below the last write the node applied, unless that write was a retry |
+
+TLC checks `InOrder` with at most 3 requests; these theorems hold for any
+number. `HeldOnlyToEnqueue` and `NoneLeftWaiting` are not proved here; TLC
+still checks them within its bound.

@@ -107,6 +107,9 @@ jobs:
       - name: Check the HRW vectors against the Lean model
         run: lake exe hrw-vectors | diff hrw-vectors.tsv -
 
+      - name: Check the proxy order transcription against TLC's state counts
+        run: lake exe proxy-order-states 1 2 | diff proxy-order-states.txt -
+
   kani:
     runs-on: ubuntu-latest
     timeout-minutes: 30
