@@ -74,7 +74,7 @@ jobs:
       - name: Check simulation traces against the TLA+ models in spec/tla
         env:
           TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
-        run: cargo test --bin nanocached-node sim::trace:: -- --ignored
+        run: 'cargo test --bin nanocached-node sim::trace:: -- --ignored'
 
   kani:
     runs-on: ubuntu-latest

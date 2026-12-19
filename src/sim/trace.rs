@@ -349,6 +349,7 @@ fn tlc_explains(name: &str, trace: &TlaTrace) -> Result<(), usize> {
     let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("spec/tla");
     let output = std::process::Command::new("java")
         .arg(format!("-DTLA-Library={}", spec.display()))
+        .arg(format!("-Djava.io.tmpdir={}", dir.display()))
         .args(["-XX:+UseParallelGC", "-cp", &jar, "tlc2.TLC", "-deadlock"])
         .args(["-workers", "1", "-metadir"])
         .arg(dir.join("meta"))
