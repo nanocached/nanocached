@@ -3569,6 +3569,19 @@ async fn send_cancel(
 /// Moves `name` to `Joined`, making it visible in future `L` responses,
 /// and wakes its held-open connection so it can push the `R\n` promotion
 /// notice.
+/// Issue #2441: whether a member `pending` was started with is no longer a
+/// joined member. The sources mark the copies they give up by the ring of
+/// the members the join began with; promoting without one of them
+/// publishes another ring, in which a source can own again a key it is
+/// about to sweep.
+fn lost_a_member(registry: &Registry, pending: &PendingJoin) -> bool {
+    let guard = lock(registry);
+    pending
+        .expected
+        .keys()
+        .any(|name| guard.get(name).map(|info| info.state) != Some(NodeState::Joined))
+}
+
 fn promote_to_joined(registry: &Registry, name: &str) {
     let (promoted, members) = {
         let mut guard = lock(registry);
@@ -3718,7 +3731,7 @@ async fn start_join(
     token: String,
     connection_id: u64,
 ) -> Result<Arc<Notify>, JoinRejection> {
-    let (promoted, replaced) = {
+    let promoted = {
         let mut guard = lock(registry);
         if guard
             .get(name)
@@ -3950,10 +3963,8 @@ async fn start_join(
         if newly_registered || address_changed || !replaced.is_empty() {
             bump_roster(registry, &guard, "registered");
         }
-        (promoted, replaced)
+        promoted
     };
-
-    drop_replaced_from_current_join(registry, current_join, &replaced);
 
     try_begin_next_join(
         registry,
@@ -3966,45 +3977,6 @@ async fn start_join(
     .await;
 
     Ok(promoted)
-}
-
-/// The members `replaced` are no longer part of a join in flight: one that
-/// has not reported `C` never will. `handle_complete` no longer takes a
-/// report in their name, and the join is finished if it was the last one it
-/// waited for.
-fn drop_replaced_from_current_join(
-    registry: &Registry,
-    current_join: &CurrentJoin,
-    replaced: &[String],
-) {
-    if replaced.is_empty() {
-        return;
-    }
-    let finished = {
-        let mut join_guard = lock_current_join(current_join);
-        match join_guard.as_mut() {
-            Some(pending) => {
-                for old in replaced {
-                    if !pending.completed.contains(old) {
-                        pending.expected.remove(old);
-                    }
-                }
-                if pending.completed.len() >= pending.expected.len() {
-                    // Same as `handle_complete` (issue #1870): a retried
-                    // `M` that finds this join gone must see it completed
-                    // and send no `X`.
-                    pending.late.promoted.store(true, Ordering::Release);
-                    join_guard.take().map(|pending| pending.joining_name)
-                } else {
-                    None
-                }
-            }
-            None => None,
-        }
-    };
-    if let Some(joining_name) = finished {
-        promote_to_joined(registry, &joining_name);
-    }
 }
 
 /// What `settle_address_holds` found.
@@ -4348,7 +4320,7 @@ async fn handle_complete(
             pending.expected.len()
         );
 
-        if pending.completed.len() < pending.expected.len() {
+        if pending.completed.len() < pending.expected.len() || lost_a_member(registry, pending) {
             return false;
         }
 
@@ -5770,10 +5742,8 @@ async fn sweep_expired(
     // waits for a dial permit alike) ends within `MIGRATE_SEND_WINDOW` of
     // its start (issue #2102); the window is shorter than the shortest
     // migration timeout, and the reaper, which waits here for the fan-out
-    // to end, is held back by at most that much. A state-based
-    // trigger skipped because one is still running simply fires again on
-    // the next tick; the one edge-based trigger (a member evicted this tick)
-    // is remembered in `evicted_members` until it can be acted on.
+    // to end, is held back by at most that much. A trigger skipped
+    // because one is still running simply fires again on the next tick.
     let fanout_context = JoinFanoutContext {
         registry: Arc::clone(&registry),
         current_join: Arc::clone(&current_join),
@@ -5783,7 +5753,6 @@ async fn sweep_expired(
         joins_ready_at,
     };
     let mut fanouts: JoinSet<()> = JoinSet::new();
-    let mut evicted_members: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -5907,63 +5876,36 @@ async fn sweep_expired(
                 }
 
                 // Issue #34 forged-completion fix, other half (see
-                // `PendingJoin::expected`'s doc comment): a `Joined` node
-                // evicted here for missing heartbeats may be one of the
-                // current join's own ready members, still expected but not
-                // yet `completed`. Left alone, the join would either hang
-                // until `migration_timeout_for` eventually reaps it, or —
-                // worse — sit there long enough for an attacker to
-                // re-register the now-free name (names are public via `L`;
-                // an unknown name is trust-on-first-use, per-node membership tokens) and
-                // forge a `C` for a handoff that member never performed.
-                // `handle_complete`'s token-snapshot check already closes
-                // that specific forgery, but abandoning immediately is
-                // still strictly better than waiting on the timeout for a
-                // member that is provably gone. A no-op if none of the
-                // evicted names are part of the current join.
-                //
-                // Edge-triggered (the names exist only in this tick's
-                // `heartbeat_evicted`), so they're kept in `evicted_members`
-                // until the abandon is actually started — a fan-out still
-                // running from an earlier tick can occupy the slot — and
-                // dropped once the current join no longer involves any of
-                // them (the abandon in flight already took it, or it never
-                // did).
-                evicted_members.extend(heartbeat_evicted.iter().cloned());
-                let join_with_evicted_member: Option<JoinIdentity> =
-                    if evicted_members.is_empty() {
-                        None
-                    } else {
-                        lock_current_join(&current_join)
-                            .as_ref()
-                            .filter(|pending| {
-                                evicted_members.iter().any(|name| {
-                                    pending.expected.contains_key(name)
-                                        && !pending.completed.contains(name)
-                                })
-                            })
-                            .map(PendingJoin::identity)
-                    };
-                match join_with_evicted_member {
-                    None => evicted_members.clear(),
-                    Some(join) if fanouts.is_empty() => {
-                        evicted_members.clear();
-                        fanout_context.spawn(
-                            &mut fanouts,
-                            JoinFanout::Abandon {
-                                reason: "ready member evicted mid-join",
-                                join,
-                            },
-                        );
-                    }
-                    Some(_) => {}
+                // `PendingJoin::expected`'s doc comment): a ready member of
+                // the current join that is no longer a joined member
+                // (evicted here, left, or replaced at its address) never
+                // performs its handoff, and its free name could be
+                // re-registered to forge one; abandon rather than wait for
+                // `migration_timeout_for`. Issue #2441: also once it has
+                // reported `C` — see `lost_a_member`. Rechecked every tick,
+                // so an abandon skipped while a fan-out still runs fires on
+                // a later one.
+                let join_with_lost_member: Option<JoinIdentity> =
+                    lock_current_join(&current_join)
+                        .as_ref()
+                        .filter(|pending| lost_a_member(&registry, pending))
+                        .map(PendingJoin::identity);
+                if let Some(join) = join_with_lost_member
+                    && fanouts.is_empty()
+                {
+                    fanout_context.spawn(
+                        &mut fanouts,
+                        JoinFanout::Abandon {
+                            reason: "ready member gone mid-join",
+                            join,
+                        },
+                    );
                 }
 
                 // Issue #1663: decide the address collisions `start_join`
                 // left open. After the stall guard above, so that a pause
                 // of discovery is not read as the old name's silence.
                 let holds = settle_address_holds(&registry, now);
-                drop_replaced_from_current_join(&registry, &current_join, &holds.replaced);
                 // A hold that ended, or whose held entry went away (its
                 // connection died, the waiting timeout), may have been all
                 // that kept the queue from starting.
@@ -6503,8 +6445,10 @@ async fn handle_connection(
                         // forged-completion fix) for the same condition
                         // reached a different way — a ready member of the
                         // in-flight join leaving via an explicit,
-                        // authenticated `V` rather than a liveness eviction.
-                        // Left unabandoned, the join would stall until
+                        // authenticated `V` rather than a liveness eviction,
+                        // whether or not it already reported `C` (issue
+                        // #2441, see there). Left unabandoned, a join still
+                        // waiting on its `C` would stall until
                         // `migration_timeout_for` (up to 2h) reaps it
                         // instead of moving on immediately.
                         //
@@ -6525,10 +6469,7 @@ async fn handle_connection(
                         let abandon: Option<(JoinIdentity, &str)> = match removed_state {
                             Some(NodeState::Joined) => lock_current_join(&current_join)
                                 .as_ref()
-                                .filter(|pending| {
-                                    pending.expected.contains_key(&name)
-                                        && !pending.completed.contains(&name)
-                                })
+                                .filter(|pending| pending.expected.contains_key(&name))
                                 .map(|pending| (pending.identity(), "ready member left mid-join")),
                             Some(NodeState::Joining) | Some(NodeState::Waiting) => {
                                 lock_current_join(&current_join)
@@ -10511,33 +10452,32 @@ mod tests {
         assert!(lock_current_join(&current_join).is_none());
     }
 
-    /// Issue #1616: a join in flight no longer waits for the replaced name's
-    /// `C`; when that was the last one, the join is finished.
+    /// Issue #2441: a member replaced at its address after it reported `C`
+    /// is gone from the join in flight, so the last remaining report does
+    /// not promote the joiner into a ring without it; the sweep abandons the
+    /// join instead.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_replaced_member_is_dropped_from_the_join_in_flight() {
+    async fn a_join_that_lost_a_replaced_member_is_not_promoted() {
         let registry: Registry = Arc::new(RegistryState::default());
-        lock(&registry).insert(
-            "node-old".to_string(),
-            NodeInfo::new(
-                "127.0.0.1:1".to_string(),
-                NodeState::Joined,
-                "tk-old".to_string(),
-            ),
-        );
-        lock(&registry).insert(
-            "node-b".to_string(),
-            NodeInfo::new(
-                "127.0.0.1:2".to_string(),
-                NodeState::Joining,
-                "tk-b".to_string(),
-            ),
-        );
+        for (name, addr, state, token) in [
+            ("node-old", "127.0.0.1:1", NodeState::Joined, "tk-old"),
+            ("node-a", "127.0.0.1:3", NodeState::Joined, "tk-a"),
+            ("node-b", "127.0.0.1:2", NodeState::Joining, "tk-b"),
+        ] {
+            lock(&registry).insert(
+                name.to_string(),
+                NodeInfo::new(addr.to_string(), state, token.to_string()),
+            );
+        }
         let current_join: CurrentJoin = Arc::new(Mutex::new(Some(PendingJoin {
             joining_name: "node-b".to_string(),
-            expected: [("node-old".to_string(), "tk-old".to_string())]
-                .into_iter()
-                .collect(),
-            completed: HashSet::new(),
+            expected: [
+                ("node-old".to_string(), "tk-old".to_string()),
+                ("node-a".to_string(), "tk-a".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            completed: ["node-old".to_string()].into_iter().collect(),
             started_at: Instant::now(),
             max_entries: 0,
             roster: Arc::new(Vec::new()),
@@ -10547,7 +10487,6 @@ mod tests {
         // Silent for a missed heartbeat (issue #1663): a member that is still
         // heartbeating is not replaced.
         tokio::time::advance(CONTACT_BREAK).await;
-
         start_join(
             &registry,
             &current_join,
@@ -10562,25 +10501,18 @@ mod tests {
         )
         .await
         .unwrap_or_else(|_| panic!("the restarted node is accepted"));
-
         assert!(!lock(&registry).contains_key("node-old"));
+
+        assert!(
+            !handle_complete(&registry, &current_join, "node-a", "node-b", "tk-a", None).await,
+            "the last report promoted a join that lost a member"
+        );
         assert_eq!(
             lock(&registry).get("node-b").map(|info| info.state),
-            Some(NodeState::Joined),
-            "the join kept waiting for a handoff report that cannot come"
+            Some(NodeState::Joining)
         );
-        // A report in the replaced name is refused from here on.
-        assert!(
-            !handle_complete(
-                &registry,
-                &current_join,
-                "node-old",
-                "node-b",
-                "tk-old",
-                None
-            )
-            .await
-        );
+        let pending = lock_current_join(&current_join);
+        assert!(lost_a_member(&registry, pending.as_ref().unwrap()));
     }
 
     /// A stand-in ready node for `M`: accepts each connection, reads the
@@ -17271,48 +17203,6 @@ mod tests {
                 .iter()
                 .map(|frame| String::from_utf8_lossy(frame).into_owned())
                 .collect::<Vec<_>>()
-        );
-    }
-
-    /// The #1870 mark on the other way a join finishes: the one member it
-    /// still waited for is replaced, and every remaining one had reported
-    /// `C`. A retried `M` that finds the join gone must see it promoted, not
-    /// abandoned, or it sends an `X` for a handoff that completed.
-    #[test]
-    fn a_join_finished_by_dropping_a_replaced_member_counts_as_promoted() {
-        let registry: Registry = Arc::new(RegistryState::default());
-        lock(&registry).insert(
-            "node-j".to_string(),
-            NodeInfo::new(
-                "127.0.0.1:3".to_string(),
-                NodeState::Joining,
-                "tk-node-j".to_string(),
-            ),
-        );
-        let late = LateHandoffs::default();
-        let promoted = Arc::clone(&late.promoted);
-        let current_join: CurrentJoin = Arc::new(Mutex::new(Some(PendingJoin {
-            joining_name: "node-j".to_string(),
-            expected: [
-                ("node-a".to_string(), "tk-node-a".to_string()),
-                ("node-b".to_string(), "tk-node-b".to_string()),
-            ]
-            .into_iter()
-            .collect(),
-            completed: ["node-a".to_string()].into_iter().collect(),
-            started_at: Instant::now(),
-            max_entries: 0,
-            generation: 4,
-            roster: Arc::new(Vec::new()),
-            late,
-        })));
-
-        drop_replaced_from_current_join(&registry, &current_join, &["node-b".to_string()]);
-
-        assert_eq!(lock(&registry)["node-j"].state, NodeState::Joined);
-        assert_eq!(
-            join_status(&registry, &current_join, "node-j", 4, &promoted),
-            JoinStatus::Promoted
         );
     }
 

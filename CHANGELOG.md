@@ -88,6 +88,14 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-discovery`: a member that left, was evicted or was replaced
+  at its address while a join was pending, after it had finished its own
+  handoff (or, when replaced, before it had), did not abandon the join. The
+  join was promoted without it, into a ring other than the one the sources
+  had marked their copies by, and a source that owned a key again in the
+  promoted ring swept its copy once the join was confirmed, leaving the
+  key one copy short until its next write. The join is now abandoned and
+  the joiner joins the remaining members. (#2441)
 - `nanocached-node`: a `clear()` of a namespace taken by an old owner while
   its transfer to a joining node was still running could leave on the
   joiner keys of that namespace written before the clear. The clear was

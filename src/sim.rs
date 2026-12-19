@@ -2787,6 +2787,153 @@ async fn nodes_evicted_before_a_silent_survivor_keep_their_caches_when_they_anno
     );
 }
 
+/// What one run of the #2441 scenario saw.
+#[derive(Debug)]
+struct LeaveBeforePromotionOutcome {
+    /// Keys A and X owned in {A, B, C, X}, that F takes from X in
+    /// {A, B, C, X, F}, and that X owns again in {B, C, X, F}.
+    keys: usize,
+    /// Members once F's join is promoted.
+    members_after: usize,
+    /// Of the keys, those X no longer holds once the join is confirmed and
+    /// its sweep has run.
+    x_missing: usize,
+}
+
+/// #2441: a join source marks the keys it gives up by the ring it computed
+/// when the join began. A, B, C and X hold keys; F starts to join while X's
+/// transfer is held; A leaves (or is killed and evicted) after its own
+/// handoff and before F is promoted; then X's transfer goes on. F is promoted into {B, C, X, F}, where X owns again
+/// some of the keys it marked. Once the join is confirmed and the sweep has
+/// run, X must still hold them.
+async fn scenario_leave_before_promotion(kill: bool) -> LeaveBeforePromotionOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc, mut px, mut pf) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let (dport, a, b, c, x, f) = (
+        dp.number, pa.number, pb.number, pc.number, px.number, pf.number,
+    );
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_for(Duration::from_secs(25)).await;
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_for(Duration::from_secs(25)).await;
+    let nx = start_node(&mut px, dport, Some("node-x"));
+    run_for(Duration::from_secs(25)).await;
+    let roster4 = roster(dport).await;
+    assert_eq!(roster4.len(), 4, "A, B, C and X are members: {roster4:?}");
+    let names = [
+        name_at(&roster4, a),
+        name_at(&roster4, b),
+        name_at(&roster4, c),
+        name_at(&roster4, x),
+    ];
+    let ports = [a, b, c, x];
+    let ring4 = HashRing::new(names.to_vec());
+    let keys: Vec<String> = (0..400).map(|i| format!("p{i}")).collect();
+    for key in &keys {
+        for owner in ring4.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2) {
+            let port = ports[names.iter().position(|n| n == owner).unwrap()];
+            assert_eq!(client.set(port, key, "v1").await, "S", "{key} on {owner}");
+        }
+    }
+    run_for(Duration::from_secs(70)).await;
+
+    nx.gates.transfer.hold();
+    let nf = start_node(&mut pf, dport, Some("node-f"));
+    run_for(Duration::from_secs(10)).await;
+    assert_eq!(
+        roster(dport).await.len(),
+        4,
+        "F is not promoted while X's transfer is held"
+    );
+    if kill {
+        na.abort();
+    } else {
+        na.leave.notify_one();
+        run_until_gone(&na, "A").await;
+    }
+    run_until_members(dport, 3).await;
+    nx.gates.transfer.release();
+    run_until_members(dport, 4).await;
+    let roster_after = roster(dport).await;
+    let name_f = name_at(&roster_after, f);
+    let ring5 = HashRing::new(vec![
+        names[0].clone(),
+        names[1].clone(),
+        names[2].clone(),
+        names[3].clone(),
+        name_f.clone(),
+    ]);
+    let ring_after = HashRing::new(roster_after.iter().map(|(n, _)| n.clone()).collect());
+    let chosen: Vec<&String> = keys
+        .iter()
+        .filter(|key| {
+            let k = Key::unnamespaced(Bytes::from((*key).clone()));
+            let before = ring4.owners(&k, 2);
+            let during = ring5.owners(&k, 2);
+            before.contains(&names[0].as_str())
+                && before.contains(&names[3].as_str())
+                && !during.contains(&names[3].as_str())
+                && ring_after.owners(&k, 2).contains(&names[3].as_str())
+        })
+        .collect();
+    let mut out = LeaveBeforePromotionOutcome {
+        keys: chosen.len(),
+        members_after: roster_after.len(),
+        x_missing: 0,
+    };
+    run_for(Duration::from_secs(130)).await;
+    for key in &chosen {
+        if !client.holds(x, key).await {
+            out.x_missing += 1;
+        }
+    }
+    disc.abort();
+    for node in [nb, nc, nx, nf] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_before_a_join_is_promoted_does_not_sweep_the_keys_the_source_owns_again() {
+    let _spin = spin();
+    let out = scenario_leave_before_promotion(false).await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(out.members_after, 4, "{out:?}");
+    assert_eq!(
+        out.x_missing, 0,
+        "a source swept keys it owns in the promoted ring: {out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_eviction_before_a_join_is_promoted_does_not_sweep_the_keys_the_source_owns_again() {
+    let _spin = spin();
+    let out = scenario_leave_before_promotion(true).await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(out.members_after, 4, "{out:?}");
+    assert_eq!(
+        out.x_missing, 0,
+        "a source swept keys it owns in the promoted ring: {out:?}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // A node asked to leave while another node's join is still pending.
 // ---------------------------------------------------------------------
