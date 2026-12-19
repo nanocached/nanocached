@@ -126,7 +126,9 @@ unreachable.</p>
   and a re-replication that starts while a join is running waits for the
   join to finish first, since the join changes the ring again.</li>
   <li>A joiner whose join is abandoned (its migration timeout ran out, a
-  source was evicted mid-join, or its own connection to discovery dropped)
+  source left, was evicted or was replaced at its address mid-join, even
+  one that had finished its own handoff, or its own connection to
+  discovery dropped)
   <strong>starts over</strong> as well. What that attempt handed it is as
   old as the attempt, and the writes and deletes made since went to the old
   owners only; the next handoff only fills keys the joiner does not hold, so
