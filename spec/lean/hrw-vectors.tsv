@@ -1,0 +1,361 @@
+# replication	namespace	key	members	owners
+1		k0	node-a	node-a
+1		k1	node-a	node-a
+1		k2	node-a	node-a
+1		k3	node-a	node-a
+1		k4	node-a	node-a
+1		k5	node-a	node-a
+1		k6	node-a	node-a
+1		k7	node-a	node-a
+1	app	k0	node-a	node-a
+1	app	k1	node-a	node-a
+1	app	k2	node-a	node-a
+1	app	k3	node-a	node-a
+1	app	k4	node-a	node-a
+1	app	k5	node-a	node-a
+1	app	k6	node-a	node-a
+1	app	k7	node-a	node-a
+1	a-much-longer-namespace	k0	node-a	node-a
+1	a-much-longer-namespace	k1	node-a	node-a
+1	a-much-longer-namespace	k2	node-a	node-a
+1	a-much-longer-namespace	k3	node-a	node-a
+1	a-much-longer-namespace	k4	node-a	node-a
+1	a-much-longer-namespace	k5	node-a	node-a
+1	a-much-longer-namespace	k6	node-a	node-a
+1	a-much-longer-namespace	k7	node-a	node-a
+2		k0	node-a	node-a
+2		k1	node-a	node-a
+2		k2	node-a	node-a
+2		k3	node-a	node-a
+2		k4	node-a	node-a
+2		k5	node-a	node-a
+2		k6	node-a	node-a
+2		k7	node-a	node-a
+2	app	k0	node-a	node-a
+2	app	k1	node-a	node-a
+2	app	k2	node-a	node-a
+2	app	k3	node-a	node-a
+2	app	k4	node-a	node-a
+2	app	k5	node-a	node-a
+2	app	k6	node-a	node-a
+2	app	k7	node-a	node-a
+2	a-much-longer-namespace	k0	node-a	node-a
+2	a-much-longer-namespace	k1	node-a	node-a
+2	a-much-longer-namespace	k2	node-a	node-a
+2	a-much-longer-namespace	k3	node-a	node-a
+2	a-much-longer-namespace	k4	node-a	node-a
+2	a-much-longer-namespace	k5	node-a	node-a
+2	a-much-longer-namespace	k6	node-a	node-a
+2	a-much-longer-namespace	k7	node-a	node-a
+3		k0	node-a	node-a
+3		k1	node-a	node-a
+3		k2	node-a	node-a
+3		k3	node-a	node-a
+3		k4	node-a	node-a
+3		k5	node-a	node-a
+3		k6	node-a	node-a
+3		k7	node-a	node-a
+3	app	k0	node-a	node-a
+3	app	k1	node-a	node-a
+3	app	k2	node-a	node-a
+3	app	k3	node-a	node-a
+3	app	k4	node-a	node-a
+3	app	k5	node-a	node-a
+3	app	k6	node-a	node-a
+3	app	k7	node-a	node-a
+3	a-much-longer-namespace	k0	node-a	node-a
+3	a-much-longer-namespace	k1	node-a	node-a
+3	a-much-longer-namespace	k2	node-a	node-a
+3	a-much-longer-namespace	k3	node-a	node-a
+3	a-much-longer-namespace	k4	node-a	node-a
+3	a-much-longer-namespace	k5	node-a	node-a
+3	a-much-longer-namespace	k6	node-a	node-a
+3	a-much-longer-namespace	k7	node-a	node-a
+1		k0	node-a,node-b	node-b
+1		k1	node-a,node-b	node-a
+1		k2	node-a,node-b	node-b
+1		k3	node-a,node-b	node-a
+1		k4	node-a,node-b	node-a
+1		k5	node-a,node-b	node-a
+1		k6	node-a,node-b	node-a
+1		k7	node-a,node-b	node-b
+1	app	k0	node-a,node-b	node-a
+1	app	k1	node-a,node-b	node-a
+1	app	k2	node-a,node-b	node-a
+1	app	k3	node-a,node-b	node-b
+1	app	k4	node-a,node-b	node-a
+1	app	k5	node-a,node-b	node-b
+1	app	k6	node-a,node-b	node-a
+1	app	k7	node-a,node-b	node-a
+1	a-much-longer-namespace	k0	node-a,node-b	node-b
+1	a-much-longer-namespace	k1	node-a,node-b	node-a
+1	a-much-longer-namespace	k2	node-a,node-b	node-b
+1	a-much-longer-namespace	k3	node-a,node-b	node-b
+1	a-much-longer-namespace	k4	node-a,node-b	node-b
+1	a-much-longer-namespace	k5	node-a,node-b	node-a
+1	a-much-longer-namespace	k6	node-a,node-b	node-a
+1	a-much-longer-namespace	k7	node-a,node-b	node-b
+2		k0	node-a,node-b	node-b,node-a
+2		k1	node-a,node-b	node-a,node-b
+2		k2	node-a,node-b	node-b,node-a
+2		k3	node-a,node-b	node-a,node-b
+2		k4	node-a,node-b	node-a,node-b
+2		k5	node-a,node-b	node-a,node-b
+2		k6	node-a,node-b	node-a,node-b
+2		k7	node-a,node-b	node-b,node-a
+2	app	k0	node-a,node-b	node-a,node-b
+2	app	k1	node-a,node-b	node-a,node-b
+2	app	k2	node-a,node-b	node-a,node-b
+2	app	k3	node-a,node-b	node-b,node-a
+2	app	k4	node-a,node-b	node-a,node-b
+2	app	k5	node-a,node-b	node-b,node-a
+2	app	k6	node-a,node-b	node-a,node-b
+2	app	k7	node-a,node-b	node-a,node-b
+2	a-much-longer-namespace	k0	node-a,node-b	node-b,node-a
+2	a-much-longer-namespace	k1	node-a,node-b	node-a,node-b
+2	a-much-longer-namespace	k2	node-a,node-b	node-b,node-a
+2	a-much-longer-namespace	k3	node-a,node-b	node-b,node-a
+2	a-much-longer-namespace	k4	node-a,node-b	node-b,node-a
+2	a-much-longer-namespace	k5	node-a,node-b	node-a,node-b
+2	a-much-longer-namespace	k6	node-a,node-b	node-a,node-b
+2	a-much-longer-namespace	k7	node-a,node-b	node-b,node-a
+3		k0	node-a,node-b	node-b,node-a
+3		k1	node-a,node-b	node-a,node-b
+3		k2	node-a,node-b	node-b,node-a
+3		k3	node-a,node-b	node-a,node-b
+3		k4	node-a,node-b	node-a,node-b
+3		k5	node-a,node-b	node-a,node-b
+3		k6	node-a,node-b	node-a,node-b
+3		k7	node-a,node-b	node-b,node-a
+3	app	k0	node-a,node-b	node-a,node-b
+3	app	k1	node-a,node-b	node-a,node-b
+3	app	k2	node-a,node-b	node-a,node-b
+3	app	k3	node-a,node-b	node-b,node-a
+3	app	k4	node-a,node-b	node-a,node-b
+3	app	k5	node-a,node-b	node-b,node-a
+3	app	k6	node-a,node-b	node-a,node-b
+3	app	k7	node-a,node-b	node-a,node-b
+3	a-much-longer-namespace	k0	node-a,node-b	node-b,node-a
+3	a-much-longer-namespace	k1	node-a,node-b	node-a,node-b
+3	a-much-longer-namespace	k2	node-a,node-b	node-b,node-a
+3	a-much-longer-namespace	k3	node-a,node-b	node-b,node-a
+3	a-much-longer-namespace	k4	node-a,node-b	node-b,node-a
+3	a-much-longer-namespace	k5	node-a,node-b	node-a,node-b
+3	a-much-longer-namespace	k6	node-a,node-b	node-a,node-b
+3	a-much-longer-namespace	k7	node-a,node-b	node-b,node-a
+1		k0	node-a,node-b,node-c	node-b
+1		k1	node-a,node-b,node-c	node-c
+1		k2	node-a,node-b,node-c	node-c
+1		k3	node-a,node-b,node-c	node-a
+1		k4	node-a,node-b,node-c	node-a
+1		k5	node-a,node-b,node-c	node-c
+1		k6	node-a,node-b,node-c	node-a
+1		k7	node-a,node-b,node-c	node-b
+1	app	k0	node-a,node-b,node-c	node-a
+1	app	k1	node-a,node-b,node-c	node-a
+1	app	k2	node-a,node-b,node-c	node-a
+1	app	k3	node-a,node-b,node-c	node-c
+1	app	k4	node-a,node-b,node-c	node-c
+1	app	k5	node-a,node-b,node-c	node-c
+1	app	k6	node-a,node-b,node-c	node-a
+1	app	k7	node-a,node-b,node-c	node-a
+1	a-much-longer-namespace	k0	node-a,node-b,node-c	node-b
+1	a-much-longer-namespace	k1	node-a,node-b,node-c	node-c
+1	a-much-longer-namespace	k2	node-a,node-b,node-c	node-b
+1	a-much-longer-namespace	k3	node-a,node-b,node-c	node-b
+1	a-much-longer-namespace	k4	node-a,node-b,node-c	node-c
+1	a-much-longer-namespace	k5	node-a,node-b,node-c	node-a
+1	a-much-longer-namespace	k6	node-a,node-b,node-c	node-c
+1	a-much-longer-namespace	k7	node-a,node-b,node-c	node-c
+2		k0	node-a,node-b,node-c	node-b,node-c
+2		k1	node-a,node-b,node-c	node-c,node-a
+2		k2	node-a,node-b,node-c	node-c,node-b
+2		k3	node-a,node-b,node-c	node-a,node-b
+2		k4	node-a,node-b,node-c	node-a,node-b
+2		k5	node-a,node-b,node-c	node-c,node-a
+2		k6	node-a,node-b,node-c	node-a,node-b
+2		k7	node-a,node-b,node-c	node-b,node-a
+2	app	k0	node-a,node-b,node-c	node-a,node-b
+2	app	k1	node-a,node-b,node-c	node-a,node-c
+2	app	k2	node-a,node-b,node-c	node-a,node-c
+2	app	k3	node-a,node-b,node-c	node-c,node-b
+2	app	k4	node-a,node-b,node-c	node-c,node-a
+2	app	k5	node-a,node-b,node-c	node-c,node-b
+2	app	k6	node-a,node-b,node-c	node-a,node-b
+2	app	k7	node-a,node-b,node-c	node-a,node-b
+2	a-much-longer-namespace	k0	node-a,node-b,node-c	node-b,node-c
+2	a-much-longer-namespace	k1	node-a,node-b,node-c	node-c,node-a
+2	a-much-longer-namespace	k2	node-a,node-b,node-c	node-b,node-c
+2	a-much-longer-namespace	k3	node-a,node-b,node-c	node-b,node-c
+2	a-much-longer-namespace	k4	node-a,node-b,node-c	node-c,node-b
+2	a-much-longer-namespace	k5	node-a,node-b,node-c	node-a,node-c
+2	a-much-longer-namespace	k6	node-a,node-b,node-c	node-c,node-a
+2	a-much-longer-namespace	k7	node-a,node-b,node-c	node-c,node-b
+3		k0	node-a,node-b,node-c	node-b,node-c,node-a
+3		k1	node-a,node-b,node-c	node-c,node-a,node-b
+3		k2	node-a,node-b,node-c	node-c,node-b,node-a
+3		k3	node-a,node-b,node-c	node-a,node-b,node-c
+3		k4	node-a,node-b,node-c	node-a,node-b,node-c
+3		k5	node-a,node-b,node-c	node-c,node-a,node-b
+3		k6	node-a,node-b,node-c	node-a,node-b,node-c
+3		k7	node-a,node-b,node-c	node-b,node-a,node-c
+3	app	k0	node-a,node-b,node-c	node-a,node-b,node-c
+3	app	k1	node-a,node-b,node-c	node-a,node-c,node-b
+3	app	k2	node-a,node-b,node-c	node-a,node-c,node-b
+3	app	k3	node-a,node-b,node-c	node-c,node-b,node-a
+3	app	k4	node-a,node-b,node-c	node-c,node-a,node-b
+3	app	k5	node-a,node-b,node-c	node-c,node-b,node-a
+3	app	k6	node-a,node-b,node-c	node-a,node-b,node-c
+3	app	k7	node-a,node-b,node-c	node-a,node-b,node-c
+3	a-much-longer-namespace	k0	node-a,node-b,node-c	node-b,node-c,node-a
+3	a-much-longer-namespace	k1	node-a,node-b,node-c	node-c,node-a,node-b
+3	a-much-longer-namespace	k2	node-a,node-b,node-c	node-b,node-c,node-a
+3	a-much-longer-namespace	k3	node-a,node-b,node-c	node-b,node-c,node-a
+3	a-much-longer-namespace	k4	node-a,node-b,node-c	node-c,node-b,node-a
+3	a-much-longer-namespace	k5	node-a,node-b,node-c	node-a,node-c,node-b
+3	a-much-longer-namespace	k6	node-a,node-b,node-c	node-c,node-a,node-b
+3	a-much-longer-namespace	k7	node-a,node-b,node-c	node-c,node-b,node-a
+1		k0	n1,n2,n3,n4,n5,n6	n5
+1		k1	n1,n2,n3,n4,n5,n6	n6
+1		k2	n1,n2,n3,n4,n5,n6	n3
+1		k3	n1,n2,n3,n4,n5,n6	n1
+1		k4	n1,n2,n3,n4,n5,n6	n6
+1		k5	n1,n2,n3,n4,n5,n6	n1
+1		k6	n1,n2,n3,n4,n5,n6	n1
+1		k7	n1,n2,n3,n4,n5,n6	n6
+1	app	k0	n1,n2,n3,n4,n5,n6	n4
+1	app	k1	n1,n2,n3,n4,n5,n6	n2
+1	app	k2	n1,n2,n3,n4,n5,n6	n1
+1	app	k3	n1,n2,n3,n4,n5,n6	n3
+1	app	k4	n1,n2,n3,n4,n5,n6	n3
+1	app	k5	n1,n2,n3,n4,n5,n6	n3
+1	app	k6	n1,n2,n3,n4,n5,n6	n3
+1	app	k7	n1,n2,n3,n4,n5,n6	n6
+1	a-much-longer-namespace	k0	n1,n2,n3,n4,n5,n6	n5
+1	a-much-longer-namespace	k1	n1,n2,n3,n4,n5,n6	n4
+1	a-much-longer-namespace	k2	n1,n2,n3,n4,n5,n6	n4
+1	a-much-longer-namespace	k3	n1,n2,n3,n4,n5,n6	n2
+1	a-much-longer-namespace	k4	n1,n2,n3,n4,n5,n6	n5
+1	a-much-longer-namespace	k5	n1,n2,n3,n4,n5,n6	n6
+1	a-much-longer-namespace	k6	n1,n2,n3,n4,n5,n6	n4
+1	a-much-longer-namespace	k7	n1,n2,n3,n4,n5,n6	n6
+2		k0	n1,n2,n3,n4,n5,n6	n5,n4
+2		k1	n1,n2,n3,n4,n5,n6	n6,n3
+2		k2	n1,n2,n3,n4,n5,n6	n3,n4
+2		k3	n1,n2,n3,n4,n5,n6	n1,n4
+2		k4	n1,n2,n3,n4,n5,n6	n6,n2
+2		k5	n1,n2,n3,n4,n5,n6	n1,n2
+2		k6	n1,n2,n3,n4,n5,n6	n1,n5
+2		k7	n1,n2,n3,n4,n5,n6	n6,n3
+2	app	k0	n1,n2,n3,n4,n5,n6	n4,n2
+2	app	k1	n1,n2,n3,n4,n5,n6	n2,n5
+2	app	k2	n1,n2,n3,n4,n5,n6	n1,n2
+2	app	k3	n1,n2,n3,n4,n5,n6	n3,n6
+2	app	k4	n1,n2,n3,n4,n5,n6	n3,n5
+2	app	k5	n1,n2,n3,n4,n5,n6	n3,n2
+2	app	k6	n1,n2,n3,n4,n5,n6	n3,n4
+2	app	k7	n1,n2,n3,n4,n5,n6	n6,n5
+2	a-much-longer-namespace	k0	n1,n2,n3,n4,n5,n6	n5,n2
+2	a-much-longer-namespace	k1	n1,n2,n3,n4,n5,n6	n4,n1
+2	a-much-longer-namespace	k2	n1,n2,n3,n4,n5,n6	n4,n1
+2	a-much-longer-namespace	k3	n1,n2,n3,n4,n5,n6	n2,n4
+2	a-much-longer-namespace	k4	n1,n2,n3,n4,n5,n6	n5,n1
+2	a-much-longer-namespace	k5	n1,n2,n3,n4,n5,n6	n6,n3
+2	a-much-longer-namespace	k6	n1,n2,n3,n4,n5,n6	n4,n3
+2	a-much-longer-namespace	k7	n1,n2,n3,n4,n5,n6	n6,n1
+3		k0	n1,n2,n3,n4,n5,n6	n5,n4,n2
+3		k1	n1,n2,n3,n4,n5,n6	n6,n3,n5
+3		k2	n1,n2,n3,n4,n5,n6	n3,n4,n1
+3		k3	n1,n2,n3,n4,n5,n6	n1,n4,n5
+3		k4	n1,n2,n3,n4,n5,n6	n6,n2,n5
+3		k5	n1,n2,n3,n4,n5,n6	n1,n2,n6
+3		k6	n1,n2,n3,n4,n5,n6	n1,n5,n6
+3		k7	n1,n2,n3,n4,n5,n6	n6,n3,n1
+3	app	k0	n1,n2,n3,n4,n5,n6	n4,n2,n6
+3	app	k1	n1,n2,n3,n4,n5,n6	n2,n5,n4
+3	app	k2	n1,n2,n3,n4,n5,n6	n1,n2,n6
+3	app	k3	n1,n2,n3,n4,n5,n6	n3,n6,n1
+3	app	k4	n1,n2,n3,n4,n5,n6	n3,n5,n4
+3	app	k5	n1,n2,n3,n4,n5,n6	n3,n2,n6
+3	app	k6	n1,n2,n3,n4,n5,n6	n3,n4,n5
+3	app	k7	n1,n2,n3,n4,n5,n6	n6,n5,n1
+3	a-much-longer-namespace	k0	n1,n2,n3,n4,n5,n6	n5,n2,n3
+3	a-much-longer-namespace	k1	n1,n2,n3,n4,n5,n6	n4,n1,n6
+3	a-much-longer-namespace	k2	n1,n2,n3,n4,n5,n6	n4,n1,n6
+3	a-much-longer-namespace	k3	n1,n2,n3,n4,n5,n6	n2,n4,n5
+3	a-much-longer-namespace	k4	n1,n2,n3,n4,n5,n6	n5,n1,n6
+3	a-much-longer-namespace	k5	n1,n2,n3,n4,n5,n6	n6,n3,n1
+3	a-much-longer-namespace	k6	n1,n2,n3,n4,n5,n6	n4,n3,n5
+3	a-much-longer-namespace	k7	n1,n2,n3,n4,n5,n6	n6,n1,n4
+1		k0	node-9,a,node-10,ab,b	node-9
+1		k1	node-9,a,node-10,ab,b	b
+1		k2	node-9,a,node-10,ab,b	a
+1		k3	node-9,a,node-10,ab,b	node-10
+1		k4	node-9,a,node-10,ab,b	b
+1		k5	node-9,a,node-10,ab,b	node-9
+1		k6	node-9,a,node-10,ab,b	ab
+1		k7	node-9,a,node-10,ab,b	a
+1	app	k0	node-9,a,node-10,ab,b	node-10
+1	app	k1	node-9,a,node-10,ab,b	ab
+1	app	k2	node-9,a,node-10,ab,b	b
+1	app	k3	node-9,a,node-10,ab,b	ab
+1	app	k4	node-9,a,node-10,ab,b	ab
+1	app	k5	node-9,a,node-10,ab,b	node-10
+1	app	k6	node-9,a,node-10,ab,b	ab
+1	app	k7	node-9,a,node-10,ab,b	node-10
+1	a-much-longer-namespace	k0	node-9,a,node-10,ab,b	a
+1	a-much-longer-namespace	k1	node-9,a,node-10,ab,b	node-9
+1	a-much-longer-namespace	k2	node-9,a,node-10,ab,b	a
+1	a-much-longer-namespace	k3	node-9,a,node-10,ab,b	b
+1	a-much-longer-namespace	k4	node-9,a,node-10,ab,b	a
+1	a-much-longer-namespace	k5	node-9,a,node-10,ab,b	ab
+1	a-much-longer-namespace	k6	node-9,a,node-10,ab,b	ab
+1	a-much-longer-namespace	k7	node-9,a,node-10,ab,b	node-9
+2		k0	node-9,a,node-10,ab,b	node-9,ab
+2		k1	node-9,a,node-10,ab,b	b,node-10
+2		k2	node-9,a,node-10,ab,b	a,ab
+2		k3	node-9,a,node-10,ab,b	node-10,ab
+2		k4	node-9,a,node-10,ab,b	b,node-10
+2		k5	node-9,a,node-10,ab,b	node-9,ab
+2		k6	node-9,a,node-10,ab,b	ab,a
+2		k7	node-9,a,node-10,ab,b	a,node-10
+2	app	k0	node-9,a,node-10,ab,b	node-10,a
+2	app	k1	node-9,a,node-10,ab,b	ab,b
+2	app	k2	node-9,a,node-10,ab,b	b,a
+2	app	k3	node-9,a,node-10,ab,b	ab,a
+2	app	k4	node-9,a,node-10,ab,b	ab,a
+2	app	k5	node-9,a,node-10,ab,b	node-10,node-9
+2	app	k6	node-9,a,node-10,ab,b	ab,node-10
+2	app	k7	node-9,a,node-10,ab,b	node-10,ab
+2	a-much-longer-namespace	k0	node-9,a,node-10,ab,b	a,b
+2	a-much-longer-namespace	k1	node-9,a,node-10,ab,b	node-9,b
+2	a-much-longer-namespace	k2	node-9,a,node-10,ab,b	a,node-10
+2	a-much-longer-namespace	k3	node-9,a,node-10,ab,b	b,node-9
+2	a-much-longer-namespace	k4	node-9,a,node-10,ab,b	a,b
+2	a-much-longer-namespace	k5	node-9,a,node-10,ab,b	ab,a
+2	a-much-longer-namespace	k6	node-9,a,node-10,ab,b	ab,node-9
+2	a-much-longer-namespace	k7	node-9,a,node-10,ab,b	node-9,ab
+3		k0	node-9,a,node-10,ab,b	node-9,ab,b
+3		k1	node-9,a,node-10,ab,b	b,node-10,node-9
+3		k2	node-9,a,node-10,ab,b	a,ab,b
+3		k3	node-9,a,node-10,ab,b	node-10,ab,a
+3		k4	node-9,a,node-10,ab,b	b,node-10,a
+3		k5	node-9,a,node-10,ab,b	node-9,ab,b
+3		k6	node-9,a,node-10,ab,b	ab,a,node-9
+3		k7	node-9,a,node-10,ab,b	a,node-10,b
+3	app	k0	node-9,a,node-10,ab,b	node-10,a,ab
+3	app	k1	node-9,a,node-10,ab,b	ab,b,node-10
+3	app	k2	node-9,a,node-10,ab,b	b,a,ab
+3	app	k3	node-9,a,node-10,ab,b	ab,a,node-9
+3	app	k4	node-9,a,node-10,ab,b	ab,a,b
+3	app	k5	node-9,a,node-10,ab,b	node-10,node-9,b
+3	app	k6	node-9,a,node-10,ab,b	ab,node-10,b
+3	app	k7	node-9,a,node-10,ab,b	node-10,ab,b
+3	a-much-longer-namespace	k0	node-9,a,node-10,ab,b	a,b,node-9
+3	a-much-longer-namespace	k1	node-9,a,node-10,ab,b	node-9,b,a
+3	a-much-longer-namespace	k2	node-9,a,node-10,ab,b	a,node-10,ab
+3	a-much-longer-namespace	k3	node-9,a,node-10,ab,b	b,node-9,a
+3	a-much-longer-namespace	k4	node-9,a,node-10,ab,b	a,b,node-9
+3	a-much-longer-namespace	k5	node-9,a,node-10,ab,b	ab,a,node-10
+3	a-much-longer-namespace	k6	node-9,a,node-10,ab,b	ab,node-9,a
+3	a-much-longer-namespace	k7	node-9,a,node-10,ab,b	node-9,ab,a
