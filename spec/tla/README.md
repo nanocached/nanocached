@@ -79,6 +79,29 @@ taken during a transfer not forwarded behind the writes before it, a lingering
 joiner's `K` answered before its queue drained, a drain sending after its
 leaver was evicted, and a copy arriving during a rollback being marked.
 
+`ProxyOrderTrace.tla` checks a run of the proxy against `ProxyOrder.tla`.
+The tests in `tests::order_trace` of `src/bin/nanocached-proxy.rs` drive one
+client connection through the proxy to mock nodes, record the requests the
+reader admits and whether it defers them, each request's order signal being
+released, each reply to the client, the rings the proxy publishes, the drain,
+and what each mock node applies or refuses. Each request writes its own
+number as the value, so what a node holds names the request it came from. A
+signal is released only in a named step, so a release the code makes later
+than the model fails as soon as a node applies a frame the model has not yet
+enqueued. A trace ends only once every node's queue is applied and no
+follow-up is left.
+
+```sh
+TLA2TOOLS=/path/to/tla2tools.jar \
+  cargo test --bin nanocached-proxy order_trace:: -- --ignored
+```
+
+CI runs them on every push too. Their scenarios include a plain touch
+pipelined behind an `i`/`k`/`x`, which fails if the touch keeps the key until
+its owners have answered, and a delete pipelined behind an `i`/`k`/`x` result
+that the old replica refuses, which fails if the follow-up to the added owner
+lands after the delete.
+
 ## Configurations
 
 | Spec | Config | Expected | What it checks |
