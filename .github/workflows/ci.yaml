@@ -78,6 +78,35 @@ jobs:
           cargo test --bin nanocached-node sim::trace:: -- --ignored
           cargo test --bin nanocached-proxy order_trace:: -- --ignored
 
+  lean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: spec/lean
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install elan
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/elan.tar.gz" \
+            https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+          echo "797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  $RUNNER_TEMP/elan.tar.gz" | sha256sum -c
+          tar xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/elan-init" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch the Mathlib build cache
+        run: lake exe cache get Mathlib.Data.List.Lex Mathlib.Data.List.Sort Mathlib.Order.Prod.Lex.Basic
+
+      - name: Build the proofs
+        run: lake build
+
+      - name: Check the HRW vectors against the Lean model
+        run: lake exe hrw-vectors | diff hrw-vectors.tsv -
+
   kani:
     runs-on: ubuntu-latest
     timeout-minutes: 30

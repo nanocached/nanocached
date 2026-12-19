@@ -309,6 +309,36 @@ mod tests {
         Key::unnamespaced(Bytes::copy_from_slice(name))
     }
 
+    #[test]
+    fn owners_match_the_lean_model_vectors() {
+        let vectors = include_str!("../spec/lean/hrw-vectors.tsv");
+        let mut checked = 0;
+        for line in vectors.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [replicas, namespace, name, members, owners] = fields[..] else {
+                panic!("malformed vector line {line:?}");
+            };
+            let replicas: usize = replicas.parse().unwrap();
+            let members: Vec<&str> = members.split(',').collect();
+            let expected: Vec<&str> = owners.split(',').collect();
+            let ring = ring(&members);
+            let key = Key::new(
+                Bytes::copy_from_slice(namespace.as_bytes()),
+                Bytes::copy_from_slice(name.as_bytes()),
+            );
+            assert_eq!(ring.owners(&key, replicas), expected, "{line:?}");
+            for member in &members {
+                assert_eq!(
+                    ring.is_owner(&key, member, replicas),
+                    expected.contains(member),
+                    "{member} in {line:?}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 360);
+    }
+
     fn namespaced(namespace: &[u8], name: &[u8]) -> Key {
         Key::new(
             Bytes::copy_from_slice(namespace),

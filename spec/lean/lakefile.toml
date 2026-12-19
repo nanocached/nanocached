@@ -1,0 +1,17 @@
+name = "nanocached"
+defaultTargets = ["Nanocached", "hrw-vectors"]
+
+[leanOptions]
+warningAsError = true
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4"
+rev = "v4.37.1"
+
+[[lean_lib]]
+name = "Nanocached"
+
+[[lean_exe]]
+name = "hrw-vectors"
+root = "HrwVectors"

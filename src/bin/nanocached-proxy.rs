@@ -11028,6 +11028,33 @@ mod tests {
     }
 
     #[test]
+    fn owners_match_the_lean_model_vectors() {
+        let vectors = include_str!("../../spec/lean/hrw-vectors.tsv");
+        let mut checked = 0;
+        for line in vectors.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let [replicas, namespace, key, members, owners] = fields[..] else {
+                panic!("malformed vector line {line:?}");
+            };
+            let ring = RingView::new(
+                members
+                    .split(',')
+                    .map(|name| (name.to_string(), name.to_string()))
+                    .collect(),
+                replicas.parse().unwrap(),
+            );
+            let expected: Vec<&str> = owners.split(',').collect();
+            assert_eq!(
+                ring.owners(namespace.as_bytes(), key.as_bytes()),
+                expected,
+                "{line:?}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 360);
+    }
+
+    #[test]
     fn a_frame_of_many_keys_under_a_large_namespace_is_routed_in_milliseconds() {
         // A 512 KiB namespace and 170,000 one-byte keys — one 1 MiB `m`
         // frame — used to hash the namespace again for every key:
