@@ -15489,8 +15489,11 @@ fn owns_under_latest_published(node_context: &NodeContext, key_hash: KeyHash) ->
 
 /// `wrong_node`'s exception: a handoff this node ran is still forwarding
 /// `key` to a joiner discovery hasn't confirmed yet (see
-/// `ActiveMigration::confirmed`), so this node is the only owner a
-/// client's `L` can name and must keep serving the key itself.
+/// `ActiveMigration::confirmed`), and the join took the key from this node
+/// (it ranks right below the owners of `after_ring`, so it was an owner
+/// before the joiner), so this node is the owner a client's `L` names in
+/// the joiner's place and must keep serving the key itself. A key the join
+/// did not take from this node is not its to serve (issue #2442).
 fn serving_locally_for_unconfirmed_join(node_context: &NodeContext, key_hash: KeyHash) -> bool {
     let mut slot = node_context
         .active_migration
@@ -15506,6 +15509,11 @@ fn serving_locally_for_unconfirmed_join(node_context: &NodeContext, key_hash: Ke
             && active
                 .after_ring
                 .is_owner_hashed(key_hash, &active.joining_name, active.replication)
+            && active.after_ring.is_owner_hashed(
+                key_hash,
+                &node_context.name,
+                active.replication + 1,
+            )
     })
 }
 

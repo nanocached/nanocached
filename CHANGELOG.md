@@ -88,6 +88,13 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-node`: while a join it had handed off to was not yet
+  confirmed, a node answered client requests for every key the joiner
+  would own, including keys the node had never owned. A client with an
+  older node list could send it a delete for such a key, take its `N` as
+  the delete acknowledged, and never send it to the real owner, which kept
+  the value. The node now serves only the keys the join took from it and
+  answers `W` for the rest. (#2442)
 - `nanocached-discovery`: a member that left, was evicted or was replaced
   at its address while a join was pending, after it had finished its own
   handoff (or, when replaced, before it had), did not abandon the join. The
