@@ -48,3 +48,45 @@ against it, and CI checks that the model still prints it. The model keeps a
 repeated name where `HashRing::new` drops it, so the two agree on rosters
 without duplicates, which is all the vectors hold. The vectors do not reach a
 tie between scores, a namespace of 256 bytes or more, or bytes outside ASCII.
+
+`Nanocached/Parser.lean` models how the node's `parse_resumable`
+(`src/command.rs`) resumes a frame that arrives in pieces. It mirrors the four
+things that carry progress between calls:
+- the header line's `\n` scan (`line_end`, `line_scanned_to`);
+- the end of an `m`/`o`/`y` frame once its header is parsed (`frame_end`),
+  with the gate checked before the header is read again;
+- the scan of an `M` frame's roster (`cursor`, `entries_done`, with the same
+  checks before resuming);
+- the reset after anything but `Incomplete` or `ChargeRequired`.
+
+What a header line means and where a roster entry ends are parameters: a
+header names a fixed-length frame, a multi-key frame, an `M` frame or an
+invalid one. Two assumptions are made about where an entry ends, and they are
+assumptions about the code (`next_joined_entry`), checked by reading it, not
+proved:
+- `EntryStable`: an entry fully buffered ends at the same place once more
+  bytes are appended;
+- `EntryPrefix`: an entry that ends at `e` in a longer buffer ends at `e` in a
+  shorter one that holds it, and is incomplete in one that does not.
+
+| Theorem | Statement |
+|---|---|
+| `resumable_parse_matches_one_shot` | for any first chunk, any chunks appended after it and any `charged` flag on each call, every call answers what parsing the bytes buffered so far at once answers |
+| `parseResumable_fresh` | a call with fresh progress answers the same as parsing at once |
+| `oneShot_prefix` | a buffer shorter than the frame the longer buffer parses (or asks a charge for) is `Incomplete` |
+| `oneShot_extend` | once a frame is parsed (or asks a charge), appending bytes does not change the answer |
+
+Together: a read loop that appends what it reads and calls again after
+`Incomplete` answers `Incomplete` until the whole frame is buffered, and then
+what parsing the frame at once answers, however the frame was split.
+
+Not modelled:
+- the command grammar (the header's fields and tags, the checked sums that
+  reject an overflowing length, decoding an `M` frame's fields): the model
+  reports `parsed` where the code can still answer an error about what the
+  frame says;
+- the read loop in `src/server.rs`: that it only appends to the buffer between
+  calls, and keeps `tagged` the same, is the theorems' premise.
+
+Kani checks the code's header-line scan up to 6 bytes; these theorems are about
+the model, at any length.
