@@ -14,7 +14,7 @@ test goes into the cheapest layer that can show the bug.
 | Binary tests | `tests/*.rs` | behaviour visible only on a built binary: its log lines, startup warnings, command-line handling, the protocol page's examples | every push (`make test`) |
 | Staged join check | `src/bin/verify-staged-join.rs` | a join that does not hand over its keys or is promoted too early, on real processes | every push (CI) |
 | Kani harnesses | `spec/kani/`, `#[cfg(kani)]` modules | an input of a pure parsing or hashing helper, within stated bounds, that breaks its contract | every push (CI) |
-| TLA+ models | `spec/tla/` | an interleaving of the join handoff, or of joins, abandons, kills, evictions and re-replication passes, within the model's bounds, that breaks an invariant | every push (CI) |
+| TLA+ models | `spec/tla/` | an interleaving of the join handoff, or of joins, abandons, kills, evictions and re-replication passes, or of a proxy connection's pipelined requests, backend replies, refusals and drain, within the model's bounds, that breaks an invariant | every push (CI) |
 | TLA+ trace validation | `src/sim/trace.rs`, `spec/tla/MembershipTrace.tla`, `spec/tla/CopyLifecycleTrace.tla` | a simulation run whose events for one key (copies changing, members published and adopted, joins, writes, clears and where they were forwarded or mirrored, kills, silences, join windows closing, fences, rollbacks) no behaviour of `Membership.tla` or `CopyLifecycle.tla` explains | every push (CI) |
 | Mutation testing | `make mutants`, `make mutants-diff` | code whose change no test notices | by hand |
 | SDK conformance | `tools/conformance/` | the six SDKs observing different outcomes for the same case, or one off the protocol | by hand; the hostile cases nightly |

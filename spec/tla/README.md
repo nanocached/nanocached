@@ -1,4 +1,4 @@
-# TLA+ models of a copy's lifecycle and of membership
+# TLA+ models of a copy's lifecycle, of membership and of the proxy's order
 
 `CopyLifecycle.tla` models one key while one membership change moves it, a
 join or a decommission: the key's old owners, the node it moves to, one client
@@ -11,6 +11,14 @@ published members and each node's own view of them, joins (with abandon and
 joining again), kills, heartbeat silences, evictions and nodes coming back, and
 the re-replication pass a survivor runs after a departure. It leaves the
 ordering of one change's copies and forwards to `CopyLifecycle.tla`.
+
+`ProxyOrder.tla` models one client connection to the proxy pipelining
+requests on one key, and the key's owners: the per-connection order that
+holds a later request behind an `i`/`k`/`x` result, an expiring touch or a
+delete, an `i`/`k`/`x` sent inline behind earlier ones, a primary's `W` and
+the request re-run over the refreshed ring, a replica's `W` and its
+follow-up on the owner that ring adds, and the drain that stops the
+connection on SIGTERM.
 
 The header of each spec maps its actions to the code they stand for and lists
 what is left out. A run that finds no violation means only that this model,
@@ -92,6 +100,14 @@ leaver was evicted, and a copy arriving during a rollback being marked.
 | `CopyLifecycle` | `copy_accepted_swallowed_replica_w` | `TargetHoldsFinal` violated | accepted: a write by the old list after the promotion has its leg refused with W by the displaced source and dropped, so the joiner misses it |
 | `CopyLifecycle` | `copy_overtaken_forwards` | `WithOvertakenForwards` violated | not listed as accepted: one source's older forward lands on the joiner after another source's newer one, and the first source, having closed its window, forwards nothing newer |
 | `CopyLifecycle` | `copy_stale_drain_copies` | `WithStaleDrainCopies` violated | not listed as accepted: the drain reads a copy, the leaver forwards a newer write, and the drain's plain write lands after it |
+| `ProxyOrder` | `proxy_order` | no violation | one connection, up to 3 pipelined requests of any kind on one key, the key moved off the primary or the replica and the connection drained at any point, all fixes in |
+| `ProxyOrder` | `proxy_bug_result_order` | `InOrder` violated | an `i` does not hold later requests, and its result reaches the replica after a later set |
+| `ProxyOrder` | `proxy_bug_after_waits` | `InOrder` violated | an `i` sent inline behind another writes its result to the replica before the earlier one's |
+| `ProxyOrder` | `proxy_bug_expire_order` | `InOrder` violated | an expiring touch does not hold later requests, and its replica leg expires a later set |
+| `ProxyOrder` | `proxy_bug_touch_held_to_replies` | `HeldOnlyToEnqueue` violated | a touch that does not expire, deferred behind an `i`, holds the key until every owner has answered it |
+| `ProxyOrder` | `proxy_bug_follow_up_gate` | `InOrder` violated | the follow-up of an `i` result's refused replica leg lands on the added owner after a later set |
+| `ProxyOrder` | `proxy_accepted_retried_replica_write` | `InOrderStrict` violated | accepted: a set's refused replica leg, followed up outside the order, lands on the added owner after a later set |
+| `ProxyOrder` | `proxy_accepted_rerun_after_primary_w` | `InOrderStrict` violated | accepted: a set the primary refused is re-sent to every owner of the refreshed ring, outside the order, and lands on the replica after a later set |
 | `Membership` | `membership_fixed` | no violation | all fixes in: 3 members and a joiner, R = 2, up to 2 writes and 3 membership changes |
 | `Membership` | `membership_bug_rejoin_keeps_copies` | `OwnersNotStale` violated | a joiner whose join was abandoned joins again with what that attempt handed it, and the put-if-absent transfer leaves the older copy |
 | `Membership` | `membership_bug_pass_after_eviction` | `OwnersNotStale` violated | a re-replication pass keeps sending after discovery evicted its node, and brings back a key deleted on the remaining owner |
