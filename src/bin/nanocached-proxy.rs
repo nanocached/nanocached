@@ -1575,6 +1575,12 @@ async fn run_refresher(
                     if current.as_ref().is_some_and(|held| held.same_roster(&ring)) {
                         false
                     } else {
+                        #[cfg(test)]
+                        if let Some(key) = observed_key() {
+                            record(Observed::Ring {
+                                owners: ring.owners(b"", &key),
+                            });
+                        }
                         *current = Some(ring);
                         true
                     }
@@ -2099,6 +2105,128 @@ fn reset_lf_scan_counter() {
 #[cfg(test)]
 fn lf_scan_bytes() -> usize {
     LF_SCAN_BYTES.with(|scanned| scanned.get())
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+enum Observed {
+    Read {
+        request: u64,
+        kind: &'static str,
+        deferred: bool,
+    },
+    Released {
+        request: u64,
+    },
+    Replied {
+        request: u64,
+    },
+    Ring {
+        owners: Vec<String>,
+    },
+    Draining,
+    Closed,
+    Applied {
+        node: String,
+        command: String,
+        holds: Option<Vec<u8>>,
+    },
+}
+
+#[cfg(test)]
+struct Observer {
+    key: Vec<u8>,
+    events: ObservedLog,
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct ObservedLog(std::rc::Rc<std::cell::RefCell<Vec<Observed>>>);
+
+#[cfg(test)]
+impl ObservedLog {
+    fn snapshot(&self) -> Vec<Observed> {
+        self.0.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static OBSERVER: std::cell::RefCell<Option<Observer>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_on_this_thread(key: &[u8]) -> ObservedLog {
+    let events = ObservedLog::default();
+    OBSERVER.with(|observer| {
+        *observer.borrow_mut() = Some(Observer {
+            key: key.to_vec(),
+            events: events.clone(),
+        });
+    });
+    events
+}
+
+#[cfg(test)]
+fn observed_key() -> Option<Vec<u8>> {
+    OBSERVER.with(|observer| {
+        observer
+            .borrow()
+            .as_ref()
+            .map(|observer| observer.key.clone())
+    })
+}
+
+#[cfg(test)]
+fn record(event: Observed) {
+    OBSERVER.with(|observer| {
+        if let Some(observer) = observer.borrow().as_ref() {
+            observer.events.0.borrow_mut().push(event);
+        }
+    });
+}
+
+#[cfg(test)]
+fn observed_kind(request: &Request) -> &'static str {
+    match request {
+        Request::Get { .. } => "get",
+        Request::Set { .. } => "set",
+        Request::Delete { .. } => "del",
+        Request::Incr { .. } => "incr",
+        Request::CasSet { .. } => "cas_set",
+        Request::CasDelete { .. } => "cas_delete",
+        Request::Touch { ttl, .. } if expires_at_once(*ttl) => "expire",
+        Request::Touch { .. } => "touch",
+        Request::MultiGet { .. } => "multi_get",
+        Request::MultiSet { .. } => "multi_set",
+        Request::MultiTouch { .. } => "multi_touch",
+        Request::Clear { .. } => "clear",
+        Request::ClearAll => "clear_all",
+    }
+}
+
+#[cfg(test)]
+fn record_read(request: &Request, mut ticket: OrderTicket, read: &mut u64) -> (OrderTicket, u64) {
+    *read += 1;
+    record(Observed::Read {
+        request: *read,
+        kind: observed_kind(request),
+        deferred: ticket.defer,
+    });
+    if let Some(signal) = ticket.signal.as_mut() {
+        signal.recorded = Some(RecordsRelease(*read));
+    }
+    (ticket, *read)
+}
+
+#[cfg(test)]
+struct RecordsRelease(u64);
+
+#[cfg(test)]
+impl Drop for RecordsRelease {
+    fn drop(&mut self) {
+        record(Observed::Released { request: self.0 });
+    }
 }
 
 /// Parses one frame from the front of `input` (untouched on
@@ -8185,6 +8313,8 @@ struct ClientReply {
     /// Shared with the request's driver (`DriverTx`), so the bytes stay
     /// charged while either still needs them.
     charge: Option<Arc<InFlightCharge>>,
+    #[cfg(test)]
+    request: Option<u64>,
 }
 
 impl ClientReply {
@@ -8194,6 +8324,8 @@ impl ClientReply {
         Self {
             result,
             charge: None,
+            #[cfg(test)]
+            request: None,
         }
     }
 
@@ -8379,6 +8511,8 @@ struct OrderSignal {
     /// The request's `FollowUpGate`, for a request whose replica legs are in
     /// the order (`ConnectionOrder::admit`).
     gate: Option<Arc<FollowUpGate>>,
+    #[cfg(test)]
+    recorded: Option<RecordsRelease>,
 }
 
 fn order_signal() -> (OrderSignal, OrderWait) {
@@ -8387,6 +8521,8 @@ fn order_signal() -> (OrderSignal, OrderWait) {
         OrderSignal {
             _released: released,
             gate: None,
+            #[cfg(test)]
+            recorded: None,
         },
         wait,
     )
@@ -9212,7 +9348,10 @@ async fn handle_client(
 
     let writer_context = Arc::clone(&context);
     let writer = tokio::spawn(async move {
-        while let Some(ClientReply { result, charge }) = fifo_rx.recv().await {
+        while let Some(reply) = fifo_rx.recv().await {
+            #[cfg(test)]
+            let replied = reply.request;
+            let ClientReply { result, charge, .. } = reply;
             match result.await {
                 Ok(Ok(response)) => {
                     // Issue #420: bounded like every other write in this
@@ -9233,6 +9372,10 @@ async fn handle_client(
                         // served keeps the share its driver holds
                         // (`DriverTx`) until the driver finishes.
                         return (write_half, false);
+                    }
+                    #[cfg(test)]
+                    if let Some(request) = replied {
+                        record(Observed::Replied { request });
                     }
                     // Written and about to be dropped: the bytes this
                     // request was charged are free again, unless its
@@ -9290,6 +9433,8 @@ async fn handle_client(
     // Issue #1659: which keys have an earlier request of this connection
     // still to hand its frames to the backends.
     let mut order = ConnectionOrder::new();
+    #[cfg(test)]
+    let mut requests_read = 0;
     // The fixed pre-auth deadline (`AUTH_DEADLINE`): never moved, so no
     // amount of slow trickling extends it. Irrelevant in no-secret mode,
     // where `authenticated` starts true and is never consulted.
@@ -9462,6 +9607,9 @@ async fn handle_client(
                     // for that; the reader goes on. (An `i`/`k`/`x` behind
                     // others dispatched inline goes inline too.)
                     let ticket = order.admit(&request);
+                    #[cfg(test)]
+                    let (ticket, observed_request) =
+                        record_read(&request, ticket, &mut requests_read);
                     let result = if !ticket.defer {
                         dispatch_request(
                             Arc::clone(&context),
@@ -9486,6 +9634,8 @@ async fn handle_client(
                         .send(ClientReply {
                             result,
                             charge: Some(charge),
+                            #[cfg(test)]
+                            request: Some(observed_request),
                         })
                         .await
                         .is_err()
@@ -9752,9 +9902,15 @@ async fn handle_client(
         }
     };
 
+    #[cfg(test)]
+    if *drain.borrow() {
+        record(Observed::Draining);
+    }
     // Closing the FIFO lets the writer drain what's pending, then stop.
     drop(fifo_tx);
     let writer_result = writer.await;
+    #[cfg(test)]
+    record(Observed::Closed);
     if let Ok((mut write_half, upstream_failed)) = writer_result
         && (drain_rejected || upstream_failed)
     {
@@ -13204,6 +13360,7 @@ mod tests {
                 wrong_node_delay: Arc::new(StdMutex::new(Duration::ZERO)),
                 gets: Arc::new(AtomicUsize::new(0)),
             };
+            let addr = node.addr.clone();
             let store = Arc::clone(&node.store);
             let cleared = Arc::clone(&node.cleared);
             let flushed = Arc::clone(&node.flushed);
@@ -13244,6 +13401,7 @@ mod tests {
                     tokio::spawn(serve_mock_node(
                         stream,
                         MockNodeState {
+                            addr: addr.clone(),
                             store: Arc::clone(&store),
                             cleared: Arc::clone(&cleared),
                             flushed: Arc::clone(&flushed),
@@ -13334,6 +13492,7 @@ mod tests {
     }
 
     struct MockNodeState {
+        addr: String,
         store: Store,
         cleared: Arc<AtomicUsize>,
         flushed: Arc<AtomicUsize>,
@@ -13409,6 +13568,7 @@ mod tests {
 
     async fn serve_mock_node(mut stream: TcpStream, state: MockNodeState) {
         let MockNodeState {
+            addr,
             store,
             cleared,
             flushed,
@@ -14132,6 +14292,15 @@ mod tests {
                             .await?;
                     }
                     other => panic!("mock node got unexpected command {other:?}"),
+                }
+                if command != "A"
+                    && let Some(key) = observed_key()
+                {
+                    record(Observed::Applied {
+                        node: addr.clone(),
+                        command,
+                        holds: store.lock().unwrap().get(&(Vec::new(), key)).cloned(),
+                    });
                 }
             }
         }
@@ -18161,6 +18330,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_drain_deregisters_delivers_in_flight_replies_and_stops_accepting() {
         // Issue #124: the whole graceful scale-in story in one pass.
+        let events = observe_on_this_thread(b"k");
         let node = MockNode::start().await;
         let roster = vec![("node-a".to_string(), node.addr.clone())];
         let (discovery, deregistered) = start_mock_discovery_recording(roster, 1).await;
@@ -18212,6 +18382,31 @@ mod tests {
 
         // And readiness reports it.
         assert!(*context.drain.borrow());
+
+        let connection: Vec<Observed> = events
+            .snapshot()
+            .into_iter()
+            .filter(|event| !matches!(event, Observed::Applied { .. } | Observed::Ring { .. }))
+            .collect();
+        assert_eq!(
+            connection,
+            [
+                Observed::Read {
+                    request: 1,
+                    kind: "set",
+                    deferred: false
+                },
+                Observed::Replied { request: 1 },
+                Observed::Read {
+                    request: 2,
+                    kind: "get",
+                    deferred: false
+                },
+                Observed::Draining,
+                Observed::Replied { request: 2 },
+                Observed::Closed,
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -18625,6 +18820,111 @@ mod tests {
         let last = Some(BURST.to_string().into_bytes());
         assert_eq!(primary.entry(b"", b"burst"), last);
         assert_eq!(replica.entry(b"", b"burst"), last);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_observed_connection_records_its_order_and_what_each_owner_applied() {
+        let events = observe_on_this_thread(b"seen");
+        let (nodes, proxy) = cluster(2).await;
+        let (mut stream, mut buf) = connect_and_auth(&proxy).await;
+        let (primary, replica) = primary_and_replica(&nodes, b"seen");
+
+        stream.write_all(b"S 4 1\nseen0").await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        stream
+            .write_all(b"i 0 4 1\nseenS 4 1\nseen7")
+            .await
+            .unwrap();
+        assert_eq!(read_incr_reply(&mut stream, &mut buf).await, "1");
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+
+        let events = events.snapshot();
+        let of_request = |wanted: u64| -> Vec<&Observed> {
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(event,
+                        Observed::Read { request, .. }
+                        | Observed::Released { request }
+                        | Observed::Replied { request } if *request == wanted)
+                })
+                .collect()
+        };
+        assert_eq!(
+            of_request(1),
+            [
+                &Observed::Read {
+                    request: 1,
+                    kind: "set",
+                    deferred: false
+                },
+                &Observed::Replied { request: 1 },
+            ]
+        );
+        assert_eq!(
+            of_request(2),
+            [
+                &Observed::Read {
+                    request: 2,
+                    kind: "incr",
+                    deferred: false
+                },
+                &Observed::Released { request: 2 },
+                &Observed::Replied { request: 2 },
+            ]
+        );
+        assert_eq!(
+            of_request(3),
+            [
+                &Observed::Read {
+                    request: 3,
+                    kind: "set",
+                    deferred: true
+                },
+                &Observed::Released { request: 3 },
+                &Observed::Replied { request: 3 },
+            ]
+        );
+        let applied_on = |node: &MockNode| -> Vec<(usize, String, Vec<u8>)> {
+            events
+                .iter()
+                .enumerate()
+                .filter_map(|(at, event)| match event {
+                    Observed::Applied {
+                        node: addr,
+                        command,
+                        holds: Some(holds),
+                    } if *addr == node.addr => Some((at, command.clone(), holds.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (on_primary, on_replica) = (applied_on(primary), applied_on(replica));
+        let held = |applied: &[(usize, String, Vec<u8>)]| -> Vec<(String, Vec<u8>)> {
+            applied
+                .iter()
+                .map(|(_, command, holds)| (command.clone(), holds.clone()))
+                .collect()
+        };
+        let frame = |command: &str, holds: &[u8]| (command.to_string(), holds.to_vec());
+        assert_eq!(
+            held(&on_primary),
+            [frame("S", b"0"), frame("i", b"1"), frame("S", b"7")]
+        );
+        assert_eq!(
+            held(&on_replica),
+            [frame("S", b"0"), frame("S", b"1"), frame("S", b"7")]
+        );
+        assert_eq!(
+            events.first(),
+            Some(&Observed::Ring {
+                owners: vec![primary.addr.clone(), replica.addr.clone()]
+            })
+        );
+        let at = |wanted: &Observed| events.iter().position(|event| event == wanted).unwrap();
+        assert!(at(&Observed::Released { request: 2 }) < on_replica[1].0);
+        assert!(at(&Observed::Released { request: 3 }) < on_primary[2].0);
+        assert!(at(&Observed::Released { request: 3 }) < on_replica[2].0);
     }
 
     // What the order costs, and who: with the primary slow to answer an
