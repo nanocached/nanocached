@@ -1,0 +1,2 @@
+MaxReqs = 1: 952 distinct states
+MaxReqs = 2: 42383 distinct states

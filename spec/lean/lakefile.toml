@@ -1,5 +1,5 @@
 name = "nanocached"
-defaultTargets = ["Nanocached", "hrw-vectors"]
+defaultTargets = ["Nanocached", "hrw-vectors", "proxy-order-states"]
 
 [leanOptions]
 warningAsError = true
@@ -15,3 +15,7 @@ name = "Nanocached"
 [[lean_exe]]
 name = "hrw-vectors"
 root = "HrwVectors"
+
+[[lean_exe]]
+name = "proxy-order-states"
+root = "ProxyOrderStates"
