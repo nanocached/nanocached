@@ -64,14 +64,29 @@ the key's old owners and the node it moves to, and add the client's clears,
 a source answering the joiner's `K`, a source keeping the joiner as a
 lingering one, the join and leave fences, and a join's rollback. A trace
 ends only once no forward or replayed clear is still queued in the model,
-so a forward the code never delivers fails at the end of the trace.
+so a forward the code never delivers fails at the end of the trace. The
+trace checks run the model with `INFLIGHT`: a forward the code has taken off
+its queue is on its way while later writes queue behind it, rather than
+being merged into them.
+
+Besides the scenarios, `src/sim/trace/random.rs` generates runs from a seed:
+a join or a decommission (the leaver possibly evicted mid-drain), gates held
+on its nodes at random moments for random spans, and a sequence of sets and
+deletes on the key, each by the old list or, once the change is published,
+by either. Every run stays inside what `CopyLifecycle.tla` covers.
 
 ```sh
 TLA2TOOLS=/path/to/tla2tools.jar \
-  cargo test --bin nanocached-node sim::trace:: -- --ignored
+  cargo test --bin nanocached-node sim::trace:: -- --ignored \
+  --skip changes_from_the_environment
+# replay or sweep generated runs
+TLA2TOOLS=/path/to/tla2tools.jar SIM_TRACE_SEED=<seed> SIM_TRACES=<count> \
+  cargo test --bin nanocached-node sim::trace::random::changes_from_the_environment \
+  -- --ignored --nocapture
 ```
 
-CI runs them on every push. Each scenario is aimed at a fix whose bug leaves a
+CI runs them on every push, with 16 fixed seeds of the generated runs; a
+nightly job runs 800 new seeds. Each scenario is aimed at a fix whose bug leaves a
 trace the model cannot explain: an abandoned joiner joining again with the
 copies of that attempt, a re-replication pass sending after its node was
 evicted, a write forwarded to a joiner after the join was confirmed, a clear
@@ -114,6 +129,7 @@ lands after the delete.
 | `CopyLifecycle` | `copy_join_lingering_r2` | no violation | the next join reaching the sources while the joiner's fence asks them to close |
 | `CopyLifecycle` | `copy_join_arrivals_r2` | no violation | a re-replication copy reaching a displaced source that held nothing, during the join or its rollback |
 | `CopyLifecycle` | `copy_leave_r2` | no violation | a decommission with all fixes in, the leaver possibly evicted mid-drain |
+| `CopyLifecycle` | `copy_join_inflight_r2`, `copy_leave_inflight_r2` | no violation | `copy_join_writes_after_r2` and `copy_leave_r2` with a forward on its way while later writes queue behind it (`INFLIGHT`), as the trace checks run the model |
 | `CopyLifecycle` | `copy_bug_no_delete_tombstone` | `TransferCopyNotStale` violated | a transfer copy read before a delete lands after the forwarded delete |
 | `CopyLifecycle` | `copy_bug_no_expiry_tombstone` | `TransferCopyNotStale` violated | the same with a touch to TTL 0 |
 | `CopyLifecycle` | `copy_bug_sweep_before_confirm` | `AbandonKeepsCopies` violated | a dead copy swept at completion, then the join abandoned |

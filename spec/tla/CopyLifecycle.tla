@@ -68,8 +68,7 @@
 (* Left out: TTLs other than an expiring touch, tombstone expiry, the      *)
 (* ownership reclaim pass, the mirror window closing, lingering joiners'   *)
 (* own transfers, a second leave, discovery replicas, multi-key batches,   *)
-(* connection failures, concurrent clients, a forward in flight while the  *)
-(* next one is queued (a pop and its delivery are one step), and how a     *)
+(* connection failures, concurrent clients, and how a                      *)
 (* re-replication copy races client writes (Membership.tla's; Arrive comes *)
 (* with no op in flight). Time is left out too: a 2 s hold that runs out   *)
 (* is a step that can come at any moment (GiveUp, history flag unfenced).  *)
@@ -81,6 +80,10 @@
 (*                                                                         *)
 (* The flags switch individual fixes off to check that the model finds     *)
 (* the bug each one fixed:                                                 *)
+(*   INFLIGHT      not a fix: a forward taken off its queue (Take) is on  *)
+(*                 its way while later writes queue behind it, and those  *)
+(*                 are not merged into it. Off, taking and delivering are *)
+(*                 one step.                                              *)
 (*   TOMB_DELETE   a forwarded delete tombstones the key on T.             *)
 (*   TOMB_EXPIRY   a forwarded expiry (touch with TTL 0) does the same.    *)
 (*   HOLD_MARKS    dead copies are swept only once the join is confirmed.  *)
@@ -102,7 +105,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS SCRIPT, Sources, Displaced, T, MaxOps, Kinds,
           TOMB_DELETE, TOMB_EXPIRY, HOLD_MARKS, CLEAR_FORWARD,
           K_LINGERING, DRAIN_STOPS, MARK_ATOMIC,
-          POST_CONFIRM_WRITES, W_RETRY, SECOND_JOIN, EVICT, Empty
+          POST_CONFIRM_WRITES, W_RETRY, SECOND_JOIN, EVICT, Empty,
+          INFLIGHT
 
 ASSUME /\ SCRIPT \in {"join", "leave"}
        /\ Displaced \subseteq Sources /\ T \notin Sources
@@ -134,7 +138,8 @@ VARIABLES
     pclear,    \* [Sources -> {0} \cup Vals]: the op of a clear waiting for
                \* Replay
     marked,    \* [Sources -> BOOLEAN]: dead-copy mark
-    fwd,       \* [Sources -> Seq(msg)]: the forward queue to T
+    fwd,       \* [Sources -> Seq(msg)]: the forward queue to T; with
+               \* INFLIGHT its head may be taken (on its way)
     phase,     \* "transfer", "completed", "published", "aborting", "abandoned"
     fence,     \* "none", "hold", "open": T's join fence, or the leaver's
     confirmed, \* [Sources -> BOOLEAN]: the source treats the join as confirmed
@@ -163,7 +168,7 @@ vars == <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase, fence,
           final, raced, unfenced, dropped, early, untimed, tver, overtaken,
           stalecopy, arrived>>
 
-Msg(kind, val) == [kind |-> kind, val |-> val]
+Msg(kind, val) == [kind |-> kind, val |-> val, taken |-> FALSE]
 Writes == {"set", "del", "expire"}
 
 TypeOK ==
@@ -185,7 +190,7 @@ TypeOK ==
     /\ passed \in [Sources -> BOOLEAN]
     /\ legs \subseteq Nodes
     /\ ops \in 0..MaxOps
-    /\ cur \in [kind : Kinds \cup {"set"}, val : Vals]
+    /\ cur \in [kind : Kinds \cup {"set"}, val : Vals, taken : {FALSE}]
     /\ final \in Vals \cup {Absent}
     /\ raced \in BOOLEAN
     /\ unfenced \in BOOLEAN
@@ -232,6 +237,7 @@ Result(op) == IF op.kind = "set" THEN op.val ELSE Absent
 
 Push(q, m) ==
     IF q /= <<>> /\ q[Len(q)].kind \in Writes /\ m.kind \in Writes
+       /\ ~q[Len(q)].taken
       THEN [q EXCEPT ![Len(q)] = m]
       ELSE Append(q, m)
 
@@ -292,7 +298,8 @@ ApplyLeg(n) ==
               /\ tver' = cur.val
               /\ raced' = \/ raced
                           \/ \E s \in Sources :
-                               \E i \in 1..Len(fwd[s]) : fwd[s][i] /= cur
+                               \E i \in 1..Len(fwd[s]) :
+                                   [fwd[s][i] EXCEPT !.taken = FALSE] /= cur
               /\ UNCHANGED <<fwd, marked, pclear>>
          ELSE /\ UNCHANGED <<raced, tsrc, tver>>
               /\ IF Refuses(n)
@@ -314,8 +321,21 @@ ApplyLeg(n) ==
 (* accepted clear-copy item of docs/architecture.html.                    *)
 DropsLater(clear) == store[T] /= Absent /\ tver > clear
 
+(* With INFLIGHT: the head of the queue is on its way to T.              *)
+Take(s) ==
+    /\ INFLIGHT
+    /\ fwd[s] /= <<>>
+    /\ ~Head(fwd[s]).taken
+    /\ phase \notin {"aborting", "abandoned"}
+    /\ fwd' = [fwd EXCEPT ![s][1].taken = TRUE]
+    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, phase, fence,
+                   confirmed, closed, lingering, evicted, passed, ops, legs,
+                   cur, final, raced, unfenced, dropped, early, untimed, tver,
+                   overtaken, stalecopy, arrived>>
+
 Deliver(s) ==
     /\ fwd[s] /= <<>>
+    /\ INFLIGHT => Head(fwd[s]).taken
     /\ phase \notin {"aborting", "abandoned"}
     /\ LET m == Head(fwd[s])
            refused == m.kind = "copy" /\ (tomb \/ store[T] /= Absent)
@@ -414,11 +434,13 @@ Confirm(s) ==
                    final, raced, unfenced, dropped, early, tver, overtaken,
                    stalecopy, arrived>>
 
+(* A K still on its way when the fence gave up is answered all the same:  *)
+(* the source confirms the join and closes its window.                    *)
 Close(s) ==
     /\ SCRIPT = "join"
     /\ untimed' = (untimed \/ (s \in legs /\ early))
     /\ phase = "published"
-    /\ fence = "hold"
+    /\ fence = "hold" \/ (fence = "open" /\ unfenced)
     /\ ~closed[s]
     /\ fwd[s] = <<>> \/ (lingering[s] /\ ~K_LINGERING)
     /\ closed' = [closed EXCEPT ![s] = TRUE]
@@ -601,8 +623,8 @@ PassSend(s) ==
 Next ==
     \/ \E k \in Kinds, r \in {"old", "new"} : StartOp(k, r)
     \/ \E n \in Nodes : ApplyLeg(n)
-    \/ \E s \in Sources : Deliver(s) \/ Peek(s) \/ Send(s) \/ Replay(s)
-                          \/ Confirm(s) \/ Close(s) \/ NextJoin(s)
+    \/ \E s \in Sources : Take(s) \/ Deliver(s) \/ Peek(s) \/ Send(s)
+                          \/ Replay(s) \/ Confirm(s) \/ Close(s) \/ NextJoin(s)
                           \/ Sweep(s) \/ PassSend(s) \/ Arrive(s)
     \/ Complete \/ Promote \/ Abandon \/ Dropped \/ GiveUp
     \/ DrainPeek \/ DrainSend \/ DrainStop \/ Leave \/ Evict
