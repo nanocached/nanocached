@@ -17,7 +17,7 @@ trace = []
 bytes = "1"
 lru = "0.19"
 rustc-hash = "2"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pemfile = "2.2.0"
 sha2 = "0.11"
 socket2 = { version = "0.6.5", features = ["all"] }
@@ -25,7 +25,7 @@ tokio = {
   version = "1",
   features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]
 }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

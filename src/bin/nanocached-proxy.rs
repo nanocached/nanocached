@@ -9975,10 +9975,6 @@ fn main() -> ExitCode {
         }
     };
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("no other rustls crypto provider is installed this early in the process");
-
     let tls_acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => match load_tls_acceptor(cert, key) {
             Ok(acceptor) => Some(acceptor),
@@ -10491,8 +10487,8 @@ async fn serve(
 mod tests {
     use super::*;
     use nanocached::infra::is_fd_exhaustion;
+    use rustls::RootCertStore;
     use rustls::pki_types::{PrivateKeyDer, ServerName};
-    use rustls::{ClientConfig, RootCertStore, ServerConfig};
     use std::collections::HashMap as StdHashMap;
     use std::sync::Mutex as StdMutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14653,22 +14649,12 @@ mod tests {
             .0
     }
 
-    /// Installs rustls's default crypto provider if nothing else has yet;
-    /// safe to call from multiple tests since a second, redundant install
-    /// is just ignored rather than treated as an error. Mirrors the
-    /// node's own `ensure_crypto_provider` test helper.
-    fn ensure_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     /// A self-signed cert/key pair valid for both "localhost" and
     /// "127.0.0.1", plus a matching acceptor/connector pair that trusts
     /// only that cert, for exercising the proxy's TLS accept path in
     /// tests without touching the filesystem. Mirrors the node's own
     /// `self_signed_tls` test helper.
     fn self_signed_tls() -> (TlsAcceptor, TlsConnector) {
-        ensure_crypto_provider();
-
         let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
             "localhost".to_string(),
             "127.0.0.1".to_string(),
@@ -14677,15 +14663,14 @@ mod tests {
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
 
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
+        let server_config = nanocached::infra::tls_server_config()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_config = ClientConfig::builder()
+        let client_config = nanocached::infra::tls_client_config()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(client_config));

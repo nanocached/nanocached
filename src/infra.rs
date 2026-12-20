@@ -17,7 +17,8 @@
 
 use bytes::{Buf, BytesMut};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::server::WantsServerCert;
+use rustls::{ClientConfig, ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier};
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::io;
@@ -194,14 +195,30 @@ impl<P: AsyncWrite + Unpin, T: AsyncWrite + Unpin> AsyncWrite for MaybeTls<P, T>
     }
 }
 
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+pub fn tls_server_config() -> ConfigBuilder<ServerConfig, WantsServerCert> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("the aws-lc-rs provider supports the default protocol versions")
+        .with_no_client_auth()
+}
+
+pub fn tls_client_config() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("the aws-lc-rs provider supports the default protocol versions")
+}
+
 /// Loads a certificate chain and private key from PEM files and builds a
 /// `TlsAcceptor` for terminating incoming TLS connections.
 pub fn load_tls_acceptor(cert_path: &str, key_path: &str) -> io::Result<TlsAcceptor> {
     let certs = load_cert_chain(cert_path)?;
     let key = load_private_key(key_path)?;
 
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
+    let config = tls_server_config()
         .with_single_cert(certs, key)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
@@ -234,7 +251,7 @@ pub fn load_tls_connector(ca_path: &str) -> io::Result<TlsConnector> {
         ));
     }
 
-    let config = ClientConfig::builder()
+    let config = tls_client_config()
         .with_root_certificates(roots)
         .with_no_client_auth();
 
@@ -1507,7 +1524,6 @@ mod tests {
 
     #[test]
     fn a_tls_ca_file_with_no_certificate_is_refused_not_turned_into_an_empty_trust_store() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let rcgen::CertifiedKey { signing_key, .. } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         for (name, contents) in [
@@ -1531,9 +1547,39 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_handshake_between_the_loaded_acceptor_and_connector_uses_a_post_quantum_key_exchange()
+     {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_path = pem_file("pq-cert", &cert.pem());
+        let key_path = pem_file("pq-key", &signing_key.serialize_pem());
+        let acceptor = load_tls_acceptor(&cert_path, &key_path).unwrap();
+        let connector = load_tls_connector(&cert_path).unwrap();
+        std::fs::remove_file(&cert_path).unwrap();
+        std::fs::remove_file(&key_path).unwrap();
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let (client, server) = tokio::join!(
+            connector.connect(server_name, client_io),
+            acceptor.accept(server_io)
+        );
+        let (client, server) = (client.unwrap(), server.unwrap());
+
+        for group in [
+            client.get_ref().1.negotiated_key_exchange_group(),
+            server.get_ref().1.negotiated_key_exchange_group(),
+        ] {
+            assert_eq!(
+                group.map(|group| group.name()),
+                Some(rustls::NamedGroup::X25519MLKEM768)
+            );
+        }
+    }
+
     #[test]
     fn a_tls_ca_file_with_a_certificate_still_loads() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let rcgen::CertifiedKey { cert, .. } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let path = pem_file("cert", &cert.pem());
