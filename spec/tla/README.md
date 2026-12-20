@@ -77,7 +77,9 @@ copies of that attempt, a re-replication pass sending after its node was
 evicted, a write forwarded to a joiner after the join was confirmed, a clear
 taken during a transfer not forwarded behind the writes before it, a lingering
 joiner's `K` answered before its queue drained, a drain sending after its
-leaver was evicted, and a copy arriving during a rollback being marked.
+leaver was evicted, a copy arriving during a rollback being marked, and a
+source unwinding a finished handoff on a cancel discovery sent for the
+joiner's superseded generation.
 
 `ProxyOrderTrace.tla` checks a run of the proxy against `ProxyOrder.tla`.
 The tests in `tests::order_trace` of `src/bin/nanocached-proxy.rs` drive one

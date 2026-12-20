@@ -680,7 +680,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// node (`M`/`X`, issue #6): without it, one node that accepts TCP but
 /// never answers freezes the single sweep task — and with it all
 /// liveness eviction — and can hang shutdown indefinitely.
-const OUTBOUND_IO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const OUTBOUND_IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Staged node join known gap (issue #20): a ready node that never received `M` —
 /// a transient connect/write/ack failure, not a rejection — never hands
 /// off and never sweeps, stalling the join until `migration_timeout_for`

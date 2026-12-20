@@ -568,6 +568,69 @@ async fn abandoned_join() -> Recording {
     c.stop()
 }
 
+async fn superseded_generation() -> Recording {
+    let mut c = Cluster::new(&["node-a", "node-b", "node-c", "node-j"], "g", |_| true).await;
+    c.key = (0..)
+        .map(|i| format!("g{i}"))
+        .find(|key| {
+            let mut after = owners_in(&["node-a", "node-b", "node-j"], key);
+            after.sort();
+            after == ["node-b", "node-j"]
+                && owners_in(&["node-a", "node-b", "node-c"], key).contains(&"node-a".to_string())
+        })
+        .unwrap();
+    c.start("node-a");
+    run_for(Duration::from_secs(20)).await;
+    c.start("node-b");
+    run_for(Duration::from_secs(25)).await;
+    c.start("node-c");
+    run_for(Duration::from_secs(25)).await;
+    run_until_members(c.dport, 3).await;
+    c.set_untraced("v1", &["node-a", "node-b"]).await;
+    run_for(Duration::from_secs(70)).await;
+    c.events.step(Step::Start);
+    c.node("node-a")
+        .gates
+        .unanswered_migrates
+        .store(2, Ordering::SeqCst);
+    c.node("node-a").gates.close_window.hold();
+    c.silence("node-c");
+    let first_migrate = tokio::time::Instant::now();
+    c.start("node-j");
+    run_until_members(c.dport, 2).await;
+    c.silence("node-a");
+    c.node("node-j").gates.drop_join.notify_one();
+    run_until_members(c.dport, 3).await;
+    assert_eq!(
+        c.node("node-a")
+            .gates
+            .unanswered_migrates
+            .load(Ordering::SeqCst),
+        0,
+        "the first generation's retried M had not reached node-a when node-j was promoted"
+    );
+    assert!(
+        first_migrate.elapsed() < 2 * discovery::OUTBOUND_IO_TIMEOUT,
+        "node-j was promoted after the first generation's second M timed out: {:?}",
+        first_migrate.elapsed()
+    );
+    run_for(Duration::from_secs(5)).await;
+    c.hear("node-a");
+    run_for(Duration::from_secs(2)).await;
+    c.node("node-a").gates.close_window.release();
+    run_for(Duration::from_secs(30)).await;
+    c.stop()
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+async fn a_join_superseded_by_its_next_generation_conforms_to_the_membership_model() {
+    let spin = spin();
+    let recording = superseded_generation().await;
+    drop(spin);
+    assert_explained("superseded-generation", &tla_trace(&recording));
+}
+
 async fn pass_after_eviction() -> Recording {
     let mut c = Cluster::new(&["node-a", "node-b", "node-c"], "p", |owners| {
         owners.contains(&"node-a".to_string()) && owners.contains(&"node-c".to_string())
