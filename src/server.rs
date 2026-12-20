@@ -2695,6 +2695,8 @@ pub(crate) struct SimGates {
     /// had been acknowledged for `DISCOVERY_MIN_LIVENESS`, or had not been
     /// for that long at some point since the drain began.
     pub(crate) drain_stopped_for_silence: AtomicBool,
+    pub(crate) unanswered_migrates: AtomicUsize,
+    pub(crate) drop_join: tokio::sync::Notify,
 }
 
 #[cfg(test)]
@@ -4784,6 +4786,17 @@ async fn serve_connection(
                         "received M but this node isn't configured with a discovery server",
                     ));
                 };
+                #[cfg(test)]
+                if node_context
+                    .gates
+                    .unanswered_migrates
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+                {
+                    std::future::pending::<()>().await;
+                }
 
                 // Issue #124: a decommissioning node must not take on a
                 // new join handoff — its own drain-out is moving the
@@ -7200,6 +7213,16 @@ async fn discard_state_to_rejoin(node_context: &NodeContext, discovery_addr: &st
     true
 }
 
+async fn join_connection_dropped(node_context: &NodeContext) {
+    #[cfg(test)]
+    node_context.gates.drop_join.notified().await;
+    #[cfg(not(test))]
+    {
+        let _ = node_context;
+        std::future::pending::<()>().await;
+    }
+}
+
 /// The primary discovery answered this node's retried `J` (`J … G`) with
 /// `G`: the earlier attempt, whose connection ended without `R`, is gone —
 /// abandoned on its migration timeout or a source's eviction, or dropped
@@ -7508,7 +7531,12 @@ async fn register_with_discovery(
                         _ = shutdown_rx.changed() => return,
                         result = async {
                             if sending_join {
-                                stream.read_exact(&mut promoted).await
+                                tokio::select! {
+                                    result = stream.read_exact(&mut promoted) => result,
+                                    () = join_connection_dropped(&node_context) => {
+                                        Err(io::ErrorKind::ConnectionAborted.into())
+                                    }
+                                }
                             } else {
                                 timeout(OUTBOUND_IO_TIMEOUT, stream.read_exact(&mut promoted))
                                     .await
