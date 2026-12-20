@@ -441,10 +441,6 @@ fn connection_limits(args: &Args) -> server::ConnectionLimits {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("no other rustls crypto provider is installed this early in the process");
-
     let args = match parse_args() {
         Ok(args) => args,
         Err(ArgsError::Help(message)) => {

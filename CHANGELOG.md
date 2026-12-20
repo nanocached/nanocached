@@ -16,6 +16,13 @@ with its language's adapters.
 
 ### Changed
 
+- TLS (all three binaries): rustls now uses the aws-lc-rs crypto provider
+  instead of ring, which rustls deprecated for lacking post-quantum key
+  exchange. A handshake now prefers the hybrid X25519MLKEM768 key exchange
+  and falls back to X25519, SECP384R1 or SECP256R1 when the peer does not
+  offer it, so existing clients keep connecting. Building from source now
+  compiles aws-lc's C code.
+
 - `nanocached-node`: a decommissioning node no longer takes and forwards
   client writes after its leave. A write it forwarded to a new owner could
   land there after a newer write a client with the post-leave node list had

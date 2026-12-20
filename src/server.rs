@@ -16137,8 +16137,8 @@ mod tests {
         String::from_utf8(line).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "not UTF-8"))
     }
     use nanocached::infra::{is_fd_exhaustion, server_name_from_addr};
+    use rustls::RootCertStore;
     use rustls::pki_types::{PrivateKeyDer, ServerName};
-    use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
     fn key(name: &[u8]) -> Key {
         Key::unnamespaced(Bytes::copy_from_slice(name))
@@ -45405,20 +45405,11 @@ mod tests {
         );
     }
 
-    /// Installs rustls's default crypto provider if nothing else has yet;
-    /// safe to call from multiple tests since a second, redundant install is
-    /// just ignored rather than treated as an error.
-    fn ensure_crypto_provider() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-
     /// A self-signed cert/key pair valid for both "localhost" and
     /// "127.0.0.1", plus a matching acceptor/connector pair that trusts only
     /// that cert, for exercising the TLS accept and connect paths in tests
     /// without touching the filesystem.
     fn self_signed_tls() -> (TlsAcceptor, TlsConnector) {
-        ensure_crypto_provider();
-
         let rcgen::CertifiedKey { cert, signing_key } = rcgen::generate_simple_self_signed(vec![
             "localhost".to_string(),
             "127.0.0.1".to_string(),
@@ -45427,15 +45418,14 @@ mod tests {
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
 
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
+        let server_config = nanocached::infra::tls_server_config()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_config = ClientConfig::builder()
+        let client_config = nanocached::infra::tls_client_config()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(client_config));

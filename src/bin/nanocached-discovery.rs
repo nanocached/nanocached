@@ -7123,10 +7123,6 @@ async fn handle_connection(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("no other rustls crypto provider is installed this early in the process");
-
     let args = match parse_args() {
         Ok(args) => args,
         Err(ArgsError::Help(message)) => {
@@ -7213,8 +7209,8 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use nanocached::infra::server_name_from_addr;
+    use rustls::RootCertStore;
     use rustls::pki_types::{PrivateKeyDer, ServerName};
-    use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
     #[test]
     fn parse_reports_incomplete_before_the_header_is_fully_buffered() {
@@ -15909,22 +15905,19 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn dispatch_connection_serves_commands_over_tls() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
 
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
+        let server_config = nanocached::infra::tls_server_config()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_config = ClientConfig::builder()
+        let client_config = nanocached::infra::tls_client_config()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(client_config));
@@ -15998,15 +15991,14 @@ mod tests {
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
 
-        let server_config = ServerConfig::builder()
-            .with_no_client_auth()
+        let server_config = nanocached::infra::tls_server_config()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
         let mut roots = RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_config = ClientConfig::builder()
+        let client_config = nanocached::infra::tls_client_config()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(client_config));
@@ -16031,7 +16023,6 @@ mod tests {
         // run inline in the second `dispatch_connection` call, and it
         // wouldn't even start until the first connection's stalled
         // handshake timed out 10s later, blowing the 2s bound below.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (acceptor, connector) = self_signed_tls_pair();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -16109,7 +16100,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn send_migrate_delivers_m_to_a_tls_secured_node() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (acceptor, connector) = self_signed_tls_pair();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -17354,7 +17344,6 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn send_cancel_delivers_x_to_a_tls_secured_node() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (acceptor, connector) = self_signed_tls_pair();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
