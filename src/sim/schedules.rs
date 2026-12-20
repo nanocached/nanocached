@@ -426,8 +426,12 @@ impl Settling {
         }
         if !self.joiners.is_empty() {
             let members = roster(cluster.dport).await;
+            let before = self.joiners.len();
             self.joiners
                 .retain(|joiner| !members.iter().any(|(name, _)| name == joiner));
+            if self.joiners.len() < before {
+                self.joined_at = Some(tokio::time::Instant::now());
+            }
         }
     }
 
