@@ -2,6 +2,8 @@ use super::*;
 use crate::hash_ring::HashRing;
 use crate::key::Key;
 
+mod random;
+
 const REPLICATION: usize = 2;
 
 struct Recording {
@@ -325,7 +327,7 @@ fn copy_trace(run: &CopyRun) -> TlaTrace {
          MaxOps = {ops}\n  Kinds = {}\n  Empty = {}\n  TOMB_DELETE = TRUE\n  TOMB_EXPIRY = TRUE\n  \
          HOLD_MARKS = TRUE\n  CLEAR_FORWARD = TRUE\n  K_LINGERING = TRUE\n  DRAIN_STOPS = TRUE\n  \
          MARK_ATOMIC = TRUE\n  POST_CONFIRM_WRITES = TRUE\n  W_RETRY = FALSE\n  SECOND_JOIN = TRUE\n  \
-         EVICT = TRUE\n  Trace <- Recorded\nINIT TraceInit\nNEXT TraceNext\nCONSTRAINT Furthest\n\
+         EVICT = TRUE\n  INFLIGHT = TRUE\n  Trace <- Recorded\nINIT TraceInit\nNEXT TraceNext\nCONSTRAINT Furthest\n\
          INVARIANT Unfinished\n",
         tla_set(sources),
         tla_set(displaced),

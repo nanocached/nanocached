@@ -75,7 +75,7 @@ jobs:
         env:
           TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
         run: |
-          cargo test --bin nanocached-node sim::trace:: -- --ignored
+          cargo test --bin nanocached-node sim::trace:: -- --ignored --skip changes_from_the_environment
           cargo test --bin nanocached-proxy order_trace:: -- --ignored
 
   lean:

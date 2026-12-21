@@ -62,8 +62,8 @@ Owe ==
 
 Unnamed ==
     \/ \E n \in Nodes : ApplyLeg(n)
-    \/ \E s \in Sources : Deliver(s) \/ Peek(s) \/ Send(s) \/ Replay(s)
-                          \/ Confirm(s) \/ Sweep(s) \/ PassSend(s)
+    \/ \E s \in Sources : Take(s) \/ Deliver(s) \/ Peek(s) \/ Send(s) \/ Replay(s)
+                          \/ Confirm(s) \/ Ask(s) \/ Sweep(s) \/ PassSend(s)
                           \/ Arrive(s)
     \/ Complete \/ DrainPeek \/ DrainSend \/ DrainStop
 

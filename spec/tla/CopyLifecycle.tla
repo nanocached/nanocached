@@ -68,8 +68,7 @@
 (* Left out: TTLs other than an expiring touch, tombstone expiry, the      *)
 (* ownership reclaim pass, the mirror window closing, lingering joiners'   *)
 (* own transfers, a second leave, discovery replicas, multi-key batches,   *)
-(* connection failures, concurrent clients, a forward in flight while the  *)
-(* next one is queued (a pop and its delivery are one step), and how a     *)
+(* connection failures, concurrent clients, and how a                      *)
 (* re-replication copy races client writes (Membership.tla's; Arrive comes *)
 (* with no op in flight). Time is left out too: a 2 s hold that runs out   *)
 (* is a step that can come at any moment (GiveUp, history flag unfenced).  *)
@@ -81,6 +80,12 @@
 (*                                                                         *)
 (* The flags switch individual fixes off to check that the model finds     *)
 (* the bug each one fixed:                                                 *)
+(*   INFLIGHT      not a fix: messages on their way. A forward taken off  *)
+(*                 its queue (Take) is on its way while later writes      *)
+(*                 queue behind it, and those are not merged into it; a K *)
+(*                 that reached a source (Ask) is answered even once T's  *)
+(*                 fence has given up. Off, taking and delivering are one *)
+(*                 step, and a source closes only while the fence holds.  *)
 (*   TOMB_DELETE   a forwarded delete tombstones the key on T.             *)
 (*   TOMB_EXPIRY   a forwarded expiry (touch with TTL 0) does the same.    *)
 (*   HOLD_MARKS    dead copies are swept only once the join is confirmed.  *)
@@ -102,7 +107,8 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS SCRIPT, Sources, Displaced, T, MaxOps, Kinds,
           TOMB_DELETE, TOMB_EXPIRY, HOLD_MARKS, CLEAR_FORWARD,
           K_LINGERING, DRAIN_STOPS, MARK_ATOMIC,
-          POST_CONFIRM_WRITES, W_RETRY, SECOND_JOIN, EVICT, Empty
+          POST_CONFIRM_WRITES, W_RETRY, SECOND_JOIN, EVICT, Empty,
+          INFLIGHT
 
 ASSUME /\ SCRIPT \in {"join", "leave"}
        /\ Displaced \subseteq Sources /\ T \notin Sources
@@ -134,7 +140,8 @@ VARIABLES
     pclear,    \* [Sources -> {0} \cup Vals]: the op of a clear waiting for
                \* Replay
     marked,    \* [Sources -> BOOLEAN]: dead-copy mark
-    fwd,       \* [Sources -> Seq(msg)]: the forward queue to T
+    fwd,       \* [Sources -> Seq(msg)]: the forward queue to T; with
+               \* INFLIGHT its head may be taken (on its way)
     phase,     \* "transfer", "completed", "published", "aborting", "abandoned"
     fence,     \* "none", "hold", "open": T's join fence, or the leaver's
     confirmed, \* [Sources -> BOOLEAN]: the source treats the join as confirmed
@@ -156,14 +163,16 @@ VARIABLES
     tver,      \* the op whose write T holds (0 before T holds anything)
     overtaken, \* history: a forward replaced a newer forward on T
     stalecopy, \* history: the drain's copy replaced a newer write on T
-    arrived    \* [Sources -> BOOLEAN]: a source in Empty got its copy (Arrive)
+    arrived,   \* [Sources -> BOOLEAN]: a source in Empty got its copy (Arrive)
+    asked      \* [Sources -> BOOLEAN]: with INFLIGHT, a K from T's fence has
+               \* reached the source and is being handled (Ask)
 
 vars == <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase, fence,
           confirmed, closed, lingering, evicted, passed, ops, legs, cur,
           final, raced, unfenced, dropped, early, untimed, tver, overtaken,
-          stalecopy, arrived>>
+          stalecopy, arrived, asked>>
 
-Msg(kind, val) == [kind |-> kind, val |-> val]
+Msg(kind, val) == [kind |-> kind, val |-> val, taken |-> FALSE]
 Writes == {"set", "del", "expire"}
 
 TypeOK ==
@@ -185,7 +194,7 @@ TypeOK ==
     /\ passed \in [Sources -> BOOLEAN]
     /\ legs \subseteq Nodes
     /\ ops \in 0..MaxOps
-    /\ cur \in [kind : Kinds \cup {"set"}, val : Vals]
+    /\ cur \in [kind : Kinds \cup {"set"}, val : Vals, taken : {FALSE}]
     /\ final \in Vals \cup {Absent}
     /\ raced \in BOOLEAN
     /\ unfenced \in BOOLEAN
@@ -196,6 +205,7 @@ TypeOK ==
     /\ overtaken \in BOOLEAN
     /\ stalecopy \in BOOLEAN
     /\ arrived \in [Sources -> BOOLEAN]
+    /\ asked \in [Sources -> BOOLEAN]
 
 Init ==
     /\ store = [n \in Nodes |->
@@ -227,11 +237,13 @@ Init ==
     /\ overtaken = FALSE
     /\ stalecopy = FALSE
     /\ arrived = [s \in Sources |-> FALSE]
+    /\ asked = [s \in Sources |-> FALSE]
 
 Result(op) == IF op.kind = "set" THEN op.val ELSE Absent
 
 Push(q, m) ==
     IF q /= <<>> /\ q[Len(q)].kind \in Writes /\ m.kind \in Writes
+       /\ ~q[Len(q)].taken
       THEN [q EXCEPT ![Len(q)] = m]
       ELSE Append(q, m)
 
@@ -250,7 +262,7 @@ StartOp(kind, route) ==
     /\ legs' = IF route = "old" THEN OldOwners ELSE NewOwners
     /\ ops' = ops + 1
     /\ early' = ~NewListOut
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
                    fence, confirmed, closed, lingering, evicted, passed,
                    raced, unfenced, dropped, untimed, tver, overtaken,
                    stalecopy, arrived>>
@@ -292,11 +304,12 @@ ApplyLeg(n) ==
               /\ tver' = cur.val
               /\ raced' = \/ raced
                           \/ \E s \in Sources :
-                               \E i \in 1..Len(fwd[s]) : fwd[s][i] /= cur
-              /\ UNCHANGED <<fwd, marked, pclear>>
-         ELSE /\ UNCHANGED <<raced, tsrc, tver>>
+                               \E i \in 1..Len(fwd[s]) :
+                                   [fwd[s][i] EXCEPT !.taken = FALSE] /= cur
+              /\ UNCHANGED <<asked, fwd, marked, pclear>>
+         ELSE /\ UNCHANGED <<asked, raced, tsrc, tver>>
               /\ IF Refuses(n)
-                   THEN UNCHANGED <<store, fwd, marked, pclear>>
+                   THEN UNCHANGED <<asked, store, fwd, marked, pclear>>
                    ELSE /\ store' = [store EXCEPT ![n] = Result(cur)]
                         /\ marked' = [marked EXCEPT ![n] = FALSE]
                         /\ pclear' = IF PendingClear
@@ -306,7 +319,7 @@ ApplyLeg(n) ==
                                        /\ (~PendingClear \/ CLEAR_FORWARD)
                                     THEN [fwd EXCEPT ![n] = Push(fwd[n], cur)]
                                     ELSE fwd
-    /\ UNCHANGED <<tomb, xst, xval, phase, fence, confirmed, closed,
+    /\ UNCHANGED <<asked, tomb, xst, xval, phase, fence, confirmed, closed,
                    lingering, evicted, passed, ops, cur, final, unfenced,
                    dropped, overtaken, stalecopy, arrived, early, untimed>>
 
@@ -314,8 +327,21 @@ ApplyLeg(n) ==
 (* accepted clear-copy item of docs/architecture.html.                    *)
 DropsLater(clear) == store[T] /= Absent /\ tver > clear
 
+(* With INFLIGHT: the head of the queue is on its way to T.              *)
+Take(s) ==
+    /\ INFLIGHT
+    /\ fwd[s] /= <<>>
+    /\ ~Head(fwd[s]).taken
+    /\ phase \notin {"aborting", "abandoned"}
+    /\ fwd' = [fwd EXCEPT ![s][1].taken = TRUE]
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, phase, fence,
+                   confirmed, closed, lingering, evicted, passed, ops, legs,
+                   cur, final, raced, unfenced, dropped, early, untimed, tver,
+                   overtaken, stalecopy, arrived>>
+
 Deliver(s) ==
     /\ fwd[s] /= <<>>
+    /\ INFLIGHT => Head(fwd[s]).taken
     /\ phase \notin {"aborting", "abandoned"}
     /\ LET m == Head(fwd[s])
            refused == m.kind = "copy" /\ (tomb \/ store[T] /= Absent)
@@ -332,7 +358,7 @@ Deliver(s) ==
          /\ tver' = IF refused THEN tver ELSE m.val
          /\ tsrc' = IF refused THEN tsrc ELSE "fwd"
     /\ fwd' = [fwd EXCEPT ![s] = Tail(fwd[s])]
-    /\ UNCHANGED <<xst, xval, pclear, marked, phase, fence, confirmed, closed,
+    /\ UNCHANGED <<asked, xst, xval, pclear, marked, phase, fence, confirmed, closed,
                    lingering, evicted, passed, ops, legs, cur, final, raced,
                    unfenced, stalecopy, arrived, early, untimed>>
 
@@ -348,7 +374,7 @@ Peek(s) ==
               /\ UNCHANGED xval
          ELSE /\ xst' = [xst EXCEPT ![s] = "peeked"]
               /\ xval' = [xval EXCEPT ![s] = store[s]]
-    /\ UNCHANGED <<store, tsrc, tomb, pclear, marked, fwd, phase, fence,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, pclear, marked, fwd, phase, fence,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -358,13 +384,13 @@ Send(s) ==
     /\ phase = "transfer"
     /\ xst[s] = "peeked"
     /\ IF tomb \/ store[T] /= Absent
-         THEN UNCHANGED <<store, tsrc, tver>>
+         THEN UNCHANGED <<asked, store, tsrc, tver>>
          ELSE /\ store' = [store EXCEPT ![T] = xval[s]]
               /\ tsrc' = "xfer"
               /\ tver' = xval[s]
     /\ xst' = [xst EXCEPT ![s] = "done"]
     /\ marked' = [marked EXCEPT ![s] = (s \in Displaced)]
-    /\ UNCHANGED <<tomb, xval, pclear, fwd, phase, fence, confirmed, closed,
+    /\ UNCHANGED <<asked, tomb, xval, pclear, fwd, phase, fence, confirmed, closed,
                    lingering, evicted, passed, ops, legs, cur, final, raced,
                    unfenced, dropped, overtaken, stalecopy, arrived, early,
                    untimed>>
@@ -378,7 +404,7 @@ Replay(s) ==
     /\ dropped' = (dropped \/ DropsLater(pclear[s]))
     /\ pclear' = [pclear EXCEPT ![s] = 0]
     /\ tver' = pclear[s]
-    /\ UNCHANGED <<tsrc, tomb, xst, xval, marked, fwd, phase, fence,
+    /\ UNCHANGED <<asked, tsrc, tomb, xst, xval, marked, fwd, phase, fence,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, overtaken, stalecopy, arrived,
                    early, untimed>>
@@ -388,7 +414,7 @@ Complete ==
     /\ \A s \in Sources : xst[s] = "done" /\ pclear[s] = 0
     /\ phase' = "completed"
     /\ fence' = IF SCRIPT = "leave" THEN "hold" ELSE fence
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -398,7 +424,7 @@ Promote ==
     /\ phase = "completed"
     /\ phase' = "published"
     /\ fence' = "hold"
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -409,22 +435,37 @@ Confirm(s) ==
     /\ untimed' = (untimed \/ (s \in legs /\ early))
     /\ ~confirmed[s]
     /\ confirmed' = [confirmed EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
                    fence, closed, lingering, evicted, passed, ops, legs, cur,
                    final, raced, unfenced, dropped, early, tver, overtaken,
                    stalecopy, arrived>>
+
+(* With INFLIGHT: T's fence asks the source to close (K), and the source  *)
+(* starts handling it. A fence that gives up stops asking, but a K that   *)
+(* has reached a source is answered all the same.                         *)
+Ask(s) ==
+    /\ INFLIGHT
+    /\ SCRIPT = "join"
+    /\ phase = "published"
+    /\ fence = "hold"
+    /\ ~closed[s] /\ ~asked[s]
+    /\ asked' = [asked EXCEPT ![s] = TRUE]
+    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+                   fence, confirmed, closed, lingering, evicted, passed, ops,
+                   legs, cur, final, raced, unfenced, dropped, early, untimed,
+                   tver, overtaken, stalecopy, arrived>>
 
 Close(s) ==
     /\ SCRIPT = "join"
     /\ untimed' = (untimed \/ (s \in legs /\ early))
     /\ phase = "published"
-    /\ fence = "hold"
+    /\ fence = "hold" \/ (fence = "open" /\ unfenced /\ asked[s])
     /\ ~closed[s]
     /\ fwd[s] = <<>> \/ (lingering[s] /\ ~K_LINGERING)
     /\ closed' = [closed EXCEPT ![s] = TRUE]
     /\ confirmed' = [confirmed EXCEPT ![s] = TRUE]
     /\ fence' = IF \A o \in Sources \ {s} : closed[o] THEN "open" ELSE fence
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
                    lingering, evicted, passed, ops, legs, cur, final, raced,
                    unfenced, dropped, early, tver, overtaken, stalecopy,
                    arrived>>
@@ -436,7 +477,7 @@ NextJoin(s) ==
     /\ ~lingering[s]
     /\ lingering' = [lingering EXCEPT ![s] = TRUE]
     /\ confirmed' = [confirmed EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
                    fence, closed, evicted, passed, ops, legs, cur, final,
                    raced, unfenced, dropped, early, tver, overtaken,
                    stalecopy, arrived>>
@@ -451,7 +492,7 @@ Abandon ==
     /\ fwd' = [s \in Sources |-> <<>>]
     /\ xst' = [s \in Sources |-> "done"]
     /\ pclear' = [s \in Sources |-> 0]
-    /\ UNCHANGED <<store, tsrc, tomb, xval, fence, confirmed, closed,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xval, fence, confirmed, closed,
                    lingering, evicted, passed, ops, legs, cur, final, raced,
                    unfenced, dropped, early, untimed, tver, overtaken,
                    stalecopy, arrived>>
@@ -459,7 +500,7 @@ Abandon ==
 Dropped ==
     /\ phase = "aborting"
     /\ phase' = "abandoned"
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, fence,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, fence,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -484,7 +525,7 @@ Arrive(s) ==
                       ELSE fwd
     /\ store' = [store EXCEPT ![s] = final]
     /\ arrived' = [arrived EXCEPT ![s] = TRUE]
-    /\ UNCHANGED <<tsrc, tomb, xst, xval, pclear, phase, fence, confirmed,
+    /\ UNCHANGED <<asked, tsrc, tomb, xst, xval, pclear, phase, fence, confirmed,
                    closed, lingering, evicted, passed, ops, legs, cur, final,
                    raced, unfenced, dropped, early, untimed, tver, overtaken,
                    stalecopy>>
@@ -500,7 +541,7 @@ Sweep(s) ==
     /\ SweepAllowed(s)
     /\ store' = [store EXCEPT ![s] = Absent]
     /\ marked' = [marked EXCEPT ![s] = FALSE]
-    /\ UNCHANGED <<tsrc, tomb, xst, xval, pclear, fwd, phase, fence,
+    /\ UNCHANGED <<asked, tsrc, tomb, xst, xval, pclear, fwd, phase, fence,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -517,7 +558,7 @@ DrainPeek ==
               /\ UNCHANGED xval
          ELSE /\ xst' = [xst EXCEPT ![Leaver] = "peeked"]
               /\ xval' = [xval EXCEPT ![Leaver] = store[Leaver]]
-    /\ UNCHANGED <<store, tsrc, tomb, pclear, marked, fwd, phase, fence,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, pclear, marked, fwd, phase, fence,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -532,7 +573,7 @@ DrainSend ==
     /\ tver' = xval[Leaver]
     /\ stalecopy' = (stalecopy \/ (tsrc = "fwd" /\ tver > xval[Leaver]))
     /\ xst' = [xst EXCEPT ![Leaver] = "done"]
-    /\ UNCHANGED <<tomb, xval, pclear, marked, fwd, phase, fence, confirmed,
+    /\ UNCHANGED <<asked, tomb, xval, pclear, marked, fwd, phase, fence, confirmed,
                    closed, lingering, evicted, passed, ops, legs, cur, final,
                    raced, unfenced, dropped, overtaken, arrived, early,
                    untimed>>
@@ -544,7 +585,7 @@ DrainStop ==
     /\ evicted
     /\ xst[Leaver] /= "done"
     /\ xst' = [xst EXCEPT ![Leaver] = "done"]
-    /\ UNCHANGED <<store, tsrc, tomb, xval, pclear, marked, fwd, phase, fence,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xval, pclear, marked, fwd, phase, fence,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -553,7 +594,7 @@ GiveUp ==
     /\ fence = "hold"
     /\ fence' = "open"
     /\ unfenced' = TRUE
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -565,7 +606,7 @@ Leave ==
        \/ fence = "open"
     /\ phase' = "published"
     /\ fence' = "open"
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd,
                    confirmed, closed, lingering, evicted, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -575,7 +616,7 @@ Evict ==
     /\ phase \in {"transfer", "completed"}
     /\ ~evicted
     /\ evicted' = TRUE
-    /\ UNCHANGED <<store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
+    /\ UNCHANGED <<asked, store, tsrc, tomb, xst, xval, pclear, marked, fwd, phase,
                    fence, confirmed, closed, lingering, passed, ops, legs,
                    cur, final, raced, unfenced, dropped, early, untimed, tver,
                    overtaken, stalecopy, arrived>>
@@ -587,11 +628,11 @@ PassSend(s) ==
     /\ ~passed[s]
     /\ passed' = [passed EXCEPT ![s] = TRUE]
     /\ IF tomb \/ store[T] /= Absent \/ store[s] = Absent
-         THEN UNCHANGED <<store, tsrc, tver>>
+         THEN UNCHANGED <<asked, store, tsrc, tver>>
          ELSE /\ store' = [store EXCEPT ![T] = store[s]]
               /\ tsrc' = "pass"
               /\ tver' = store[s]
-    /\ UNCHANGED <<tomb, xst, xval, pclear, marked, fwd, phase, fence,
+    /\ UNCHANGED <<asked, tomb, xst, xval, pclear, marked, fwd, phase, fence,
                    confirmed, closed, lingering, evicted, ops, legs, cur,
                    final, raced, unfenced, dropped, overtaken, stalecopy,
                    arrived, early, untimed>>
@@ -601,8 +642,9 @@ PassSend(s) ==
 Next ==
     \/ \E k \in Kinds, r \in {"old", "new"} : StartOp(k, r)
     \/ \E n \in Nodes : ApplyLeg(n)
-    \/ \E s \in Sources : Deliver(s) \/ Peek(s) \/ Send(s) \/ Replay(s)
-                          \/ Confirm(s) \/ Close(s) \/ NextJoin(s)
+    \/ \E s \in Sources : Take(s) \/ Deliver(s) \/ Peek(s) \/ Send(s)
+                          \/ Replay(s) \/ Confirm(s) \/ Ask(s) \/ Close(s)
+                          \/ NextJoin(s)
                           \/ Sweep(s) \/ PassSend(s) \/ Arrive(s)
     \/ Complete \/ Promote \/ Abandon \/ Dropped \/ GiveUp
     \/ DrainPeek \/ DrainSend \/ DrainStop \/ Leave \/ Evict
