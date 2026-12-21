@@ -235,10 +235,12 @@ fn schedule(seed: u64) -> Schedule {
 /// A client write by `to`, recorded as `Cluster::write` records it, except
 /// that a node may answer `W` (a leaver that has left, a displaced source
 /// that confirmed the join; the model's `Refuses`): the write is not sent
-/// again (`W_RETRY = FALSE`). `gone` is a leaver that has left and may have
-/// ended its process: a connection it refuses leaves no reply, its leg
-/// changing nothing, as the model's refused leg changes nothing.
-async fn send(c: &mut Cluster, kind: Kind, value: &str, to: &[String], gone: Option<&str>) {
+/// again (`W_RETRY = FALSE`). With `leaving`, the leaver of a decommission
+/// (not evicted) may end its process while the write is on its way: a
+/// connection it refuses once discovery has published the leave leaves no
+/// reply, its leg changing nothing, as the model's refused leg changes
+/// nothing.
+async fn send(c: &mut Cluster, kind: Kind, value: &str, to: &[String], leaving: bool) {
     c.events.step(Step::Write {
         delete: kind == Kind::Delete,
         value: value.to_string(),
@@ -269,7 +271,13 @@ async fn send(c: &mut Cluster, kind: Kind, value: &str, to: &[String], gone: Opt
         }
         let line = match request.await.unwrap() {
             Ok(line) => line,
-            Err(_) if gone == Some(node.as_str()) => continue,
+            Err(_)
+                if leaving
+                    && node == LEAVER
+                    && !roster(c.dport).await.iter().any(|(name, _)| name == LEAVER) =>
+            {
+                continue;
+            }
             Err(error) => panic!("{kind:?} {value} on {node}: {error}"),
         };
         assert!(
@@ -316,6 +324,7 @@ async fn run(schedule: &Schedule) -> CopyRun {
         }
     }
     c.events.step(Step::Start);
+    let started = tokio::time::Instant::now();
     let survivors: Vec<&str> = MEMBERS[1..].to_vec();
     let mut holders = Vec::new();
     for hold in schedule.holds.clone() {
@@ -350,12 +359,17 @@ async fn run(schedule: &Schedule) -> CopyRun {
     for (index, write) in schedule.writes.iter().enumerate() {
         run_for(Duration::from_millis(write.delay)).await;
         // A leaver whose process has ended refuses the connection, which the
-        // model leaves out. An evicted leaver stops on its own once it may
-        // have been evicted, possibly before discovery publishes it: the
-        // write waits for that, and goes by the new list.
-        let leaver_gone =
-            matches!(schedule.change, Change::Leave { .. }) && c.node(LEAVER).handle.is_finished();
-        if leaver_gone {
+        // model leaves out. An evicted leaver's copy is out of the model's
+        // reach once discovery has evicted it (it does not refuse), and the
+        // leaver stops on its own after 15 s without an acknowledged
+        // heartbeat, possibly before discovery publishes the eviction: it
+        // is written by the old list only well before that.
+        let (by_old, leaving) = match schedule.change {
+            Change::Join => (true, false),
+            Change::Leave { evict: false } => (!c.node(LEAVER).handle.is_finished(), true),
+            Change::Leave { evict: true } => (started.elapsed() < Duration::from_secs(10), false),
+        };
+        if !by_old {
             run_until_members_below(c.dport, 3).await;
         }
         let listed = roster(c.dport).await;
@@ -363,18 +377,9 @@ async fn run(schedule: &Schedule) -> CopyRun {
             Change::Join => listed.iter().any(|(name, _)| name == JOINER),
             Change::Leave { .. } => !listed.iter().any(|(name, _)| name == LEAVER),
         };
-        // Once discovery has evicted the leaver, its copy is out of the
-        // model's reach (it does not refuse, and it may end its process at
-        // any moment): writes go by the new list.
-        let evicted = schedule.change == (Change::Leave { evict: true });
-        let to = if published && (write.new_list || leaver_gone || evicted) {
-            &after
-        } else {
-            &before
-        };
-        let gone = (published && !evicted && matches!(schedule.change, Change::Leave { .. }))
-            .then_some(LEAVER);
-        send(&mut c, write.kind, &format!("v{}", index + 2), to, gone).await;
+        let by_new = published && (write.new_list || !by_old);
+        let to = if by_new { &after } else { &before };
+        send(&mut c, write.kind, &format!("v{}", index + 2), to, leaving).await;
     }
     while !holders.iter().all(JoinHandle::is_finished) {
         run_for(Duration::from_millis(250)).await;
