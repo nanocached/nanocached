@@ -179,8 +179,8 @@ fn tla_trace(recording: &Recording) -> TlaTrace {
     );
     let config = format!(
         "CONSTANTS\n  Members0 = {}\n  Joiners = {}\n  R = {REPLICATION}\n  MaxOps = {writes}\n  \
-         MaxChanges = 100\n  CLEAR_ON_REJOIN = TRUE\n  PASS_STOPS_ON_SILENCE = TRUE\n  \
-         Trace <- Recorded\nINIT TraceInit\nNEXT TraceNext\nCONSTRAINT Furthest\n\
+         MaxChanges = 100\n  CLEAR_ON_REJOIN = TRUE\n  PASS_STOPS_ON_SILENCE = TRUE\n  STEPWISE = TRUE\n  \
+         REREGISTER = TRUE\n  FLIP_PASS = TRUE\n  Trace <- Recorded\nINIT TraceInit\nNEXT TraceNext\nCONSTRAINT Furthest\n\
          INVARIANT Unfinished\n",
         names(&members0),
         tla_set(joiners)

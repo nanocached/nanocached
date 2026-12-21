@@ -65,3 +65,38 @@ jobs:
           export SIM_TRACE_SEED
           echo "SIM_TRACE_SEED=$SIM_TRACE_SEED SIM_TRACES=$SIM_TRACES"
           cargo test --bin nanocached-node -- sim::trace::random::changes_from_the_environment --ignored --nocapture
+
+  membership-traces:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download TLC
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+
+      - name: Check generated kills, silences and joins against Membership.tla
+        env:
+          SHARD: ${{ matrix.shard }}
+          SIM_TRACES: "200"
+          TLA2TOOLS: ${{ runner.temp }}/tla2tools.jar
+        run: |
+          SIM_TRACE_SEED=$(( (GITHUB_RUN_ID * 1000 + GITHUB_RUN_ATTEMPT) * 1000 + SHARD * SIM_TRACES ))
+          export SIM_TRACE_SEED
+          echo "SIM_TRACE_SEED=$SIM_TRACE_SEED SIM_TRACES=$SIM_TRACES"
+          cargo test --bin nanocached-node -- sim::trace::random::memberships_from_the_environment --ignored --nocapture

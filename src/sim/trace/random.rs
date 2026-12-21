@@ -540,3 +540,392 @@ fn changes_from_the_environment() {
     let first = number("SIM_TRACE_SEED");
     check(first..first + number("SIM_TRACES"));
 }
+
+// Membership changes: runs checked against `Membership.tla`.
+
+/// One membership change of a generated run, `after` ms past the previous
+/// one (or the start).
+#[derive(Debug, Clone, Copy)]
+enum Membership {
+    /// The next node of `JOINERS` starts and joins.
+    Join,
+    /// A member's process ends.
+    Kill(usize),
+    /// A member's heartbeats stop reaching discovery for `millis` ms; past
+    /// 15 s discovery evicts it, and once heard again it starts over.
+    Silence { member: usize, millis: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Step2 {
+    after: u64,
+    change: Membership,
+}
+
+#[derive(Debug, Clone)]
+struct MembershipSchedule {
+    prefix: String,
+    /// A change may start before the previous one has played out
+    /// (`Membership.tla`'s `overlapped`).
+    overlap: bool,
+    steps: Vec<Step2>,
+    /// Gates held on members, by index into the names, `at` ms past the
+    /// start.
+    holds: Vec<(usize, Gate, u64, u64)>,
+    /// Writes, `delay` ms apart; `fresh` refreshes the client's list from
+    /// discovery first, otherwise it keeps the list it last wrote by.
+    writes: Vec<(u64, Kind, bool)>,
+}
+
+const ALL: [&str; 5] = ["node-a", "node-b", "node-c", "node-d", "node-e"];
+const FIRST: usize = 3;
+
+fn membership_schedule(seed: u64) -> MembershipSchedule {
+    let mut draw = Draw(seed ^ 0x6d65_6d62_6572_7321);
+    let mut joins = 0;
+    let mut kills = 0;
+    let steps = (0..2 + draw.next(3))
+        .map(|_| {
+            let after = draw.within(3_000..40_000);
+            let change = match draw.next(6) {
+                0 | 1 if joins < ALL.len() - FIRST => {
+                    joins += 1;
+                    Membership::Join
+                }
+                2 if kills == 0 => {
+                    kills += 1;
+                    Membership::Kill(draw.next(ALL.len() as u64) as usize)
+                }
+                _ => Membership::Silence {
+                    member: draw.next(ALL.len() as u64) as usize,
+                    millis: if draw.chance(2) {
+                        draw.within(16_000..30_000)
+                    } else {
+                        draw.within(2_000..10_000)
+                    },
+                },
+            };
+            Step2 { after, change }
+        })
+        .collect();
+    let holds = (0..draw.next(4))
+        .map(|_| {
+            let gate = match draw.next(4) {
+                0 => Gate::Transfer,
+                1 => Gate::Forward,
+                2 => Gate::CloseWindow,
+                _ => Gate::Pass,
+            };
+            let node = draw.next(ALL.len() as u64) as usize;
+            (node, gate, draw.within(0..60_000), draw.within(500..20_000))
+        })
+        .collect();
+    let writes = (0..3 + draw.next(6))
+        .map(|_| {
+            (
+                draw.within(500..12_000),
+                if draw.chance(3) {
+                    Kind::Delete
+                } else {
+                    Kind::Set
+                },
+                !draw.chance(3),
+            )
+        })
+        .collect();
+    MembershipSchedule {
+        prefix: format!("m{seed}k"),
+        overlap: seed.is_multiple_of(2),
+        steps,
+        holds,
+        writes,
+    }
+}
+
+/// A client write as `Membership.tla` has it: to the key's owners by the
+/// client's list; a `W` makes it take the published list and send the
+/// write to the owners on it it has not sent to yet. A leg to a node in
+/// `dead` that the connection refuses gets no reply, as a leg to a dead
+/// node has none in the model: the published list still names a killed
+/// node until discovery evicts it.
+async fn send_by_list(
+    c: &mut Cluster,
+    kind: Kind,
+    value: &str,
+    list: &mut Vec<String>,
+    dead: &[&str],
+) {
+    let names: Vec<&str> = list.iter().map(String::as_str).collect();
+    let mut legs = owners_in(&names, &c.key);
+    c.events.step(Step::Write {
+        delete: kind == Kind::Delete,
+        value: value.to_string(),
+        to: legs.clone(),
+    });
+    let mut sent = legs.clone();
+    while let Some(node) = legs.pop() {
+        let port = c.port(&node);
+        let (key, value_owned) = (c.key.clone(), value.to_string());
+        let request = tokio::spawn(async move {
+            let frame = match kind {
+                Kind::Set => format!("S {} {}\n{key}{value_owned}", key.len(), value_owned.len()),
+                Kind::Delete => format!("D {}\n{key}", key.len()),
+            };
+            let mut client = Client::new();
+            for _ in 0..2 {
+                match client.attempt(port, frame.as_bytes()).await {
+                    Reply::Line(line, _) => return Ok(line),
+                    Reply::NotSent(error) => return Err(error),
+                    Reply::Lost => {}
+                }
+            }
+            panic!("no reply from {port} on a fresh connection either");
+        });
+        while !request.is_finished() {
+            run_for(Duration::from_millis(50)).await;
+        }
+        let line = match request.await.unwrap() {
+            Ok(line) => line,
+            Err(_) if dead.contains(&node.as_str()) => continue,
+            Err(error) => panic!("{kind:?} {value} on {node}: {error}"),
+        };
+        assert!(
+            matches!(line.as_str(), "S" | "D" | "N" | "W"),
+            "{kind:?} {value} on {node}: {line:?}"
+        );
+        let refused = line == "W";
+        c.events.step(Step::Reply {
+            node: node.clone(),
+            line,
+        });
+        if refused {
+            *list = roster(c.dport).await.into_iter().map(|(n, _)| n).collect();
+            let names: Vec<&str> = list.iter().map(String::as_str).collect();
+            for owner in owners_in(&names, &c.key) {
+                if !sent.contains(&owner) {
+                    sent.push(owner.clone());
+                    legs.push(owner);
+                }
+            }
+        }
+    }
+}
+
+async fn run_membership(schedule: &MembershipSchedule) -> Recording {
+    let mut c = Cluster::new(&ALL, &schedule.prefix, |_| true).await;
+    for name in &ALL[..FIRST] {
+        c.start(name);
+        run_for(Duration::from_secs(25)).await;
+    }
+    run_until_members(c.dport, FIRST).await;
+    let first = owners_in(&ALL[..FIRST], &c.key);
+    c.set_untraced("v1", &first).await;
+    run_for(Duration::from_secs(70)).await;
+    c.events.step(Step::Start);
+    let mut holders = Vec::new();
+    // Held on nodes that are running at the start; a joiner's gates are
+    // its own once it starts.
+    for &(node, gate, at, millis) in &schedule.holds {
+        let Some(node) = c.nodes[node].as_ref() else {
+            continue;
+        };
+        let gates = Arc::clone(&node.gates);
+        holders.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(at)).await;
+            gate.of(&gates).hold();
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            gate.of(&gates).release();
+        }));
+    }
+    // The membership changes run beside the client, one at a time as
+    // `Membership.tla` has them: a join, a kill or a silence long enough
+    // to evict starts only once the previous one has played out (the
+    // published members are the running ones, unchanged for 10 s). A
+    // short silence, which evicts nobody, can come at any time, and only
+    // to a member.
+    let mut next_joiner = FIRST;
+    let mut dead: Vec<&'static str> = Vec::new();
+    let mut steps = schedule.steps.iter().peekable();
+    let mut writes = schedule.writes.iter().peekable();
+    let mut step_at = tokio::time::Instant::now();
+    let mut write_at = tokio::time::Instant::now();
+    let mut silences: Vec<(&'static str, tokio::time::Instant)> = Vec::new();
+    let mut list: Vec<String> = ALL[..FIRST].iter().map(|n| n.to_string()).collect();
+    let mut value = 1;
+    let mut settled_since: Option<tokio::time::Instant> = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        silences.retain(|(name, until)| {
+            if now >= *until {
+                c.hear(name);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(step) = steps.peek()
+            && now >= step_at + Duration::from_millis(step.after)
+        {
+            let running: Vec<&'static str> = ALL[..next_joiner]
+                .iter()
+                .copied()
+                .filter(|n| !dead.contains(n))
+                .collect();
+            let mut listed: Vec<String> =
+                roster(c.dport).await.into_iter().map(|(n, _)| n).collect();
+            listed.sort();
+            let all_listed = silences.is_empty()
+                && listed
+                    .iter()
+                    .map(String::as_str)
+                    .eq(running.iter().copied());
+            settled_since = match (all_listed, settled_since) {
+                (false, _) => None,
+                (true, None) => Some(now),
+                (true, since) => since,
+            };
+            let short =
+                matches!(step.change, Membership::Silence { millis, .. } if millis < 15_000);
+            let settled = settled_since.is_some_and(|since| now >= since + Duration::from_secs(10));
+            let members: Vec<&'static str> = running
+                .iter()
+                .copied()
+                .filter(|n| listed.iter().any(|l| l == n))
+                .filter(|n| !silences.iter().any(|(s, _)| s == n))
+                .collect();
+            if (settled || short || schedule.overlap) && !members.is_empty() {
+                match step.change {
+                    Membership::Join if next_joiner < ALL.len() => {
+                        c.start(ALL[next_joiner]);
+                        next_joiner += 1;
+                    }
+                    Membership::Kill(index) if members.len() > 2 => {
+                        let name = members[index % members.len()];
+                        c.kill(name);
+                        dead.push(name);
+                    }
+                    Membership::Silence { member, millis } => {
+                        let name = members[member % members.len()];
+                        c.silence(name);
+                        silences.push((name, now + Duration::from_millis(millis)));
+                    }
+                    _ => {}
+                }
+                steps.next();
+                step_at = now;
+                settled_since = None;
+            }
+        }
+        if let Some(&&(delay, kind, fresh)) = writes.peek()
+            && now >= write_at + Duration::from_millis(delay)
+        {
+            write_at = now;
+            writes.next();
+            if fresh {
+                list = roster(c.dport).await.into_iter().map(|(n, _)| n).collect();
+            }
+            let names: Vec<&str> = list.iter().map(String::as_str).collect();
+            // The model's client writes only when every owner on its list
+            // is running, and has none to write to once every member was
+            // evicted.
+            let owners = owners_in(&names, &c.key);
+            if !owners.is_empty() && owners.iter().all(|n| !dead.contains(&n.as_str())) {
+                value += 1;
+                send_by_list(&mut c, kind, &format!("v{value}"), &mut list, &dead).await;
+            }
+        }
+        if steps.peek().is_none() && writes.peek().is_none() && silences.is_empty() {
+            break;
+        }
+        assert!(
+            now - step_at < Duration::from_secs(600),
+            "the cluster never settled for the next change"
+        );
+        run_for(Duration::from_millis(250)).await;
+    }
+    while !holders.iter().all(JoinHandle::is_finished) {
+        run_for(Duration::from_millis(250)).await;
+    }
+    let expected = next_joiner - dead.len();
+    let mut waited = Duration::ZERO;
+    while roster(c.dport).await.len() != expected {
+        assert!(
+            waited < Duration::from_secs(300),
+            "discovery never listed {expected} members"
+        );
+        run_for(Duration::from_millis(500)).await;
+        waited += Duration::from_millis(500);
+    }
+    run_for(Duration::from_secs(60)).await;
+    c.stop()
+}
+
+fn membership_trace(seed: u64) -> TlaTrace {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let _spin = spin();
+        tla_trace(&run_membership(&membership_schedule(seed)).await)
+    })
+}
+
+fn check_membership(seeds: std::ops::Range<u64>) {
+    let mut diverged = Vec::new();
+    let mut total = std::collections::BTreeMap::<String, usize>::new();
+    for seed in seeds {
+        let trace = membership_trace(seed);
+        for line in trace.module.lines() {
+            if let Some(ev) = line.trim().strip_prefix("[ev |-> \"") {
+                let ev = ev.split('"').next().unwrap_or_default();
+                let ev = if ev == "reply" && line.contains("ok |-> FALSE") {
+                    "refused"
+                } else {
+                    ev
+                };
+                *total.entry(ev.to_string()).or_default() += 1;
+            }
+        }
+        let started = std::time::Instant::now();
+        match tlc_explains(&format!("random-membership-{seed}"), &trace) {
+            Ok(()) => eprintln!("seed {seed}: explained (TLC {:?})", started.elapsed()),
+            Err(at) => {
+                eprintln!(
+                    "seed {seed}: {:?}\nno behaviour of Membership.tla explains event {at}: {}\n{}",
+                    membership_schedule(seed),
+                    record_line(&trace, at),
+                    trace.module
+                );
+                diverged.push(seed);
+            }
+        }
+    }
+    eprintln!("events in all: {total:?}");
+    assert!(
+        diverged.is_empty(),
+        "seeds whose trace Membership.tla does not explain: {diverged:?}; replay one with \
+         SIM_TRACE_SEED=<seed> SIM_TRACES=1 cargo test --bin nanocached-node -- \
+         sim::trace::random::memberships_from_the_environment --ignored --nocapture"
+    );
+}
+
+#[test]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+fn random_memberships_conform_to_the_membership_model() {
+    check_membership(1..17);
+}
+
+#[test]
+#[ignore]
+fn memberships_from_the_environment() {
+    let number = |name: &str| -> u64 {
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} is not set"))
+            .parse()
+            .unwrap_or_else(|_| panic!("{name} is not a number"))
+    };
+    let first = number("SIM_TRACE_SEED");
+    check_membership(first..first + number("SIM_TRACES"));
+}
