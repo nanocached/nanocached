@@ -51,8 +51,8 @@
 (* Left out: everything CopyLifecycle.tla covers about the join's ordering *)
 (* (a transfer copy read before a delete and landing after it, lagging     *)
 (* forwards, tombstones), the joiner holding client writes while members  *)
-(* confirm the join, decommission, lingering joiners,                     *)
-(* clears, TTLs, the ownership reclaim pass, discovery replicas, and a     *)
+(* confirm the join, decommission, lingering joiners, clears, TTLs, the   *)
+(* ownership reclaim pass (but see STEPWISE), discovery replicas, and a    *)
 (* write whose owner is down when it starts (a client starts a write only  *)
 (* when every owner on its list is running).                               *)
 (*                                                                         *)
@@ -75,11 +75,42 @@
 (* heartbeat comes every 5 s and an eviction takes a 15 s silence.         *)
 (* Configurations add CONSTRAINT Timed so that TLC does not explore past   *)
 (* either flag.                                                            *)
+(*                                                                         *)
+(* Three flags let trace checks follow the code more closely; the model   *)
+(* checking configurations keep them off.                                  *)
+(*   STEPWISE    steps the code takes apart are apart: a confirmed join's *)
+(*               dead copies are swept later (Sweep), each source starts  *)
+(*               forwarding once discovery's migrate request reaches it   *)
+(*               (GetM), an evicted node heard again starts over only     *)
+(*               once discovery's G reaches it (StartOver), or is         *)
+(*               registered once its next announce does (Reregister), a   *)
+(*               mirrored write lands later, in order (MirrorLand), a     *)
+(*               pass opens its mirror window when its run starts, after  *)
+(*               the adopt (OpenPass), and a node whose silence ended is  *)
+(*               in contact once its next heartbeat reaches discovery     *)
+(*               (Wake). Discovery cancels an abandoned join only at the  *)
+(*               sources it still has registered, and a source cut off    *)
+(*               from that cancel goes on forwarding until the joiner     *)
+(*               drops the attempt. A pass copy also lands on a copy      *)
+(*               marked dead, which the source marks again when the join  *)
+(*               took the key. It also lets the ownership reclaim pass    *)
+(*               remove a copy the node does not own (Reclaim), and reads *)
+(*               a silence as one of heartbeats only, as the simulation's *)
+(*               is.                                                       *)
+(*   REREGISTER  a node heard again after its eviction is registered as  *)
+(*               it is, with no G, when no member stayed in contact      *)
+(*               since its eviction (discovery's announce_needs_rejoin). *)
+(*   FLIP_PASS   a source whose own view still lists a member discovery  *)
+(*               dropped runs a re-replication pass when the join's      *)
+(*               transfer moves it to the post-join ring (run_migration's *)
+(*               join-flip trigger), as Adopt does for an eviction; a     *)
+(*               member that is no source of the key does too (FlipView). *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Members0, Joiners, R, MaxOps, MaxChanges,
-          CLEAR_ON_REJOIN, PASS_STOPS_ON_SILENCE
+          CLEAR_ON_REJOIN, PASS_STOPS_ON_SILENCE, STEPWISE, REREGISTER,
+          FLIP_PASS
 
 Nodes == Members0 \cup Joiners
 
@@ -131,12 +162,28 @@ VARIABLES
               \* again, and no write has reached it since
     untimed,  \* history: an ordering that depends on timing (see the header)
     overlapped, \* history: a change started before the last played out
-    changes   \* membership changes so far (kills, silences, joins)
+    changes,  \* membership changes so far (kills, silences, joins)
+    sweep,    \* [Nodes -> BOOLEAN]: STEPWISE, a confirmed join released the
+              \* node's dead copy to the sweep
+    mrecv,    \* STEPWISE: sources the join's migrate request has not reached
+    mq,       \* [Nodes -> Seq]: STEPWISE, mirrored writes on their way
+    stayed,   \* [Nodes -> SUBSET Nodes]: REREGISTER, the members at the
+              \* node's eviction and not evicted since
+    broke,    \* [Nodes -> SUBSET Nodes]: REREGISTER, those of them that were
+              \* out of contact at the eviction or have gone silent since
+    due,      \* [Nodes -> SUBSET Nodes]: STEPWISE, the owners a pass promoted
+              \* before its run has opened the mirror window
+    waking,   \* [Nodes -> BOOLEAN]: STEPWISE, its silence has ended but its
+              \* next heartbeat has not reached discovery yet
+    keep      \* [Nodes -> BOOLEAN]: STEPWISE, the node forwards for a join
+              \* that displaced no owner (into fewer than R members), whose
+              \* window outlives the confirmation until its grace ends
 
 vars == <<members, evicted, alive, contact, status, view, store, marked,
           fwd, pass, mirror, joiner, ring, xfer, cview, ops, legs, sent,
           cur, final, swallowed, orphaned, leftover, revived, changes,
-          untimed, overlapped>>
+          untimed, overlapped, sweep, mrecv, mq, stayed, keep, broke, due,
+          waking>>
 
 Msg(kind, val) == [kind |-> kind, val |-> val]
 
@@ -146,6 +193,26 @@ Landed == legs = {}
 (* queued is gone, and what others address to its old token is refused.  *)
 Retoken(targets, n) ==
     [m \in Nodes |-> IF m = n THEN {} ELSE targets[m] \ {n}]
+
+(* A node that starts over: what others queued to mirror to it is       *)
+(* refused, and what it had queued is gone.                               *)
+DropTarget(q, n) ==
+    [m \in Nodes |->
+       IF m = n THEN <<>>
+       ELSE [i \in 1..Len(q[m]) |-> [q[m][i] EXCEPT !.to = @ \ {n}]]]
+
+(* A pass starts for the owners a ring change promoted. With STEPWISE its *)
+(* run opens the mirror window and sends later (OpenPass), as the code's  *)
+(* spawned run does once any earlier run has stopped.                     *)
+PassStarts(n, passes, promoted) ==
+    IF passes /\ STEPWISE
+      THEN /\ due' = [due EXCEPT ![n] = @ \cup promoted]
+           /\ UNCHANGED <<pass, mirror>>
+      ELSE /\ pass' = IF passes THEN [pass EXCEPT ![n] = @ \cup promoted]
+                                ELSE pass
+           /\ mirror' = IF passes THEN [mirror EXCEPT ![n] = @ \cup promoted]
+                                  ELSE mirror
+           /\ UNCHANGED due
 
 (* Every member in contact has adopted the published members: heartbeats *)
 (* come every 5 s, an eviction takes a 15 s silence.                      *)
@@ -161,7 +228,9 @@ Settled ==
     /\ \A n \in Nodes : alive[n] =>
          /\ contact[n]
          /\ status[n] = "member" => view[n] = members
-         /\ pass[n] = {} /\ mirror[n] = {} /\ fwd[n] = None
+         /\ pass[n] = {} /\ mirror[n] = {} /\ fwd[n] = None /\ due[n] = {}
+         /\ mq[n] = <<>> /\ ~sweep[n]
+    /\ mrecv = {}
 
 Result(op) == IF op.kind = "set" THEN op.val ELSE Absent
 
@@ -183,6 +252,10 @@ TypeOK ==
     /\ leftover \in [Nodes -> BOOLEAN] /\ revived \in [Nodes -> BOOLEAN]
     /\ untimed \in BOOLEAN /\ overlapped \in BOOLEAN
     /\ changes \in 0..MaxChanges
+    /\ sweep \in [Nodes -> BOOLEAN] /\ mrecv \subseteq Nodes
+    /\ stayed \in [Nodes -> SUBSET Nodes] /\ keep \in [Nodes -> BOOLEAN]
+    /\ broke \in [Nodes -> SUBSET Nodes] /\ due \in [Nodes -> SUBSET Nodes]
+    /\ waking \in [Nodes -> BOOLEAN]
 
 Init ==
     /\ members = Members0
@@ -206,14 +279,20 @@ Init ==
     /\ revived = [n \in Nodes |-> FALSE]
     /\ untimed = FALSE /\ overlapped = FALSE
     /\ changes = 0
+    /\ sweep = [n \in Nodes |-> FALSE] /\ mrecv = {}
+    /\ mq = [n \in Nodes |-> <<>>] /\ stayed = [n \in Nodes |-> {}]
+    /\ keep = [n \in Nodes |-> FALSE] /\ broke = [n \in Nodes |-> {}]
+    /\ due = [n \in Nodes |-> {}] /\ waking = [n \in Nodes |-> FALSE]
 
 -----------------------------------------------------------------------------
 (* A node serves the key if it owns it by its own view, or, asking        *)
 (* discovery before refusing, by the published members.                  *)
+(* STEPWISE: a silence holds the node's heartbeats only, as the          *)
+(* simulation's does, and the node still asks discovery.                  *)
 Serves(n) ==
     /\ status[n] = "member"
     /\ \/ n \in Owners(view[n])
-       \/ contact[n] /\ n \in Owners(members)
+       \/ (contact[n] \/ STEPWISE) /\ n \in Owners(members)
 
 StartOp(kind) ==
     /\ legs = {}
@@ -228,9 +307,10 @@ StartOp(kind) ==
     /\ swallowed' = FALSE
     /\ orphaned' = FALSE
     /\ ops' = ops + 1
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, store,
-                 marked, fwd, pass, mirror, joiner, ring, xfer, cview,
-                 leftover, revived, changes, untimed, overlapped>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, store,
+                   marked, fwd, pass, mirror, joiner, ring, xfer, cview,
+                   leftover, revived, changes, untimed, overlapped>>
 
 (* A served leg is applied, forwarded to a joiner and mirrored to the     *)
 (* owners a pass promoted; both go in unconditionally, and a forward that *)
@@ -240,14 +320,21 @@ ApplyLeg(n) ==
     /\ IF ~alive[n]
          THEN /\ legs' = legs \ {n}
               /\ UNCHANGED <<store, marked, cview, sent, swallowed, orphaned,
-                           leftover, revived>>
+                             leftover, revived, mq>>
          ELSE IF Serves(n)
            THEN LET forwards == {fwd[n]} \ {None}
                     relays   == {f \in forwards : store[f] /= Result(cur)}
-                    copies   == forwards \cup mirror[n]
+                    direct   == IF STEPWISE THEN {} ELSE mirror[n]
+                    copies   == forwards \cup direct
                                 \cup UNION {mirror[f] : f \in relays}
                     written  == {n} \cup {m \in copies : alive[m]}
+                    later    == {m \in mirror[n] : alive[m]}
                 IN
+                /\ mq' = IF STEPWISE /\ later /= {}
+                          THEN [mq EXCEPT ![n] =
+                                  Append(@, [to |-> later,
+                                             val |-> Result(cur)])]
+                          ELSE mq
                 /\ store' = [m \in Nodes |->
                                IF m \in written THEN Result(cur) ELSE store[m]]
                 /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin written]
@@ -260,18 +347,21 @@ ApplyLeg(n) ==
                 /\ legs' = (legs \ {n}) \cup (Owners(members) \ sent)
                 /\ sent' = sent \cup Owners(members)
                 /\ swallowed' = (swallowed \/ Owners(members) \subseteq sent)
-                /\ UNCHANGED <<store, marked, orphaned, leftover, revived>>
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, fwd, pass,
-                 mirror, joiner, ring, xfer, ops, cur, final, changes,
-                 untimed, overlapped>>
+                /\ UNCHANGED <<store, marked, orphaned, leftover, revived,
+                               mq>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, stayed, members,
+                   evicted, alive, contact, status, view, fwd, pass, mirror,
+                   joiner, ring, xfer, ops, cur, final, changes, untimed,
+                   overlapped>>
 
 Refresh ==
     /\ cview /= members
     /\ cview' = members
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, store,
-                 marked, fwd, pass, mirror, joiner, ring, xfer, ops, legs,
-                 sent, cur, final, swallowed, orphaned, leftover, revived,
-                 changes, untimed, overlapped>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, store,
+                   marked, fwd, pass, mirror, joiner, ring, xfer, ops, legs,
+                   sent, cur, final, swallowed, orphaned, leftover, revived,
+                   changes, untimed, overlapped>>
 
 -----------------------------------------------------------------------------
 StartJoin(j) ==
@@ -285,22 +375,28 @@ StartJoin(j) ==
     /\ LET sources == IF j \in Owners(members \cup {j})
                         THEN {s \in Owners(members) : alive[s]} ELSE {}
        IN /\ xfer' = sources
-          /\ fwd' = [s \in Nodes |-> IF s \in sources THEN j ELSE fwd[s]]
+          /\ fwd' = IF STEPWISE
+                    THEN [s \in Nodes |-> IF fwd[s] = j THEN None ELSE fwd[s]]
+                    ELSE [s \in Nodes |-> IF s \in sources THEN j ELSE fwd[s]]
+          /\ mrecv' = IF STEPWISE THEN sources ELSE {}
     /\ store' = IF status[j] = "abandoned" /\ CLEAR_ON_REJOIN
                   THEN [store EXCEPT ![j] = Absent] ELSE store
     /\ pass' = Retoken(pass, j)
     /\ mirror' = Retoken(mirror, j)
+    /\ due' = Retoken(due, j)
+    /\ mq' = DropTarget(mq, j)
     /\ joiner' = j
     /\ ring' = members
     /\ status' = [status EXCEPT ![j] = "joining"]
     /\ changes' = changes + 1
-    /\ UNCHANGED <<members, evicted, alive, contact, view, marked, cview, ops,
-                 legs, sent, cur, final, swallowed, orphaned, leftover,
-                 revived>>
+    /\ UNCHANGED <<waking, broke, keep, sweep, stayed, members, evicted,
+                   alive, contact, view, marked, cview, ops, legs, sent, cur,
+                   final, swallowed, orphaned, leftover, revived>>
 
 Transfer(s) ==
     /\ joiner /= None
     /\ s \in xfer
+    /\ s \notin mrecv
     /\ alive[s]
     /\ LET lands == store[s] /= Absent /\ store[joiner] = Absent IN
          /\ store' = IF lands THEN [store EXCEPT ![joiner] = store[s]]
@@ -311,9 +407,40 @@ Transfer(s) ==
                     store[s] /= Absent /\ s \notin Owners(ring \cup {joiner})]
     /\ view' = [view EXCEPT ![s] = ring \cup {joiner}]
     /\ xfer' = xfer \ {s}
-    /\ UNCHANGED <<members, evicted, alive, contact, status, fwd, pass,
-                 mirror, joiner, ring, cview, ops, legs, sent, cur, final,
-                 swallowed, orphaned, leftover, changes, untimed, overlapped>>
+    /\ LET old       == view[s]
+           new       == ring \cup {joiner}
+           survivors == Owners(old) \cap new
+           passes    == FLIP_PASS /\ old \ new /= {}
+                        /\ s \in survivors /\ s = First(survivors)
+           promoted  == Owners(new) \ Owners(old)
+       IN PassStarts(s, passes, promoted)
+    /\ UNCHANGED <<waking, broke, keep, sweep, mrecv, mq, stayed, members,
+                   evicted, alive, contact, status, fwd, joiner, ring, cview,
+                   ops, legs, sent, cur, final, swallowed, orphaned, leftover,
+                   changes, untimed, overlapped>>
+
+(* FLIP_PASS: a member that is no source of this key takes the join's    *)
+(* migrate request for its other keys all the same, and moves to the     *)
+(* post-join ring as a source does, with the same pass.                   *)
+FlipView(n) ==
+    /\ FLIP_PASS
+    /\ joiner /= None
+    /\ n \in ring /\ n \notin xfer /\ n \notin mrecv
+    /\ alive[n] /\ status[n] = "member"
+    /\ view[n] /= ring \cup {joiner}
+    /\ view' = [view EXCEPT ![n] = ring \cup {joiner}]
+    /\ LET old       == view[n]
+           new       == ring \cup {joiner}
+           survivors == Owners(old) \cap new
+           passes    == old \ new /= {} /\ n \in survivors
+                        /\ n = First(survivors)
+           promoted  == Owners(new) \ Owners(old)
+       IN PassStarts(n, passes, promoted)
+    /\ UNCHANGED <<waking, broke, keep, sweep, mrecv, mq, stayed, members,
+                   evicted, alive, contact, status, store, marked, fwd,
+                   joiner, ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, leftover, revived, changes, untimed,
+                   overlapped>>
 
 Promote ==
     /\ untimed' = (untimed \/ ~Landed)
@@ -325,31 +452,46 @@ Promote ==
     /\ view' = [view EXCEPT ![joiner] = members \cup {joiner}]
     /\ joiner' = None
     /\ ring' = {}
-    /\ UNCHANGED <<evicted, alive, contact, store, marked, fwd, pass, mirror,
-                 xfer, cview, ops, legs, sent, cur, final, swallowed,
-                 orphaned, leftover, revived, changes, overlapped>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   evicted, alive, contact, store, marked, fwd, pass, mirror,
+                   xfer, cview, ops, legs, sent, cur, final, swallowed,
+                   orphaned, leftover, revived, changes, overlapped>>
 
-AbandonEffects ==
+(* STEPWISE: discovery sends its cancel (X) to the sources it still has  *)
+(* registered, not to one evicted, gone (the one whose eviction abandons *)
+(* the join) included; such a source goes on with its part of the join   *)
+(* until the joiner drops the attempt (DropAttempt) or joins again, and  *)
+(* its token changes.                                                     *)
+Told(s, gone) == ~STEPWISE \/ (s \in members /\ s /= gone)
+
+AbandonEffects(gone) ==
     /\ status' = [status EXCEPT ![joiner] = "abandoned"]
     /\ marked' = [s \in Nodes |->
-                    IF fwd[s] = joiner THEN FALSE ELSE marked[s]]
+                    IF fwd[s] = joiner /\ Told(s, gone) THEN FALSE
+                    ELSE marked[s]]
     /\ leftover' = [s \in Nodes |->
-                      IF fwd[s] = joiner THEN FALSE ELSE leftover[s]]
-    /\ fwd' = [s \in Nodes |-> IF fwd[s] = joiner THEN None ELSE fwd[s]]
+                      IF fwd[s] = joiner /\ Told(s, gone) THEN FALSE
+                      ELSE leftover[s]]
+    /\ fwd' = [s \in Nodes |->
+                 IF fwd[s] = joiner /\ Told(s, gone) THEN None ELSE fwd[s]]
     /\ view' = [s \in Nodes |->
-                  IF s \in ring /\ view[s] = ring \cup {joiner} THEN ring
+                  IF /\ s \in ring /\ view[s] = ring \cup {joiner}
+                     /\ Told(s, gone)
+                    THEN ring
                   ELSE view[s]]
     /\ joiner' = None
     /\ ring' = {}
     /\ xfer' = {}
+    /\ mrecv' = {}
 
 Abandon ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ joiner /= None
-    /\ AbandonEffects
-    /\ UNCHANGED <<members, evicted, alive, contact, store, pass,
-                 mirror, cview, ops, legs, sent, cur, final, swallowed,
-                 orphaned, revived, changes, overlapped>>
+    /\ AbandonEffects(None)
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mq, stayed, members,
+                   evicted, alive, contact, store, pass, mirror, cview, ops,
+                   legs, sent, cur, final, swallowed, orphaned, revived,
+                   changes, overlapped>>
 
 -----------------------------------------------------------------------------
 Adopt(n) ==
@@ -365,48 +507,69 @@ Adopt(n) ==
            promoted  == Owners(members) \ Owners(old)
            passes    == old \ members /= {} /\ n \in survivors
                         /\ n = First(survivors)
-       IN /\ fwd' = IF confirms /\ Cardinality(members) > R
+       IN /\ fwd' = IF confirms /\ (IF STEPWISE THEN ~keep[n]
+                                                ELSE Cardinality(members) > R)
                       THEN [fwd EXCEPT ![n] = None] ELSE fwd
-          /\ store' = IF confirms /\ marked[n]
+          /\ store' = IF confirms /\ marked[n] /\ ~STEPWISE
                         THEN [store EXCEPT ![n] = Absent] ELSE store
-          /\ marked' = IF confirms THEN [marked EXCEPT ![n] = FALSE]
-                                   ELSE marked
-          /\ pass' = IF passes THEN [pass EXCEPT ![n] = @ \cup promoted]
-                                ELSE pass
-          /\ mirror' = IF passes THEN [mirror EXCEPT ![n] = @ \cup promoted]
-                         ELSE mirror
+          /\ marked' = IF confirms /\ ~STEPWISE
+                         THEN [marked EXCEPT ![n] = FALSE] ELSE marked
+          /\ sweep' = IF confirms /\ STEPWISE /\ marked[n]
+                        THEN [sweep EXCEPT ![n] = TRUE] ELSE sweep
+          /\ PassStarts(n, passes, promoted)
           /\ revived' = [revived EXCEPT ![n] =
                            @ \/ (leftover[n] /\ n \in Owners(members))]
     /\ view' = [view EXCEPT ![n] = members]
-    /\ UNCHANGED <<members, evicted, alive, contact, status, joiner, ring,
-                 xfer, cview, ops, legs, sent, cur, final, swallowed,
-                 orphaned, leftover, changes, overlapped>>
+    /\ UNCHANGED <<waking, broke, keep, mrecv, mq, stayed, members, evicted,
+                   alive, contact, status, joiner, ring, xfer, cview, ops,
+                   legs, sent, cur, final, swallowed, orphaned, leftover,
+                   changes, overlapped>>
 
 Confirm(n) ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ alive[n]
     /\ fwd[n] /= None /\ fwd[n] \in members
-    /\ fwd' = IF Cardinality(members) > R THEN [fwd EXCEPT ![n] = None] ELSE fwd
-    /\ store' = IF marked[n] THEN [store EXCEPT ![n] = Absent] ELSE store
-    /\ marked' = [marked EXCEPT ![n] = FALSE]
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, pass,
-                 mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
-                 final, swallowed, orphaned, leftover, revived, changes,
-                 overlapped>>
+    /\ fwd' = IF (IF STEPWISE THEN ~keep[n] ELSE Cardinality(members) > R)
+                THEN [fwd EXCEPT ![n] = None] ELSE fwd
+    /\ store' = IF marked[n] /\ ~STEPWISE
+                  THEN [store EXCEPT ![n] = Absent] ELSE store
+    /\ marked' = IF STEPWISE THEN marked ELSE [marked EXCEPT ![n] = FALSE]
+    /\ sweep' = IF STEPWISE /\ marked[n]
+                  THEN [sweep EXCEPT ![n] = TRUE] ELSE sweep
+    /\ UNCHANGED <<waking, due, broke, keep, mrecv, mq, stayed, members,
+                   evicted, alive, contact, status, view, pass, mirror,
+                   joiner, ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, leftover, revived, changes,
+                   overlapped>>
+
+(* With STEPWISE the pass's put-if-absent copy also lands on a dead       *)
+(* (marked) copy, as the cache counts one absent, and releases its mark;   *)
+(* a key the join in flight took from the target is marked again at once *)
+(* (mark_if_join_took), under the lock that orders it before any write.  *)
+PassLands(n, t) ==
+    /\ alive[t] /\ store[n] /= Absent
+    /\ store[t] = Absent \/ (STEPWISE /\ marked[t])
+
+JoinTook(t) ==
+    /\ joiner /= None /\ fwd[t] = joiner
+    /\ t \notin Owners(ring \cup {joiner})
 
 PassSend(n, t) ==
     /\ t \in pass[n]
     /\ alive[n]
     /\ PASS_STOPS_ON_SILENCE => n \in members
-    /\ LET lands == alive[t] /\ store[n] /= Absent /\ store[t] = Absent IN
+    /\ LET lands == PassLands(n, t) IN
          /\ store' = IF lands THEN [store EXCEPT ![t] = store[n]] ELSE store
          /\ revived' = IF lands THEN [revived EXCEPT ![t] = revived[n]]
                                  ELSE revived
+         /\ marked' = IF STEPWISE /\ lands /\ marked[t] /\ ~JoinTook(t)
+                        THEN [marked EXCEPT ![t] = FALSE] ELSE marked
     /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, marked,
-                 fwd, mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
-                 final, swallowed, orphaned, leftover, changes, untimed,
-                 overlapped>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, fwd,
+                   mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
+                   final, swallowed, orphaned, leftover, changes, untimed,
+                   overlapped>>
 
 (* A join that displaced no owner (into fewer than R members) keeps the   *)
 (* forward past the confirmation: a client with the older list writes     *)
@@ -415,38 +578,45 @@ PassSend(n, t) ==
 CloseForward(n) ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ fwd[n] \in members
-    /\ Cardinality(members) <= R
-    /\ view[n] = members
-    /\ cview = members
+    /\ IF STEPWISE
+         THEN keep[n]
+         ELSE Cardinality(members) <= R /\ view[n] = members /\ cview = members
     /\ fwd' = [fwd EXCEPT ![n] = None]
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, store,
-                 marked, pass, mirror, joiner, ring, xfer, cview, ops, legs,
-                 sent, cur, final, swallowed, orphaned, leftover, revived,
-                 changes, overlapped>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, store,
+                   marked, pass, mirror, joiner, ring, xfer, cview, ops, legs,
+                   sent, cur, final, swallowed, orphaned, leftover, revived,
+                   changes, overlapped>>
 
-(* The mirror runs past the pass until clients have the new list.         *)
+(* The mirror runs past the pass until clients have the new list. With   *)
+(* STEPWISE it ends as in the code, 60 s after the pass, whatever list    *)
+(* the clients have.                                                      *)
 CloseMirror(n) ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ mirror[n] /= {}
     /\ pass[n] = {}
-    /\ cview = members
+    /\ cview = members \/ STEPWISE
     /\ mirror' = [mirror EXCEPT ![n] = {}]
-    /\ UNCHANGED <<members, evicted, alive, contact, status, view, store,
-                 marked, fwd, pass, joiner, ring, xfer, cview, ops, legs,
-                 sent, cur, final, swallowed, orphaned, leftover, revived,
-                 changes, overlapped>>
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, store,
+                   marked, fwd, pass, joiner, ring, xfer, cview, ops, legs,
+                   sent, cur, final, swallowed, orphaned, leftover, revived,
+                   changes, overlapped>>
 
 -----------------------------------------------------------------------------
 Silence(n) ==
     /\ untimed' = (untimed \/ ~Landed)
-    /\ alive[n] /\ contact[n]
+    /\ alive[n] /\ (contact[n] \/ waking[n])
     /\ changes < MaxChanges
     /\ contact' = [contact EXCEPT ![n] = FALSE]
+    /\ waking' = [waking EXCEPT ![n] = FALSE]
     /\ changes' = changes + 1
-    /\ UNCHANGED <<members, evicted, alive, status, view, store, marked, fwd,
-                 pass, mirror, joiner, ring, xfer, cview, ops, legs, sent,
-                 cur, final, swallowed, orphaned, leftover, revived,
-                 overlapped>>
+    /\ broke' = [x \in Nodes |->
+                   IF n \in stayed[x] THEN broke[x] \cup {n} ELSE broke[x]]
+    /\ UNCHANGED <<due, stayed, keep, sweep, mrecv, mq, members, evicted,
+                   alive, status, view, store, marked, fwd, pass, mirror,
+                   joiner, ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, leftover, revived, overlapped>>
 
 Kill(n) ==
     /\ untimed' = (untimed \/ ~Landed)
@@ -455,10 +625,12 @@ Kill(n) ==
     /\ changes < MaxChanges
     /\ alive' = [alive EXCEPT ![n] = FALSE]
     /\ contact' = [contact EXCEPT ![n] = FALSE]
+    /\ waking' = [waking EXCEPT ![n] = FALSE]
     /\ changes' = changes + 1
-    /\ UNCHANGED <<members, evicted, status, view, store, marked, fwd, pass,
-                 mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
-                 final, swallowed, orphaned, leftover, revived>>
+    /\ UNCHANGED <<due, broke, stayed, keep, sweep, mrecv, mq, members,
+                   evicted, status, view, store, marked, fwd, pass, mirror,
+                   joiner, ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, leftover, revived>>
 
 (* An eviction of one of the join's sources abandons the join.            *)
 Evict(n) ==
@@ -467,32 +639,184 @@ Evict(n) ==
     /\ ~contact[n]
     /\ members' = members \ {n}
     /\ evicted' = evicted \cup {n}
+    /\ stayed' = [m \in Nodes |->
+                   IF m = n THEN members \ {n} ELSE stayed[m] \ {n}]
+    /\ broke' = [broke EXCEPT ![n] = {m \in members \ {n} : ~contact[m]}]
     /\ IF joiner /= None /\ n \in ring
-         THEN AbandonEffects
+         THEN AbandonEffects(n)
          ELSE UNCHANGED <<status, marked, leftover, fwd, view, joiner, ring,
-                          xfer>>
-    /\ UNCHANGED <<alive, contact, store, pass, mirror, cview, ops,
-                 legs, sent, cur, final, swallowed, orphaned, revived,
-                 changes, overlapped>>
+                          xfer, mrecv>>
+    /\ UNCHANGED <<waking, due, keep, sweep, mq, alive, contact, store, pass,
+                   mirror, cview, ops, legs, sent, cur, final, swallowed,
+                   orphaned, revived, changes, overlapped>>
+
+(* What a node told G does: it starts over as a new node.                *)
+StartOverEffects(n) ==
+    /\ status' = [status EXCEPT ![n] = "out"]
+    /\ store' = [store EXCEPT ![n] = Absent]
+    /\ view' = [view EXCEPT ![n] = {}]
+    /\ marked' = [marked EXCEPT ![n] = FALSE]
+    /\ leftover' = [leftover EXCEPT ![n] = FALSE]
+    /\ fwd' = [fwd EXCEPT ![n] = None]
+    /\ pass' = Retoken(pass, n)
+    /\ mirror' = Retoken(mirror, n)
+    /\ due' = Retoken(due, n)
+    /\ mq' = DropTarget(mq, n)
+    /\ sweep' = [sweep EXCEPT ![n] = FALSE]
+
+EvictedMember(n) == n \in evicted /\ n \notin members /\ status[n] = "member"
+
+(* Discovery registers it as it is when no member went on without it:    *)
+(* every member that stayed since the eviction is silent, or has been     *)
+(* (how long it was silent decides in the code; the model allows both).   *)
+Reregisters(n) ==
+    /\ REREGISTER /\ EvictedMember(n)
+    /\ \A m \in stayed[n] : ~contact[m] \/ m \in broke[n]
 
 Resume(n) ==
     /\ untimed' = (untimed \/ ~Landed)
-    /\ alive[n] /\ ~contact[n]
+    /\ alive[n] /\ ~contact[n] /\ ~waking[n]
+    /\ IF STEPWISE
+         THEN /\ waking' = [waking EXCEPT ![n] = TRUE]
+              /\ UNCHANGED contact
+         ELSE /\ contact' = [contact EXCEPT ![n] = TRUE]
+              /\ UNCHANGED waking
+    /\ IF Reregisters(n) /\ ~STEPWISE
+         THEN /\ members' = members \cup {n}
+              /\ evicted' = evicted \ {n}
+              /\ UNCHANGED <<due, status, store, view, marked, leftover, fwd,
+                             pass, mirror, mq, sweep>>
+         ELSE /\ UNCHANGED <<members, evicted>>
+              /\ IF EvictedMember(n) /\ ~STEPWISE
+                   THEN StartOverEffects(n)
+                   ELSE UNCHANGED <<due, status, store, view, marked,
+                                    leftover, fwd, pass, mirror, mq, sweep>>
+    /\ UNCHANGED <<broke, keep, alive, joiner, ring, xfer, cview, ops, legs,
+                   sent, cur, final, swallowed, orphaned, revived, changes,
+                   overlapped, mrecv, stayed>>
+
+(* STEPWISE: the next announce of an evicted node heard again reaches     *)
+(* discovery, which registers it as it is.                                *)
+Reregister(n) ==
+    /\ STEPWISE
+    /\ untimed' = (untimed \/ ~Landed)
+    /\ alive[n] /\ contact[n]
+    /\ Reregisters(n)
+    /\ members' = members \cup {n}
+    /\ evicted' = evicted \ {n}
+    /\ UNCHANGED <<waking, due, broke, keep, alive, contact, status, view,
+                   store, marked, fwd, pass, mirror, joiner, ring, xfer,
+                   cview, ops, legs, sent, cur, final, swallowed, orphaned,
+                   leftover, revived, changes, overlapped, sweep, mrecv, mq,
+                   stayed>>
+
+(* STEPWISE: discovery's G reaches an evicted node heard again.           *)
+StartOver(n) ==
+    /\ STEPWISE
+    /\ untimed' = (untimed \/ ~Landed)
+    /\ alive[n] /\ contact[n]
+    /\ EvictedMember(n) /\ (REREGISTER => stayed[n] /= {})
+    /\ StartOverEffects(n)
+    /\ UNCHANGED <<waking, broke, keep, members, evicted, alive, contact,
+                   joiner, ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, revived, changes, overlapped, mrecv,
+                   stayed>>
+
+(* STEPWISE: an abandoned joiner drops the attempt under a new token, so  *)
+(* a source cut off from the cancel forwards to it no more.               *)
+DropAttempt(n) ==
+    /\ STEPWISE
+    /\ status[n] = "abandoned"
+    /\ \E s \in Nodes : fwd[s] = n
+    /\ fwd' = [s \in Nodes |-> IF fwd[s] = n THEN None ELSE fwd[s]]
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, store,
+                   marked, pass, mirror, joiner, ring, xfer, cview, ops, legs,
+                   sent, cur, final, swallowed, orphaned, leftover, revived,
+                   changes, untimed, overlapped>>
+
+(* STEPWISE: the ownership reclaim pass removes a copy of a key the node  *)
+(* owns neither by its own view nor by the published members.             *)
+Reclaim(n) ==
+    /\ STEPWISE
+    /\ alive[n] /\ status[n] = "member"
+    /\ store[n] /= Absent /\ ~marked[n]
+    /\ n \notin Owners(view[n]) /\ n \notin Owners(members)
+    /\ store' = [store EXCEPT ![n] = Absent]
+    /\ leftover' = [leftover EXCEPT ![n] = FALSE]
+    /\ revived' = [revived EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<waking, due, broke, keep, sweep, mrecv, mq, stayed,
+                   members, evicted, alive, contact, status, view, marked,
+                   fwd, pass, mirror, joiner, ring, xfer, cview, ops, legs,
+                   sent, cur, final, swallowed, orphaned, changes, untimed,
+                   overlapped>>
+
+(* STEPWISE: the sweep removes a dead copy a confirmed join released.     *)
+Sweep(n) ==
+    /\ STEPWISE
+    /\ alive[n] /\ sweep[n]
+    /\ store' = IF marked[n] THEN [store EXCEPT ![n] = Absent] ELSE store
+    /\ marked' = [marked EXCEPT ![n] = FALSE]
+    /\ sweep' = [sweep EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<waking, due, broke, keep, members, evicted, alive, contact,
+                   status, view, fwd, pass, mirror, joiner, ring, xfer, cview,
+                   ops, legs, sent, cur, final, swallowed, orphaned, leftover,
+                   revived, changes, untimed, overlapped, mrecv, mq, stayed>>
+
+(* STEPWISE: the join's migrate request reaches source s, which starts   *)
+(* forwarding to the joiner.                                              *)
+GetM(s) ==
+    /\ STEPWISE
+    /\ s \in mrecv /\ joiner /= None /\ alive[s]
+    /\ fwd' = [fwd EXCEPT ![s] = joiner]
+    /\ keep' = [keep EXCEPT ![s] = Cardinality(ring) < R]
+    /\ mrecv' = mrecv \ {s}
+    /\ UNCHANGED <<waking, due, broke, members, evicted, alive, contact,
+                   status, view, store, marked, pass, mirror, joiner, ring,
+                   xfer, cview, ops, legs, sent, cur, final, swallowed,
+                   orphaned, leftover, revived, changes, untimed, overlapped,
+                   sweep, mq, stayed>>
+
+(* STEPWISE: node n's oldest mirrored write lands on its targets.         *)
+MirrorLand(n) ==
+    /\ STEPWISE
+    /\ alive[n] /\ mq[n] /= <<>>
+    /\ LET h == Head(mq[n])
+           to == {t \in h.to : alive[t]}
+       IN /\ store' = [m \in Nodes |-> IF m \in to THEN h.val ELSE store[m]]
+          /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin to]
+    /\ mq' = [mq EXCEPT ![n] = Tail(@)]
+    /\ UNCHANGED <<waking, due, broke, keep, members, evicted, alive, contact,
+                   status, view, marked, fwd, pass, mirror, joiner, ring,
+                   xfer, cview, ops, legs, sent, cur, final, swallowed,
+                   orphaned, leftover, changes, untimed, overlapped, sweep,
+                   mrecv, stayed>>
+
+(* STEPWISE: the run of node n's pass opens the mirror window to the     *)
+(* owners it promoted and starts sending.                                 *)
+OpenPass(n) ==
+    /\ STEPWISE
+    /\ alive[n] /\ due[n] /= {}
+    /\ pass' = [pass EXCEPT ![n] = @ \cup due[n]]
+    /\ mirror' = [mirror EXCEPT ![n] = @ \cup due[n]]
+    /\ due' = [due EXCEPT ![n] = {}]
+    /\ UNCHANGED <<waking, broke, keep, members, evicted, alive, contact,
+                   status, view, store, marked, fwd, joiner, ring, xfer,
+                   cview, ops, legs, sent, cur, final, swallowed, orphaned,
+                   leftover, revived, changes, untimed, overlapped, sweep,
+                   mrecv, mq, stayed>>
+
+(* STEPWISE: the first heartbeat after a silence reaches discovery.      *)
+Wake(n) ==
+    /\ STEPWISE
+    /\ alive[n] /\ waking[n]
     /\ contact' = [contact EXCEPT ![n] = TRUE]
-    /\ IF n \in evicted /\ n \notin members /\ status[n] = "member"
-         THEN /\ status' = [status EXCEPT ![n] = "out"]
-              /\ store' = [store EXCEPT ![n] = Absent]
-              /\ view' = [view EXCEPT ![n] = {}]
-              /\ marked' = [marked EXCEPT ![n] = FALSE]
-              /\ leftover' = [leftover EXCEPT ![n] = FALSE]
-              /\ fwd' = [fwd EXCEPT ![n] = None]
-              /\ pass' = Retoken(pass, n)
-              /\ mirror' = Retoken(mirror, n)
-         ELSE UNCHANGED <<status, store, view, marked, leftover, fwd, pass,
-                          mirror>>
-    /\ UNCHANGED <<members, evicted, alive, joiner, ring, xfer, cview, ops,
-                 legs, sent, cur, final, swallowed, orphaned, revived,
-                 changes, overlapped>>
+    /\ waking' = [waking EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<due, broke, keep, members, evicted, alive, status, view,
+                   store, marked, fwd, pass, mirror, joiner, ring, xfer,
+                   cview, ops, legs, sent, cur, final, swallowed, orphaned,
+                   leftover, revived, changes, untimed, overlapped, sweep,
+                   mrecv, mq, stayed>>
 
 Next ==
     \/ \E k \in Kinds : StartOp(k)
@@ -505,6 +829,10 @@ Next ==
                         \/ CloseForward(n)
                         \/ Silence(n) \/ Kill(n)
                         \/ Evict(n) \/ Resume(n)
+                        \/ StartOver(n) \/ Reregister(n) \/ Sweep(n)
+                        \/ GetM(n)
+                        \/ FlipView(n) \/ DropAttempt(n) \/ Reclaim(n)
+                        \/ MirrorLand(n) \/ OpenPass(n) \/ Wake(n)
     \/ \E n, t \in Nodes : PassSend(n, t)
 
 Spec == Init /\ [][Next]_vars

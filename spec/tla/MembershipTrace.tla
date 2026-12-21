@@ -68,8 +68,9 @@ Owe(paid) ==
 
 Unnamed ==
     \/ \E n \in Nodes : ApplyLeg(n) \/ CloseForward(n) \/ CloseMirror(n)
-    \/ \E s \in Nodes : Transfer(s)
-    \/ \E n, t \in Nodes : PassSend(n, t)
+    \/ \E s \in Nodes : Transfer(s) \/ Sweep(s) \/ GetM(s) \/ MirrorLand(s)
+                       \/ FlipView(s) \/ DropAttempt(s) \/ Reclaim(s)
+                       \/ OpenPass(s) \/ Wake(s)
     \/ Refresh
 
 Check == UNCHANGED <<vars, owed>>
@@ -87,6 +88,21 @@ Silent ==
     /\ pos <= Len(Trace)
     /\ Unnamed
     /\ Owe("none")
+    /\ UNCHANGED pos
+
+(* A pass's copy that lands on a dead copy the join in flight took is two *)
+(* changes in the code, released and marked again, and owes both.        *)
+Retaken(n, t) == STEPWISE /\ PassLands(n, t) /\ marked[t] /\ JoinTook(t)
+
+SilentPass ==
+    /\ pos <= Len(Trace)
+    /\ \E n, t \in Nodes :
+         /\ PassSend(n, t)
+         /\ IF Retaken(n, t)
+              THEN owed' = [owed EXCEPT ![t] =
+                              @ \o <<[val |-> store'[t], marked |-> FALSE],
+                                     [val |-> store'[t], marked |-> TRUE]>>]
+              ELSE Owe("none")
     /\ UNCHANGED pos
 
 Explain(e) ==
@@ -129,6 +145,9 @@ Explain(e) ==
            \/ /\ \E n \in Nodes : Evict(n)
               /\ members' = e.members
               /\ Owe("none")
+           \/ /\ \E n \in Nodes : Reregister(n)
+              /\ members' = e.members
+              /\ Owe("none")
       [] e.ev = "started" ->
            \/ /\ StartJoin(e.node)
               /\ Owe("none")
@@ -145,8 +164,10 @@ Explain(e) ==
            \/ Confirm(e.node) /\ Owe("none")
            \/ fwd[e.node] = None /\ Check
       [] e.ev = "rejoined" ->
-           /\ status[e.node] \in {"out", "abandoned"}
-           /\ Check
+           \/ /\ status[e.node] \in {"out", "abandoned"}
+              /\ Check
+           \/ /\ StartOver(e.node)
+              /\ Owe("none")
       [] e.ev = "kill" -> Kill(e.node) /\ Owe("none")
       [] e.ev = "silence" -> Silence(e.node) /\ Owe("none")
       [] e.ev = "heard" -> Resume(e.node) /\ Owe("none")
@@ -159,7 +180,18 @@ Named ==
     /\ Explain(Trace[pos])
     /\ pos' = pos + 1
 
-TraceNext == Silent \/ Named
+(* One sweep of discovery can evict several members and publish once: the *)
+(* evictions before the last one are taken ahead of the published event.  *)
+EvictAhead ==
+    /\ pos <= Len(Trace)
+    /\ Trace[pos].ev = "published"
+    /\ \E n \in Nodes : n \notin Trace[pos].members /\ Evict(n)
+    /\ Trace[pos].members \subseteq members'
+    /\ Trace[pos].members /= members'
+    /\ Owe("none")
+    /\ UNCHANGED pos
+
+TraceNext == Silent \/ SilentPass \/ Named \/ EvictAhead
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 

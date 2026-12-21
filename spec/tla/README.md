@@ -56,7 +56,16 @@ steps in the same order. A trace no behaviour explains fails the test with
 the first event left unexplained. The model closes a forwarding or mirroring
 window in a step the trace does not name, so a forward or mirror missing
 from the trace is explained by an early close; only one the model has
-already closed fails.
+already closed fails. The trace checks turn on three flags the model checking
+configurations keep off: `STEPWISE` takes apart steps the code takes apart
+(a source starting to forward once the migrate request reaches it, dead
+copies swept after the confirmation, a pass opening its mirror window when
+its run starts, a node back from a silence in contact once its next
+heartbeat reaches discovery, an evicted node starting over once discovery's
+`G` reaches it, the reclaim pass removing a copy), `REREGISTER` lets
+discovery register a node heard again after its eviction as it is when no
+member stayed in contact, and `FLIP_PASS` runs a re-replication pass when a
+join's transfer moves a source to a ring without a member discovery dropped.
 
 `CopyLifecycleTrace.tla` does the same against `CopyLifecycle.tla` for a run
 in which one join or one decommission moves the key. Its traces hold only
@@ -74,20 +83,24 @@ Besides the scenarios, `src/sim/trace/random.rs` generates runs from a seed:
 a join or a decommission (the leaver possibly evicted mid-drain), gates held
 on its nodes at random moments for random spans, and a sequence of sets and
 deletes on the key, each by the old list or, once the change is published,
-by either. Every run stays inside what `CopyLifecycle.tla` covers.
+by either. Every run stays inside what `CopyLifecycle.tla` covers. It also
+generates runs for `Membership.tla`: joins, kills and heartbeat silences of
+random spans, gates held at random moments, and sets and deletes sent by the
+client's published list.
 
 ```sh
 TLA2TOOLS=/path/to/tla2tools.jar \
   cargo test --bin nanocached-node sim::trace:: -- --ignored \
-  --skip changes_from_the_environment
-# replay or sweep generated runs
+  --skip from_the_environment
+# replay or sweep generated runs (memberships_from_the_environment for
+# the Membership.tla ones)
 TLA2TOOLS=/path/to/tla2tools.jar SIM_TRACE_SEED=<seed> SIM_TRACES=<count> \
   cargo test --bin nanocached-node sim::trace::random::changes_from_the_environment \
   -- --ignored --nocapture
 ```
 
-CI runs them on every push, with 16 fixed seeds of the generated runs; a
-nightly job runs 800 new seeds. Each scenario is aimed at a fix whose bug leaves a
+CI runs them on every push, with 16 fixed seeds of each generator; nightly
+jobs run 800 new seeds of each. Each scenario is aimed at a fix whose bug leaves a
 trace the model cannot explain: an abandoned joiner joining again with the
 copies of that attempt, a re-replication pass sending after its node was
 evicted, a write forwarded to a joiner after the join was confirmed, a clear
