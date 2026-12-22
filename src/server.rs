@@ -7778,11 +7778,7 @@ async fn register_with_discovery(
                                 && !is_leaving(&node_context)
                             {
                                 let published = members.clone();
-                                note_published_roster(
-                                    &node_context.latest_published,
-                                    &published,
-                                    replication,
-                                );
+                                note_published_roster(&node_context, &published, replication);
                                 node_context.roster_refresh.note_heartbeat();
                                 #[cfg(test)]
                                 let mut published = members.clone();
@@ -8346,8 +8342,9 @@ fn published_membership(
 /// What `adopt_membership` actually applied — see its own doc comment.
 /// Records the roster discovery just published as `NodeContext::latest_published`,
 /// ahead of (and regardless of) its adoption — see that field.
-fn note_published_roster(latest_published: &KnownRing, roster: &[String], replication: usize) {
-    let mut latest = latest_published
+fn note_published_roster(node_context: &NodeContext, roster: &[String], replication: usize) {
+    let mut latest = node_context
+        .latest_published
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if latest
@@ -8356,10 +8353,14 @@ fn note_published_roster(latest_published: &KnownRing, roster: &[String], replic
     {
         return;
     }
-    *latest = Some(Arc::new(Membership {
+    let published = Arc::new(Membership {
         ring: Arc::new(HashRing::new(roster.to_vec())),
         replication,
-    }));
+    });
+    node_context
+        .ring_history
+        .note_published_at(Arc::clone(&published), Instant::now());
+    *latest = Some(published);
 }
 
 struct RingChange {
@@ -8575,6 +8576,9 @@ struct RingHistoryShared {
 struct RingHistoryInner {
     /// Oldest first.
     epochs: Vec<(Instant, Arc<Membership>)>,
+    /// Issue #2468: every roster noted as `NodeContext::latest_published`,
+    /// adopted or not, oldest first.
+    published: Vec<(Instant, Arc<Membership>)>,
     /// Bumped on every `record`, so a pass can tell the membership moved
     /// under it and stop rather than finish against a view that is gone.
     generation: u64,
@@ -8604,6 +8608,16 @@ impl RingHistory {
         inner.generation += 1;
         drop(inner);
         self.0.changed.notify_one();
+    }
+
+    fn note_published_at(&self, membership: Arc<Membership>, now: Instant) {
+        let mut inner = self
+            .0
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.published.push((now, membership));
+        inner.generation += 1;
     }
 
     #[cfg(test)]
@@ -8677,8 +8691,10 @@ impl RingHistory {
     /// last `grace`, plus the generation they were read at — or `None`
     /// when the history does not reach back that far (a fresh node, or a
     /// first roster that arrived less than `grace` ago): with no ring known
-    /// for part of the window nothing can be called unowned. Memberships
-    /// older than the one in force at the window's start are dropped.
+    /// for part of the window nothing can be called unowned. The rosters
+    /// published in the window but not adopted count too (issue #2468).
+    /// Memberships older than the one in force at the window's start are
+    /// dropped.
     fn checks_within(&self, grace: Duration, name: &str) -> Option<(Vec<OwnerCheck>, u64)> {
         self.checks_within_at(grace, name, Instant::now())
     }
@@ -8703,9 +8719,21 @@ impl RingHistory {
             .iter()
             .rposition(|(since, _)| *since <= cutoff)?;
         inner.epochs.drain(..start);
+        let published_start = inner
+            .published
+            .iter()
+            .rposition(|(since, _)| *since <= cutoff)
+            .unwrap_or(0);
+        inner.published.drain(..published_start);
+        let never_adopted = inner.published.iter().filter(|(_, published)| {
+            !inner.epochs.iter().any(|(_, adopted)| {
+                same_members(adopted, published.ring.nodes(), published.replication)
+            })
+        });
         let checks = inner
             .epochs
             .iter()
+            .chain(never_adopted)
             .map(|(_, membership)| OwnerCheck {
                 ring: Arc::clone(&membership.ring),
                 name: name.to_string(),
@@ -11282,7 +11310,7 @@ async fn close_join_window(
             if let Ok(Ok(Some((names, replication)))) = &fetched
                 && names.iter().any(|name| name == joining_name)
             {
-                note_published_roster(&node_context.latest_published, names, *replication);
+                note_published_roster(node_context, names, *replication);
                 break;
             }
             if Instant::now() + JOIN_FENCE_RETRY >= deadline {
@@ -13504,9 +13532,9 @@ async fn run_reclaim(node_context: NodeContext, mut shutdown_rx: watch::Receiver
 /// against. A key this node holds can only become unowned-under-every-ring
 /// through one of three events, each of which moves one of these fields:
 ///
-/// - discovery publishes a membership, or a handoff's ring is reverted on
-///   an abandon (`RingHistory::generation`, bumped by `record` and
-///   `touch`);
+/// - discovery publishes a membership, adopted or not, or a handoff's ring
+///   is reverted on an abandon (`RingHistory::generation`, bumped by
+///   `record`, `note_published_at` and `touch`);
 /// - an old membership ages out of the grace window, so a key it alone
 ///   gave this node is no longer covered (`epochs`, the number of rings in
 ///   the window — only ever appended with a generation bump, only ever
@@ -13518,10 +13546,10 @@ async fn run_reclaim(node_context: NodeContext, mut shutdown_rx: watch::Receiver
 ///   pass and is missing from the snapshot makes the next pass run).
 ///
 /// A plain client write cannot: `wrong_node` admits a key only if this
-/// node owns it under `known_ring`, which is a published ring, a
-/// handoff's own post-join ring that discovery is about to publish (a new
-/// generation either way), or — through `serving_locally_for_unconfirmed_join`
-/// — the pre-join published ring. While all three stand still, the keys a
+/// node owns it under `latest_published`, or under `known_ring`, which is
+/// a published ring, a handoff's own post-join ring that discovery is
+/// about to publish (a new generation either way), or — through
+/// `serving_locally_for_unconfirmed_join` — the pre-join published ring. While all three stand still, the keys a
 /// completed pass left are exactly the keys the next would leave.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct ReclaimMark {
@@ -15306,7 +15334,7 @@ async fn refresh_published_roster(node_context: &NodeContext) {
         // view; what the fetch returned must not replace it.
         && refresh.heartbeats.load(Ordering::SeqCst) == heartbeats_before
     {
-        note_published_roster(&node_context.latest_published, &names, replication);
+        note_published_roster(node_context, &names, replication);
     }
 }
 
@@ -22534,11 +22562,7 @@ mod tests {
             wrong_node(&node_context, &theirs),
             "stale adopted ring alone refuses"
         );
-        note_published_roster(
-            &node_context.latest_published,
-            &["b".to_string(), "c".to_string()],
-            2,
-        );
+        note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 2);
         assert!(
             !wrong_node(&node_context, &theirs),
             "owned under the published ring"
@@ -22557,7 +22581,7 @@ mod tests {
             Arc::new(Mutex::new(None)),
         );
         note_published_roster(
-            &node_context.latest_published,
+            &node_context,
             &["a".to_string(), "b".to_string(), "c".to_string()],
             1,
         );
@@ -22572,15 +22596,16 @@ mod tests {
 
     #[test]
     fn note_published_roster_keeps_the_ring_it_has_for_an_unchanged_roster() {
-        let latest: KnownRing = Arc::new(Mutex::new(None));
-        note_published_roster(&latest, &["a".to_string(), "b".to_string()], 2);
+        let node_context = reclaim_test_context(mpsc::channel(1).0);
+        let latest = &node_context.latest_published;
+        note_published_roster(&node_context, &["a".to_string(), "b".to_string()], 2);
         let first = latest.lock().unwrap().clone().expect("recorded");
-        note_published_roster(&latest, &["b".to_string(), "a".to_string()], 2);
+        note_published_roster(&node_context, &["b".to_string(), "a".to_string()], 2);
         assert!(Arc::ptr_eq(
             &first,
             latest.lock().unwrap().as_ref().unwrap()
         ));
-        note_published_roster(&latest, &["b".to_string()], 2);
+        note_published_roster(&node_context, &["b".to_string()], 2);
         assert!(!Arc::ptr_eq(
             &first,
             latest.lock().unwrap().as_ref().unwrap()
@@ -22845,7 +22870,7 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         // The heartbeat loop, meanwhile.
-        note_published_roster(&node_context.latest_published, &["c".to_string()], 1);
+        note_published_roster(&node_context, &["c".to_string()], 1);
         node_context.roster_refresh.note_heartbeat();
         tokio::time::timeout(Duration::from_secs(5), refreshing)
             .await
@@ -34564,6 +34589,143 @@ mod tests {
         cache_task.await.unwrap();
     }
 
+    fn publish(node_context: &NodeContext, roster: &[&str]) {
+        let roster: Vec<String> = roster.iter().map(|name| name.to_string()).collect();
+        note_published_roster(node_context, &roster, 1);
+    }
+
+    async fn write_admitted(node_context: &NodeContext, key: &Key) {
+        assert!(!wrong_node(node_context, key));
+        send_command(
+            &node_context.request_tx,
+            Command::Set {
+                key: key.clone(),
+                value: Bytes::from_static(b"acked"),
+                ttl: None,
+            },
+        )
+        .await;
+    }
+
+    async fn holds(node_context: &NodeContext, key: &Key) -> bool {
+        send_command(&node_context.request_tx, Command::Get { key: key.clone() }).await
+            == Response::Value(Bytes::from_static(b"acked"))
+    }
+
+    /// `me` has long adopted `{me, other}`; the key returned is `other`'s.
+    fn settled_beside_other() -> (NodeContext, Key) {
+        let (request_tx, request_rx) = mpsc::channel(8);
+        tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let node_context = reclaim_test_context(request_tx);
+        let shared = membership_of(&["me", "other"], 1);
+        let (theirs, _) = keys_split_by_owner(&shared.ring);
+        *node_context.known_ring.lock().unwrap() = Some(Arc::clone(&shared));
+        node_context
+            .ring_history
+            .record_at(shared, Instant::now() - Duration::from_secs(300));
+        (node_context, theirs)
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reclaim_pass_keeps_a_write_admitted_under_a_published_roster_not_adopted_yet() {
+        let (node_context, theirs) = settled_beside_other();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        publish(&node_context, &["me"]);
+        write_admitted(&node_context, &theirs).await;
+
+        reclaim_pass(&node_context, &shutdown_rx, &mut None).await;
+        assert!(holds(&node_context, &theirs).await);
+
+        tokio::time::advance(RECLAIM_GRACE * 2).await;
+        reclaim_pass(&node_context, &shutdown_rx, &mut None).await;
+        assert!(
+            holds(&node_context, &theirs).await,
+            "still the newest published roster"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reclaim_pass_keeps_a_write_for_the_grace_after_its_roster_is_superseded_unadopted() {
+        let (node_context, theirs) = settled_beside_other();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut settled = None;
+        publish(&node_context, &["me"]);
+        write_admitted(&node_context, &theirs).await;
+        publish(&node_context, &["me", "other"]);
+
+        reclaim_pass(&node_context, &shutdown_rx, &mut settled).await;
+        assert!(holds(&node_context, &theirs).await);
+
+        tokio::time::advance(RECLAIM_GRACE + Duration::from_secs(1)).await;
+        assert_eq!(
+            reclaim_pass(&node_context, &shutdown_rx, &mut settled).await,
+            Some(1),
+            "no roster of the grace gives the key to this node any more"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_settled_reclaim_pass_runs_again_after_a_roster_came_and_went_unadopted() {
+        let (node_context, theirs) = settled_beside_other();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let mut settled = None;
+        publish(&node_context, &["me", "other"]);
+        reclaim_pass(&node_context, &shutdown_rx, &mut settled).await;
+        assert!(settled.is_some());
+
+        publish(&node_context, &["me"]);
+        write_admitted(&node_context, &theirs).await;
+        publish(&node_context, &["me", "other"]);
+        tokio::time::advance(RECLAIM_GRACE + Duration::from_secs(1)).await;
+
+        assert_eq!(
+            reclaim_pass(&node_context, &shutdown_rx, &mut settled).await,
+            Some(1)
+        );
+        assert!(!holds(&node_context, &theirs).await);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_running_reclaim_pass_keeps_writes_admitted_under_a_roster_published_meanwhile() {
+        let (node_context, _) = settled_beside_other();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let set = |key: &Key| Command::Set {
+            key: key.clone(),
+            value: Bytes::from_static(b"old"),
+            ttl: None,
+        };
+        let shared = membership_of(&["me", "other"], 1);
+        let unowned: Vec<Key> = (0..)
+            .map(|i| key(format!("unowned-{i}").as_bytes()))
+            .filter(|k| !shared.ring.is_owner(k, "me", 1))
+            .take(SWEEP_BUDGET * 3)
+            .collect();
+        for k in &unowned {
+            send_command(&node_context.request_tx, set(k)).await;
+        }
+        let mut settled = None;
+        let mut pass = Box::pin(reclaim_pass(&node_context, &shutdown_rx, &mut settled));
+        let started_removing = async {
+            while list_keys(&node_context.request_tx).await.unwrap().len() == unowned.len() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = &mut pass => panic!("the pass finished before a roster could be published"),
+            _ = started_removing => {}
+        }
+        publish(&node_context, &["me"]);
+        for k in &unowned {
+            write_admitted(&node_context, k).await;
+        }
+        pass.await;
+
+        for k in &unowned {
+            assert!(holds(&node_context, k).await);
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn reclaim_pass_skips_the_snapshot_while_nothing_moved_and_runs_again_when_it_did() {
         // Issue #594: a completed pass settles; the next one must not take
@@ -35757,11 +35919,7 @@ mod tests {
                 Arc::new(Mutex::new(None)),
             );
             if published_known {
-                note_published_roster(
-                    &node_context.latest_published,
-                    &["b".to_string(), "c".to_string()],
-                    2,
-                );
+                note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 2);
             }
             let theirs = (0..10_000)
                 .map(|i| key(format!("key-{i}").as_bytes()))
@@ -35792,11 +35950,7 @@ mod tests {
             .find(|k| !adopted.ring.is_owner(k, "c", 1) && published.ring.is_owner(k, "c", 1))
             .expect("some key c leads only under the published ring");
         assert!(not_the_primary(&node_context, &now_its_own));
-        note_published_roster(
-            &node_context.latest_published,
-            &["b".to_string(), "c".to_string()],
-            1,
-        );
+        note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 1);
         assert!(!not_the_primary(&node_context, &now_its_own));
     }
 
@@ -35829,11 +35983,7 @@ mod tests {
         assert!(!wrong_node(&node_context, &promoted));
         // Nothing published yet: c is a replica, so `W`.
         assert!(not_the_primary(&node_context, &promoted));
-        note_published_roster(
-            &node_context.latest_published,
-            &["b".to_string(), "c".to_string()],
-            2,
-        );
+        note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 2);
         assert!(!wrong_node(&node_context, &promoted));
         assert!(!not_the_primary(&node_context, &promoted));
 
