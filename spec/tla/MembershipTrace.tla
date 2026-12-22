@@ -43,6 +43,11 @@
 (* node lands there after the writing node's own copy, while the model    *)
 (* writes both in one step.                                               *)
 (*                                                                        *)
+(* So the changes owed to a node must be the ones its next copy events    *)
+(* name, in that order. A step that owes any other is not taken           *)
+(* (Payable): no later event could pay it. Without this TLC carries such  *)
+(* behaviours to the end of the trace and may not finish.                 *)
+(*                                                                        *)
 (* An abandoned joiner clears its cache right before it asks to join      *)
 (* again, so its clear is observed before discovery starts the join; the  *)
 (* model clears inside StartJoin. Such a clear is paid by taking          *)
@@ -62,9 +67,9 @@ EXTENDS Membership, TLC
 
 CONSTANT Trace
 
-VARIABLES pos, owed, tomb
+VARIABLES pos, owed, tomb, copies
 
-traceVars == <<vars, pos, owed, tomb>>
+traceVars == <<vars, pos, owed, tomb, copies>>
 
 Changed(n) == store'[n] /= store[n] \/ marked'[n] /= marked[n]
 
@@ -91,6 +96,7 @@ TraceInit ==
     /\ pos = 1
     /\ owed = [n \in Nodes |-> <<>>]
     /\ tomb = [n \in Nodes |-> FALSE]
+    /\ copies = [n \in Nodes |-> 0]
     /\ TLCSet(1, 1)
 
 Silent ==
@@ -231,9 +237,25 @@ EvictAhead ==
     /\ Owe("none")
     /\ UNCHANGED pos
 
+CopiesOn == TLCEval([n \in Nodes |->
+    SelectSeq(Trace, LAMBDA e : e.ev = "copy" /\ e.node = n)])
+
+Counted ==
+    copies' = IF pos' > pos /\ Trace[pos].ev = "copy"
+              THEN [copies EXCEPT ![Trace[pos].node] = @ + 1]
+              ELSE copies
+
+Payable(n) ==
+    /\ copies'[n] + Len(owed'[n]) <= Len(CopiesOn[n])
+    /\ \A i \in 1..Len(owed'[n]) :
+         LET e == CopiesOn[n][copies'[n] + i] IN
+         owed'[n][i] = [val |-> e.val, marked |-> e.marked]
+
 TraceNext ==
     /\ Silent \/ SilentPass \/ RefusedPass \/ Named \/ EvictAhead
     /\ Tombstones
+    /\ Counted
+    /\ \A n \in Nodes : Len(owed'[n]) > Len(owed[n]) => Payable(n)
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 
