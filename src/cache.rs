@@ -5,7 +5,9 @@ use nanocached::infra::constant_time_eq;
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -33,13 +35,39 @@ pub(crate) const SWEEP_BUDGET: usize = 2_000;
 pub(crate) const ENTRY_OVERHEAD_BYTES: usize = 180;
 
 /// What a `migrated` mark costs beyond the key bytes it duplicates: the
-/// `Bytes` handle in the namespace's `migrated` set (32 B), the set's slot
-/// and control byte at its worst load after a resize (about 2× the
-/// handle), and the heap header of the copied name — about 80 B, from the
+/// `Bytes` handle in the namespace's `migrated` map (32 B) and the handle
+/// of the join it belongs to (8 B), the map's slot and control byte at its
+/// worst load after a resize (about 2× the two), and the heap header of the
+/// copied name — about 96 B, from the
 /// struct sizes rather than measured. Only the key is copied into a mark
 /// (the namespace's name is stored once, whatever is marked under it), so
 /// this and the key's own length are all a mark is charged.
-pub(crate) const MARK_OVERHEAD_BYTES: usize = 80;
+pub(crate) const MARK_OVERHEAD_BYTES: usize = 96;
+
+/// Issue #2473: whether discovery has confirmed the join whose handoff
+/// marked a copy dead, shared by all of that join's marks. Until then the
+/// node goes on serving the key, or gets it back if the join is abandoned,
+/// so the copy is its current one; afterwards writes go past it.
+#[derive(Clone, Debug, Default)]
+pub struct JoinMarks(Arc<AtomicBool>);
+
+impl JoinMarks {
+    pub fn release(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn released(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl PartialEq for JoinMarks {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for JoinMarks {}
 
 /// Issue #1259: values smaller than this are hashed on every digest
 /// condition (`k`/`x`) instead of having their digest kept: hashing 4 KiB
@@ -137,7 +165,7 @@ struct Namespace {
     /// name, awaiting `sweep`. Kept per namespace rather than in one
     /// global `HashSet<Key>` so no mark lookup ever hashes the (up to
     /// ~1 MiB) namespace name.
-    migrated: HashSet<Bytes, RandomState>,
+    migrated: HashMap<Bytes, JoinMarks, RandomState>,
     /// Issue #1259: the `content_digest` of this namespace's large values
     /// (`DIGEST_CACHE_MIN_VALUE_BYTES` and up) that a digest condition has
     /// asked about, by key name, so a `k`/`x` against a value of up to 1 MiB
@@ -193,7 +221,7 @@ impl Namespace {
             entries: LruCache::unbounded_with_hasher(RandomState::new()),
             used_bytes: 0,
             budget,
-            migrated: HashSet::with_hasher(RandomState::new()),
+            migrated: HashMap::with_hasher(RandomState::new()),
             digests: HashMap::with_hasher(RandomState::new()),
         }
     }
@@ -1027,11 +1055,9 @@ impl Cache {
     /// it before the delete that the tombstone records.
     ///
     /// Issue #970: a copy that is still `migrated`-marked does *not*
-    /// count as present. The mark means a join took the key away and the
+    /// count as present once its join is confirmed. The mark means a join took the key away and the
     /// sender — an owner re-replicating after a membership change — saw
-    /// every write since, so its copy is at least as fresh (while the join
-    /// is undecided it may not be, and `Command::HandoffSet` refuses it,
-    /// issue #2473); refusing it
+    /// every write since, so its copy is at least as fresh; refusing it
     /// left the dead copy to be revived or swept on its own, and the
     /// sweep (`sweep_keeping`) now lets a dead copy go when such an owner
     /// exists, counting on this write to bring the key back. The insert
@@ -1046,7 +1072,8 @@ impl Cache {
     ) -> CasResult {
         self.note_handoff(now, ahead_of_ring);
         let refused = self.tombstoned_at(key, now)
-            || (!self.condition_holds_at(key, CasCondition::Absent, now) && !self.is_marked(key));
+            || (!self.condition_holds_at(key, CasCondition::Absent, now)
+                && !self.is_released_mark(key));
         trace!(
             &key.name,
             "handoff_if_absent key={} refused={} marked={} had={:?} new_ttl={:?} ahead={}",
@@ -1869,7 +1896,7 @@ impl Cache {
         if namespace.migrated.is_empty() {
             return;
         }
-        if namespace.migrated.remove(name) {
+        if namespace.migrated.remove(name).is_some() {
             let mark_bytes = mark_charge(name);
             namespace.used_bytes -= mark_bytes;
             *used_bytes -= mark_bytes;
@@ -1919,7 +1946,14 @@ impl Cache {
     pub(crate) fn is_marked(&self, key: &Key) -> bool {
         self.find_namespace(&key.namespace)
             .and_then(|id| self.slots.get(&id))
-            .is_some_and(|namespace| namespace.migrated.contains(&key.name[..]))
+            .is_some_and(|namespace| namespace.migrated.contains_key(&key.name[..]))
+    }
+
+    fn is_released_mark(&self, key: &Key) -> bool {
+        self.find_namespace(&key.namespace)
+            .and_then(|id| self.slots.get(&id))
+            .and_then(|namespace| namespace.migrated.get(&key.name[..]))
+            .is_some_and(JoinMarks::released)
     }
 
     /// Removes any mark for `key` — see `release_mark`.
@@ -2047,7 +2081,7 @@ impl Cache {
     /// that handed off many small keys under a long-named namespace inflate
     /// `used_bytes` by the name's length per key, evicting other
     /// namespaces' live entries for the length of the migration.
-    pub fn mark_migrated(&mut self, key: &Key) {
+    pub fn mark_migrated_by(&mut self, key: &Key, join: JoinMarks) {
         let Some(namespace) = self
             .find_namespace(&key.namespace)
             .and_then(|id| self.slots.get_mut(&id))
@@ -2066,9 +2100,11 @@ impl Cache {
         // for the life of the mark while only the name is charged below (the
         // same reason `insert_into` and `tombstone` copy theirs).
         if namespace.entries.contains(&key.name[..])
-            && !namespace.migrated.contains(&key.name[..])
-            && namespace.migrated.insert(Bytes::copy_from_slice(&key.name))
+            && !namespace.migrated.contains_key(&key.name[..])
         {
+            namespace
+                .migrated
+                .insert(Bytes::copy_from_slice(&key.name), join);
             let mark_bytes = mark_charge(&key.name);
             self.used_bytes += mark_bytes;
             self.marked += 1;
@@ -2078,6 +2114,13 @@ impl Cache {
             // namespace rows summing to less than `used_bytes`.
             namespace.used_bytes += mark_bytes;
         }
+    }
+
+    #[cfg(test)]
+    pub fn mark_migrated(&mut self, key: &Key) {
+        let confirmed = JoinMarks::default();
+        confirmed.release();
+        self.mark_migrated_by(key, confirmed);
     }
 
     /// Reverses `mark_migrated`: this node is keeping `key` after all (its
@@ -2308,7 +2351,7 @@ impl Cache {
                     .extend(self.slots.values().flat_map(|sub_map| {
                         sub_map
                             .migrated
-                            .iter()
+                            .keys()
                             .map(move |name| Key::new(sub_map.name.clone(), name.clone()))
                     }));
             }
@@ -4305,7 +4348,7 @@ mod tests {
         let stored = cache
             .slots
             .values()
-            .flat_map(|namespace| namespace.migrated.iter())
+            .flat_map(|namespace| namespace.migrated.keys())
             .next()
             .expect("the key is marked");
         assert_eq!(&stored[..], b"name");
@@ -4599,6 +4642,38 @@ mod tests {
         ));
         assert_eq!(cache.sweep(), 0);
         assert_eq!(cache.get(&key(b"mine")), Some(Bytes::from_static(b"1")));
+    }
+
+    #[test]
+    fn a_put_if_absent_handoff_is_refused_over_a_mark_until_its_own_join_is_confirmed() {
+        let mut cache = Cache::new(UNBOUNDED);
+        let (join, other_join) = (JoinMarks::default(), JoinMarks::default());
+        cache.set(key(b"k"), Bytes::from_static(b"newer"));
+        cache.mark_migrated_by(&key(b"k"), join.clone());
+
+        other_join.release();
+        assert!(matches!(
+            cache.handoff_set_if_absent(&key(b"k"), Bytes::from_static(b"older"), None, false),
+            CasResult::Mismatch
+        ));
+        cache.unmark_migrated(&key(b"k"));
+        assert_eq!(
+            cache.get(&key(b"k")),
+            Some(Bytes::from_static(b"newer")),
+            "an abandoned join leaves the copy as it was"
+        );
+
+        cache.mark_migrated_by(&key(b"k"), join.clone());
+        join.release();
+        cache.mark_migrated_by(&key(b"k"), JoinMarks::default());
+        assert!(
+            matches!(
+                cache.handoff_set_if_absent(&key(b"k"), Bytes::from_static(b"fresh"), None, false),
+                CasResult::Stored
+            ),
+            "a later join does not make a confirmed join's dead copy current"
+        );
+        assert_eq!(cache.get(&key(b"k")), Some(Bytes::from_static(b"fresh")));
     }
 
     #[test]
