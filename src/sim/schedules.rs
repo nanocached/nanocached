@@ -1,6 +1,7 @@
 use super::*;
 use crate::hash_ring::HashRing;
 use crate::key::Key;
+use std::sync::Mutex;
 
 const REPLICATION: usize = 2;
 const NAMES: [&str; 6] = ["node-a", "node-b", "node-c", "node-d", "node-e", "node-f"];
@@ -49,6 +50,10 @@ impl GateName {
             GateName::Heartbeat => &gates.heartbeat,
             GateName::DrainSend => &gates.drain_send,
         }
+    }
+
+    fn delays_a_forward(self) -> bool {
+        matches!(self, GateName::Forward | GateName::CloseWindow)
     }
 }
 
@@ -347,6 +352,7 @@ struct Cluster {
     _discovery: JoinHandle<()>,
     slots: Vec<Slot>,
     spares: Vec<Port>,
+    fences: Fences,
 }
 
 impl Cluster {
@@ -362,6 +368,7 @@ impl Cluster {
             _discovery: discovery,
             slots: Vec::new(),
             spares,
+            fences: Fences::default(),
         };
         for _ in 0..first_members {
             cluster.join(Arc::new(SimGates::default()));
@@ -386,7 +393,7 @@ impl Cluster {
             &[self.dport],
             Some(name),
             gates,
-            Observer::default(),
+            self.fences.observer(name),
         );
         self.slots.push(Slot {
             name,
@@ -403,6 +410,69 @@ impl Cluster {
                 gate.of(&slot.node.gates).release();
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    Join,
+    Leave,
+}
+
+struct GaveUp {
+    fence: Fence,
+    node: &'static str,
+    forward_held: bool,
+}
+
+#[derive(Clone, Default)]
+struct Fences(Arc<Mutex<FenceLog>>);
+
+#[derive(Default)]
+struct FenceLog {
+    gave_up: Vec<(Fence, &'static str, tokio::time::Instant)>,
+    held: Vec<(tokio::time::Instant, tokio::time::Instant)>,
+}
+
+impl Fences {
+    fn observer(&self, node: &'static str) -> Observer {
+        let fences = self.clone();
+        Observer {
+            keys: Arc::from([]),
+            sink: Some(Arc::new(move |observed| {
+                let fence = match observed {
+                    Observed::JoinFence("gave_up") => Fence::Join,
+                    Observed::LeaveFence("gave_up") => Fence::Leave,
+                    _ => return,
+                };
+                let at = tokio::time::Instant::now();
+                fences.0.lock().unwrap().gave_up.push((fence, node, at));
+            })),
+        }
+    }
+
+    fn held(&self, from: tokio::time::Instant) {
+        let until = tokio::time::Instant::now();
+        self.0.lock().unwrap().held.push((from, until));
+    }
+
+    fn gave_up(&self) -> Vec<GaveUp> {
+        let log = self.0.lock().unwrap();
+        log.gave_up
+            .iter()
+            .map(|&(fence, node, at)| {
+                let began = at - Duration::from_millis(FENCE_BOUND);
+                let forward_held = log
+                    .held
+                    .iter()
+                    .any(|&(from, until)| from <= at && until >= began);
+                GaveUp {
+                    fence,
+                    node,
+                    forward_held,
+                }
+            })
+            .collect()
     }
 }
 
@@ -868,11 +938,16 @@ async fn run_episode(
             });
         }
         let hold = *hold;
+        let fences = cluster.fences.clone();
         holders.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(hold.at)).await;
             hold.gate.of(&gates).hold();
+            let from = tokio::time::Instant::now();
             tokio::time::sleep(Duration::from_millis(hold.millis)).await;
             hold.gate.of(&gates).release();
+            if hold.gate.delays_a_forward() {
+                fences.held(from);
+            }
         }));
     }
     trace.push(format!("episode {number}: {episode:?}"));
@@ -1019,8 +1094,20 @@ async fn run_schedule(schedule: &Schedule) -> Run {
     }
     cluster.release_everything();
     run_for(QUIET_AT_THE_END).await;
+    let mut unexplained = Vec::new();
+    for gave_up in cluster.fences.gave_up() {
+        let node = gave_up.node;
+        if gave_up.forward_held {
+            settling.allow_stale(|| format!("the write fence of {node} gave up"));
+        } else if gave_up.fence == Fence::Join && schedule.one_change_at_a_time {
+            unexplained.push(format!(
+                "the join fence of {node} gave up with no forward held"
+            ));
+        }
+    }
     let before_the_check = trace.len();
-    let (violations, checked) = check(&cluster, &records, &settling, &mut trace).await;
+    let (mut violations, checked) = check(&cluster, &records, &settling, &mut trace).await;
+    violations.extend(unexplained);
     let mut outcome = trace[before_the_check..].to_vec();
     outcome.extend(violations.iter().cloned());
     Run {
