@@ -95,6 +95,14 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-node`: a node could delete a value it had just acknowledged. A
+  node that a membership change makes an owner accepts writes as soon as
+  discovery publishes the new node list, before it adopts that list itself,
+  but the pass that every 30 s removes keys the node does not own judged them
+  only by the lists it had adopted. A pass that ran in between removed the
+  write, leaving the key one copy short until another owner's re-replication
+  or the next write. The pass now also counts every list published in the
+  last 120 s, adopted or not. (#2468)
 - `nanocached-node`: while a join it had handed off to was not yet
   confirmed, a node answered client requests for every key the joiner
   would own, including keys the node had never owned. A client with an
