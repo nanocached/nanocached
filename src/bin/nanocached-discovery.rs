@@ -1274,6 +1274,10 @@ pub(crate) enum Observed {
     JoinAbandoned {
         joiner: String,
     },
+    CancelAcknowledged {
+        joiner: String,
+        source: String,
+    },
 }
 
 #[cfg(test)]
@@ -4575,6 +4579,12 @@ async fn abandon_current_join(
             Ok((ready_name, Err(error))) => {
                 eprintln!("WARN failed to send X (cancel) to {ready_name}: {error}");
             }
+            #[cfg(test)]
+            Ok((source, Ok(()))) => registry.observer.record(Observed::CancelAcknowledged {
+                joiner: pending.joining_name.clone(),
+                source,
+            }),
+            #[cfg(not(test))]
             Ok((_, Ok(()))) => {}
             Err(error) => eprintln!("WARN a task sending X panicked: {error}"),
         }

@@ -138,6 +138,12 @@ fn tla_trace(recording: &Recording) -> TlaTrace {
             Event::Discovery(discovery::Observed::JoinAbandoned { joiner }) => {
                 format!("[ev |-> \"abandoned\", node |-> {:?}]", model[joiner])
             }
+            Event::Discovery(discovery::Observed::CancelAcknowledged { joiner, source }) => {
+                format!(
+                    "[ev |-> \"cancelled\", node |-> {:?}, joiner |-> {:?}]",
+                    model[source], model[joiner]
+                )
+            }
             Event::Harness(Step::Start) => unreachable!(),
             Event::Harness(Step::Write { delete, value, to }) => {
                 writes += 1;
@@ -302,7 +308,9 @@ fn copy_trace(run: &CopyRun) -> TlaTrace {
                 tla_set(members)
             ),
             Event::Discovery(
-                discovery::Observed::JoinStarted { .. } | discovery::Observed::JoinAbandoned { .. },
+                discovery::Observed::JoinStarted { .. }
+                | discovery::Observed::JoinAbandoned { .. }
+                | discovery::Observed::CancelAcknowledged { .. },
             ) => continue,
             Event::Harness(Step::Start) => unreachable!(),
             Event::Harness(Step::Write { delete, value, to }) => start_op(
