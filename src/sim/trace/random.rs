@@ -554,6 +554,16 @@ enum Membership {
     /// A member's heartbeats stop reaching discovery for `millis` ms; past
     /// 15 s discovery evicts it, and once heard again it starts over.
     Silence { member: usize, millis: u64 },
+    /// An owner of the key's process ends and, `gap` ms later, a member that
+    /// is no owner goes silent for `millis` ms, while the surviving owner's
+    /// re-replication pass is held for `held` ms from the start.
+    TwoLossesInOnePass {
+        owner: usize,
+        other: usize,
+        gap: u64,
+        millis: u64,
+        held: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -584,7 +594,7 @@ fn membership_schedule(seed: u64) -> MembershipSchedule {
     let mut draw = Draw(seed ^ 0x6d65_6d62_6572_7321);
     let mut joins = 0;
     let mut kills = 0;
-    let steps = (0..2 + draw.next(3))
+    let mut steps: Vec<Step2> = (0..2 + draw.next(3))
         .map(|_| {
             let after = draw.within(3_000..40_000);
             let change = match draw.next(6) {
@@ -633,6 +643,25 @@ fn membership_schedule(seed: u64) -> MembershipSchedule {
             )
         })
         .collect();
+    if draw.chance(3) {
+        if joins < ALL.len() - FIRST {
+            steps.push(Step2 {
+                after: draw.within(3_000..10_000),
+                change: Membership::Join,
+            });
+        }
+        let gap = draw.within(0..20_000);
+        steps.push(Step2 {
+            after: draw.within(3_000..10_000),
+            change: Membership::TwoLossesInOnePass {
+                owner: draw.next(REPLICATION as u64) as usize,
+                other: draw.next(ALL.len() as u64) as usize,
+                gap,
+                millis: draw.within(16_000..60_000),
+                held: gap + draw.within(20_000..50_000),
+            },
+        });
+    }
     MembershipSchedule {
         prefix: format!("m{seed}k"),
         overlap: seed.is_multiple_of(2),
@@ -750,6 +779,7 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
     let mut step_at = tokio::time::Instant::now();
     let mut write_at = tokio::time::Instant::now();
     let mut silences: Vec<(&'static str, tokio::time::Instant)> = Vec::new();
+    let mut next_silence: Option<(&'static str, tokio::time::Instant, Duration)> = None;
     let mut list: Vec<String> = ALL[..FIRST].iter().map(|n| n.to_string()).collect();
     let mut value = 1;
     let mut settled_since: Option<tokio::time::Instant> = None;
@@ -763,6 +793,10 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
                 true
             }
         });
+        if let Some((name, _, millis)) = next_silence.take_if(|(_, at, _)| now >= *at) {
+            c.silence(name);
+            silences.push((name, now + millis));
+        }
         if let Some(step) = steps.peek()
             && now >= step_at + Duration::from_millis(step.after)
         {
@@ -775,6 +809,7 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
                 roster(c.dport).await.into_iter().map(|(n, _)| n).collect();
             listed.sort();
             let all_listed = silences.is_empty()
+                && next_silence.is_none()
                 && listed
                     .iter()
                     .map(String::as_str)
@@ -793,7 +828,8 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
                 .filter(|n| listed.iter().any(|l| l == n))
                 .filter(|n| !silences.iter().any(|(s, _)| s == n))
                 .collect();
-            if (settled || short || schedule.overlap) && !members.is_empty() {
+            let alone = matches!(step.change, Membership::TwoLossesInOnePass { .. });
+            if (settled || !alone && (short || schedule.overlap)) && !members.is_empty() {
                 match step.change {
                     Membership::Join if next_joiner < ALL.len() => {
                         c.start(ALL[next_joiner]);
@@ -808,6 +844,34 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
                         let name = members[member % members.len()];
                         c.silence(name);
                         silences.push((name, now + Duration::from_millis(millis)));
+                    }
+                    Membership::TwoLossesInOnePass {
+                        owner,
+                        other,
+                        gap,
+                        millis,
+                        held,
+                    } if members.len() > REPLICATION + 1 => {
+                        let owners = owners_in(&members, &c.key);
+                        let (owned, rest): (Vec<&'static str>, Vec<&'static str>) = members
+                            .iter()
+                            .partition(|n| owners.contains(&n.to_string()));
+                        let lost = owned[owner];
+                        for survivor in owned.iter().filter(|n| **n != lost) {
+                            let gates = Arc::clone(&c.node(survivor).gates);
+                            gates.pass.hold();
+                            holders.push(tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(held)).await;
+                                gates.pass.release();
+                            }));
+                        }
+                        c.kill(lost);
+                        dead.push(lost);
+                        next_silence = Some((
+                            rest[other % rest.len()],
+                            now + Duration::from_millis(gap),
+                            Duration::from_millis(millis),
+                        ));
                     }
                     _ => {}
                 }
@@ -834,7 +898,11 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
                 send_by_list(&mut c, kind, &format!("v{value}"), &mut list, &dead).await;
             }
         }
-        if steps.peek().is_none() && writes.peek().is_none() && silences.is_empty() {
+        if steps.peek().is_none()
+            && writes.peek().is_none()
+            && silences.is_empty()
+            && next_silence.is_none()
+        {
             break;
         }
         assert!(

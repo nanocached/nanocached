@@ -26,7 +26,9 @@
 (*            reached state: holding (Promote or Complete), closed,       *)
 (*            gave_up (GiveUp), left (Leave), listed.                     *)
 (*   end      the trace is over: every change the model made to a copy    *)
-(*            was observed, and no forward or clear is still queued.      *)
+(*            was observed, no forward or clear is still queued, and,     *)
+(*            unless the scenario stops mid-change (settled is FALSE),    *)
+(*            the model has played out too (Quiescent).                   *)
 (*                                                                        *)
 (* Between events the model may take the steps the trace does not name    *)
 (* (a leg applied, a forward delivered, the transfer or the drain, a      *)
@@ -136,6 +138,7 @@ Explain(e) ==
       [] e.ev = "end" ->
            /\ \A n \in Nodes : owed[n] = <<>>
            /\ \A s \in Sources : fwd[s] = <<>> /\ pclear[s] = 0
+           /\ e.settled => Quiescent
            /\ Check
 
 Named ==

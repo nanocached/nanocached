@@ -56,28 +56,38 @@ steps in the same order. A trace no behaviour explains fails the test with
 the first event left unexplained. The model closes a forwarding or mirroring
 window in a step the trace does not name, so a forward or mirror missing
 from the trace is explained by an early close; only one the model has
-already closed fails. The trace checks turn on three flags the model checking
-configurations keep off: `STEPWISE` takes apart steps the code takes apart
-(a source starting to forward once the migrate request reaches it, dead
-copies swept after the confirmation, a pass opening its mirror window when
-its run starts, a node back from a silence in contact once its next
-heartbeat reaches discovery, an evicted node starting over once discovery's
-`G` reaches it, the reclaim pass removing a copy), `REREGISTER` lets
-discovery register a node heard again after its eviction as it is when no
-member stayed in contact, and `FLIP_PASS` runs a re-replication pass when a
-join's transfer moves a source to a ring without a member discovery dropped.
+already closed fails. A trace ends only once the model has played out too:
+no join in progress, every member on the published list, and no
+re-replication copy still to be sent, so a pass the code never runs for a
+new owner fails at the end of the trace. The model has no tombstones, so the
+trace check allows one more step: a pass's copy refused by a node that a
+forwarded or mirrored delete reached earlier. It does not check that every
+owner ends with the last value, as a run can lose copies in ways
+`docs/architecture.html` accepts. The trace checks turn on three flags the
+model checking configurations keep off: `STEPWISE` takes apart steps the
+code takes apart (a source starting to forward once the migrate request
+reaches it, dead copies swept after the confirmation, a pass opening its
+mirror window when its run starts, a node back from a silence in contact
+once its next heartbeat reaches discovery, an evicted node starting over
+once discovery's `G` reaches it, the reclaim pass removing a copy),
+`REREGISTER` lets discovery register a node heard again after its eviction
+as it is when no member stayed in contact, and `FLIP_PASS` runs a
+re-replication pass when a join's transfer moves a source to a ring without
+a member discovery dropped.
 
 `CopyLifecycleTrace.tla` does the same against `CopyLifecycle.tla` for a run
 in which one join or one decommission moves the key. Its traces hold only
 the key's old owners and the node it moves to, and add the client's clears,
 a source answering the joiner's `K`, a source keeping the joiner as a
 lingering one, the join and leave fences, and a join's rollback. A trace
-ends only once no forward or replayed clear is still queued in the model,
-so a forward the code never delivers fails at the end of the trace. The
-trace checks run the model with `INFLIGHT`: a forward the code has taken off
-its queue is on its way while later writes queue behind it, rather than
-being merged into them, and a `K` that has reached a source is answered even
-after the joiner's fence has given up.
+ends only once no forward or replayed clear is still queued in the model, so
+a forward the code never delivers fails at the end of the trace, and only
+once the change has played out (each survivor's pass included), except in
+the scenario that stops during a rollback. The trace checks run the model
+with `INFLIGHT`: a forward the code has taken off its queue is on its way
+while later writes queue behind it, rather than being merged into them, and
+a `K` that has reached a source is answered even after the joiner's fence
+has given up.
 
 Besides the scenarios, `src/sim/trace/random.rs` generates runs from a seed:
 a join or a decommission (the leaver possibly evicted mid-drain), gates held
@@ -86,7 +96,9 @@ deletes on the key, each by the old list or, once the change is published,
 by either. Every run stays inside what `CopyLifecycle.tla` covers. It also
 generates runs for `Membership.tla`: joins, kills and heartbeat silences of
 random spans, gates held at random moments, and sets and deletes sent by the
-client's published list.
+client's published list. About a third of them end with an owner of the key
+killed and another member evicted while the surviving owner's re-replication
+pass is held.
 
 ```sh
 TLA2TOOLS=/path/to/tla2tools.jar \
