@@ -450,6 +450,11 @@ pub enum Command {
     /// that will make it an owner. Only such a write pauses the ownership
     /// reclaim pass (`Cache::handoff_set`); one for a key this node
     /// already owns is, to the pass, a client write.
+    ///
+    /// `mark_undecided` (issue #2473) is not on the wire either: whether a
+    /// join discovery has not confirmed took `key` from this node, which
+    /// goes on serving it meanwhile. A dead copy here then holds every
+    /// write so far, so under `A` it counts as present.
     HandoffSet {
         key: Key,
         value: Bytes,
@@ -457,6 +462,7 @@ pub enum Command {
         if_absent: bool,
         token: String,
         ahead_of_ring: bool,
+        mark_undecided: bool,
     },
     /// `u <ns-len> <key-len> <token-len> [tag]\n<token><ns><key>` (issue
     /// #124, cluster-internal like `U`): a decommissioning node
@@ -658,8 +664,11 @@ impl Command {
                 // with it.
                 token: _,
                 ahead_of_ring,
+                mark_undecided,
             } => {
-                if if_absent {
+                if if_absent && mark_undecided && cache.is_marked(&key) {
+                    Response::StoredUnchanged
+                } else if if_absent {
                     // Issue #266: re-replication after an eviction — must
                     // not regress a newer client write that raced it. An
                     // already-present key is still a success for the
@@ -1744,6 +1753,7 @@ fn parse_with_mode(
                     // Decided by the connection handler, not the wire —
                     // see the variant's doc comment (issue #601).
                     ahead_of_ring: false,
+                    mark_undecided: false,
                 },
                 tag,
             ))
@@ -2823,6 +2833,7 @@ mod tests {
                 if_absent: true,
                 token: "tok".to_string(),
                 ahead_of_ring: true,
+                mark_undecided: false,
             }
             .execute(&mut cache),
             Response::StoredUnchanged,
@@ -2837,6 +2848,7 @@ mod tests {
                 if_absent: false,
                 token: "tok".to_string(),
                 ahead_of_ring: true,
+                mark_undecided: false,
             }
             .execute(&mut cache),
             Response::Stored,
@@ -4448,6 +4460,7 @@ mod tests {
                 if_absent: false,
                 token: "tok-h".to_string(),
                 ahead_of_ring: false,
+                mark_undecided: false,
             })
         );
         assert!(input.is_empty());
@@ -4489,6 +4502,7 @@ mod tests {
                 if_absent: true,
                 token: "tok-h".to_string(),
                 ahead_of_ring: false,
+                mark_undecided: false,
             })
         );
 
@@ -4502,6 +4516,7 @@ mod tests {
                 if_absent: true,
                 token: "tok-h".to_string(),
                 ahead_of_ring: false,
+                mark_undecided: false,
             })
         );
 
@@ -4528,6 +4543,7 @@ mod tests {
                 if_absent: true,
                 token: "tok-h".to_string(),
                 ahead_of_ring: false,
+                mark_undecided: false,
             }
             .execute(&mut cache),
             Response::Stored
@@ -4543,6 +4559,7 @@ mod tests {
                 if_absent: true,
                 token: "tok-h".to_string(),
                 ahead_of_ring: false,
+                mark_undecided: false,
             }
             .execute(&mut cache),
             // Present already: the same `S` on the wire, told apart for a
@@ -4569,6 +4586,7 @@ mod tests {
             if_absent: false,
             token: "tok-h".to_string(),
             ahead_of_ring: false,
+            mark_undecided: false,
         }
         .execute(&mut cache);
         Command::HandoffSet {
@@ -4578,6 +4596,7 @@ mod tests {
             if_absent: true,
             token: "tok-h".to_string(),
             ahead_of_ring: false,
+            mark_undecided: false,
         }
         .execute(&mut cache);
 

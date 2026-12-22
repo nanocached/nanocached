@@ -1029,7 +1029,9 @@ impl Cache {
     /// Issue #970: a copy that is still `migrated`-marked does *not*
     /// count as present. The mark means a join took the key away and the
     /// sender — an owner re-replicating after a membership change — saw
-    /// every write since, so its copy is at least as fresh; refusing it
+    /// every write since, so its copy is at least as fresh (while the join
+    /// is undecided it may not be, and `Command::HandoffSet` refuses it,
+    /// issue #2473); refusing it
     /// left the dead copy to be revived or swept on its own, and the
     /// sweep (`sweep_keeping`) now lets a dead copy go when such an owner
     /// exists, counting on this write to bring the key back. The insert

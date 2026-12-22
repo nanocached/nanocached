@@ -91,9 +91,9 @@
 (*               (Wake). Discovery cancels an abandoned join only at the  *)
 (*               sources it still has registered, and a source cut off    *)
 (*               from that cancel goes on forwarding until the joiner     *)
-(*               drops the attempt. A pass copy also lands on a copy      *)
-(*               marked dead, which the source marks again when the join  *)
-(*               took the key. It also lets the ownership reclaim pass    *)
+(*               drops the attempt. A pass copy also lands on a copy a    *)
+(*               confirmed join left dead, before the sweep removes it.   *)
+(*               It also lets the ownership reclaim pass                  *)
 (*               remove a copy the node does not own (Reclaim), and reads *)
 (*               a silence as one of heartbeats only, as the simulation's *)
 (*               is.                                                       *)
@@ -543,12 +543,14 @@ Confirm(n) ==
                    overlapped>>
 
 (* With STEPWISE the pass's put-if-absent copy also lands on a dead       *)
-(* (marked) copy, as the cache counts one absent, and releases its mark;   *)
-(* a key the join in flight took from the target is marked again at once *)
+(* (marked) copy once the join that marked it is confirmed, as the cache  *)
+(* then counts one absent, and releases its mark; until then the target   *)
+(* still serves the key, and refuses the copy.                            *)
+(* A key the join in flight took from the target is marked again at once *)
 (* (mark_if_join_took), under the lock that orders it before any write.  *)
 PassLands(n, t) ==
     /\ alive[t] /\ store[n] /= Absent
-    /\ store[t] = Absent \/ (STEPWISE /\ marked[t])
+    /\ store[t] = Absent \/ (STEPWISE /\ marked[t] /\ sweep[t])
 
 JoinTook(t) ==
     /\ joiner /= None /\ fwd[t] = joiner

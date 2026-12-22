@@ -5518,6 +5518,7 @@ async fn serve_connection(
                     if_absent,
                     token,
                     ahead_of_ring: _,
+                    mark_undecided: _,
                 },
                 tag,
             )) => {
@@ -5576,6 +5577,8 @@ async fn serve_connection(
                 // — the case the reclaim pass's handoff pause exists for.
                 // One it already owns is, to that pass, a client write.
                 let ahead_of_ring = !owns_under_known_ring(&node_context, &key);
+                let mark_undecided =
+                    serving_locally_for_unconfirmed_join(&node_context, KeyHash::of(&key));
                 let response = execute_command(
                     &request_tx,
                     Command::HandoffSet {
@@ -5585,6 +5588,7 @@ async fn serve_connection(
                         if_absent,
                         token,
                         ahead_of_ring,
+                        mark_undecided,
                     },
                 )
                 .await?;
@@ -34566,6 +34570,7 @@ mod tests {
                 if_absent: false,
                 token: "tk-me".to_string(),
                 ahead_of_ring: true,
+                mark_undecided: false,
             },
         )
         .await;
@@ -34812,6 +34817,7 @@ mod tests {
                 if_absent: false,
                 token: "tk-me".to_string(),
                 ahead_of_ring: true,
+                mark_undecided: false,
             },
         )
         .await;

@@ -404,6 +404,7 @@ fn command() -> impl Strategy<Value = Command> {
                 if_absent,
                 token,
                 ahead_of_ring: false,
+                mark_undecided: false,
             }
         ),
         (text(), text()).prop_map(|(token, joining_name)| Command::CancelMigration {
