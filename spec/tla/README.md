@@ -69,7 +69,8 @@ code takes apart (a source starting to forward once the migrate request
 reaches it, dead copies swept after the confirmation, a pass opening its
 mirror window when its run starts, a node back from a silence in contact
 once its next heartbeat reaches discovery, an evicted node starting over
-once discovery's `G` reaches it, the reclaim pass removing a copy),
+once discovery's `G` reaches it, a node serving by the newest list it got
+from discovery even before it adopts it, the reclaim pass removing a copy),
 `REREGISTER` lets discovery register a node heard again after its eviction
 as it is when no member stayed in contact, and `FLIP_PASS` runs a
 re-replication pass when a join's transfer moves a source to a ring without

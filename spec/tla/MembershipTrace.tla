@@ -19,6 +19,8 @@
 (*   adopted  node adopted members from a heartbeat ack: Adopt, or        *)
 (*            nothing when its view is already those members and it has   *)
 (*            no join to confirm.                                         *)
+(*   got      node got a list with members from discovery, by a heartbeat *)
+(*            or by asking, that differs from its last one: GetList.      *)
 (*   published discovery published members: Promote, Evict or nothing.    *)
 (*   started  discovery started node's join: StartJoin.                   *)
 (*   abandoned discovery gave up node's join: Abandon.                    *)
@@ -126,11 +128,11 @@ RefusedPass ==
          /\ t \in pass[n] /\ alive[n] /\ n \in members
          /\ PassLands(n, t) /\ tomb[t]
          /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
-    /\ UNCHANGED <<pos, owed, waking, due, broke, keep, sweep, mrecv, mq,
-                   stayed, members, evicted, alive, contact, status, view,
-                   store, marked, fwd, mirror, joiner, ring, xfer, cview, ops,
-                   legs, sent, cur, final, swallowed, orphaned, leftover,
-                   revived, changes, untimed, overlapped>>
+    /\ UNCHANGED <<pos, owed, listed, waking, due, broke, keep, sweep,
+                   mrecv, mq, stayed, members, evicted, alive, contact,
+                   status, view, store, marked, fwd, mirror, joiner, ring,
+                   xfer, cview, ops, legs, sent, cur, final, swallowed,
+                   orphaned, leftover, revived, changes, untimed, overlapped>>
 
 DeleteRelayedTo(m) ==
     \/ \E n \in legs \ legs' :
@@ -181,6 +183,7 @@ Explain(e) ==
            \/ /\ view[e.node] = e.members
               /\ fwd[e.node] \notin members
               /\ Check
+      [] e.ev = "got" -> GetList(e.node, e.members) /\ Owe("none")
       [] e.ev = "published" ->
            \/ /\ members = e.members
               /\ Check

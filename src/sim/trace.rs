@@ -118,6 +118,11 @@ fn tla_trace(recording: &Recording) -> TlaTrace {
                 addressed(forwards),
                 addressed(mirrors)
             ),
+            Event::Node(node, Observed::GotList { members }) => format!(
+                "[ev |-> \"got\", node |-> {:?}, members |-> {}]",
+                model[node],
+                names(members)
+            ),
             Event::Node(node, Observed::ConfirmedByFence) => {
                 format!("[ev |-> \"confirmed\", node |-> {:?}]", model[node])
             }
@@ -282,6 +287,7 @@ fn copy_trace(run: &CopyRun) -> TlaTrace {
                 _,
                 Observed::View { .. }
                 | Observed::Routed { .. }
+                | Observed::GotList { .. }
                 | Observed::Rejoined
                 | Observed::ConfirmedByFence
                 | Observed::WindowClosed { .. }
