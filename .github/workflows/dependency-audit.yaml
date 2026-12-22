@@ -79,7 +79,7 @@ jobs:
       # the vulnerability data it reports against is fetched at run time
       # either way.
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       # Stdlib-only module: this reports advisories against the Go
       # standard library itself for the toolchain in use.

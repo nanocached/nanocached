@@ -191,7 +191,7 @@ jobs:
       # Pinned, not `@latest`: this job holds `id-token: write`, and every
       # other tool in these workflows is pinned. Dependabot does not see a
       # global install in a workflow, so bump the version here by hand.
-      - run: npm install -g npm@12.2.1
+      - run: npm install -g npm@12.2.3
 
       # prepublishOnly runs test + build; npm publish authenticates via OIDC.
       - name: Build and publish to npm
@@ -297,7 +297,7 @@ jobs:
       # Pinned, not `@latest`: this job holds `id-token: write`, and every
       # other tool in these workflows is pinned. Dependabot does not see a
       # global install in a workflow, so bump the version here by hand.
-      - run: npm install -g npm@12.2.1
+      - run: npm install -g npm@12.2.3
 
       # `pnpm install` links the sibling SDK checkout (the manifest's
       # `link:../../sdk/typescript`), which the test + build run against.
