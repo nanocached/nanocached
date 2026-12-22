@@ -24,6 +24,8 @@
 (*   published discovery published members: Promote, Evict or nothing.    *)
 (*   started  discovery started node's join: StartJoin.                   *)
 (*   abandoned discovery gave up node's join: Abandon.                    *)
+(*   cancelled node acknowledged discovery's cancel of joiner's join: it  *)
+(*            has landed (CancelLands).                                   *)
 (*   confirmed the promoted joiner's fence had node confirm the join:     *)
 (*            Confirm, or nothing for a node that does not forward the    *)
 (*            key.                                                        *)
@@ -85,7 +87,7 @@ Unnamed ==
     \/ \E n \in Nodes : ApplyLeg(n) \/ CloseForward(n) \/ CloseMirror(n)
     \/ \E s \in Nodes : Transfer(s) \/ Sweep(s) \/ GetM(s) \/ MirrorLand(s)
                        \/ FlipView(s) \/ DropAttempt(s) \/ Reclaim(s)
-                       \/ OpenPass(s) \/ Wake(s)
+                       \/ OpenPass(s) \/ Wake(s) \/ CancelLands(s)
     \/ Refresh
 
 Check == UNCHANGED <<vars, owed>>
@@ -128,7 +130,7 @@ RefusedPass ==
          /\ t \in pass[n] /\ alive[n] /\ n \in members
          /\ PassLands(n, t) /\ tomb[t]
          /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
-    /\ UNCHANGED <<pos, owed, listed, waking, due, broke, keep, sweep,
+    /\ UNCHANGED <<pos, owed, cancel, listed, waking, due, broke, keep, sweep,
                    mrecv, mq, stayed, members, evicted, alive, contact,
                    status, view, store, marked, fwd, mirror, joiner, ring,
                    xfer, cview, ops, legs, sent, cur, final, swallowed,
@@ -151,6 +153,7 @@ PlayedOut ==
     /\ \A n \in members :
          /\ alive[n] /\ contact[n] /\ view[n] = members
          /\ pass[n] = {} /\ due[n] = {} /\ mq[n] = <<>> /\ ~sweep[n]
+         /\ cancel[n] = None
 
 Explain(e) ==
     CASE e.ev = "write" ->
@@ -208,6 +211,9 @@ Explain(e) ==
            \/ /\ joiner = None
               /\ status[e.node] = "abandoned"
               /\ Check
+      [] e.ev = "cancelled" ->
+           /\ cancel[e.node] /= e.joiner
+           /\ Check
       [] e.ev = "confirmed" ->
            \/ Confirm(e.node) /\ Owe("none")
            \/ fwd[e.node] = None /\ Check

@@ -47,34 +47,34 @@ it on every push.
 ## Trace validation
 
 `MembershipTrace.tla` checks a run of the code against `Membership.tla`. The
-tests in `src/sim/trace.rs` run a scenario on the simulation, record one
-key's events as the nodes, discovery and the client see them (copies of the
-key changing, members published and adopted, joins started, confirmed and
-abandoned, writes and where they were forwarded or mirrored, kills,
-silences), and ask TLC whether some behaviour of the model takes the same
-steps in the same order. A trace no behaviour explains fails the test with
-the first event left unexplained. The model closes a forwarding or mirroring
-window in a step the trace does not name, so a forward or mirror missing
-from the trace is explained by an early close; only one the model has
-already closed fails. A trace ends only once the model has played out too:
-no join in progress, every member on the published list, and no
-re-replication copy still to be sent, so a pass the code never runs for a
-new owner fails at the end of the trace. The model has no tombstones, so the
-trace check allows one more step: a pass's copy refused by a node that a
-forwarded or mirrored delete reached earlier. It does not check that every
-owner ends with the last value, as a run can lose copies in ways
+tests in `src/sim/trace.rs` run a scenario on the simulation, record one key's
+events as the nodes, discovery and the client see them (copies of the key
+changing, members published and adopted, joins started, confirmed and
+abandoned, a source acknowledging the cancel of an abandoned join, writes and
+where they were forwarded or mirrored, kills, silences), and ask TLC whether
+some behaviour of the model takes the same steps in the same order. A trace no
+behaviour explains fails the test with the first event left unexplained. The
+model closes a forwarding or mirroring window in a step the trace does not
+name, so a forward or mirror missing from the trace is explained by an early
+close; only one the model has already closed fails. A trace ends only once the
+model has played out too: no join in progress, every member on the published
+list, and no re-replication copy still to be sent, so a pass the code never
+runs for a new owner fails at the end of the trace. The model has no
+tombstones, so the trace check allows one more step: a pass's copy refused by
+a node that a forwarded or mirrored delete reached earlier. It does not check
+that every owner ends with the last value, as a run can lose copies in ways
 `docs/architecture.html` accepts. The trace checks turn on three flags the
-model checking configurations keep off: `STEPWISE` takes apart steps the
-code takes apart (a source starting to forward once the migrate request
-reaches it, dead copies swept after the confirmation, a pass opening its
-mirror window when its run starts, a node back from a silence in contact
-once its next heartbeat reaches discovery, an evicted node starting over
-once discovery's `G` reaches it, a node serving by the newest list it got
-from discovery even before it adopts it, the reclaim pass removing a copy),
-`REREGISTER` lets discovery register a node heard again after its eviction
-as it is when no member stayed in contact, and `FLIP_PASS` runs a
-re-replication pass when a join's transfer moves a source to a ring without
-a member discovery dropped.
+model checking configurations keep off: `STEPWISE` takes apart steps the code
+takes apart (a source starting to forward once the migrate request reaches it,
+and going on until the cancel of an abandoned join does, dead copies swept
+after the confirmation, a pass opening its mirror window when its run starts,
+a node back from a silence in contact once its next heartbeat reaches
+discovery, an evicted node starting over once discovery's `G` reaches it, a
+node serving by the newest list it got from discovery even before it adopts
+it, the reclaim pass removing a copy), `REREGISTER` lets discovery register a
+node heard again after its eviction as it is when no member stayed in contact,
+and `FLIP_PASS` runs a re-replication pass when a join's transfer moves a
+source to a ring without a member discovery dropped.
 
 `CopyLifecycleTrace.tla` does the same against `CopyLifecycle.tla` for a run
 in which one join or one decommission moves the key. Its traces hold only
