@@ -194,6 +194,7 @@ fn tla_trace(recording: &Recording) -> TlaTrace {
 
 struct CopyRun {
     recording: Recording,
+    settled: bool,
     script: &'static str,
     sources: Vec<String>,
     displaced: Vec<String>,
@@ -204,6 +205,7 @@ struct CopyRun {
 fn copy_trace(run: &CopyRun) -> TlaTrace {
     let CopyRun {
         recording: Recording { events, .. },
+        settled,
         script,
         sources,
         displaced,
@@ -309,7 +311,10 @@ fn copy_trace(run: &CopyRun) -> TlaTrace {
             Event::Harness(Step::Kill(_) | Step::Silence(_) | Step::Heard(_)) => {
                 panic!("CopyLifecycle.tla has no kills or silences: {event:?}")
             }
-            Event::Harness(Step::End) => "[ev |-> \"end\"]".to_string(),
+            Event::Harness(Step::End) => format!(
+                "[ev |-> \"end\", settled |-> {}]",
+                if *settled { "TRUE" } else { "FALSE" }
+            ),
         };
         records.push(record);
     }
@@ -916,6 +921,7 @@ fn join_run(recording: Recording, before: &[&str], joiner: &str, empty: &[&str])
         empty: empty.iter().map(|n| n.to_string()).collect(),
         target: joiner.to_string(),
         script: "join",
+        settled: true,
         recording,
     }
 }
@@ -932,6 +938,7 @@ fn leave_run(recording: Recording, before: &[&str], leaver: &str) -> CopyRun {
         sources: old,
         empty: Vec::new(),
         script: "leave",
+        settled: true,
         recording,
     }
 }
@@ -1117,7 +1124,10 @@ async fn arrival_during_rollback() -> CopyRun {
     )
     .await;
     run_for(Duration::from_millis(100)).await;
-    join_run(c.stop(), &names[..3], "node-j", &["node-b"])
+    CopyRun {
+        settled: false,
+        ..join_run(c.stop(), &names[..3], "node-j", &["node-b"])
+    }
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

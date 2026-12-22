@@ -30,7 +30,9 @@
 (*            heartbeats, or let them through again: Kill, Silence,       *)
 (*            Resume.                                                     *)
 (*   end      the trace is over: every change the model made to a copy    *)
-(*            was observed.                                               *)
+(*            was observed, and the model has played out too (PlayedOut), *)
+(*            so a pass the model owes a new owner and the code never     *)
+(*            sent leaves the trace unexplained.                          *)
 (*                                                                        *)
 (* Between events the model may take the steps the trace does not name    *)
 (* (a leg applied, a transfer or re-replication send, a refresh, a        *)
@@ -46,6 +48,12 @@
 (* model clears inside StartJoin. Such a clear is paid by taking          *)
 (* StartJoin then, and the started event that follows only checks it.     *)
 (*                                                                        *)
+(* A delete forwarded or mirrored to a node leaves a tombstone there that *)
+(* refuses a pass's copy for two minutes (accepted in                     *)
+(* docs/architecture.html). Membership.tla has no tombstones, so tomb     *)
+(* tracks them here, without the expiry: a pass's copy to such a node may *)
+(* land or be refused (RefusedPass).                                      *)
+(*                                                                        *)
 (* The configuration declares INVARIANT Unfinished: TLC reports it        *)
 (* violated when a behaviour explains the whole trace (accepted), and     *)
 (* finds no error when none does (the code diverged from the model).      *)
@@ -54,9 +62,9 @@ EXTENDS Membership, TLC
 
 CONSTANT Trace
 
-VARIABLES pos, owed
+VARIABLES pos, owed, tomb
 
-traceVars == <<vars, pos, owed>>
+traceVars == <<vars, pos, owed, tomb>>
 
 Changed(n) == store'[n] /= store[n] \/ marked'[n] /= marked[n]
 
@@ -82,6 +90,7 @@ TraceInit ==
     /\ Init
     /\ pos = 1
     /\ owed = [n \in Nodes |-> <<>>]
+    /\ tomb = [n \in Nodes |-> FALSE]
     /\ TLCSet(1, 1)
 
 Silent ==
@@ -104,6 +113,36 @@ SilentPass ==
                                      [val |-> store'[t], marked |-> TRUE]>>]
               ELSE Owe("none")
     /\ UNCHANGED pos
+
+RefusedPass ==
+    /\ pos <= Len(Trace)
+    /\ \E n, t \in Nodes :
+         /\ t \in pass[n] /\ alive[n] /\ n \in members
+         /\ PassLands(n, t) /\ tomb[t]
+         /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
+    /\ UNCHANGED <<pos, owed, waking, due, broke, keep, sweep, mrecv, mq,
+                   stayed, members, evicted, alive, contact, status, view,
+                   store, marked, fwd, mirror, joiner, ring, xfer, cview, ops,
+                   legs, sent, cur, final, swallowed, orphaned, leftover,
+                   revived, changes, untimed, overlapped>>
+
+DeleteRelayedTo(m) ==
+    \/ \E n \in legs \ legs' :
+         /\ cur.kind = "del" /\ fwd[n] /= None
+         /\ m \in {fwd[n]} \cup mirror[fwd[n]]
+    \/ \E n \in Nodes :
+         /\ mq[n] /= <<>> /\ mq'[n] = Tail(mq[n])
+         /\ Head(mq[n]).val = Absent /\ m \in Head(mq[n]).to
+
+Tombstones ==
+    tomb' = [m \in Nodes |->
+               status'[m] /= "out" /\ (tomb[m] \/ DeleteRelayedTo(m))]
+
+PlayedOut ==
+    /\ legs = {} /\ joiner = None /\ mrecv = {}
+    /\ \A n \in members :
+         /\ alive[n] /\ contact[n] /\ view[n] = members
+         /\ pass[n] = {} /\ due[n] = {} /\ mq[n] = <<>> /\ ~sweep[n]
 
 Explain(e) ==
     CASE e.ev = "write" ->
@@ -173,6 +212,7 @@ Explain(e) ==
       [] e.ev = "heard" -> Resume(e.node) /\ Owe("none")
       [] e.ev = "end" ->
            /\ \A n \in Nodes : owed[n] = <<>>
+           /\ PlayedOut
            /\ Check
 
 Named ==
@@ -191,7 +231,9 @@ EvictAhead ==
     /\ Owe("none")
     /\ UNCHANGED pos
 
-TraceNext == Silent \/ SilentPass \/ Named \/ EvictAhead
+TraceNext ==
+    /\ Silent \/ SilentPass \/ RefusedPass \/ Named \/ EvictAhead
+    /\ Tombstones
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 
