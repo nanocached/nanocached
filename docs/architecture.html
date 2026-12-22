@@ -246,8 +246,10 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   holder gone). Otherwise the dead copy goes, because every write since the
   join went to the owners and a delete or an expiring touch leaves nothing a
   re-replication could carry back over it; the re-replication after the
-  change, which overwrites a copy that is still marked, brings the key back
-  only if an owner still has it. The sweep runs as soon as a membership is
+  change, which overwrites a copy that is still marked once the join is
+  confirmed, brings the key back only if an owner still has it. (Until then
+  the node goes on serving the key, so its copy has every write, and a
+  re-replication copy read before the last of them is refused.) The sweep runs as soon as a membership is
   published, so a dead copy is served live for at most the moment between
   the two. Nor is a dead copy handed on: a decommission drain, a
   re-replication after a membership change and a join transfer leave out a

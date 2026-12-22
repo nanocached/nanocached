@@ -1,4 +1,4 @@
-use crate::cache::{Cache, CasCondition, CasResult, IncrResult, parse_decimal_i64};
+use crate::cache::{Cache, CasCondition, CasResult, IncrResult, JoinMarks, parse_decimal_i64};
 use crate::hash_ring::{HashRing, KeyHash, KeyHasher};
 use crate::key::Key;
 use crate::response::{MultiAckEntry, MultiEntry, Response};
@@ -406,6 +406,7 @@ pub enum Command {
     /// reclaims marked entries later.
     MarkMigrated {
         key: Key,
+        join: JoinMarks,
     },
     /// Internal-only (staged node join): reverses `MarkMigrated` for every
     /// key of a restore (a cancelled or superseded migration, see
@@ -793,8 +794,8 @@ impl Command {
                     .collect(),
             ),
 
-            Self::MarkMigrated { key } => {
-                cache.mark_migrated(&key);
+            Self::MarkMigrated { key, join } => {
+                cache.mark_migrated_by(&key, join);
                 Response::Marked
             }
 
@@ -2674,7 +2675,10 @@ mod tests {
         let mut cache = Cache::new(usize::MAX);
         cache.set(key(b"name"), Bytes::from_static(b"Alice"));
 
-        let command = Command::MarkMigrated { key: key(b"name") };
+        let command = Command::MarkMigrated {
+            key: key(b"name"),
+            join: JoinMarks::default(),
+        };
 
         assert_eq!(command.execute(&mut cache), Response::Marked);
     }

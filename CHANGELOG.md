@@ -95,6 +95,13 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-node`: after an abandoned join, an owner could serve a value
+  older than the last write it had acknowledged, until the key's next write.
+  A re-replication pass that had read the key before that write could deliver
+  its copy after the join had marked the owner's copy as moved away, and the
+  owner took a moved copy for a missing one. Abandoning the join then put the
+  older value back in service. The owner now refuses such a copy until the
+  join is confirmed. (#2473)
 - `nanocached-node`: a node could delete a value it had just acknowledged. A
   node that a membership change makes an owner accepts writes as soon as
   discovery publishes the new node list, before it adopts that list itself,

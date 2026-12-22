@@ -616,7 +616,7 @@ fn stored(cache: &Cache) -> HashMap<Key, (Bytes, Option<Instant>, bool)> {
                     (
                         entry.value.clone(),
                         entry.expires_at,
-                        namespace.migrated.contains(name),
+                        namespace.migrated.contains_key(name),
                     ),
                 )
             })
@@ -639,7 +639,7 @@ fn assert_bookkeeping(cache: &Cache) {
             assert!(entry.last_used < newer, "the LRU order is not by last use");
             newer = entry.last_used;
         }
-        for name in &namespace.migrated {
+        for name in namespace.migrated.keys() {
             assert!(
                 namespace.entries.contains(&name[..]),
                 "a mark without an entry"

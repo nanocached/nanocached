@@ -1,4 +1,4 @@
-use crate::cache::{Cache, SWEEP_BUDGET};
+use crate::cache::{Cache, JoinMarks, SWEEP_BUDGET};
 use crate::command::{
     Command, MigrateProgress, OwnerCheck, ParseError, SweepOwnership, parse_resumable,
 };
@@ -6927,6 +6927,7 @@ fn take_slot_keeping_lingering(slot: &mut Option<ActiveMigration>) -> Option<Act
             abort_requested: Arc::clone(&taken.abort_requested),
             marked_keys: Vec::new(),
             confirmed: true,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::clone(&taken.forward_connection),
@@ -8179,7 +8180,7 @@ fn adopt_membership(
                 // word that the join completed — this handoff's dead
                 // copies may now be swept (`run_sweep`).
                 if joiner_listed && active.completed_at.is_some() && !active.confirmed {
-                    active.confirmed = true;
+                    active.confirm();
                     confirmed_msg = Some((active.joining_name.clone(), active.marked_keys.len()));
                 }
                 // Issue #2289: the first roster after a confirmation by the
@@ -8900,8 +8901,10 @@ struct ActiveMigration {
     /// expire on its own once `forwarding_grace` has passed; an
     /// unconfirmed completed slot stops forwarding after the grace but
     /// stays put, holding its marks back from the sweep, until something
-    /// decides the join one way or the other.
+    /// decides the join one way or the other. Set by `confirm`.
     confirmed: bool,
+    /// Carried by every mark of this handoff (`Command::MarkMigrated`).
+    join_marks: JoinMarks,
     /// Issue #93: the `known_ring` value this handoff replaced when it
     /// flipped to the post-join topology on completion (`run_migration`).
     /// If the join is later abandoned (`X`) after this node's own share
@@ -9030,6 +9033,11 @@ impl LingeringForward {
 }
 
 impl ActiveMigration {
+    fn confirm(&mut self) {
+        self.confirmed = true;
+        self.join_marks.release();
+    }
+
     /// Still moving keys, or completed but within `forwarding_grace` —
     /// the window during which concurrent client writes are forwarded
     /// to the joiner (`migration_target_for`).
@@ -9096,6 +9104,7 @@ struct ActiveRereplication {
 struct MigrationGuard {
     slot: Arc<Mutex<Option<ActiveMigration>>>,
     abort_requested: Arc<AtomicBool>,
+    join_marks: JoinMarks,
     /// Set by `completed()` so `Drop` leaves the slot's completion info
     /// (stamped by `completed()` itself) intact instead of clearing it.
     completed: bool,
@@ -9346,7 +9355,9 @@ impl MigrationGuard {
                 || joined
                     .iter()
                     .any(|(name, _)| *name == existing.joining_name);
-            if !previous_confirmed {
+            if previous_confirmed {
+                existing.join_marks.release();
+            } else {
                 restore = existing.marked_keys.clone();
                 abandoned_known_ring = Some((
                     Arc::clone(&existing.after_ring),
@@ -9404,6 +9415,7 @@ impl MigrationGuard {
         }
 
         let abort_requested = Arc::new(AtomicBool::new(false));
+        let join_marks = JoinMarks::default();
 
         *guard = Some(ActiveMigration {
             joining_name,
@@ -9418,6 +9430,7 @@ impl MigrationGuard {
             abort_requested: Arc::clone(&abort_requested),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: join_marks.clone(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -9454,6 +9467,7 @@ impl MigrationGuard {
             guard: Self {
                 slot,
                 abort_requested,
+                join_marks,
                 completed: false,
                 #[cfg(test)]
                 observer: Observer::default(),
@@ -9884,7 +9898,7 @@ async fn run_migration(
         // A sender that stays in the key's top-R keeps its copy (it's
         // still a live replica, client-side replication); only a displaced copy is dead.
         if displaced {
-            mark_migrated(&node_context.request_tx, &key).await;
+            mark_migrated(&node_context.request_tx, &key, &migration_guard.join_marks).await;
             marked_this_run.push(key);
         }
     }
@@ -11332,7 +11346,7 @@ async fn close_join_window(
                     return JoinWindowClose::NotYet;
                 }
                 (!active.confirmed).then(|| {
-                    active.confirmed = true;
+                    active.confirm();
                     active.confirmed_by_fence = true;
                     active.marked_keys.len()
                 })
@@ -13353,8 +13367,12 @@ fn marks_released(active_migration: &Arc<Mutex<Option<ActiveMigration>>>) -> boo
         .is_some_and(|active| !active.confirmed)
 }
 
-async fn mark_migrated(request_tx: &mpsc::Sender<CacheRequest>, key: &Key) {
-    let _ = execute_command(request_tx, Command::MarkMigrated { key: key.clone() }).await;
+async fn mark_migrated(request_tx: &mpsc::Sender<CacheRequest>, key: &Key, join: &JoinMarks) {
+    let mark = Command::MarkMigrated {
+        key: key.clone(),
+        join: join.clone(),
+    };
+    let _ = execute_command(request_tx, mark).await;
 }
 
 /// Reverses `mark_migrated` for a whole restore in one cache round trip —
@@ -15654,9 +15672,9 @@ async fn mark_if_join_took(
         return;
     };
     let (response_tx, response_rx) = oneshot::channel();
-    if join_took(node_context, key, move |key| {
+    if join_took(node_context, key, move |key, join| {
         permit.send(CacheRequest {
-            command: Command::MarkMigrated { key },
+            command: Command::MarkMigrated { key, join },
             response_tx,
         });
     }) {
@@ -15666,7 +15684,7 @@ async fn mark_if_join_took(
 
 /// `mark_if_join_took`'s judgement, under the slot lock; `mark` is called
 /// with the key, still under the lock, when the join took it.
-fn join_took(node_context: &NodeContext, key: &Key, mark: impl FnOnce(Key)) -> bool {
+fn join_took(node_context: &NodeContext, key: &Key, mark: impl FnOnce(Key, JoinMarks)) -> bool {
     let key_hash = KeyHash::of(key);
     let mut slot = node_context
         .active_migration
@@ -15698,7 +15716,7 @@ fn join_took(node_context: &NodeContext, key: &Key, mark: impl FnOnce(Key)) -> b
             Bytes::copy_from_slice(&key.namespace),
             Bytes::copy_from_slice(&key.name),
         ));
-        mark(key.clone());
+        mark(key.clone(), active.join_marks.clone());
     }
     taken
 }
@@ -16712,6 +16730,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -20598,6 +20617,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -20757,6 +20777,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -23962,6 +23983,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -24079,6 +24101,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -26158,6 +26181,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -26299,6 +26323,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -28436,6 +28461,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -29610,6 +29636,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -29906,6 +29933,7 @@ mod tests {
                 acked_entries: Some(0),
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: Vec::new(),
+                join_marks: JoinMarks::default(),
                 confirmed,
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
@@ -30274,6 +30302,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: true,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -30428,6 +30457,7 @@ mod tests {
                         abort_requested: Arc::new(AtomicBool::new(false)),
                         marked_keys: Vec::new(),
                         confirmed: false,
+                        join_marks: JoinMarks::default(),
                         pre_completion_ring: None,
                         pending_clears: PendingClears::default(),
                         forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -31952,6 +31982,7 @@ mod tests {
             &request_tx,
             Command::MarkMigrated {
                 key: owned[0].clone(),
+                join: JoinMarks::default(),
             },
         )
         .await;
@@ -32149,6 +32180,7 @@ mod tests {
                     abort_requested: Arc::new(AtomicBool::new(false)),
                     marked_keys: Vec::new(),
                     confirmed: false,
+                    join_marks: JoinMarks::default(),
                     pre_completion_ring: None,
                     pending_clears: PendingClears::default(),
                     forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -33020,7 +33052,14 @@ mod tests {
             if (6..9).contains(&(bound_for_dead - 1)) {
                 live += 1;
             } else {
-                send_command(&request_tx, Command::MarkMigrated { key: k }).await;
+                send_command(
+                    &request_tx,
+                    Command::MarkMigrated {
+                        key: k,
+                        join: JoinMarks::default(),
+                    },
+                )
+                .await;
                 dead_copies += 1;
             }
         }
@@ -33083,7 +33122,14 @@ mod tests {
             )
             .await;
             if before.is_owner(&k, "leaver", 1) {
-                send_command(&request_tx, Command::MarkMigrated { key: k }).await;
+                send_command(
+                    &request_tx,
+                    Command::MarkMigrated {
+                        key: k,
+                        join: JoinMarks::default(),
+                    },
+                )
+                .await;
                 sent_to_joiner.push(name);
             }
         }
@@ -34860,6 +34906,60 @@ mod tests {
     }
 
     #[test]
+    fn an_older_copy_lands_on_a_dead_copy_only_once_discovery_has_confirmed_its_join() {
+        let lands_after = |decide: fn(&NodeContext, Vec<(String, String)>)| {
+            [true, false].map(|joiner_listed| {
+                let (node_context, _after_ring, _pre) = completed_unconfirmed_context(&["key-3"]);
+                let marks = {
+                    let slot = node_context.active_migration.lock().unwrap();
+                    slot.as_ref().unwrap().join_marks.clone()
+                };
+                let mut cache = Cache::new(MAX_CACHE_MEMORY_BYTES);
+                cache.set(key(b"key-3"), Bytes::from_static(b"v2"));
+                cache.mark_migrated_by(&key(b"key-3"), marks);
+                let roster = ["ready-node", "other-node", "joiner-0"]
+                    .into_iter()
+                    .filter(|name| joiner_listed || *name != "joiner-0")
+                    .map(|name| (name.to_string(), format!("{name}:1")))
+                    .collect();
+                decide(&node_context, roster);
+                cache.handoff_set_if_absent(&key(b"key-3"), Bytes::from_static(b"v1"), None, false);
+                cache.unmark_migrated(&key(b"key-3"));
+                cache.get(&key(b"key-3")) == Some(Bytes::from_static(b"v1"))
+            })
+        };
+
+        let by_heartbeat = lands_after(|node_context, roster| {
+            adopt_membership(
+                &node_context.known_ring,
+                &node_context.active_migration,
+                "d",
+                roster.into_iter().map(|(name, _)| name).collect(),
+                2,
+            );
+        });
+        assert_eq!(by_heartbeat, [true, false]);
+
+        let by_next_join = lands_after(|node_context, roster| {
+            let ring = roster.iter().map(|(name, _)| name.clone());
+            let ring = HashRing::new(ring.chain(["joiner-1".to_string()]).collect());
+            drop(MigrationGuard::new(
+                Arc::clone(&node_context.active_migration),
+                "joiner-1".to_string(),
+                "127.0.0.1:10".to_string(),
+                "tok-joiner-1".to_string(),
+                Arc::new(ring),
+                2,
+                None,
+                &roster,
+                &node_context.known_ring,
+                &node_context.ring_history,
+            ));
+        });
+        assert_eq!(by_next_join, [true, false]);
+    }
+
+    #[test]
     fn abandoning_a_completed_join_touches_the_reclaim_history() {
         // Issue #594: both abandon paths that revert `known_ring` bump the
         // history's generation, so a settled reclaim pass runs again — the
@@ -35053,7 +35153,7 @@ mod tests {
         .unwrap_new();
 
         let mut locked_while_marking = None;
-        assert!(join_took(&node_context, &taken, |marked| {
+        assert!(join_took(&node_context, &taken, |marked, _| {
             assert_eq!(marked, taken);
             locked_while_marking = Some(node_context.active_migration.try_lock().is_err());
         }));
@@ -35061,7 +35161,7 @@ mod tests {
 
         // Once the rollback has the marks, nothing more is marked.
         assert_eq!(guard.take_join_marks(), vec![taken.clone()]);
-        assert!(!join_took(&node_context, &taken, |_| panic!(
+        assert!(!join_took(&node_context, &taken, |_, _| panic!(
             "marked during a rollback"
         )));
     }
@@ -35129,6 +35229,7 @@ mod tests {
                     .map(|key| Key::from(Bytes::copy_from_slice(key.as_bytes())))
                     .collect(),
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: Some(Arc::clone(&pre_completion_ring)),
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36332,6 +36433,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: true,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36371,6 +36473,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: true,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36426,6 +36529,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36487,6 +36591,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36555,6 +36660,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36635,6 +36741,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: vec![key(b"key-3")],
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: completed.then(|| Arc::clone(&pre_completion_ring)),
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36727,6 +36834,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: vec![key(b"key-3")],
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: Some(Arc::clone(&pre_completion_ring)),
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -36803,6 +36911,7 @@ mod tests {
             acked_entries: Some(0),
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
+            join_marks: JoinMarks::default(),
             confirmed,
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
@@ -37195,6 +37304,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -37936,6 +38046,7 @@ mod tests {
                 .map(|key| Key::from(Bytes::copy_from_slice(key.as_bytes())))
                 .collect(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -39246,7 +39357,14 @@ mod tests {
                 )
                 .await;
             }
-            send_command(&request_tx, Command::MarkMigrated { key: dead.clone() }).await;
+            send_command(
+                &request_tx,
+                Command::MarkMigrated {
+                    key: dead.clone(),
+                    join: JoinMarks::default(),
+                },
+            )
+            .await;
 
             let peer_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let peer_addr = peer_listener.local_addr().unwrap().to_string();
@@ -39269,6 +39387,7 @@ mod tests {
                 acked_entries: Some(0),
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: vec![dead.clone()],
+                join_marks: JoinMarks::default(),
                 confirmed,
                 pre_completion_ring: None,
                 pending_clears: PendingClears::default(),
@@ -40307,6 +40426,7 @@ mod tests {
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
             confirmed: false,
+            join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
             forward_connection: Arc::new(AsyncMutex::new(None)),
@@ -43670,7 +43790,14 @@ mod tests {
             },
         )
         .await;
-        send_command(&request_tx, Command::MarkMigrated { key: key(b"key-3") }).await;
+        send_command(
+            &request_tx,
+            Command::MarkMigrated {
+                key: key(b"key-3"),
+                join: JoinMarks::default(),
+            },
+        )
+        .await;
         // Held by the test, not drained: the re-replication the `G`
         // schedules is asserted queued, never run.
         let (rereplication_tx, mut rereplication_rx) = mpsc::channel::<RereplicationTask>(4);
@@ -43707,6 +43834,7 @@ mod tests {
                 abort_requested: Arc::new(AtomicBool::new(false)),
                 marked_keys: vec![key(b"key-3")],
                 confirmed: false,
+                join_marks: JoinMarks::default(),
                 pre_completion_ring: Some(Arc::clone(&pre_completion_ring)),
                 pending_clears: PendingClears::default(),
                 forward_connection: Arc::new(AsyncMutex::new(None)),

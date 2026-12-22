@@ -688,6 +688,68 @@ async fn a_pass_held_across_its_nodes_eviction_conforms_to_the_membership_model(
     assert_explained("pass-after-eviction", &tla_trace(&recording));
 }
 
+async fn held_pass_across_an_abandoned_join() -> (Recording, Option<String>) {
+    let names = ["node-a", "node-b", "node-c", "node-j"];
+    let mut c = Cluster::new(&names, "o", |owners| owners == ["node-a", "node-j"]).await;
+    c.key = (0..)
+        .map(|i| format!("o{i}"))
+        .find(|key| {
+            owners_in(&names[..3], key) == ["node-a", "node-b"]
+                && owners_in(&names, key) == ["node-a", "node-j"]
+        })
+        .unwrap();
+    for name in &names[..3] {
+        c.start(name);
+        run_for(Duration::from_secs(25)).await;
+    }
+    run_until_members(c.dport, 3).await;
+    c.set_untraced("v1", &["node-a", "node-b"]).await;
+    run_for(Duration::from_secs(70)).await;
+    c.events.step(Step::Start);
+    c.node("node-a").gates.pass.hold();
+    c.kill("node-b");
+    run_until_members(c.dport, 2).await;
+    run_for(Duration::from_secs(6)).await;
+    c.write(false, "v2", &["node-a", "node-c"]).await;
+    c.start("node-j");
+    run_until_recorded(&c, |e| {
+        matches!(
+            e,
+            Event::Node(node, Observed::Copy { marked: true, .. }) if node == "node-c"
+        )
+    })
+    .await;
+    c.node("node-a").gates.pass.release();
+    c.kill("node-j");
+    run_until_recorded(&c, |e| {
+        matches!(
+            e,
+            Event::Discovery(discovery::Observed::JoinAbandoned { .. })
+        )
+    })
+    .await;
+    run_for(Duration::from_secs(30)).await;
+    let port = c.port("node-c");
+    let value = c.client.value(port, &c.key).await;
+    (c.stop(), value)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+async fn a_pass_held_across_a_write_and_an_abandoned_join_conforms_to_the_membership_model() {
+    let spin = spin();
+    let (recording, _) = held_pass_across_an_abandoned_join().await;
+    drop(spin);
+    assert_explained("held-pass-abandoned-join", &tla_trace(&recording));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_abandoned_join_leaves_the_last_write_despite_a_pass_that_read_before_it() {
+    let _spin = spin();
+    let (_, value) = held_pass_across_an_abandoned_join().await;
+    assert_eq!(value.as_deref(), Some("v2"));
+}
+
 struct JoinAndEviction {
     recording: Recording,
     displaced: String,
