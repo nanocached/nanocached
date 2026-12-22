@@ -2717,6 +2717,9 @@ pub(crate) enum Observed {
         forwards: Vec<String>,
         mirrors: Vec<String>,
     },
+    GotList {
+        members: Vec<String>,
+    },
     Rejoined,
     ConfirmedByFence,
     WindowClosed {
@@ -8362,6 +8365,10 @@ fn note_published_roster(node_context: &NodeContext, roster: &[String], replicat
         .ring_history
         .note_published_at(Arc::clone(&published), Instant::now());
     *latest = Some(published);
+    #[cfg(test)]
+    node_context.observer.record(Observed::GotList {
+        members: roster.to_vec(),
+    });
 }
 
 struct RingChange {
