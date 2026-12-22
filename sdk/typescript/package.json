@@ -50,7 +50,7 @@
     "@types/node": "^26.6.5",
     "oxfmt": "0.82.0",
     "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
+    "oxlint-tsgolint": "7.1.2000",
     "typescript": "^7.0.2"
   }
 }
