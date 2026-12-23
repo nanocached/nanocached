@@ -415,7 +415,7 @@ StartJoin(j) ==
     /\ joiner = None
     /\ changes < MaxChanges
     /\ alive[j] /\ contact[j]
-    /\ status[j] \in {"out", "abandoned"}
+    /\ status[j] = "out" \/ (status[j] = "abandoned" /\ ~STEPWISE)
     /\ j \notin members
     /\ \A s \in Nodes : alive[s] => cancel[s] /= j
     /\ LET sources == IF j \in Owners(members \cup {j})
@@ -510,9 +510,9 @@ Promote ==
 (* STEPWISE: discovery sends its cancel (X) to the sources it still has  *)
 (* registered, not to one evicted, gone (the one whose eviction abandons *)
 (* the join) included; such a source goes on with its part of the join   *)
-(* until the joiner drops the attempt (DropAttempt) or joins again, and  *)
-(* its token changes. A source it is sent to goes on until it arrives    *)
-(* (CancelLands).                                                         *)
+(* until its window closes (CloseCutOff) or the joiner drops the attempt *)
+(* and its token changes (DropAttempt). A source it is sent to goes on   *)
+(* until it arrives (CancelLands).                                        *)
 Told(s, gone) == s \in members /\ s /= gone
 
 CancelOwed(s) ==
@@ -804,14 +804,35 @@ StartOver(n) ==
                    swallowed, orphaned, revived, changes, overlapped, mrecv,
                    stayed>>
 
-(* STEPWISE: an abandoned joiner drops the attempt under a new token, so  *)
-(* a source cut off from the cancel forwards to it no more.               *)
+(* STEPWISE: discovery's G reaches an abandoned joiner once its cancels   *)
+(* have landed, whatever join runs by then. The joiner clears its cache   *)
+(* under a new token (discard_unfinished_join), so a source discovery did *)
+(* not cancel forwards to it no more.                                     *)
 DropAttempt(n) ==
     /\ STEPWISE
-    /\ status[n] = "abandoned"
-    /\ \E s \in Nodes : fwd[s] = n /\ cancel[s] /= n
-    /\ fwd' = [s \in Nodes |->
-                 IF fwd[s] = n /\ cancel[s] /= n THEN None ELSE fwd[s]]
+    /\ alive[n] /\ status[n] = "abandoned"
+    /\ \A s \in Nodes : alive[s] => cancel[s] /= n
+    /\ status' = [status EXCEPT ![n] = "out"]
+    /\ store' = IF CLEAR_ON_REJOIN THEN [store EXCEPT ![n] = Absent] ELSE store
+    /\ fwd' = [s \in Nodes |-> IF fwd[s] = n THEN None ELSE fwd[s]]
+    /\ pass' = Retoken(pass, n)
+    /\ mirror' = Retoken(mirror, n)
+    /\ due' = Retoken(due, n)
+    /\ mq' = DropTarget(mq, n)
+    /\ listed' = [listed EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<cancel, waking, broke, keep, sweep, mrecv, stayed,
+                   members, evicted, alive, contact, view, marked, joiner,
+                   ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, leftover, revived, changes,
+                   untimed, overlapped>>
+
+(* STEPWISE: a source discovery did not cancel stops forwarding to the    *)
+(* abandoned joiner on its own: its transfer fails, or its grace ends.    *)
+CloseCutOff(s) ==
+    /\ STEPWISE
+    /\ alive[s] /\ fwd[s] /= None /\ cancel[s] /= fwd[s]
+    /\ status[fwd[s]] = "abandoned"
+    /\ fwd' = [fwd EXCEPT ![s] = None]
     /\ UNCHANGED <<cancel, listed, waking, due, broke, keep, sweep,
                    mrecv, mq, stayed, members, evicted, alive, contact,
                    status, view, store, marked, pass, mirror, joiner,
@@ -921,6 +942,7 @@ Next ==
                         \/ StartOver(n) \/ Reregister(n) \/ Sweep(n)
                         \/ GetM(n) \/ CancelLands(n)
                         \/ FlipView(n) \/ DropAttempt(n) \/ Reclaim(n)
+                        \/ CloseCutOff(n)
                         \/ OpenPass(n) \/ Wake(n)
                         \/ GetList(n, members)
     \/ \E n, t \in Nodes : PassSend(n, t) \/ MirrorLand(n, t)

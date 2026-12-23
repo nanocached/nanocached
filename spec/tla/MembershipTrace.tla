@@ -12,10 +12,10 @@
 (*   copy     node's copy of the key changed to val (Absent when gone)    *)
 (*            with the dead-copy mark marked.                             *)
 (*   routed   node served a write and forwarded it to forwards and        *)
-(*            mirrored it to mirrors: they must be fwd and Mirrors. The   *)
-(*            model closes a window in a step the trace does not name, so *)
-(*            a window missing here is explained by an early close; one   *)
-(*            the model has closed is not.                                *)
+(*            mirrored it to mirrors: they must be fwd (or refused) and   *)
+(*            Mirrors. The model closes a window in a step the trace does *)
+(*            not name, so a window missing here is explained by an early *)
+(*            close; one the model has closed is not.                     *)
 (*   adopted  node adopted members from a heartbeat ack: Adopt, or        *)
 (*            nothing when its view is already those members and it has   *)
 (*            no join to confirm.                                         *)
@@ -29,7 +29,9 @@
 (*   confirmed the promoted joiner's fence had node confirm the join:     *)
 (*            Confirm, or nothing for a node that does not forward the    *)
 (*            key.                                                        *)
-(*   rejoined node starts over as a new node, its cache cleared.          *)
+(*   rejoined node starts over as a new node, its cache cleared:          *)
+(*            DropAttempt, StartOver, or nothing for a node that has not  *)
+(*            joined since it last did.                                   *)
 (*   kill, silence, heard  the harness ended node's process, held its     *)
 (*            heartbeats, or let them through again: Kill, Silence,       *)
 (*            Resume.                                                     *)
@@ -52,16 +54,16 @@
 (* (Payable): no later event could pay it. Without this TLC carries such  *)
 (* behaviours to the end of the trace and may not finish.                 *)
 (*                                                                        *)
-(* An abandoned joiner clears its cache right before it asks to join      *)
-(* again, so its clear is observed before discovery starts the join; the  *)
-(* model clears inside StartJoin. Such a clear is paid by taking          *)
-(* StartJoin then, and the started event that follows only checks it.     *)
-(*                                                                        *)
 (* A delete forwarded or mirrored to a node leaves a tombstone there that *)
 (* refuses a pass's copy for two minutes (accepted in                     *)
 (* docs/architecture.html). Membership.tla has no tombstones, so tomb     *)
 (* tracks them here, without the expiry: a pass's copy to such a node may *)
 (* land or be refused (RefusedPass).                                      *)
+(*                                                                        *)
+(* A source discovery did not cancel goes on naming the joiner in routed  *)
+(* after the joiner has dropped the attempt, though the joiner refuses    *)
+(* the forward. DropAttempt ends that forward, so refused keeps its       *)
+(* target here.                                                           *)
 (*                                                                        *)
 (* The configuration declares INVARIANT Unfinished: TLC reports it        *)
 (* violated when a behaviour explains the whole trace (accepted), and     *)
@@ -71,22 +73,22 @@ EXTENDS Membership, TLC
 
 CONSTANT Trace
 
-VARIABLES pos, owed, tomb, copies
+VARIABLES pos, owed, tomb, copies, refused
 
-traceVars == <<vars, pos, owed, tomb, copies>>
+traceVars == <<vars, pos, owed, tomb, copies, refused>>
 
 Changed(n) == store'[n] /= store[n] \/ marked'[n] /= marked[n]
 
-Owe(paid) ==
+Owe ==
     owed' = [m \in Nodes |->
-               IF Changed(m) /\ m /= paid
+               IF Changed(m)
                  THEN Append(owed[m], [val |-> store'[m], marked |-> marked'[m]])
                  ELSE owed[m]]
 
 Unnamed ==
     \/ \E n \in Nodes : ApplyLeg(n) \/ CloseForward(n) \/ CloseMirror(n)
     \/ \E s \in Nodes : Transfer(s) \/ Sweep(s) \/ GetM(s)
-                       \/ FlipView(s) \/ DropAttempt(s) \/ Reclaim(s)
+                       \/ FlipView(s) \/ Reclaim(s) \/ CloseCutOff(s)
                        \/ OpenPass(s) \/ Wake(s) \/ CancelLands(s)
     \/ \E s, t \in Nodes : MirrorLand(s, t)
     \/ Refresh
@@ -102,12 +104,13 @@ TraceInit ==
     /\ owed = [n \in Nodes |-> <<>>]
     /\ tomb = [n \in Nodes |-> FALSE]
     /\ copies = [n \in Nodes |-> 0]
+    /\ refused = [n \in Nodes |-> None]
     /\ TLCSet(1, 1)
 
 Silent ==
     /\ pos <= Len(Trace)
     /\ Unnamed
-    /\ Owe("none")
+    /\ Owe
     /\ UNCHANGED pos
 
 (* A pass's copy that lands on a dead copy the join in flight took is two *)
@@ -122,7 +125,7 @@ SilentPass ==
               THEN owed' = [owed EXCEPT ![t] =
                               @ \o <<[val |-> store'[t], marked |-> FALSE],
                                      [val |-> store'[t], marked |-> TRUE]>>]
-              ELSE Owe("none")
+              ELSE Owe
     /\ UNCHANGED pos
 
 RefusedPass ==
@@ -149,6 +152,14 @@ Tombstones ==
     tomb' = [m \in Nodes |->
                status'[m] /= "out" /\ (tomb[m] \/ DeleteRelayedTo(m))]
 
+Refusals ==
+    refused' = [s \in Nodes |->
+                  IF fwd'[s] /= None THEN None
+                  ELSE IF fwd[s] /= None /\ status[fwd[s]] = "abandoned"
+                          /\ status'[fwd[s]] = "out"
+                    THEN fwd[s]
+                    ELSE refused[s]]
+
 PlayedOut ==
     /\ legs = {} /\ joiner = None /\ mrecv = {}
     /\ \A n \in members :
@@ -168,48 +179,42 @@ Explain(e) ==
            /\ e.ok \/ cview = members
            /\ Check
       [] e.ev = "copy" ->
-           \/ /\ owed[e.node] /= <<>>
-              /\ Head(owed[e.node]) = [val |-> e.val, marked |-> e.marked]
-              /\ owed' = [owed EXCEPT ![e.node] = Tail(@)]
-              /\ UNCHANGED vars
-           \/ /\ owed[e.node] = <<>>
-              /\ status[e.node] = "abandoned"
-              /\ StartJoin(e.node)
-              /\ store'[e.node] = e.val /\ marked'[e.node] = e.marked
-              /\ Owe(e.node)
+           /\ owed[e.node] /= <<>>
+           /\ Head(owed[e.node]) = [val |-> e.val, marked |-> e.marked]
+           /\ owed' = [owed EXCEPT ![e.node] = Tail(@)]
+           /\ UNCHANGED vars
       [] e.ev = "routed" ->
-           /\ {fwd[e.node]} \ {None} = e.forwards
+           /\ \/ {fwd[e.node]} \ {None} = e.forwards
+              \/ fwd[e.node] = None /\ {refused[e.node]} = e.forwards
            /\ Mirrors(e.node) = e.mirrors
            /\ Check
       [] e.ev = "adopted" ->
            \/ /\ Adopt(e.node)
               /\ members = e.members
-              /\ Owe("none")
+              /\ Owe
            \/ /\ view[e.node] = e.members
               /\ fwd[e.node] \notin members
               /\ Check
-      [] e.ev = "got" -> GetList(e.node, e.members) /\ Owe("none")
+      [] e.ev = "got" -> GetList(e.node, e.members) /\ Owe
       [] e.ev = "published" ->
            \/ /\ members = e.members
               /\ Check
            \/ /\ Promote
               /\ members' = e.members
-              /\ Owe("none")
+              /\ Owe
            \/ /\ \E n \in Nodes : Evict(n)
               /\ members' = e.members
-              /\ Owe("none")
+              /\ Owe
            \/ /\ \E n \in Nodes : Reregister(n)
               /\ members' = e.members
-              /\ Owe("none")
+              /\ Owe
       [] e.ev = "started" ->
-           \/ /\ StartJoin(e.node)
-              /\ Owe("none")
-           \/ /\ joiner = e.node
-              /\ Check
+           /\ StartJoin(e.node)
+           /\ Owe
       [] e.ev = "abandoned" ->
            \/ /\ joiner = e.node
               /\ Abandon
-              /\ Owe("none")
+              /\ Owe
            \/ /\ joiner = None
               /\ status[e.node] = "abandoned"
               /\ Check
@@ -217,16 +222,18 @@ Explain(e) ==
            /\ cancel[e.node] /= e.joiner
            /\ Check
       [] e.ev = "confirmed" ->
-           \/ Confirm(e.node) /\ Owe("none")
+           \/ Confirm(e.node) /\ Owe
            \/ fwd[e.node] = None /\ Check
       [] e.ev = "rejoined" ->
-           \/ /\ status[e.node] \in {"out", "abandoned"}
+           \/ /\ status[e.node] = "out"
               /\ Check
+           \/ /\ DropAttempt(e.node)
+              /\ Owe
            \/ /\ StartOver(e.node)
-              /\ Owe("none")
-      [] e.ev = "kill" -> Kill(e.node) /\ Owe("none")
-      [] e.ev = "silence" -> Silence(e.node) /\ Owe("none")
-      [] e.ev = "heard" -> Resume(e.node) /\ Owe("none")
+              /\ Owe
+      [] e.ev = "kill" -> Kill(e.node) /\ Owe
+      [] e.ev = "silence" -> Silence(e.node) /\ Owe
+      [] e.ev = "heard" -> Resume(e.node) /\ Owe
       [] e.ev = "end" ->
            /\ \A n \in Nodes : owed[n] = <<>>
            /\ PlayedOut
@@ -245,7 +252,7 @@ EvictAhead ==
     /\ \E n \in Nodes : n \notin Trace[pos].members /\ Evict(n)
     /\ Trace[pos].members \subseteq members'
     /\ Trace[pos].members /= members'
-    /\ Owe("none")
+    /\ Owe
     /\ UNCHANGED pos
 
 CopiesOn == TLCEval([n \in Nodes |->
@@ -265,6 +272,7 @@ Payable(n) ==
 TraceNext ==
     /\ Silent \/ SilentPass \/ RefusedPass \/ Named \/ EvictAhead
     /\ Tombstones
+    /\ Refusals
     /\ Counted
     /\ \A n \in Nodes : Len(owed'[n]) > Len(owed[n]) => Payable(n)
 
