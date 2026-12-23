@@ -12,7 +12,7 @@
 (*   copy     node's copy of the key changed to val (Absent when gone)    *)
 (*            with the dead-copy mark marked.                             *)
 (*   routed   node served a write and forwarded it to forwards and        *)
-(*            mirrored it to mirrors: they must be fwd and mirror. The    *)
+(*            mirrored it to mirrors: they must be fwd and Mirrors. The   *)
 (*            model closes a window in a step the trace does not name, so *)
 (*            a window missing here is explained by an early close; one   *)
 (*            the model has closed is not.                                *)
@@ -139,7 +139,7 @@ RefusedPass ==
 DeleteRelayedTo(m) ==
     \/ \E n \in legs \ legs' :
          /\ cur.kind = "del" /\ fwd[n] /= None
-         /\ m \in {fwd[n]} \cup mirror[fwd[n]]
+         /\ m \in {fwd[n]} \cup Mirrors(fwd[n])
     \/ \E n \in Nodes :
          /\ mq[n] /= <<>> /\ mq'[n] = Tail(mq[n])
          /\ Head(mq[n]).val = Absent /\ m \in Head(mq[n]).to
@@ -177,7 +177,7 @@ Explain(e) ==
               /\ Owe(e.node)
       [] e.ev = "routed" ->
            /\ {fwd[e.node]} \ {None} = e.forwards
-           /\ mirror[e.node] = e.mirrors
+           /\ Mirrors(e.node) = e.mirrors
            /\ Check
       [] e.ev = "adopted" ->
            \/ /\ Adopt(e.node)

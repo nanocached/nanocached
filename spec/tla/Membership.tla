@@ -339,6 +339,11 @@ StartOp(kind) ==
                    joiner, ring, xfer, cview, leftover, revived,
                    changes, untimed, overlapped>>
 
+(* The promoted owners node n mirrors a write to: those that still own    *)
+(* the key by the members it has adopted, as a join inside the window can *)
+(* displace one (rereplication_targets_for_hashed).                       *)
+Mirrors(n) == mirror[n] \cap Owners(view[n])
+
 (* A served leg is applied, forwarded to a joiner and mirrored to the     *)
 (* owners a pass promoted; both go in unconditionally, and a forward that *)
 (* changes something on a node with a mirror open is relayed through it.  *)
@@ -351,11 +356,11 @@ ApplyLeg(n) ==
          ELSE IF Serves(n)
            THEN LET forwards == {fwd[n]} \ {None}
                     relays   == {f \in forwards : store[f] /= Result(cur)}
-                    direct   == IF STEPWISE THEN {} ELSE mirror[n]
+                    direct   == IF STEPWISE THEN {} ELSE Mirrors(n)
                     copies   == forwards \cup direct
-                                \cup UNION {mirror[f] : f \in relays}
+                                \cup UNION {Mirrors(f) : f \in relays}
                     written  == {n} \cup {m \in copies : alive[m]}
-                    later    == {m \in mirror[n] : alive[m]}
+                    later    == {m \in Mirrors(n) : alive[m]}
                 IN
                 /\ mq' = IF STEPWISE /\ later /= {}
                           THEN [mq EXCEPT ![n] =
