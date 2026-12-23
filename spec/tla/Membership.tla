@@ -510,9 +510,9 @@ Promote ==
 (* STEPWISE: discovery sends its cancel (X) to the sources it still has  *)
 (* registered, not to one evicted, gone (the one whose eviction abandons *)
 (* the join) included; such a source goes on with its part of the join   *)
-(* until the joiner drops the attempt (DropAttempt) and its token        *)
-(* changes. A source it is sent to goes on until it arrives               *)
-(* (CancelLands).                                                         *)
+(* until its window closes (CloseCutOff) or the joiner drops the attempt *)
+(* and its token changes (DropAttempt). A source it is sent to goes on   *)
+(* until it arrives (CancelLands).                                        *)
 Told(s, gone) == s \in members /\ s /= gone
 
 CancelOwed(s) ==
@@ -826,6 +826,20 @@ DropAttempt(n) ==
                    swallowed, orphaned, leftover, revived, changes,
                    untimed, overlapped>>
 
+(* STEPWISE: a source discovery did not cancel stops forwarding to the    *)
+(* abandoned joiner on its own: its transfer fails, or its grace ends.    *)
+CloseCutOff(s) ==
+    /\ STEPWISE
+    /\ alive[s] /\ fwd[s] /= None /\ cancel[s] /= fwd[s]
+    /\ status[fwd[s]] = "abandoned"
+    /\ fwd' = [fwd EXCEPT ![s] = None]
+    /\ UNCHANGED <<cancel, listed, waking, due, broke, keep, sweep,
+                   mrecv, mq, stayed, members, evicted, alive, contact,
+                   status, view, store, marked, pass, mirror, joiner,
+                   ring, xfer, cview, ops, legs, sent, cur, final,
+                   swallowed, orphaned, leftover, revived, changes,
+                   untimed, overlapped>>
+
 (* STEPWISE: the ownership reclaim pass removes a copy of a key the node  *)
 (* owns neither by its own view, nor by the newest list it got, nor      *)
 (* by the published members.                                              *)
@@ -928,6 +942,7 @@ Next ==
                         \/ StartOver(n) \/ Reregister(n) \/ Sweep(n)
                         \/ GetM(n) \/ CancelLands(n)
                         \/ FlipView(n) \/ DropAttempt(n) \/ Reclaim(n)
+                        \/ CloseCutOff(n)
                         \/ OpenPass(n) \/ Wake(n)
                         \/ GetList(n, members)
     \/ \E n, t \in Nodes : PassSend(n, t) \/ MirrorLand(n, t)

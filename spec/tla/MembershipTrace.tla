@@ -12,10 +12,10 @@
 (*   copy     node's copy of the key changed to val (Absent when gone)    *)
 (*            with the dead-copy mark marked.                             *)
 (*   routed   node served a write and forwarded it to forwards and        *)
-(*            mirrored it to mirrors: they must be fwd and Mirrors. The   *)
-(*            model closes a window in a step the trace does not name, so *)
-(*            a window missing here is explained by an early close; one   *)
-(*            the model has closed is not.                                *)
+(*            mirrored it to mirrors: they must be fwd (or refused) and   *)
+(*            Mirrors. The model closes a window in a step the trace does *)
+(*            not name, so a window missing here is explained by an early *)
+(*            close; one the model has closed is not.                     *)
 (*   adopted  node adopted members from a heartbeat ack: Adopt, or        *)
 (*            nothing when its view is already those members and it has   *)
 (*            no join to confirm.                                         *)
@@ -60,6 +60,11 @@
 (* tracks them here, without the expiry: a pass's copy to such a node may *)
 (* land or be refused (RefusedPass).                                      *)
 (*                                                                        *)
+(* A source discovery did not cancel goes on naming the joiner in routed  *)
+(* after the joiner has dropped the attempt, though the joiner refuses    *)
+(* the forward. DropAttempt ends that forward, so refused keeps its       *)
+(* target here.                                                           *)
+(*                                                                        *)
 (* The configuration declares INVARIANT Unfinished: TLC reports it        *)
 (* violated when a behaviour explains the whole trace (accepted), and     *)
 (* finds no error when none does (the code diverged from the model).      *)
@@ -68,9 +73,9 @@ EXTENDS Membership, TLC
 
 CONSTANT Trace
 
-VARIABLES pos, owed, tomb, copies
+VARIABLES pos, owed, tomb, copies, refused
 
-traceVars == <<vars, pos, owed, tomb, copies>>
+traceVars == <<vars, pos, owed, tomb, copies, refused>>
 
 Changed(n) == store'[n] /= store[n] \/ marked'[n] /= marked[n]
 
@@ -83,7 +88,7 @@ Owe ==
 Unnamed ==
     \/ \E n \in Nodes : ApplyLeg(n) \/ CloseForward(n) \/ CloseMirror(n)
     \/ \E s \in Nodes : Transfer(s) \/ Sweep(s) \/ GetM(s)
-                       \/ FlipView(s) \/ Reclaim(s)
+                       \/ FlipView(s) \/ Reclaim(s) \/ CloseCutOff(s)
                        \/ OpenPass(s) \/ Wake(s) \/ CancelLands(s)
     \/ \E s, t \in Nodes : MirrorLand(s, t)
     \/ Refresh
@@ -99,6 +104,7 @@ TraceInit ==
     /\ owed = [n \in Nodes |-> <<>>]
     /\ tomb = [n \in Nodes |-> FALSE]
     /\ copies = [n \in Nodes |-> 0]
+    /\ refused = [n \in Nodes |-> None]
     /\ TLCSet(1, 1)
 
 Silent ==
@@ -146,6 +152,14 @@ Tombstones ==
     tomb' = [m \in Nodes |->
                status'[m] /= "out" /\ (tomb[m] \/ DeleteRelayedTo(m))]
 
+Refusals ==
+    refused' = [s \in Nodes |->
+                  IF fwd'[s] /= None THEN None
+                  ELSE IF fwd[s] /= None /\ status[fwd[s]] = "abandoned"
+                          /\ status'[fwd[s]] = "out"
+                    THEN fwd[s]
+                    ELSE refused[s]]
+
 PlayedOut ==
     /\ legs = {} /\ joiner = None /\ mrecv = {}
     /\ \A n \in members :
@@ -170,7 +184,8 @@ Explain(e) ==
            /\ owed' = [owed EXCEPT ![e.node] = Tail(@)]
            /\ UNCHANGED vars
       [] e.ev = "routed" ->
-           /\ {fwd[e.node]} \ {None} = e.forwards
+           /\ \/ {fwd[e.node]} \ {None} = e.forwards
+              \/ fwd[e.node] = None /\ {refused[e.node]} = e.forwards
            /\ Mirrors(e.node) = e.mirrors
            /\ Check
       [] e.ev = "adopted" ->
@@ -257,6 +272,7 @@ Payable(n) ==
 TraceNext ==
     /\ Silent \/ SilentPass \/ RefusedPass \/ Named \/ EvictAhead
     /\ Tombstones
+    /\ Refusals
     /\ Counted
     /\ \A n \in Nodes : Len(owed'[n]) > Len(owed[n]) => Payable(n)
 
