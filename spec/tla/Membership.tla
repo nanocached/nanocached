@@ -365,8 +365,9 @@ ApplyLeg(n) ==
                 /\ store' = [m \in Nodes |->
                                IF m \in written THEN Result(cur) ELSE store[m]]
                 /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin written]
-                /\ marked' = [marked EXCEPT ![n] = FALSE]
-                /\ leftover' = [leftover EXCEPT ![n] = @ \/ marked[n]]
+                /\ marked' = [m \in Nodes |-> marked[m] /\ m \notin written]
+                /\ leftover' = [m \in Nodes |->
+                                  leftover[m] \/ (m \in written /\ marked[m])]
                 /\ legs' = legs \ {n}
                 /\ orphaned' = (orphaned \/ n \notin members)
                 /\ UNCHANGED <<cview, sent, swallowed>>
@@ -854,12 +855,15 @@ MirrorLand(n) ==
            to == {t \in h.to : alive[t]}
        IN /\ store' = [m \in Nodes |-> IF m \in to THEN h.val ELSE store[m]]
           /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin to]
+          /\ marked' = [m \in Nodes |-> marked[m] /\ m \notin to]
+          /\ leftover' = [m \in Nodes |->
+                            leftover[m] \/ (m \in to /\ marked[m])]
     /\ mq' = [mq EXCEPT ![n] = Tail(@)]
     /\ UNCHANGED <<cancel, listed, waking, due, broke, keep, members,
-                   evicted, alive, contact, status, view, marked, fwd,
-                   pass, mirror, joiner, ring, xfer, cview, ops, legs,
-                   sent, cur, final, swallowed, orphaned, leftover,
-                   changes, untimed, overlapped, sweep, mrecv, stayed>>
+                   evicted, alive, contact, status, view, fwd, pass,
+                   mirror, joiner, ring, xfer, cview, ops, legs, sent,
+                   cur, final, swallowed, orphaned, changes, untimed,
+                   overlapped, sweep, mrecv, stayed>>
 
 (* STEPWISE: the run of node n's pass opens the mirror window to the     *)
 (* owners it promoted and starts sending.                                 *)
