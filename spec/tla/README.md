@@ -66,7 +66,9 @@ that every owner ends with the last value, as a run can lose copies in ways
 `docs/architecture.html` accepts. The trace checks turn on three flags the
 model checking configurations keep off: `STEPWISE` takes apart steps the code
 takes apart (a source starting to forward once the migrate request reaches it,
-and going on until the cancel of an abandoned join does, an abandoned joiner
+and going on until the cancel of an abandoned join does, a forward to a joiner
+replaced by a newer one or lost when the join is cancelled or the joiner
+evicted, an abandoned joiner
 clearing its cache before it asks to join again, dead copies swept after the
 confirmation, a pass opening its mirror window when its run starts,
 a node back from a silence in contact once its next heartbeat reaches
