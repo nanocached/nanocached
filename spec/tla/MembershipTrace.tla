@@ -85,9 +85,10 @@ Owe(paid) ==
 
 Unnamed ==
     \/ \E n \in Nodes : ApplyLeg(n) \/ CloseForward(n) \/ CloseMirror(n)
-    \/ \E s \in Nodes : Transfer(s) \/ Sweep(s) \/ GetM(s) \/ MirrorLand(s)
+    \/ \E s \in Nodes : Transfer(s) \/ Sweep(s) \/ GetM(s)
                        \/ FlipView(s) \/ DropAttempt(s) \/ Reclaim(s)
                        \/ OpenPass(s) \/ Wake(s) \/ CancelLands(s)
+    \/ \E s, t \in Nodes : MirrorLand(s, t)
     \/ Refresh
 
 Check == UNCHANGED <<vars, owed>>
@@ -141,8 +142,8 @@ DeleteRelayedTo(m) ==
          /\ cur.kind = "del" /\ fwd[n] /= None
          /\ m \in {fwd[n]} \cup Mirrors(fwd[n])
     \/ \E n \in Nodes :
-         /\ mq[n] /= <<>> /\ mq'[n] = Tail(mq[n])
-         /\ Head(mq[n]).val = Absent /\ m \in Head(mq[n]).to
+         /\ mq[n][m] /= <<>> /\ Head(mq[n][m]) = Absent
+         /\ MirrorLand(n, m)
 
 Tombstones ==
     tomb' = [m \in Nodes |->
@@ -152,7 +153,8 @@ PlayedOut ==
     /\ legs = {} /\ joiner = None /\ mrecv = {}
     /\ \A n \in members :
          /\ alive[n] /\ contact[n] /\ view[n] = members
-         /\ pass[n] = {} /\ due[n] = {} /\ mq[n] = <<>> /\ ~sweep[n]
+         /\ pass[n] = {} /\ due[n] = {} /\ ~sweep[n]
+         /\ \A t \in Nodes : mq[n][t] = <<>>
          /\ cancel[n] = None
 
 Explain(e) ==
