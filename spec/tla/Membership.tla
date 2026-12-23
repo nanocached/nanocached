@@ -342,7 +342,7 @@ StartOp(kind) ==
 (* The promoted owners node n mirrors a write to: those that still own    *)
 (* the key by the members it has adopted, as a join inside the window can *)
 (* displace one (rereplication_targets_for_hashed).                       *)
-Mirrors(n) == mirror[n] \cap Owners(view[n])
+Mirrors(n) == {m \in mirror[n] : m \in Owners(view[n])}
 
 (* A served leg is applied, forwarded to a joiner and mirrored to the     *)
 (* owners a pass promoted; both go in unconditionally, and a forward that *)
