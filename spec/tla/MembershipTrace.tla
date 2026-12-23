@@ -136,13 +136,13 @@ RefusedPass ==
          /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
     /\ UNCHANGED <<pos, owed, cancel, listed, waking, due, broke, keep, sweep,
                    mrecv, mq, stayed, members, evicted, alive, contact,
-                   status, view, store, marked, fwd, mirror, joiner, ring,
-                   xfer, cview, ops, legs, sent, cur, final, swallowed,
+                   status, view, store, marked, fwd, unsent, mirror, joiner,
+                   ring, xfer, cview, ops, legs, sent, cur, final, swallowed,
                    orphaned, leftover, revived, changes, untimed, overlapped>>
 
 DeleteRelayedTo(m) ==
     \/ \E n \in legs \ legs' :
-         /\ cur.kind = "del" /\ fwd[n] /= None
+         /\ cur.kind = "del" /\ fwd[n] /= None /\ ~unsent'[n]
          /\ m \in {fwd[n]} \cup Mirrors(fwd[n])
     \/ \E n \in Nodes :
          /\ mq[n][m] /= <<>> /\ Head(mq[n][m]) = Absent
@@ -166,7 +166,7 @@ PlayedOut ==
          /\ alive[n] /\ contact[n] /\ view[n] = members
          /\ pass[n] = {} /\ due[n] = {} /\ ~sweep[n]
          /\ \A t \in Nodes : mq[n][t] = <<>>
-         /\ cancel[n] = None
+         /\ cancel[n] = None /\ Delivered(n)
 
 Explain(e) ==
     CASE e.ev = "write" ->
