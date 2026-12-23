@@ -17,7 +17,8 @@
 (*   StartJoin     discovery's migrate request: every old owner the key   *)
 (*                 moves away from starts forwarding to the joiner. A     *)
 (*                 joiner whose earlier attempt was abandoned clears its  *)
-(*                 cache first (CLEAR_ON_REJOIN).                          *)
+(*                 cache first (CLEAR_ON_REJOIN). A member registered     *)
+(*                 while the join runs becomes a source too (Register).   *)
 (*   Transfer      run_migration: a put-if-absent copy from one source;   *)
 (*                 a displaced source marks its copy dead, and the source *)
 (*                 takes the members with the joiner as its own view.     *)
@@ -155,7 +156,8 @@ VARIABLES
     pass,     \* [Nodes -> SUBSET Nodes]: re-replication sends to make
     mirror,   \* [Nodes -> SUBSET Nodes]: promoted owners it mirrors to
     joiner,   \* the join in progress, or None
-    ring,     \* the members when it started
+    ring,     \* the members when it started; one registered since is only in
+              \* members, which loses none while the join runs
     xfer,     \* sources that have not sent their copy yet
     cview,    \* the client's node list
     ops, legs, sent, cur, final,
@@ -235,6 +237,12 @@ PassStarts(n, passes, promoted) ==
            /\ mirror' = IF passes THEN [mirror EXCEPT ![n] = @ \cup promoted]
                                   ELSE mirror
            /\ UNCHANGED due
+
+(* The members before and after the join in progress, as member s has     *)
+(* them (migration_rings): those the join started with, and s itself,     *)
+(* which discovery may have registered since (hand_off_from_late_member). *)
+Before(s) == ring \cup {s}
+After(s)  == Before(s) \cup {joiner}
 
 (* Every member in contact has adopted the published members: heartbeats *)
 (* come every 5 s, an eviction takes a 15 s silence.                      *)
@@ -465,11 +473,11 @@ Transfer(s) ==
          /\ revived' = IF lands THEN [revived EXCEPT ![joiner] = revived[s]]
                                 ELSE revived
     /\ marked' = [marked EXCEPT ![s] =
-                    store[s] /= Absent /\ s \notin Owners(ring \cup {joiner})]
-    /\ view' = [view EXCEPT ![s] = ring \cup {joiner}]
+                    store[s] /= Absent /\ s \notin Owners(After(s))]
+    /\ view' = [view EXCEPT ![s] = After(s)]
     /\ xfer' = xfer \ {s}
     /\ LET old       == view[s]
-           new       == ring \cup {joiner}
+           new       == After(s)
            survivors == Owners(old) \cap new
            passes    == FLIP_PASS /\ old \ new /= {}
                         /\ s \in survivors /\ s = First(survivors)
@@ -487,12 +495,12 @@ Transfer(s) ==
 FlipView(n) ==
     /\ FLIP_PASS
     /\ joiner /= None
-    /\ n \in ring /\ n \notin xfer /\ n \notin mrecv /\ cancel[n] = None
+    /\ n \in members /\ n \notin xfer /\ n \notin mrecv /\ cancel[n] = None
     /\ alive[n] /\ status[n] = "member"
-    /\ view[n] /= ring \cup {joiner}
-    /\ view' = [view EXCEPT ![n] = ring \cup {joiner}]
+    /\ view[n] /= After(n)
+    /\ view' = [view EXCEPT ![n] = After(n)]
     /\ LET old       == view[n]
-           new       == ring \cup {joiner}
+           new       == After(n)
            survivors == Owners(old) \cap new
            passes    == old \ new /= {} /\ n \in survivors
                         /\ n = First(survivors)
@@ -529,7 +537,7 @@ Promote ==
 Told(s, gone) == s \in members /\ s /= gone
 
 CancelOwed(s) ==
-    fwd[s] = joiner \/ (s \in ring /\ view[s] = ring \cup {joiner})
+    fwd[s] = joiner \/ (s \in members /\ view[s] = After(s))
 
 AbandonEffects(gone) ==
     /\ status' = [status EXCEPT ![joiner] = "abandoned"]
@@ -545,8 +553,8 @@ AbandonEffects(gone) ==
               /\ fwd' = [s \in Nodes |->
                           IF fwd[s] = joiner THEN None ELSE fwd[s]]
               /\ view' = [s \in Nodes |->
-                           IF s \in ring /\ view[s] = ring \cup {joiner}
-                             THEN ring ELSE view[s]]
+                           IF s \in members /\ view[s] = After(s)
+                             THEN Before(s) ELSE view[s]]
               /\ UNCHANGED <<cancel, unsent>>
     /\ joiner' = None
     /\ ring' = {}
@@ -649,7 +657,7 @@ PassLands(n, t) ==
 
 JoinTook(t) ==
     /\ joiner /= None /\ fwd[t] = joiner
-    /\ t \notin Owners(ring \cup {joiner})
+    /\ t \notin Owners(After(t))
 
 PassSend(n, t) ==
     /\ t \in pass[n]
@@ -733,7 +741,8 @@ Kill(n) ==
                    pass, mirror, joiner, ring, xfer, cview, ops, legs, sent,
                    cur, final, swallowed, orphaned, leftover, revived>>
 
-(* An eviction of one of the join's sources abandons the join.            *)
+(* An eviction during a join abandons it, that of a member registered     *)
+(* since it started included.                                             *)
 Evict(n) ==
     /\ untimed' = (untimed \/ ~Landed \/ ~Adopted)
     /\ n \in members
@@ -743,7 +752,7 @@ Evict(n) ==
     /\ stayed' = [m \in Nodes |->
                    IF m = n THEN members \ {n} ELSE stayed[m] \ {n}]
     /\ broke' = [broke EXCEPT ![n] = {m \in members \ {n} : ~contact[m]}]
-    /\ IF joiner /= None /\ n \in ring
+    /\ IF joiner /= None
          THEN AbandonEffects(n)
          ELSE UNCHANGED <<cancel, status, marked, leftover, fwd, unsent, view,
                           joiner, ring, xfer, mrecv>>
@@ -777,6 +786,20 @@ Reregisters(n) ==
     /\ REREGISTER /\ EvictedMember(n)
     /\ \A m \in stayed[n] : ~contact[m] \/ m \in broke[n]
 
+(* A member registered while a join runs is sent the join's migrate       *)
+(* request too, and is a source of it if it owned the key beside the      *)
+(* members the join started with.                                         *)
+Register(n) ==
+    /\ members' = members \cup {n}
+    /\ evicted' = evicted \ {n}
+    /\ LET sources == IF /\ joiner /= None
+                         /\ n \in Owners(Before(n)) /\ joiner \in Owners(After(n))
+                        THEN {n} ELSE {}
+       IN /\ xfer' = xfer \cup sources
+          /\ mrecv' = IF STEPWISE THEN mrecv \cup sources ELSE mrecv
+          /\ fwd' = [s \in Nodes |->
+                      IF s \in sources /\ ~STEPWISE THEN joiner ELSE fwd[s]]
+
 Resume(n) ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ alive[n] /\ ~contact[n] /\ ~waking[n]
@@ -786,19 +809,18 @@ Resume(n) ==
          ELSE /\ contact' = [contact EXCEPT ![n] = TRUE]
               /\ UNCHANGED waking
     /\ IF Reregisters(n) /\ ~STEPWISE
-         THEN /\ members' = members \cup {n}
-              /\ evicted' = evicted \ {n}
-              /\ UNCHANGED <<due, status, store, view, marked, leftover, fwd,
+         THEN /\ Register(n)
+              /\ UNCHANGED <<due, status, store, view, marked, leftover,
                              unsent, pass, mirror, mq, sweep, listed, cancel>>
-         ELSE /\ UNCHANGED <<members, evicted>>
+         ELSE /\ UNCHANGED <<members, evicted, xfer, mrecv>>
               /\ IF EvictedMember(n) /\ ~STEPWISE
                    THEN StartOverEffects(n)
                    ELSE UNCHANGED <<due, status, store, view, marked,
                                     leftover, fwd, unsent, pass, mirror, mq,
                                     sweep, listed, cancel>>
-    /\ UNCHANGED <<broke, keep, alive, joiner, ring, xfer, cview, ops, legs,
+    /\ UNCHANGED <<broke, keep, alive, joiner, ring, cview, ops, legs,
                    sent, cur, final, swallowed, orphaned, revived, changes,
-                   overlapped, mrecv, stayed>>
+                   overlapped, stayed>>
 
 (* STEPWISE: the next announce of an evicted node heard again reaches     *)
 (* discovery, which registers it as it is.                                *)
@@ -807,13 +829,12 @@ Reregister(n) ==
     /\ untimed' = (untimed \/ ~Landed)
     /\ alive[n] /\ contact[n]
     /\ Reregisters(n)
-    /\ members' = members \cup {n}
-    /\ evicted' = evicted \ {n}
+    /\ Register(n)
     /\ UNCHANGED <<cancel, listed, waking, due, broke, keep, alive, contact,
-                   status, view, store, marked, fwd, unsent, pass, mirror,
-                   joiner, ring, xfer, cview, ops, legs, sent, cur, final,
+                   status, view, store, marked, unsent, pass, mirror,
+                   joiner, ring, cview, ops, legs, sent, cur, final,
                    swallowed, orphaned, leftover, revived, changes,
-                   overlapped, sweep, mrecv, mq, stayed>>
+                   overlapped, sweep, mq, stayed>>
 
 (* STEPWISE: discovery's G reaches an evicted node heard again.           *)
 StartOver(n) ==
@@ -904,7 +925,7 @@ GetM(s) ==
     /\ Delivered(s)
     /\ fwd' = [fwd EXCEPT ![s] = joiner]
     /\ unsent' = [unsent EXCEPT ![s] = FALSE]
-    /\ keep' = [keep EXCEPT ![s] = Cardinality(ring) < R]
+    /\ keep' = [keep EXCEPT ![s] = Cardinality(Before(s)) < R]
     /\ mrecv' = mrecv \ {s}
     /\ UNCHANGED <<cancel, listed, waking, due, broke, members, evicted,
                    alive, contact, status, view, store, marked, pass,
