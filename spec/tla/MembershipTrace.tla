@@ -142,7 +142,7 @@ DeleteRelayedTo(m) ==
          /\ cur.kind = "del" /\ fwd[n] /= None
          /\ m \in {fwd[n]} \cup Mirrors(fwd[n])
     \/ \E n \in Nodes :
-         /\ mq[n][m] /= <<>> /\ Head(mq[n][m]) = Absent
+         /\ mq[n][m] /= <<>> /\ Head(mq[n][m]).val = Absent
          /\ MirrorLand(n, m)
 
 Tombstones ==

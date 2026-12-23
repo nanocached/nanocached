@@ -169,8 +169,9 @@ VARIABLES
     sweep,    \* [Nodes -> BOOLEAN]: STEPWISE, a confirmed join released the
               \* node's dead copy to the sweep
     mrecv,    \* STEPWISE: sources the join's migrate request has not reached
-    mq,       \* [Nodes -> [Nodes -> Seq]]: STEPWISE, the values a node has
-              \* queued to mirror to each target
+    mq,       \* [Nodes -> [Nodes -> Seq]]: STEPWISE, the writes a node has
+              \* queued to mirror to each target: val, and whether a mirror
+              \* window opened since has replaced the one it came through
     stayed,   \* [Nodes -> SUBSET Nodes]: REREGISTER, the members at the
               \* node's eviction and not evicted since
     broke,    \* [Nodes -> SUBSET Nodes]: REREGISTER, those of them that were
@@ -209,12 +210,17 @@ DropTarget(q, n) ==
        IF m = n THEN [t \in Nodes |-> <<>>] ELSE [q[m] EXCEPT ![n] = <<>>]]
 
 (* A node sends a target one write at a time, and a newer one replaces a  *)
-(* write still waiting (TargetQueue::push). Only the first in the queue   *)
-(* can have left; sending says whether it has.                            *)
-Queue(q, val, sending) ==
-    IF q = <<>> \/ (Len(q) = 1 /\ sending)
-      THEN Append(q, val)
-      ELSE [q EXCEPT ![Len(q)] = val]
+(* write still waiting (TargetQueue::push). Each mirror window has its    *)
+(* own connection, and so its own queue.                                  *)
+Waiting(q) == q /= <<>> /\ ~q[Len(q)].replaced
+
+(* Only the first write of a window can have left while it is the last.   *)
+MayHaveLeft(q) == Waiting(q) /\ (Len(q) = 1 \/ q[Len(q) - 1].replaced)
+
+Queue(q, val, left) ==
+    IF Waiting(q) /\ ~left
+      THEN [q EXCEPT ![Len(q)].val = val]
+      ELSE Append(q, [val |-> val, replaced |-> FALSE])
 
 (* A pass starts for the owners a ring change promoted. With STEPWISE its *)
 (* run opens the mirror window and sends later (OpenPass), as the code's  *)
@@ -373,12 +379,11 @@ ApplyLeg(n) ==
                     later    == IF STEPWISE THEN {m \in Mirrors(n) : alive[m]}
                                 ELSE {}
                 IN
-                /\ \E sending \in SUBSET {m \in later : Len(mq[n][m]) = 1} :
+                /\ \E left \in SUBSET {m \in later : MayHaveLeft(mq[n][m])} :
                      mq' = IF later = {} THEN mq
                            ELSE [mq EXCEPT ![n] = [m \in Nodes |->
                                    IF m \notin later THEN @[m]
-                                   ELSE Queue(@[m], Result(cur),
-                                              m \in sending)]]
+                                   ELSE Queue(@[m], Result(cur), m \in left)]]
                 /\ store' = [m \in Nodes |->
                                IF m \in written THEN Result(cur) ELSE store[m]]
                 /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin written]
@@ -869,7 +874,7 @@ MirrorLand(n, t) ==
     /\ STEPWISE
     /\ alive[n] /\ mq[n][t] /= <<>>
     /\ IF alive[t]
-         THEN /\ store' = [store EXCEPT ![t] = Head(mq[n][t])]
+         THEN /\ store' = [store EXCEPT ![t] = Head(mq[n][t]).val]
               /\ revived' = [revived EXCEPT ![t] = FALSE]
               /\ marked' = [marked EXCEPT ![t] = FALSE]
               /\ leftover' = [leftover EXCEPT ![t] = @ \/ marked[t]]
@@ -889,12 +894,13 @@ OpenPass(n) ==
     /\ pass' = [pass EXCEPT ![n] = @ \cup due[n]]
     /\ mirror' = [mirror EXCEPT ![n] = @ \cup due[n]]
     /\ due' = [due EXCEPT ![n] = {}]
+    /\ mq' = [mq EXCEPT ![n] = [t \in Nodes |->
+                [i \in 1..Len(@[t]) |-> [@[t][i] EXCEPT !.replaced = TRUE]]]]
     /\ UNCHANGED <<cancel, listed, waking, broke, keep, members,
                    evicted, alive, contact, status, view, store, marked,
                    fwd, joiner, ring, xfer, cview, ops, legs, sent, cur,
                    final, swallowed, orphaned, leftover, revived,
-                   changes, untimed, overlapped, sweep, mrecv, mq,
-                   stayed>>
+                   changes, untimed, overlapped, sweep, mrecv, stayed>>
 
 (* STEPWISE: the first heartbeat after a silence reaches discovery.      *)
 Wake(n) ==
