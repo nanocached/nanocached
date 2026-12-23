@@ -75,7 +75,8 @@ a node back from a silence in contact once its next heartbeat reaches
 discovery, an evicted node starting over once discovery's `G` reaches it, a
 node serving by the newest list it got from discovery even before it adopts
 it, the reclaim pass removing a copy), `REREGISTER` lets discovery register a
-node heard again after its eviction as it is when no member stayed in contact,
+node heard again after its eviction as it is when no member stayed in contact
+(during a join, the node hands off to the joiner too),
 and `FLIP_PASS` runs a re-replication pass when a join's transfer moves a
 source to a ring without a member discovery dropped.
 

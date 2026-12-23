@@ -653,6 +653,60 @@ async fn lost_forwards() -> Recording {
     c.stop()
 }
 
+async fn join_with_a_late_source() -> Cluster {
+    let names = ["node-a", "node-b", "node-j"];
+    let mut c = Cluster::new(&names, "l", |after| !after.contains(&"node-b".to_string())).await;
+    c.start("node-a");
+    run_for(Duration::from_secs(20)).await;
+    c.start("node-b");
+    run_for(Duration::from_secs(25)).await;
+    run_until_members(c.dport, 2).await;
+    c.set_untraced("v1", &["node-a", "node-b"]).await;
+    run_for(Duration::from_secs(70)).await;
+    c.events.step(Step::Start);
+    c.silence("node-a");
+    c.silence("node-b");
+    run_until_members(c.dport, 0).await;
+    c.hear("node-a");
+    run_until_members(c.dport, 1).await;
+    c.node("node-a").gates.transfer.hold();
+    c.start("node-j");
+    run_until_recorded(&c, |e| {
+        matches!(e, Event::Discovery(discovery::Observed::JoinStarted { joiner }) if joiner == "node-j")
+    })
+    .await;
+    c.hear("node-b");
+    run_until_recorded(
+        &c,
+        |e| matches!(e, Event::Node(node, Observed::Copy { marked: true, .. }) if node == "node-b"),
+    )
+    .await;
+    c
+}
+
+async fn late_source_promoted() -> Recording {
+    let mut c = join_with_a_late_source().await;
+    c.write(false, "v2", &["node-a", "node-b"]).await;
+    run_for(Duration::from_secs(1)).await;
+    c.node("node-a").gates.transfer.release();
+    run_until_members(c.dport, 3).await;
+    run_for(Duration::from_secs(30)).await;
+    c.stop()
+}
+
+async fn late_source_of_an_abandoned_join() -> Recording {
+    let c = join_with_a_late_source().await;
+    run_for(Duration::from_secs(50)).await;
+    run_until_recorded(&c, |e| {
+        matches!(e, Event::Discovery(discovery::Observed::CancelAcknowledged { source, .. }) if source == "node-b")
+    })
+    .await;
+    c.node("node-a").gates.transfer.release();
+    run_until_members(c.dport, 3).await;
+    run_for(Duration::from_secs(30)).await;
+    c.stop()
+}
+
 async fn superseded_generation() -> Recording {
     let mut c = Cluster::new(&["node-a", "node-b", "node-c", "node-j"], "g", |_| true).await;
     c.key = (0..)
@@ -714,6 +768,24 @@ async fn a_join_superseded_by_its_next_generation_conforms_to_the_membership_mod
     let recording = superseded_generation().await;
     drop(spin);
     assert_explained("superseded-generation", &tla_trace(&recording));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+async fn a_member_registered_during_a_join_conforms_to_the_membership_model() {
+    let spin = spin();
+    let recording = late_source_promoted().await;
+    drop(spin);
+    assert_explained("late-source", &tla_trace(&recording));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+async fn a_member_registered_during_an_abandoned_join_conforms_to_the_membership_model() {
+    let spin = spin();
+    let recording = late_source_of_an_abandoned_join().await;
+    drop(spin);
+    assert_explained("late-source-abandoned", &tla_trace(&recording));
 }
 
 async fn pass_after_eviction() -> Recording {
