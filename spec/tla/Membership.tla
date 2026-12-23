@@ -169,7 +169,8 @@ VARIABLES
     sweep,    \* [Nodes -> BOOLEAN]: STEPWISE, a confirmed join released the
               \* node's dead copy to the sweep
     mrecv,    \* STEPWISE: sources the join's migrate request has not reached
-    mq,       \* [Nodes -> Seq]: STEPWISE, mirrored writes on their way
+    mq,       \* [Nodes -> [Nodes -> Seq]]: STEPWISE, the values a node has
+              \* queued to mirror to each target
     stayed,   \* [Nodes -> SUBSET Nodes]: REREGISTER, the members at the
               \* node's eviction and not evicted since
     broke,    \* [Nodes -> SUBSET Nodes]: REREGISTER, those of them that were
@@ -205,8 +206,15 @@ Retoken(targets, n) ==
 (* refused, and what it had queued is gone.                               *)
 DropTarget(q, n) ==
     [m \in Nodes |->
-       IF m = n THEN <<>>
-       ELSE [i \in 1..Len(q[m]) |-> [q[m][i] EXCEPT !.to = @ \ {n}]]]
+       IF m = n THEN [t \in Nodes |-> <<>>] ELSE [q[m] EXCEPT ![n] = <<>>]]
+
+(* A node sends a target one write at a time, and a newer one replaces a  *)
+(* write still waiting (TargetQueue::push). Only the first in the queue   *)
+(* can have left; sending says whether it has.                            *)
+Queue(q, val, sending) ==
+    IF q = <<>> \/ (Len(q) = 1 /\ sending)
+      THEN Append(q, val)
+      ELSE [q EXCEPT ![Len(q)] = val]
 
 (* A pass starts for the owners a ring change promoted. With STEPWISE its *)
 (* run opens the mirror window and sends later (OpenPass), as the code's  *)
@@ -236,7 +244,8 @@ Settled ==
          /\ contact[n]
          /\ status[n] = "member" => view[n] = members
          /\ pass[n] = {} /\ mirror[n] = {} /\ fwd[n] = None /\ due[n] = {}
-         /\ mq[n] = <<>> /\ ~sweep[n] /\ cancel[n] = None
+         /\ \A t \in Nodes : mq[n][t] = <<>>
+         /\ ~sweep[n] /\ cancel[n] = None
     /\ mrecv = {}
 
 Result(op) == IF op.kind = "set" THEN op.val ELSE Absent
@@ -288,7 +297,8 @@ Init ==
     /\ untimed = FALSE /\ overlapped = FALSE
     /\ changes = 0
     /\ sweep = [n \in Nodes |-> FALSE] /\ mrecv = {}
-    /\ mq = [n \in Nodes |-> <<>>] /\ stayed = [n \in Nodes |-> {}]
+    /\ mq = [n \in Nodes |-> [t \in Nodes |-> <<>>]]
+    /\ stayed = [n \in Nodes |-> {}]
     /\ keep = [n \in Nodes |-> FALSE] /\ broke = [n \in Nodes |-> {}]
     /\ due = [n \in Nodes |-> {}] /\ waking = [n \in Nodes |-> FALSE]
     /\ listed = [n \in Nodes |-> STEPWISE /\ n \in Owners(Members0)]
@@ -360,13 +370,15 @@ ApplyLeg(n) ==
                     copies   == forwards \cup direct
                                 \cup UNION {Mirrors(f) : f \in relays}
                     written  == {n} \cup {m \in copies : alive[m]}
-                    later    == {m \in Mirrors(n) : alive[m]}
+                    later    == IF STEPWISE THEN {m \in Mirrors(n) : alive[m]}
+                                ELSE {}
                 IN
-                /\ mq' = IF STEPWISE /\ later /= {}
-                          THEN [mq EXCEPT ![n] =
-                                  Append(@, [to |-> later,
-                                             val |-> Result(cur)])]
-                          ELSE mq
+                /\ \E sending \in SUBSET {m \in later : Len(mq[n][m]) = 1} :
+                     mq' = IF later = {} THEN mq
+                           ELSE [mq EXCEPT ![n] = [m \in Nodes |->
+                                   IF m \notin later THEN @[m]
+                                   ELSE Queue(@[m], Result(cur),
+                                              m \in sending)]]
                 /\ store' = [m \in Nodes |->
                                IF m \in written THEN Result(cur) ELSE store[m]]
                 /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin written]
@@ -852,18 +864,17 @@ GetM(s) ==
                    cur, final, swallowed, orphaned, leftover, revived,
                    changes, untimed, overlapped, sweep, mq, stayed>>
 
-(* STEPWISE: node n's oldest mirrored write lands on its targets.         *)
-MirrorLand(n) ==
+(* STEPWISE: node n's oldest mirrored write to t lands.                   *)
+MirrorLand(n, t) ==
     /\ STEPWISE
-    /\ alive[n] /\ mq[n] /= <<>>
-    /\ LET h == Head(mq[n])
-           to == {t \in h.to : alive[t]}
-       IN /\ store' = [m \in Nodes |-> IF m \in to THEN h.val ELSE store[m]]
-          /\ revived' = [m \in Nodes |-> revived[m] /\ m \notin to]
-          /\ marked' = [m \in Nodes |-> marked[m] /\ m \notin to]
-          /\ leftover' = [m \in Nodes |->
-                            leftover[m] \/ (m \in to /\ marked[m])]
-    /\ mq' = [mq EXCEPT ![n] = Tail(@)]
+    /\ alive[n] /\ mq[n][t] /= <<>>
+    /\ IF alive[t]
+         THEN /\ store' = [store EXCEPT ![t] = Head(mq[n][t])]
+              /\ revived' = [revived EXCEPT ![t] = FALSE]
+              /\ marked' = [marked EXCEPT ![t] = FALSE]
+              /\ leftover' = [leftover EXCEPT ![t] = @ \/ marked[t]]
+         ELSE UNCHANGED <<store, revived, marked, leftover>>
+    /\ mq' = [mq EXCEPT ![n][t] = Tail(@)]
     /\ UNCHANGED <<cancel, listed, waking, due, broke, keep, members,
                    evicted, alive, contact, status, view, fwd, pass,
                    mirror, joiner, ring, xfer, cview, ops, legs, sent,
@@ -911,9 +922,9 @@ Next ==
                         \/ StartOver(n) \/ Reregister(n) \/ Sweep(n)
                         \/ GetM(n) \/ CancelLands(n)
                         \/ FlipView(n) \/ DropAttempt(n) \/ Reclaim(n)
-                        \/ MirrorLand(n) \/ OpenPass(n) \/ Wake(n)
+                        \/ OpenPass(n) \/ Wake(n)
                         \/ GetList(n, members)
-    \/ \E n, t \in Nodes : PassSend(n, t)
+    \/ \E n, t \in Nodes : PassSend(n, t) \/ MirrorLand(n, t)
 
 Spec == Init /\ [][Next]_vars
 
