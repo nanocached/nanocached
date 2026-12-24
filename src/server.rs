@@ -15564,9 +15564,10 @@ fn wrong_node(node_context: &NodeContext, key: &Key) -> bool {
 /// counter value, for as long as the stale client kept its ring. A `W`
 /// here sends the stale client to refresh and retry on the primary.
 ///
-/// The unconfirmed-join exception stays as it is: until discovery lists
-/// the joiner, clients cannot route to it, so the displaced node keeps
-/// serving exactly what `wrong_node` lets it serve.
+/// The unconfirmed-join exception applies only to a key this node was the
+/// primary of before the join: until discovery lists the joiner, clients
+/// cannot route to it, and still send that key here. A key this node was
+/// only a replica of has its primary elsewhere, join or not (issue #2515).
 ///
 /// Judged by the adopted ring, and by the newest published ring
 /// (`NodeContext::latest_published`) where that one makes this node the
@@ -15582,7 +15583,7 @@ fn not_the_primary(node_context: &NodeContext, key: &Key) -> bool {
     if wrong_node_hashed(node_context, key_hash) {
         return true;
     }
-    if serving_locally_for_unconfirmed_join(node_context, key_hash) {
+    if owned_before_unconfirmed_join(node_context, key_hash, 1) {
         return false;
     }
     let primary_under = |membership: &Membership| {
@@ -15705,6 +15706,17 @@ fn owns_under_latest_published(node_context: &NodeContext, key_hash: KeyHash) ->
 /// the joiner's place and must keep serving the key itself. A key the join
 /// did not take from this node is not its to serve (issue #2442).
 fn serving_locally_for_unconfirmed_join(node_context: &NodeContext, key_hash: KeyHash) -> bool {
+    owned_before_unconfirmed_join(node_context, key_hash, usize::MAX)
+}
+
+/// Whether the unconfirmed join took one of the key's first `owners` places
+/// (at most the replication factor) while this node held one of them before
+/// it: a joiner pushes the nodes ranked below it down by one.
+fn owned_before_unconfirmed_join(
+    node_context: &NodeContext,
+    key_hash: KeyHash,
+    owners: usize,
+) -> bool {
     let mut slot = node_context
         .active_migration
         .lock()
@@ -15714,16 +15726,15 @@ fn serving_locally_for_unconfirmed_join(node_context: &NodeContext, key_hash: Ke
         *slot = None;
     }
     slot.as_ref().is_some_and(|active| {
+        let owners = owners.min(active.replication);
         !active.confirmed
             && active.forwarding_open()
             && active
                 .after_ring
-                .is_owner_hashed(key_hash, &active.joining_name, active.replication)
-            && active.after_ring.is_owner_hashed(
-                key_hash,
-                &node_context.name,
-                active.replication + 1,
-            )
+                .is_owner_hashed(key_hash, &active.joining_name, owners)
+            && active
+                .after_ring
+                .is_owner_hashed(key_hash, &node_context.name, owners + 1)
     })
 }
 
@@ -36468,19 +36479,28 @@ mod tests {
     }
 
     #[test]
-    fn counters_and_cas_keep_serving_during_the_unconfirmed_join_window() {
-        // Until discovery lists the joiner, clients cannot route to it:
-        // the displaced node keeps serving `i`/`k`/`x` for the keys the
-        // joiner took, exactly as it keeps serving plain writes.
-        let (node_context, after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
-        let taken = (0..1000)
-            .map(|i| key(format!("key-{i}").as_bytes()))
-            .find(|k| {
-                !after_ring.is_owner(k, "ready-node", 2) && after_ring.is_owner(k, "joiner-0", 2)
-            })
-            .expect("some key moved to the joiner");
-        assert!(!wrong_node(&node_context, &taken));
-        assert!(!not_the_primary(&node_context, &taken));
+    fn counters_and_cas_stay_with_the_old_primary_during_the_unconfirmed_join_window() {
+        // Until discovery lists the joiner, clients cannot route to it: a
+        // plain write is accepted by both old owners of a key it took, and
+        // `i`/`k`/`x` by the old primary alone.
+        let (node_context, after_ring, before) = completed_unconfirmed_context(&[]);
+        let taken = |old_rank_is_primary: bool| {
+            (0..1000)
+                .map(|i| key(format!("key-{i}").as_bytes()))
+                .find(|k| {
+                    after_ring.is_owner(k, "joiner-0", 1)
+                        && before.ring.is_owner(k, "ready-node", 2)
+                        && before.ring.is_owner(k, "ready-node", 1) == old_rank_is_primary
+                })
+                .expect("some key moved to the joiner")
+        };
+        let was_primary = taken(true);
+        assert!(!wrong_node(&node_context, &was_primary));
+        assert!(!not_the_primary(&node_context, &was_primary));
+
+        let was_replica = taken(false);
+        assert!(!wrong_node(&node_context, &was_replica));
+        assert!(not_the_primary(&node_context, &was_replica));
     }
 
     #[test]

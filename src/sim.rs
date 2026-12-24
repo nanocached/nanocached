@@ -5995,3 +5995,108 @@ async fn a_write_queued_past_the_first_joiners_fence_reaches_the_second_one() {
         "{out:?}"
     );
 }
+
+#[derive(Debug)]
+struct CountersDuringJoinOutcome {
+    keys: usize,
+    incremented_on_a_replica: usize,
+    cas_won_on_primary_and_replica: usize,
+    refused_by_the_primary: usize,
+}
+
+async fn scenario_counters_during_a_join(join: bool) -> CountersDuringJoinOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let keys: Vec<String> = (0..200).map(|i| format!("cj{i}")).collect();
+    let (mut dp, mut pa, mut pb, mut pc, mut pd) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let c = pc.number;
+    let mut trio = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+    let before = HashRing::new(trio.names.to_vec());
+    let after = HashRing::new(
+        trio.names
+            .iter()
+            .cloned()
+            .chain(["node-d".to_string()])
+            .collect(),
+    );
+    let ports = [trio.a, trio.b, c];
+    let port_of = |name: &str| ports[trio.names.iter().position(|n| n == name).unwrap()];
+    for key in &keys {
+        let hashed = Key::unnamespaced(Bytes::from(key.clone()));
+        for owner in before.owners(&hashed, 2) {
+            assert_eq!(trio.client.set(port_of(owner), key, "0").await, "S");
+        }
+    }
+    for node in &trio.nodes {
+        node.gates.transfer.hold();
+    }
+    let joiner = join.then(|| start_node(&mut pd, trio.dport, Some("node-d")));
+    run_for(Duration::from_secs(1)).await;
+
+    let mut out = CountersDuringJoinOutcome {
+        keys: 0,
+        incremented_on_a_replica: 0,
+        cas_won_on_primary_and_replica: 0,
+        refused_by_the_primary: 0,
+    };
+    for key in &keys {
+        let hashed = Key::unnamespaced(Bytes::from(key.clone()));
+        if !after.owners(&hashed, 2).contains(&"node-d") {
+            continue;
+        }
+        let owners = before.owners(&hashed, 2);
+        let (primary, replica) = (port_of(owners[0]), port_of(owners[1]));
+        out.keys += 1;
+        let on_replica = trio.client.incr(replica, key, 1).await;
+        let on_primary = trio.client.incr(primary, key, 1).await;
+        out.incremented_on_a_replica += usize::from(on_replica.is_ok());
+        out.refused_by_the_primary += usize::from(on_primary != Ok(1));
+        let cas_on_replica = trio.client.cas(replica, key, "1", "10").await;
+        let cas_on_primary = trio.client.cas(primary, key, "1", "20").await;
+        out.cas_won_on_primary_and_replica +=
+            usize::from(cas_on_replica == "S" && cas_on_primary == "S");
+        out.refused_by_the_primary += usize::from(cas_on_primary != "S");
+    }
+    trio.disc.abort();
+    for node in trio.nodes.iter().chain(&joiner) {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn counters_and_cas_run_on_the_primary_alone_while_another_node_joins() {
+    let _spin = spin();
+    let out = scenario_counters_during_a_join(true).await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (
+            out.incremented_on_a_replica,
+            out.cas_won_on_primary_and_replica,
+            out.refused_by_the_primary
+        ),
+        (0, 0, 0),
+        "{out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn counters_and_cas_run_on_the_primary_alone_with_no_join_under_way() {
+    let _spin = spin();
+    let out = scenario_counters_during_a_join(false).await;
+    eprintln!("{out:?}");
+    assert!(out.keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.incremented_on_a_replica, out.refused_by_the_primary),
+        (0, 0),
+        "{out:?}"
+    );
+}

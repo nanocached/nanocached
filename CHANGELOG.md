@@ -108,6 +108,13 @@ with its language's adapters.
   not answer. `nanocached-discovery` counts a join's timeout from the last
   member's acceptance of the handoff, so that delay does not use it up. (#2515)
 
+- `nanocached-node`: while a node joins, a member that is only a replica of a
+  key no longer runs an increment or a compare-and-set on it. It did for every
+  key the joiner was taking from it, for as long as the handoff lasted, so a
+  client with an older node list and one with the current list could both
+  increment a counter to the same value, or both win the same compare-and-set.
+  It now answers `W`, which makes the client refresh its list. (#2515)
+
 - `nanocached-node`: after an abandoned join, an owner could serve a value
   older than the last write it had acknowledged, until the key's next write.
   A re-replication pass that had read the key before that write could deliver
