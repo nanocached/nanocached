@@ -197,13 +197,20 @@ The node list is re-fetched lazily when it is more than 30 seconds old. If a
 node answers that it no longer owns a key (its view of the cluster changed),
 the SDK refreshes the node list and retries that operation once. A refresh
 forced this way waits at least 200 ms after the previous refresh finished:
-while discovery still lists a node that has died, every operation routed to it
-fails, and without that floor each failure would open its own discovery
-connection. A caller that fails inside the window reuses the refresh that just
-finished, and callers waiting on a refresh that started before their failure
-share one follow-up refresh that starts when the window has passed. A discovery
-outage degrades only topology updates: existing connections keep serving
-traffic on the last-known node list.
+while discovery still lists a node that has died, every operation routed to
+it fails, and without that floor each failure would open its own discovery
+connection. A caller that fails inside the window reuses the refresh that
+just finished, and callers waiting on a refresh that started before their
+failure share one follow-up refresh that starts when the window has passed.
+A discovery outage degrades only topology updates: existing connections keep
+serving traffic on the last-known node list. The refresh of a list more than
+30 seconds old runs in the background: the operation that finds it starts it
+and goes on with the list it has, so a discovery server that does not answer
+delays no operation. Two kinds of operation wait for it: `clear`/`clearAll`,
+because a node missing from an old list would be left uncleared, and the
+ones that cannot be sent twice (`incr`/`decr`, the compare-and-set calls and
+a touch with TTL 0), because a list that has changed could leave their
+outcome unknown.
 
 A replica that answers `W` does not own the key by its own view of the
 membership, so the node list the write was routed by is out of date and an
@@ -345,12 +352,12 @@ const client = await NanocachedClient.connect({
 });
 ```
 
-Both the initial connect and every node-list refresh try the addresses in
-order, so losing any one discovery replica costs nothing. An address that
-is still warming up after a restart (it answers `B` while re-learning
-cluster membership) is skipped like an unreachable one; if *every* address
-is warming up, `connect()` rejects with `DiscoveryBusyError` — retry
-shortly.
+The initial connect tries the addresses in order, and a node-list refresh
+starts from the one that answered last, so losing any one discovery replica
+costs nothing. An address that is still warming up after a restart (it
+answers `B` while re-learning cluster membership) is skipped like an
+unreachable one; if *every* address is warming up, `connect()` rejects with
+`DiscoveryBusyError` — retry shortly.
 
 Addresses should point at discovery servers. If an address turns out to be
 a cache node, the client pins itself to that one server (a single node

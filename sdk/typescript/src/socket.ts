@@ -1,4 +1,5 @@
 import { connect as netConnect, type Socket } from "node:net";
+import { addAbortSignal } from "node:stream";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { ConnectionLostError } from "./connection.js";
 
@@ -26,6 +27,8 @@ export interface ConnectSocketOptions {
   /** Bound on the dial (and TLS handshake); defaults to
    * `CONNECT_DEADLINE_MS`. Exposed for tests. */
   connectDeadlineMs?: number;
+  /** Destroys the socket when aborted, at any point of its life. */
+  signal?: AbortSignal;
 }
 
 function ignoreSocketError(): void {}
@@ -91,6 +94,7 @@ export async function connectSocket(options: ConnectSocketOptions): Promise<Sock
     socket.setNoDelay(true);
 
     socket.once("error", onError);
+    if (options.signal !== undefined) addAbortSignal(options.signal, socket);
     socket.once(options.tls ? "secureConnect" : "connect", () => {
       clearTimeout(timer);
       socket.removeListener("error", onError);

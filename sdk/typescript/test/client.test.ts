@@ -10836,6 +10836,173 @@ describe("a read whose connection is lost in flight is resent once to the same o
   });
 });
 
+describe("a stale node list is refreshed in the background (issue #2518)", () => {
+  async function silentServer(port: number): Promise<{ accepted: () => number; close: () => Promise<void> }> {
+    const sockets: Socket[] = [];
+    const server = createServer((socket) => {
+      sockets.push(socket);
+      socket.on("error", () => {});
+    });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    return {
+      accepted: () => sockets.length,
+      close: () => {
+        for (const socket of sockets) socket.destroy();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  async function waitLonger(condition: () => boolean, what: string): Promise<void> {
+    const deadline = performance.now() + 8_000;
+    while (!condition()) {
+      assert.ok(performance.now() < deadline, `timed out waiting for ${what}`);
+      await delay(10);
+    }
+  }
+
+  const makeStale = (client: NanocachedClient): void => {
+    (client as any).lastNodeListFetch = Number.NEGATIVE_INFINITY;
+  };
+
+  it("a silent first discovery address does not stall operations", async () => {
+    const node = await startMockNode();
+    const roster = [{ name: "n1", address: node.address }];
+    const first = await startMockDiscovery(roster);
+    const second = await startMockDiscovery(roster);
+    const client = await NanocachedClient.connect({
+      addresses: [
+        { host: "127.0.0.1", port: first.port },
+        { host: "127.0.0.1", port: second.port },
+      ],
+    });
+    await first.close();
+    const silent = await silentServer(first.port);
+    try {
+      makeStale(client);
+      const started = performance.now();
+      await Promise.all(Array.from({ length: 50 }, () => client.get("k")));
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed < 1_000, `50 concurrent gets took ${elapsed} ms`);
+
+      await waitLonger(() => second.listCount() === 1, "the second address to be asked");
+      await waitFor(() => (client as any).nodeListRefresh === null, "the refresh to end");
+      assert.equal(silent.accepted(), 1);
+
+      makeStale(client);
+      await client.get("k");
+      await waitFor(() => second.listCount() === 2, "a refresh from the address that last answered");
+      assert.equal(silent.accepted(), 1, "the silent address was asked again");
+    } finally {
+      await client.close();
+      await Promise.all([silent.close(), second.close(), node.close()]);
+    }
+  });
+
+  it("a write reaches the owner that replaced a dead replica", async () => {
+    const primary = await startMockNode();
+    const replica = await startMockNode();
+    const replacement = await startMockNode();
+    const discovery = await startMockDiscovery(
+      [
+        { name: "n1", address: primary.address },
+        { name: "n2", address: replica.address },
+      ],
+      { replication: 2 },
+    );
+    const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: discovery.port }] });
+    try {
+      const ring = new HashRing(["n1", "n2"]);
+      const key = Array.from({ length: 100 }, (_, i) => `k${i}`).find((k) => ring.owners(Buffer.from(k), 1)[0] === "n1")!;
+      await replica.close();
+      discovery.setNodes([
+        { name: "n1", address: primary.address },
+        { name: "n3", address: replacement.address },
+      ]);
+      const fetch = (client as any).fetchNodeList.bind(client);
+      (client as any).fetchNodeList = async () => {
+        await delay(300);
+        return fetch();
+      };
+      makeStale(client);
+
+      await client.set(key, "v");
+
+      assert.equal(replacement.store.get(key)?.toString(), "v");
+    } finally {
+      await client.close();
+      await Promise.all([discovery.close(), primary.close(), replacement.close()]);
+    }
+  });
+
+  it("close() ends a refresh waiting on a silent discovery and dials no further address", async () => {
+    const node = await startMockNode();
+    const roster = [{ name: "n1", address: node.address }];
+    const first = await startMockDiscovery(roster);
+    const second = await startMockDiscovery(roster);
+    const client = await NanocachedClient.connect({
+      addresses: [
+        { host: "127.0.0.1", port: first.port },
+        { host: "127.0.0.1", port: second.port },
+      ],
+    });
+    await first.close();
+    const silent = await silentServer(first.port);
+    try {
+      makeStale(client);
+      await client.get("k");
+      await waitFor(() => silent.accepted() === 1, "the refresh to reach discovery");
+
+      await client.close();
+
+      await waitFor(() => (client as any).nodeListRefresh === null, "the refresh to end");
+      assert.equal(second.listCount(), 0);
+    } finally {
+      await Promise.all([silent.close(), second.close(), node.close()]);
+    }
+  });
+
+  it("a putIfAbsent goes to the current primary", async () => {
+    const old = await startMockNode();
+    const current = await startMockNode();
+    const discovery = await startMockDiscovery([{ name: "old", address: old.address }]);
+    const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: discovery.port }] });
+    try {
+      discovery.setNodes([{ name: "current", address: current.address }]);
+      makeStale(client);
+
+      assert.equal(await client.putIfAbsent("k", "v"), true);
+
+      assert.deepEqual([old.store.size, current.store.size], [0, 1]);
+    } finally {
+      await client.close();
+      await Promise.all([discovery.close(), old.close(), current.close()]);
+    }
+  });
+
+  it("a clear waits for the refresh and reaches a node that joined since", async () => {
+    const node = await startMockNode();
+    const joined = await startMockNode();
+    const discovery = await startMockDiscovery([{ name: "n1", address: node.address }]);
+    const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: discovery.port }] });
+    try {
+      joined.store.set("k", Buffer.from("v"));
+      discovery.setNodes([
+        { name: "n1", address: node.address },
+        { name: "joined", address: joined.address },
+      ]);
+      makeStale(client);
+
+      await client.clearAll();
+
+      assert.equal(joined.store.size, 0);
+    } finally {
+      await client.close();
+      await Promise.all([discovery.close(), joined.close(), node.close()]);
+    }
+  });
+});
+
 describe("a backward wall-clock step (issue #2525)", () => {
   it("does not extend the reconnect cooldown, the staleness window or the idle time", async () => {
     const node = await startMockNode();
