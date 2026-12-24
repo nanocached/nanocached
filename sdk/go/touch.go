@@ -118,7 +118,7 @@ func (c *Client) touchNS(namespace []byte, key string, ttlSeconds int64) (existe
 	if err := validateTouchTTL(ttlSeconds); err != nil {
 		return false, err
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeTouch(ttlSeconds); err != nil {
 		return false, err
 	}
 	keyBytes := []byte(key)
@@ -183,7 +183,7 @@ func (c *Client) getAndTouchBytesNS(namespace []byte, key string, ttlSeconds int
 	if err := validateTouchTTL(ttlSeconds); err != nil {
 		return nil, false, err
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeTouch(ttlSeconds); err != nil {
 		return nil, false, err
 	}
 	keyBytes := []byte(key)

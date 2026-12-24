@@ -46,29 +46,36 @@ else's ahead of them.
 ## Discovery replicas
 
 When the cluster runs more than one discovery server, list them all in
-`Addresses`; both the initial connect and every node-list refresh try
-them in order. An address that is warming up after a restart (answers
-`B`) is skipped like an unreachable one; if every address is warming up,
-`Connect` returns `ErrDiscoveryBusy` (match with `errors.Is`) — retry
-shortly.
+`Addresses`; the initial connect tries them in order, and a node-list
+refresh starts from the one that answered last, so an unresponsive address
+does not cost its connect timeout at every refresh. An address that is
+warming up after a restart (answers `B`) is skipped like an unreachable one;
+if every address is warming up, `Connect` returns `ErrDiscoveryBusy` (match
+with `errors.Is`) — retry shortly.
 
 ## Replication
 
-The cluster's replication factor R rides along with the node list, so
-the SDK needs no configuration: `Set`/`SetBytes`/`Delete` fan out to all
-R owners of a key (the primary's result decides; a dead replica never
-fails a write), and `Get`/`GetBytes` ask the primary, falling over to
-the next owner only when the holder is unreachable. `client.Replication()`
-exposes the factor in use. A write whose primary just died recovers
-automatically once discovery drops the node (bounded by its liveness
-timeout): the failed attempt forces a node-list refresh and one retry. A
-refresh forced this way waits at least 200 ms after the previous refresh
-finished: while discovery still lists a node that has died, every operation
-routed to it fails, and without that floor each failure would open its own
-discovery connection. A caller that fails inside the window reuses the refresh
-that just finished, and callers queued behind a refresh that started before
-their failure share one follow-up refresh that starts when the window has
-passed.
+The cluster's replication factor R rides along with the node list, so the
+SDK needs no configuration: `Set`/`SetBytes`/`Delete` fan out to all R
+owners of a key (the primary's result decides; a dead replica never fails a
+write), and `Get`/`GetBytes` ask the primary, falling over to the next owner
+only when the holder is unreachable. `client.Replication()` exposes the
+factor in use. A write whose primary just died recovers automatically once
+discovery drops the node (bounded by its liveness timeout): the failed
+attempt forces a node-list refresh and one retry. A refresh forced this way
+waits at least 200 ms after the previous refresh finished: while discovery
+still lists a node that has died, every operation routed to it fails, and
+without that floor each failure would open its own discovery connection. A
+caller that fails inside the window reuses the refresh that just finished,
+and callers queued behind a refresh that started before their failure share
+one follow-up refresh that starts when the window has passed. The refresh of
+a list more than 30 seconds old runs in the background: the operation that
+finds it starts it and goes on with the list it has, so a discovery server
+that does not answer delays no operation. Two kinds of operation wait for
+it: `Clear`/`ClearAll`, because a node missing from an old list would be
+left uncleared, and the ones that cannot be sent twice (`Incr`/`Decr`, the
+compare-and-set calls and a touch with TTL 0), because a list that has
+changed could leave their outcome unknown.
 
 A replica that answers `W` does not own the key by its own view of the
 membership, so the node list the write was routed by is out of date and an

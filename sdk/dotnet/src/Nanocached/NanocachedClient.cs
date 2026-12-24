@@ -373,6 +373,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
     private readonly object _stateLock = new();
     private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private TaskCompletionSource? _staleRefresh;
+    private int _preferredAddress;
     private readonly Dictionary<string, SemaphoreSlim> _redialGates = new();
     private readonly List<(string Host, int Port)> _addresses;
     private readonly byte[]? _authSecret;
@@ -801,6 +803,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                                 + "for cluster routing and failover.");
                         }
                         client._targetKey = key;
+                        client._preferredAddress = client._addresses.IndexOf((host, port));
                         client._single = client.NewConnection(node.Stream, node.Tagged);
                         client._singleAddress = key;
                         client.StartKeepAlive();
@@ -817,6 +820,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
                     case Identify.ProxyListTarget proxies:
                         client._targetKey = key;
+                        client._preferredAddress = client._addresses.IndexOf((host, port));
                         await client.OpenProxyAsync(proxies.Proxies).ConfigureAwait(false);
                         client.StartKeepAlive();
                         return client;
@@ -828,6 +832,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
                     case Identify.ClusterTarget cluster:
                         client._targetKey = key;
+                        client._preferredAddress = client._addresses.IndexOf((host, port));
                         await client.OpenClusterAsync(cluster).ConfigureAwait(false);
                         client.StartKeepAlive();
                         return client;
@@ -1246,7 +1251,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     private async Task<byte[]?> GetRawBytesAsync(byte[] namespaceBytes, byte[] key)
     {
         ValidateKey(namespaceBytes, key);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        BeforeOperation();
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         byte[]? value = await WithClusterRetryAsync(
             () => ReadAsync(namespaceBytes, key, connection => connection.GetAsync(namespaceBytes, key)))
@@ -1616,7 +1621,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             ValidateKey(namespaceBytes, bytes);
             keyBytes[i] = bytes;
         }
-        await BeforeOperationAsync().ConfigureAwait(false);
+        BeforeOperation();
 
         var values = new Dictionary<string, byte[]>(keys.Count);
         // Cumulative decompressed bytes across this whole response — see
@@ -2072,7 +2077,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // Compression may hand the caller's array back (a value below the
         // threshold is sent as is), so the copy is by identity, not by option.
         if (ReferenceEquals(outgoing, value)) outgoing = OwnedForBackgroundLegs(outgoing);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        BeforeOperation();
         await WithClusterRetryAsync<object?>(async () =>
         {
             await WriteAsync<object?>(namespaceBytes, key, async connection =>
@@ -2117,7 +2122,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         ValidateKey(namespaceBytes, key);
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
         key = OwnedForBackgroundLegs(key);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        BeforeOperation();
         try
         {
             return await WithClusterRetryAsync(
@@ -2205,7 +2210,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         ValidateKey(namespaceBytes, key);
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
         key = OwnedForBackgroundLegs(key);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeTouchAsync(ttlSeconds).ConfigureAwait(false);
         bool replaySafe = ttlSeconds != 0;
         try
         {
@@ -2311,7 +2316,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         ValidateKey(namespaceBytes, key);
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
         key = OwnedForBackgroundLegs(key);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeTouchAsync(ttlSeconds).ConfigureAwait(false);
         bool replaySafe = ttlSeconds != 0;
         byte[]? raw;
         try
@@ -2406,7 +2411,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         byte[] namespaceBytes, IReadOnlyList<string> keys, long? ttlSeconds)
     {
         (List<string> distinct, byte[][] keyBytes) = PrepareTouchBatch(namespaceBytes, keys, ttlSeconds);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeTouchAsync(ttlSeconds).ConfigureAwait(false);
         MultiTouchOutcome outcome = await MultiTouchAsync(namespaceBytes, keyBytes, ttlSeconds, get: false)
             .ConfigureAwait(false);
         if (outcome.Unresolved.Count > 0)
@@ -2515,7 +2520,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         byte[] namespaceBytes, IReadOnlyList<string> keys, long? ttlSeconds)
     {
         (List<string> distinct, byte[][] keyBytes) = PrepareTouchBatch(namespaceBytes, keys, ttlSeconds);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeTouchAsync(ttlSeconds).ConfigureAwait(false);
         MultiTouchOutcome outcome = await MultiTouchAsync(namespaceBytes, keyBytes, ttlSeconds, get: true)
             .ConfigureAwait(false);
 
@@ -3112,7 +3117,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// primary-held position can end up in <paramref name="retry"/>; every
     /// replica-held position's failure or <c>W</c> is counted in
     /// <see cref="_replicaWriteFailures"/> instead, mirroring
-    /// <see cref="ApplyLegOutcome"/>. A connection failure for the whole
+    /// <see cref="ApplyLegOutcomeAsync"/>. A connection failure for the whole
     /// leg is treated the same way, position by position, since the same
     /// sub-frame can carry both primary- and replica-held keys; when a
     /// chunk after the first failed (issue #411) only the positions from
@@ -3166,7 +3171,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             }
         }
 
-        bool leftTheList = failure is not null && LeftTheList(leg.Owner, failure);
+        bool leftTheList = failure is not null && await LeftTheListAsync(leg.Owner, failure).ConfigureAwait(false);
         var refused = new List<int>();
         for (int i = 0; i < leg.Indices.Count; i++)
         {
@@ -3298,7 +3303,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             i++;
         }
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        BeforeOperation();
 
         if (_ring is null)
         {
@@ -3666,7 +3671,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // chunk that failed, or a later one still queued behind it).
             var outcomes = new Connection.MultiEntry?[batch.Indices.Count];
             for (int i = 0; i < partial.CompletedEntries.Count; i++) outcomes[i] = partial.CompletedEntries[i];
-            return ApplyLegOutcome(name, batch, outcomes, retry, tracker, partial.InnerException!);
+            return await ApplyLegOutcomeAsync(name, batch, outcomes, retry, tracker, partial.InnerException!)
+                .ConfigureAwait(false);
         }
         catch (Exception error) when (error is NanocachedException or IOException
             or System.Net.Sockets.SocketException or ObjectDisposedException)
@@ -3677,12 +3683,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // to the connection layer's own failure types, so a genuine
             // programming bug propagates instead of being treated like a
             // dead owner.
-            return ApplyLegOutcome(name, batch, new Connection.MultiEntry?[batch.Indices.Count], retry, tracker, error);
+            return await ApplyLegOutcomeAsync(name, batch, new Connection.MultiEntry?[batch.Indices.Count], retry, tracker, error)
+                .ConfigureAwait(false);
         }
 
         var resolved = new Connection.MultiEntry?[batch.Indices.Count];
         for (int i = 0; i < entries.Count; i++) resolved[i] = entries[i];
-        return ApplyLegOutcome(name, batch, resolved, retry, tracker, null);
+        return await ApplyLegOutcomeAsync(name, batch, resolved, retry, tracker, null)
+                .ConfigureAwait(false);
     }
 
     /// <summary>Shared by <see cref="RunMultiSetLegAsync"/>'s three
@@ -3699,8 +3707,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// replica-held positions this owner answered <c>W</c> for (issue
     /// #2308); a connection failure is not a refusal unless the list no
     /// longer names <paramref name="owner"/>, when the unanswered ones are
-    /// returned too (issue #2332, <see cref="LeftTheList"/>).</summary>
-    private List<int> ApplyLegOutcome(
+    /// returned too (issue #2332, <see cref="LeftTheListAsync"/>).</summary>
+    private async Task<List<int>> ApplyLegOutcomeAsync(
         string owner, OwnerBatch batch, Connection.MultiEntry?[] entries, List<int> retry,
         MultiSetTracker? tracker, Exception? cause)
     {
@@ -3708,7 +3716,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             lock (tracker) tracker.LastCause = cause;
         }
-        bool leftTheList = cause is not null && LeftTheList(owner, cause);
+        bool leftTheList = cause is not null && await LeftTheListAsync(owner, cause).ConfigureAwait(false);
         var refused = new List<int>();
         lock (retry)
         {
@@ -3830,7 +3838,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // Issue #1256: the replica leg reads these after the call returned.
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
         key = OwnedForBackgroundLegs(key);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         try
         {
             return await WithClusterRetryAsync(() => IncrPrimaryThenReplicateAsync(namespaceBytes, key, delta))
@@ -4227,7 +4235,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // Issue #1256: the replica leg reads these after the call returned.
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
         key = OwnedForBackgroundLegs(key);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         try
         {
             return await WithClusterRetryAsync(
@@ -4262,7 +4270,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         namespaceBytes = OwnedForBackgroundLegs(namespaceBytes);
         key = OwnedForBackgroundLegs(key);
         if (ReferenceEquals(outgoing, value)) outgoing = OwnedForBackgroundLegs(outgoing);
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         try
         {
             return await WithClusterRetryAsync(
@@ -4350,7 +4358,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="NanocachedNamespace.ClearAsync(CancellationToken)"/> forwards to.</summary>
     internal async Task ClearAsync(byte[] namespaceBytes)
     {
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         await ClearFanOutWithRetryAsync(connection => connection.ClearAsync(namespaceBytes))
             .ConfigureAwait(false);
     }
@@ -4366,7 +4374,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
     private async Task ClearAllCoreAsync()
     {
-        await BeforeOperationAsync().ConfigureAwait(false);
+        await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         await ClearFanOutWithRetryAsync(connection => connection.ClearAllAsync())
             .ConfigureAwait(false);
     }
@@ -4654,10 +4662,48 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
     // ── ルーティングと複製 ────────────────────────────────────────
 
-    private async Task BeforeOperationAsync()
+    private void BeforeOperation()
+    {
+        if (_closed) throw new AlreadyClosedException();
+        if (_ring is null || Elapsed(_lastFetch) < NodeListStaleAfter) return;
+        if (Volatile.Read(ref _staleRefresh) is not null) return;
+        var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (Interlocked.CompareExchange(ref _staleRefresh, ended, null) is not null) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await MaybeRefreshAsync(force: false).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref _staleRefresh, null);
+                ended.SetResult();
+            }
+        });
+    }
+
+    private Task BeforeTouchAsync(long? ttlSeconds)
+    {
+        if (ttlSeconds == 0) return BeforeOperationOnFreshListAsync();
+        BeforeOperation();
+        return Task.CompletedTask;
+    }
+
+    private async Task BeforeOperationOnFreshListAsync()
     {
         if (_closed) throw new AlreadyClosedException();
         await MaybeRefreshAsync(force: false).ConfigureAwait(false);
+    }
+
+    private IEnumerable<(int Index, string Host, int Port)> AddressesFromLastAnswered()
+    {
+        int first = Volatile.Read(ref _preferredAddress);
+        for (int offset = 0; offset < _addresses.Count && !_closed; offset++)
+        {
+            int index = (first + offset) % _addresses.Count;
+            yield return (index, _addresses[index].Host, _addresses[index].Port);
+        }
     }
 
     /// <summary>
@@ -5439,7 +5485,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// replica; OperationCanceledException is deliberately not caught. A
     /// <c>W</c> also gets <see cref="FollowUpRefusedLegAsync"/> (issue
     /// #2308), and so does a connection failure on a member the list no
-    /// longer names (issue #2332, <see cref="LeftTheList"/>).</summary>
+    /// longer names (issue #2332, <see cref="LeftTheListAsync"/>).</summary>
     private async Task ReplicaLegAsync(
         string name, Func<Connection, Task> send, ReplicaFanout fan, bool background, byte[] namespaceBytes,
         byte[] key)
@@ -5457,7 +5503,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             or System.Net.Sockets.SocketException or ObjectDisposedException)
         {
             Interlocked.Increment(ref _replicaWriteFailures);
-            refused = error is WrongNodeException || LeftTheList(name, error);
+            refused = error is WrongNodeException
+                || await LeftTheListAsync(name, error).ConfigureAwait(false);
         }
         if (refused) await FollowUpRefusedLegAsync(fan, background, namespaceBytes, key, send).ConfigureAwait(false);
     }
@@ -5527,12 +5574,16 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="_stateLock"/>: the refresh closes a departed member's
     /// connection and removes it in one hold of that lock, so a leg failed by
     /// that close cannot see the member still listed here.</summary>
-    private bool LeftTheList(string name, Exception error)
+    private async Task<bool> LeftTheListAsync(string name, Exception error)
     {
         if (error is not (ConnectionLostException and not ServerRejectedException
             or IOException or System.Net.Sockets.SocketException or ObjectDisposedException))
         {
             return false;
+        }
+        if (Volatile.Read(ref _staleRefresh) is { } refresh)
+        {
+            await Task.WhenAny(refresh.Task, _closing.Task).ConfigureAwait(false);
         }
         lock (_stateLock) return !_members.ContainsKey(name);
     }
@@ -6123,9 +6174,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     {
         _lastRefreshStarted = MonotonicNow();
         Identify.ClusterTarget? cluster = await FetchNodeListAsync().ConfigureAwait(false);
-        _lastFetch = MonotonicNow();
         if (cluster is null)
         {
+            _lastFetch = MonotonicNow();
             // One failure per refresh that produced no usable node list
             // (every address unreachable, an empty roster or a node-target
             // answer), as the Go and Rust SDKs count it.
@@ -6230,6 +6281,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
             _ring = new HashRing(_members.Keys.ToList());
             _replication = cluster.Replication;
+            _lastFetch = MonotonicNow();
         }
     }
 
@@ -6237,7 +6289,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// means keep the last-known list.</summary>
     private async Task<Identify.ClusterTarget?> FetchNodeListAsync()
     {
-        foreach (var (host, port) in _addresses)
+        foreach (var (index, host, port) in AddressesFromLastAnswered())
         {
             try
             {
@@ -6247,6 +6299,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 switch (identified)
                 {
                     case Identify.ClusterTarget cluster when cluster.Nodes.Count > 0:
+                        Volatile.Write(ref _preferredAddress, index);
                         return cluster;
                     case Identify.ClusterTarget:
                         continue;
@@ -6286,7 +6339,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     {
         Exception? lastError = null;
         bool sawEmptyRoster = false;
-        foreach (var (host, port) in _addresses)
+        foreach (var (index, host, port) in AddressesFromLastAnswered())
         {
             Identify.Result identified;
             try
@@ -6321,6 +6374,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     continue;
 
                 case Identify.ProxyListTarget proxies:
+                    Volatile.Write(ref _preferredAddress, index);
                     return proxies.Proxies;
             }
         }

@@ -372,7 +372,12 @@ existed, err := client.Delete("greeting")</code></pre>
   <a href="protocol.html#multi-touch">y</a>.</li>
   <li><b>Failure recovery</b> — a stale routing table (a node answers
   <code>W</code>) or a dead primary both trigger one node-list refresh
-  and one retry; recovery is bounded by discovery's liveness timeout.</li>
+  and one retry; recovery is bounded by discovery's liveness timeout. A
+  list more than 30 s old is refreshed in the background by the next
+  operation, which goes on with the list it has. A clear waits for the
+  refresh, so that it reaches every node, and so do the operations that
+  cannot be sent twice (<code>incr</code>/<code>decr</code>, compare-and-set,
+  a touch with TTL 0).</li>
   <li><b>Reconnect</b> — nodes close idle connections after 60 s; SDKs
   keep their connections warm automatically (an internal 30 s
   keep-alive), and redial transparently if one does die. The keep-alive

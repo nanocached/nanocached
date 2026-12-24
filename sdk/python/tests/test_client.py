@@ -7910,6 +7910,156 @@ class ForcedRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fetches, 1)
 
 
+class StaleNodeListTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.node = await MockNode().start()
+        self.roster = [("n1", f"127.0.0.1:{self.node.port}")]
+
+    async def asyncTearDown(self):
+        await self.node.close()
+
+    async def silent_server(self, port):
+        accepted = []
+
+        async def hold(reader, writer):
+            accepted.append(writer)
+            await reader.read()
+            writer.close()
+
+        server = await asyncio.start_server(hold, "127.0.0.1", port)
+        self.addAsyncCleanup(self.stop_silent, server, accepted)
+        return accepted
+
+    @staticmethod
+    async def stop_silent(server, accepted):
+        for writer in accepted:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+    async def test_a_silent_first_discovery_address_does_not_stall_operations(self):
+        first = await MockDiscovery(self.roster).start()
+        second = await MockDiscovery(self.roster).start()
+        self.addAsyncCleanup(second.close)
+        client = await NanocachedClient.connect(
+            [("127.0.0.1", first.port), ("127.0.0.1", second.port)]
+        )
+        self.addAsyncCleanup(client.close)
+        await first.close()
+        accepted = await self.silent_server(first.port)
+        client._last_fetch = -1e9
+
+        started = time.monotonic()
+        await asyncio.gather(*(client.get("k") for _ in range(50)))
+        self.assertLess(time.monotonic() - started, 1)
+
+        await wait_for(lambda: second.list_count == 1, "the second address to be asked", 8)
+        await wait_for(client._refresh_task.done, "the refresh to end")
+        self.assertEqual(len(accepted), 1)
+
+        client._last_fetch = -1e9
+        await client.get("k")
+        await wait_for(lambda: second.list_count == 2, "a refresh from the last answered address")
+        self.assertEqual(len(accepted), 1, "the silent address was asked again")
+
+    async def test_close_does_not_wait_for_a_refresh_from_a_silent_discovery(self):
+        discovery = await MockDiscovery(self.roster).start()
+        client = await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+        await discovery.close()
+        accepted = await self.silent_server(discovery.port)
+        client._last_fetch = -1e9
+        await client.get("k")
+        await wait_for(lambda: accepted, "the refresh to reach discovery")
+        forced = asyncio.ensure_future(client._maybe_refresh(force=True))
+        await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(client.close(), 1)
+        await asyncio.wait_for(forced, 1)
+
+    async def test_a_write_reaches_the_owner_that_replaced_a_dead_replica(self):
+        replica = await MockNode().start()
+        replacement = await MockNode().start()
+        self.addAsyncCleanup(replacement.close)
+        discovery = await MockDiscovery(
+            [*self.roster, ("n2", f"127.0.0.1:{replica.port}")], replication=2
+        ).start()
+        self.addAsyncCleanup(discovery.close)
+        client = await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+        self.addAsyncCleanup(client.close)
+        key = next(
+            k
+            for k in map(str, range(100))
+            if HashRing(["n1", "n2"]).owners(k.encode(), 1) == ["n1"]
+        )
+        await replica.close()
+        discovery.nodes = [*self.roster, ("n3", f"127.0.0.1:{replacement.port}")]
+        fetch = client._fetch_node_list
+
+        async def slow_fetch():
+            await asyncio.sleep(0.3)
+            return await fetch()
+
+        client._fetch_node_list = slow_fetch
+        client._last_fetch = -1e9
+
+        await client.set(key, "v")
+
+        self.assertEqual(replacement.store, {key.encode(): b"v"})
+
+    async def test_a_put_if_absent_goes_to_the_current_primary(self):
+        discovery = await MockDiscovery(self.roster).start()
+        self.addAsyncCleanup(discovery.close)
+        client = await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+        self.addAsyncCleanup(client.close)
+        current = await MockNode().start()
+        self.addAsyncCleanup(current.close)
+        discovery.nodes = [("current", f"127.0.0.1:{current.port}")]
+        client._last_fetch = -1e9
+
+        self.assertTrue(await client.put_if_absent("k", "v"))
+
+        self.assertEqual((self.node.store, current.store), ({}, {b"k": b"v"}))
+
+    async def test_a_clear_waits_for_a_refresh_still_dialing_new_nodes(self):
+        discovery = await MockDiscovery(self.roster).start()
+        self.addAsyncCleanup(discovery.close)
+        client = await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+        self.addAsyncCleanup(client.close)
+        joined = await MockNode().start()
+        self.addAsyncCleanup(joined.close)
+        joined.store[b"k"] = b"v"
+        silent_port = await unused_port()
+        accepted = await self.silent_server(silent_port)
+        discovery.nodes = [
+            *self.roster,
+            ("joined", f"127.0.0.1:{joined.port}"),
+            ("silent", f"127.0.0.1:{silent_port}"),
+        ]
+        client._last_fetch = -1e9
+        await client.get("k")
+        await wait_for(lambda: accepted, "the refresh to dial the silent node")
+
+        with self.assertRaises(NanocachedError):
+            await client.clear_all()
+
+        self.assertEqual(joined.store, {})
+
+    async def test_a_clear_reaches_a_node_that_joined_since(self):
+        discovery = await MockDiscovery(self.roster).start()
+        self.addAsyncCleanup(discovery.close)
+        client = await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+        self.addAsyncCleanup(client.close)
+        joined = await MockNode().start()
+        self.addAsyncCleanup(joined.close)
+        joined.store[b"k"] = b"v"
+        discovery.nodes = [*self.roster, ("joined", f"127.0.0.1:{joined.port}")]
+        client._last_fetch = -1e9
+
+        await client.clear_all()
+
+        self.assertEqual(joined.store, {})
+
+
 class NamespaceTests(unittest.IsolatedAsyncioTestCase):
     # Namespaces (issue #105): NanocachedClient.namespace() and the
     # Namespace handle it returns — single-node coverage. See

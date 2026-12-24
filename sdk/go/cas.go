@@ -195,7 +195,7 @@ func (c *Client) casNS(namespace []byte, key string, value []byte, cond string, 
 	if ttlSeconds < 0 {
 		return false, invalidArgument(fmt.Sprintf("nanocached: ttlSeconds must not be negative, got %d", ttlSeconds))
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeOperationOnFreshList(); err != nil {
 		return false, err
 	}
 	wireTTL := int64(-1) // no expiry
@@ -303,7 +303,7 @@ func (c *Client) deleteIfMatchesNS(namespace []byte, key string, token CasToken)
 	if err := validateKey(namespace, key); err != nil {
 		return false, err
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeOperationOnFreshList(); err != nil {
 		return false, err
 	}
 	keyBytes := []byte(key)

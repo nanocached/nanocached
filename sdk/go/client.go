@@ -43,6 +43,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -595,6 +596,9 @@ type Client struct {
 	// When the last refresh (forced or not) finished, successfully or not:
 	// the point forcedRefreshMinInterval is measured from.
 	lastRefreshEnd time.Time
+
+	staleRefresh     chan struct{}
+	preferredAddress atomic.Int64
 }
 
 // ── open-connection tracking (forgotten-close detection) ────────────
@@ -735,7 +739,7 @@ func Connect(config Config) (*Client, error) {
 	// that is unreachable, warming up (B, discovery HA), or knows no live
 	// nodes is skipped — the next replica may do better.
 	var lastError error
-	for _, addr := range client.addresses {
+	for index, addr := range client.addresses {
 		key := addr.String()
 
 		// Only meaningful for a single explicit target: with an
@@ -755,6 +759,7 @@ func Connect(config Config) (*Client, error) {
 		}
 
 		client.targetKey = key
+		client.preferredAddress.Store(int64(index))
 
 		if result.conn != nil {
 			if len(client.addresses) > 1 {
@@ -958,7 +963,7 @@ func (c *Client) openCluster(result *identified) error {
 // openCluster gives a non-node address in an `L` reply.
 func (c *Client) connectViaProxy() error {
 	var lastError error
-	for _, seed := range c.addresses {
+	for index, seed := range c.addresses {
 		key := seed.String()
 		result, err := connectAndIdentifyProxies(key, c.authSecret, c.tlsConfig)
 		if err != nil {
@@ -989,6 +994,7 @@ func (c *Client) connectViaProxy() error {
 		// later proxy failover for the forgotten-close tracker to mean
 		// anything.
 		c.targetKey = key
+		c.preferredAddress.Store(int64(index))
 		conn, address, err := c.dialRandomProxy(result.nodes)
 		if err != nil {
 			return err
@@ -1052,7 +1058,7 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 // counts once in Stats().RefreshFailures, the counter a failed node-list
 // refresh uses: either way the roster this client routes with is stale.
 func (c *Client) fetchProxyList() ([]discoveredNode, bool) {
-	for _, addr := range c.addresses {
+	for index, addr := range c.addressesFromLastAnswered() {
 		result, err := connectAndIdentifyProxies(addr.String(), c.authSecret, c.tlsConfig)
 		if err != nil {
 			continue
@@ -1064,6 +1070,7 @@ func (c *Client) fetchProxyList() ([]discoveredNode, bool) {
 		if len(result.nodes) == 0 {
 			continue
 		}
+		c.preferredAddress.Store(int64(index))
 		return result.nodes, true
 	}
 	c.stats.refreshFailures.Add(1)
@@ -1573,11 +1580,13 @@ func (c *Client) sendKeysToAddedOwners(namespace []byte, refused []int, keyBytes
 // unlisted here. Only a connection-level failure counts (not a node's `En`
 // rejecting the request), and only once the list no longer names the
 // member: a leg to a member still listed (a dead node discovery has not
-// dropped yet) is left short, as before.
+// dropped yet) is left short, as before. A background refresh in flight is
+// waited for: the call may have been routed by a list of any age.
 func (c *Client) leftTheList(name string, err error) bool {
 	if !errors.Is(err, ErrConnectionLost) || errors.Is(err, errServerRejected) || errors.Is(err, ErrWrongNode) {
 		return false
 	}
+	c.awaitStaleRefresh()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.ring == nil || c.closed {
@@ -2619,7 +2628,7 @@ func (c *Client) incrNS(namespace []byte, key string, delta int64) (value int64,
 	if err := validateKey(namespace, key); err != nil {
 		return 0, false, err
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeOperationOnFreshList(); err != nil {
 		return 0, false, err
 	}
 	keyBytes := []byte(key)
@@ -2706,7 +2715,7 @@ func (c *Client) clearNS(namespace []byte) error {
 	if err := validateNamespaceForClear(namespace); err != nil {
 		return err
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeOperationOnFreshList(); err != nil {
 		return err
 	}
 	return c.clearFanout(func(conn *connection) error {
@@ -2720,7 +2729,7 @@ func (c *Client) clearNS(namespace []byte) error {
 // beyond Namespace.Clear (one namespace) — see clearFanout for the
 // fan-out and failure semantics both share.
 func (c *Client) ClearAll() error {
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeOperationOnFreshList(); err != nil {
 		return err
 	}
 	return c.clearFanout(func(conn *connection) error {
@@ -3015,6 +3024,21 @@ func (c *Client) teardown() {
 // ── ルーティングと複製 ────────────────────────────────────────────
 
 func (c *Client) beforeOperation() error {
+	if c.IsClosed() {
+		return ErrClosed
+	}
+	c.refreshIfStale()
+	return nil
+}
+
+func (c *Client) beforeTouch(ttlSeconds int64) error {
+	if ttlSeconds == 0 {
+		return c.beforeOperationOnFreshList()
+	}
+	return c.beforeOperation()
+}
+
+func (c *Client) beforeOperationOnFreshList() error {
 	if c.IsClosed() {
 		return ErrClosed
 	}
@@ -4019,6 +4043,50 @@ func (c *Client) openNodeConnection(address string) (*connection, error) {
 
 // ── ノードリスト更新 ──────────────────────────────────────────────
 
+func (c *Client) refreshIfStale() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.ring == nil || c.staleRefresh != nil || time.Since(c.lastFetch) < nodeListStaleAfter {
+		return
+	}
+	ended := make(chan struct{})
+	c.staleRefresh = ended
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			c.staleRefresh = nil
+			c.mu.Unlock()
+			close(ended)
+		}()
+		c.maybeRefresh(false)
+	}()
+}
+
+func (c *Client) awaitStaleRefresh() {
+	c.mu.Lock()
+	ended := c.staleRefresh
+	c.mu.Unlock()
+	if ended == nil {
+		return
+	}
+	select {
+	case <-ended:
+	case <-c.closing:
+	}
+}
+
+func (c *Client) addressesFromLastAnswered() iter.Seq2[int, Address] {
+	return func(yield func(int, Address) bool) {
+		first := int(c.preferredAddress.Load())
+		for offset := range c.addresses {
+			index := (first + offset) % len(c.addresses)
+			if c.IsClosed() || !yield(index, c.addresses[index]) {
+				return
+			}
+		}
+	}
+}
+
 func (c *Client) maybeRefresh(force bool) {
 	c.mu.Lock()
 	// A closed client never refreshes: Close() does not wait for an
@@ -4176,7 +4244,7 @@ func (c *Client) refreshNodeList() {
 // fetchNodeList walks every configured address (discovery HA); ok=false
 // means keep the last-known list.
 func (c *Client) fetchNodeList() ([]discoveredNode, int, bool) {
-	for _, addr := range c.addresses {
+	for index, addr := range c.addressesFromLastAnswered() {
 		result, err := connectAndIdentify(addr.String(), c.authSecret, c.tlsConfig)
 		if err != nil {
 			continue
@@ -4192,6 +4260,7 @@ func (c *Client) fetchNodeList() ([]discoveredNode, int, bool) {
 		if err != nil {
 			continue
 		}
+		c.preferredAddress.Store(int64(index))
 		return result.nodes, replication, true
 	}
 	return nil, 0, false

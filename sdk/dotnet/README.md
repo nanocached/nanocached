@@ -45,11 +45,12 @@ only their own network latency, not everyone else's ahead of them.
 
 ## Addresses and discovery replicas
 
-`Options.Addresses` is a list of `(string Host, int Port)` targets, tried
-in order — a single-element list is the common case. When the cluster
-runs more than one discovery server, list them all; both the initial
-connect and every node-list refresh try them in order. An address that
-is warming up after a restart (answers `B`) is skipped like an
+`Options.Addresses` is a list of `(string Host, int Port)` targets, tried in
+order — a single-element list is the common case. When the cluster runs more
+than one discovery server, list them all; the initial connect tries them in
+order, and a node-list refresh starts from the one that answered last, so an
+unresponsive address does not cost its connect timeout at every refresh. An
+address that is warming up after a restart (answers `B`) is skipped like an
 unreachable one; if every address is warming up, `ConnectAsync()` throws
 `DiscoveryBusyException` — retry shortly.
 
@@ -426,22 +427,28 @@ exact type needs `ThrowsAnyAsync`.
 
 ## Replication
 
-The cluster's replication factor R rides along with the node list, so
-the SDK needs no configuration: `SetAsync`/`DeleteAsync` fan out to all
-R owners of a key (the primary's result decides; a dead replica never
-fails a write), and `GetAsync`/`GetBytesAsync` ask the primary, falling
-over to the next owner only when the holder is unreachable.
-`client.Replication` exposes the factor in use. A write whose primary
-just died recovers automatically once discovery drops the node (bounded
-by its liveness timeout): the failed attempt forces a node-list refresh
-and one retry. A refresh forced this way starts at least 200 ms after the
-previous refresh finished: while discovery still lists a node that has
-died, every operation routed to it fails, and without that floor each
-failure would open its own discovery connection. A caller that fails
-inside the window reuses the refresh that just finished (its retry still
-runs), and callers that were waiting on a refresh that began before their
-failure share one follow-up refresh that starts when the window has
-passed. The 30-second staleness refresh is not delayed.
+The cluster's replication factor R rides along with the node list, so the
+SDK needs no configuration: `SetAsync`/`DeleteAsync` fan out to all R owners
+of a key (the primary's result decides; a dead replica never fails a write),
+and `GetAsync`/`GetBytesAsync` ask the primary, falling over to the next
+owner only when the holder is unreachable. `client.Replication` exposes the
+factor in use. A write whose primary just died recovers automatically once
+discovery drops the node (bounded by its liveness timeout): the failed
+attempt forces a node-list refresh and one retry. A refresh forced this way
+starts at least 200 ms after the previous refresh finished: while discovery
+still lists a node that has died, every operation routed to it fails, and
+without that floor each failure would open its own discovery connection. A
+caller that fails inside the window reuses the refresh that just finished
+(its retry still runs), and callers that were waiting on a refresh that
+began before their failure share one follow-up refresh that starts when the
+window has passed. The 30-second staleness refresh is not delayed. The
+refresh of a list more than 30 seconds old runs in the background: the
+operation that finds it starts it and goes on with the list it has, so a
+discovery server that does not answer delays no operation. Two kinds of
+operation wait for it: `ClearAsync`/`ClearAllAsync`, because a node missing
+from an old list would be left uncleared, and the ones that cannot be sent
+twice (`IncrAsync`/`DecrAsync`, the compare-and-set calls and a touch with
+TTL 0), because a list that has changed could leave their outcome unknown.
 
 A `DeleteAsync` is sent to the other owners only once the primary has
 answered, so a primary that was unreachable or answered `W` is retried

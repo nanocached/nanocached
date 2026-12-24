@@ -230,7 +230,7 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 		}
 		keyBytes[i] = []byte(key)
 	}
-	if err := c.beforeOperation(); err != nil {
+	if err := c.beforeTouch(ttlSeconds); err != nil {
 		return nil, nil, err
 	}
 
