@@ -2117,6 +2117,71 @@ struct DiscoveryContact {
     /// silence while the drain was not looking (in a dial, a send, a
     /// suspended process) does not hide it.
     gaps_past_min_liveness: AtomicU64,
+    /// Issue #2515: the passes that have not had their turn yet — see
+    /// `PassTurn`.
+    pass_turns: Mutex<PassTurns>,
+    pass_turn_over: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct PassTurns {
+    queued: u64,
+    waiting: std::collections::BTreeSet<u64>,
+}
+
+/// Issue #2515: a re-replication pass's place among the passes, taken as its
+/// ring change is adopted. A pass takes the slot over (or parks its ring
+/// change there) only once every pass queued before it has, or has ended:
+/// otherwise the pass of an older change, late with its roster fetch, would
+/// stop a newer one, take over what that one still owed, and finish against
+/// its own older ring, where none of it is owed.
+///
+/// The turn is over when this is dropped.
+struct PassTurn {
+    contact: Arc<DiscoveryContact>,
+    number: u64,
+    /// `DiscoveryContact::resets` when the pass was queued.
+    generation: u64,
+}
+
+impl PassTurn {
+    /// Bounded by what an earlier pass does in its own turn: a roster fetch
+    /// (`OUTBOUND_IO_TIMEOUT`) and the wait for a join handoff to end
+    /// (`RING_CHANGE_HANDOFF_WAIT`), which a later pass waits for as well.
+    async fn wait(&self, shutdown_rx: &mut watch::Receiver<bool>) {
+        loop {
+            let over = self.contact.pass_turn_over.notified();
+            let mut over = std::pin::pin!(over);
+            over.as_mut().enable();
+            let blocked = self
+                .contact
+                .pass_turns
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .waiting
+                .first()
+                .is_some_and(|first| *first < self.number);
+            if !blocked {
+                return;
+            }
+            tokio::select! {
+                _ = over => {}
+                _ = shutdown_requested(shutdown_rx) => return,
+            }
+        }
+    }
+}
+
+impl Drop for PassTurn {
+    fn drop(&mut self) {
+        self.contact
+            .pass_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiting
+            .remove(&self.number);
+        self.contact.pass_turn_over.notify_waiters();
+    }
 }
 
 impl DiscoveryContact {
@@ -2164,11 +2229,33 @@ impl DiscoveryContact {
         self.pass_stopped.store(false, Ordering::SeqCst);
         self.fetch_failure_logged.store(false, Ordering::SeqCst);
         self.resets.fetch_add(1, Ordering::SeqCst);
+        self.pass_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiting
+            .clear();
+        self.pass_turn_over.notify_waiters();
     }
 
     /// See `resets`.
     fn resets(&self) -> u64 {
         self.resets.load(Ordering::SeqCst)
+    }
+
+    /// See `PassTurn`.
+    fn queue_pass(self: &Arc<Self>) -> PassTurn {
+        let mut turns = self
+            .pass_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.queued += 1;
+        let number = turns.queued;
+        turns.waiting.insert(number);
+        PassTurn {
+            contact: Arc::clone(self),
+            number,
+            generation: self.resets(),
+        }
     }
 
     /// A pass stopped for the silence and its rerun is owed: the next
@@ -10032,19 +10119,55 @@ async fn run_migration(
     // for every key — see `NodeContext::known_ring`. The value it replaces
     // is snapshotted into the slot (issue #93) so the abandon path can put
     // it back if this join never becomes real cluster-wide.
-    let pre_completion_ring = {
-        let mut guard = node_context
-            .known_ring
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.replace(Arc::new(Membership {
-            // Cloned, not moved: this function's own join-flip
-            // re-replication trigger (issue #266, below) needs
-            // `after_ring` again once the migration is done.
-            ring: Arc::clone(&after_ring),
-            replication,
-        }))
-    };
+    let post_join = Arc::new(Membership {
+        ring: Arc::clone(&after_ring),
+        replication,
+    });
+    let pre_completion_ring = node_context
+        .known_ring
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .replace(Arc::clone(&post_join));
+    // Issue #266: the flip above may have silently absorbed an eviction
+    // this node's own `known_ring` hadn't caught up to yet — a
+    // restart+rejoin can outrace this node's next heartbeat ack, so
+    // `before_ring` (computed from the `M` itself, which only ever
+    // reflects discovery's *current*, already-post-eviction roster)
+    // never saw it either. Left alone, that eviction's promotion would
+    // never re-replicate: `known_ring` jumps straight from this node's
+    // stale pre-eviction belief to the post-join ring, so the next
+    // heartbeat ack matches it exactly and `adopt_membership` reports no
+    // change. Compare this node's own *last* belief (`pre_completion_ring`,
+    // which may still list the dead member) against the post-join ring
+    // instead, and trigger the same re-replication an eviction would
+    // have if it dropped one. Made here, with the flip, so that it takes its
+    // turn before any later ring change's pass (issue #2515).
+    //
+    // Issue #2383: not once the node has started over since the handoff
+    // began (`resets_at_start`): a pass of the old membership must not
+    // install itself, open its window or park its ring change in the slot
+    // the reset emptied. A reset after this point is caught as the pass
+    // installs or parks.
+    //
+    // Its roster fetch runs alongside the `C` report below, so a discovery
+    // that is briefly unreachable fails it; no later roster would show the
+    // change again, hence the rerun.
+    let rereplication: Option<RereplicationTask> = pre_completion_ring
+        .as_ref()
+        .filter(|previous| {
+            ring_dropped_a_member(&previous.ring, &after_ring)
+                && node_context.discovery_contact.resets() == resets_at_start
+        })
+        .map(|previous| {
+            Box::pin(spawn_or_supersede_rereplication(
+                node_context.clone(),
+                node_context.discovery_addr.clone(),
+                Arc::clone(&previous.ring),
+                post_join,
+                node_context.shutdown_rx.clone(),
+                true,
+            )) as RereplicationTask
+        });
     #[cfg(test)]
     node_context.observe_view("handoff");
 
@@ -10060,8 +10183,6 @@ async fn run_migration(
     // goes out (issue #62): discovery may start the next join the moment
     // this `C` lands and have its `M` here before this task gets past the
     // ack read — a slot still reading as in-flight would reject it.
-    // Cloned, not moved: this function's own join-flip re-replication
-    // trigger (issue #266, below) needs `pre_completion_ring` again too.
     // This slot's identity (unique per `M`), for `report_complete_while_current`.
     let slot_identity = migration_guard
         .slot
@@ -10069,124 +10190,44 @@ async fn run_migration(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .map(|active| Arc::clone(&active.forward_revoked));
-    migration_guard.completed(sent_count, marked_this_run, pre_completion_ring.clone());
+    migration_guard.completed(sent_count, marked_this_run, pre_completion_ring);
 
-    // One more drain after the stamp catches a clear that slipped in
-    // since the one above: `route_clear` queues only while `completed_at`
-    // is `None`, under the same lock `completed()` stamps it, so anything
-    // not in this drain was forwarded on the shared connection instead.
-    // Too late to abandon the join here (it is already completed on this
-    // node); a permanent failure is logged like a failed forward.
-    if !drain_pending_clears(&node_context, &joining_addr, &mut stream).await {
-        eprintln!(
-            "WARN migration to {joining_addr} completed but a clear that raced its completion \
-             could not be replayed on the joining node"
-        );
-    }
-
-    if let Some(identity) = slot_identity {
-        report_complete_while_current(
-            &node_context,
-            &joining_name,
-            generation,
-            &identity,
-            forwarding_grace(sent_count),
-        )
-        .await;
-    }
-
-    // Issue #266: the flip above may have silently absorbed an eviction
-    // this node's own `known_ring` hadn't caught up to yet — a
-    // restart+rejoin can outrace this node's next heartbeat ack, so
-    // `before_ring` (computed from the `M` itself, which only ever
-    // reflects discovery's *current*, already-post-eviction roster)
-    // never saw it either. Left alone, that eviction's promotion would
-    // never re-replicate: `known_ring` jumps straight from this node's
-    // stale pre-eviction belief to the post-join ring, so the next
-    // heartbeat ack matches it exactly and `adopt_membership` reports no
-    // change. Compare this node's own *last* belief (`pre_completion_ring`,
-    // which may still list the dead member) against the post-join ring
-    // instead, and trigger the same re-replication an eviction would
-    // have if it dropped one. Deliberately after `report_complete`
-    // above: this must never delay the `C` report, and by this point the
-    // migration is unambiguously done.
-    //
-    // Issue #295: `run_rereplication` needs a membership token per target
-    // it may send `U`/`u` to (see `Command::HandoffSet::token`), and the
-    // `M` that started this handoff only ever carries the *joiner's* own
-    // token (`joining_token`) — a target that turns out to be one of the
-    // OTHER `joined` members is a real, expected outcome here (this
-    // trigger fires because THIS node's own belief was stale, so the
-    // promoted owner for a given key is just as likely to be an existing
-    // member as the joiner). So, unlike the old "reuse what `M` already
-    // carried" shortcut, this now pays for the same `fetch_roster_once`
-    // (issue #295: self-authenticated, tokens included) fetch
-    // `spawn_or_supersede_rereplication` does — a failure here skips
-    // this trigger (logged), same as that function's own failure
-    // handling, and parks its ring change for the next ring-changing
-    // event's pass to cover too (`park_rereplication_baseline`, issue
-    // #2258).
-    if let Some(previous_membership) = pre_completion_ring {
-        let previous_ring = Arc::clone(&previous_membership.ring);
-        // Issue #2383: not once the node has started over since the
-        // handoff began (`resets_at_start`): the flip, the clear replay
-        // and the `C` report above all wait on the network, and a pass of
-        // the old membership must not install itself, open its window or
-        // park its ring change in the slot the reset emptied. Checked again
-        // under the slot lock as the pass installs or parks, for a reset
-        // during the fetch below.
-        if ring_dropped_a_member(&previous_ring, &after_ring)
-            && node_context.discovery_contact.resets() == resets_at_start
+    let queue_rereplication = async {
+        if let Some(task) = rereplication
+            && node_context.rereplication_tx.send(task).await.is_err()
         {
-            let (addresses, tokens): (HashMap<String, String>, HashMap<String, String>) =
-                match timeout(
-                    OUTBOUND_IO_TIMEOUT,
-                    fetch_roster_once(&node_context, &node_context.discovery_addr),
-                )
-                .await
-                {
-                    Ok(Ok((members, _replication))) => members
-                        .into_iter()
-                        .map(|(name, addr, token)| ((name.clone(), addr), (name, token)))
-                        .unzip(),
-                    Ok(Err(error)) => {
-                        eprintln!(
-                            "WARN re-replication: fetching the roster with addresses for the \
-                             join-flip trigger failed: {error} — giving up on this pass; the \
-                             next ring change's pass covers this change too"
-                        );
-                        park_rereplication_baseline(&node_context, previous_ring, resets_at_start);
-                        return;
-                    }
-                    Err(_) => {
-                        eprintln!(
-                            "WARN re-replication: fetching the roster with addresses for the \
-                             join-flip trigger timed out — giving up on this pass; the next \
-                             ring change's pass covers this change too"
-                        );
-                        park_rereplication_baseline(&node_context, previous_ring, resets_at_start);
-                        return;
-                    }
-                };
-            let task: RereplicationTask = Box::pin(run_superseding_rereplication(
-                node_context.clone(),
-                resets_at_start,
-                previous_ring,
-                Arc::clone(&after_ring),
-                replication,
-                addresses,
-                tokens,
-                node_context.shutdown_rx.clone(),
-            ));
-            if node_context.rereplication_tx.send(task).await.is_err() {
-                eprintln!(
-                    "WARN re-replication: could not queue the join-flip task (shutting down); \
-                     a later ring change will retrigger it if the cluster is still \
-                     under-replicated"
-                );
-            }
+            eprintln!(
+                "WARN re-replication: could not queue the join-flip task (shutting down); a \
+                 later ring change will retrigger it if the cluster is still under-replicated"
+            );
         }
-    }
+    };
+    let report = async {
+        // One more drain after the stamp catches a clear that slipped in
+        // since the one above: `route_clear` queues only while `completed_at`
+        // is `None`, under the same lock `completed()` stamps it, so anything
+        // not in this drain was forwarded on the shared connection instead.
+        // Too late to abandon the join here (it is already completed on this
+        // node); a permanent failure is logged like a failed forward.
+        if !drain_pending_clears(&node_context, &joining_addr, &mut stream).await {
+            eprintln!(
+                "WARN migration to {joining_addr} completed but a clear that raced its completion \
+                 could not be replayed on the joining node"
+            );
+        }
+
+        if let Some(identity) = slot_identity {
+            report_complete_while_current(
+                &node_context,
+                &joining_name,
+                generation,
+                &identity,
+                forwarding_grace(sent_count),
+            )
+            .await;
+        }
+    };
+    tokio::join!(report, queue_rereplication);
 }
 
 /// `run_migration`'s per-item retry loop, shared by key transfers and
@@ -12551,12 +12592,10 @@ fn take_over_rereplication_slot(
 /// comment on why every producer goes through the same channel into
 /// `send_heartbeats`'s `JoinSet` rather than spawning directly.
 ///
-/// Two callers: `spawn_or_supersede_rereplication` (an eviction-driven
-/// ring change — fetches the address map itself via `L`, and waits out
-/// any join migration in progress first) and `run_migration`'s own
-/// join-flip trigger (which already has the addresses from the `M` it
-/// just handled, plus the joiner's own, and runs only after its own
-/// transfer has completed — so neither of those two steps applies there).
+/// Two callers, both of which fetch the address map themselves and wait out
+/// any join migration in progress first: `spawn_or_supersede_rereplication`
+/// (a ring change that dropped a member, adopted from a heartbeat or by
+/// `run_migration`'s join flip) and `rerun_stopped_rereplication`.
 ///
 /// Issue #1522: a run it aborted before that run had considered every key
 /// leaves its starting ring in `ActiveRereplication::unfinished_baselines`.
@@ -12577,14 +12616,17 @@ fn take_over_rereplication_slot(
 /// is correctly a no-op — clearing would otherwise erase a successor's
 /// still-active state out from under it.
 ///
-/// Issue #2383: `generation` is `DiscoveryContact::resets` as it was when
+/// Issue #2515: the caller has waited for `turn` before anything it checked
+/// about the slot or a migration, and awaits nothing after those checks.
+///
+/// Issue #2383: `turn.generation` is `DiscoveryContact::resets` as it was when
 /// the pass was queued. A pass queued before the node started over belongs
 /// to the old membership: it does not install itself, open its forwarding
 /// window, or flag a rerun.
 #[allow(clippy::too_many_arguments)]
 async fn run_superseding_rereplication(
     node_context: NodeContext,
-    generation: u64,
+    turn: PassTurn,
     before_ring: Arc<HashRing>,
     after_ring: Arc<HashRing>,
     replication: usize,
@@ -12595,6 +12637,7 @@ async fn run_superseding_rereplication(
     tokens: HashMap<String, String>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let generation = turn.generation;
     let state = Arc::new(ActiveRereplication {
         abort_requested: AtomicBool::new(false),
         done: AtomicBool::new(false),
@@ -12610,6 +12653,7 @@ async fn run_superseding_rereplication(
     ) else {
         return;
     };
+    drop(turn);
     // Issue #1522: the rings the aborted run had not finished from, so
     // the keys its change promoted new owners for, and it had not reached,
     // are still covered. The sends are put-if-absent: a key the aborted
@@ -12845,32 +12889,33 @@ fn park_rereplication_baseline(
 /// progress (`wait_for_migration_to_clear`) before handing off to
 /// `run_superseding_rereplication` for the rest. A failed fetch parks
 /// `before_ring` for the next pass (`park_rereplication_baseline`, issue
-/// #2258) rather than retrying here: a retry that succeeded late could take
-/// over from a newer change's pass with an older ring.
+/// #2258) rather than retrying here, which would keep the passes queued
+/// after this one waiting (`PassTurn`).
 ///
-/// Issue #2383: `takes_over_stopped` is set when the tick that queued this
-/// pass found a pass stopped for a silence from discovery
-/// (`DiscoveryContact::pass_stopped`) and cleared the flag, leaving that
-/// pass's ring changes to this one. A failed fetch then sets the flag again,
-/// so that the next acknowledged heartbeat runs the stopped pass's changes,
-/// and this one's parked with them (`rerun_stopped_rereplication`), rather
-/// than leaving them until the next ring change.
+/// Issue #2383: `rerun_if_fetch_fails` is set by `run_migration`'s join flip,
+/// and when the tick that queued this pass found a pass stopped for a
+/// silence from discovery (`DiscoveryContact::pass_stopped`) and cleared the
+/// flag, leaving that pass's ring changes to this one. A failed fetch then
+/// sets the flag, so that the next acknowledged heartbeat runs every ring
+/// change parked by then (`rerun_stopped_rereplication`), rather than
+/// leaving them until the next ring change.
 ///
-/// The reset count (`DiscoveryContact::resets`) is read as the future is
-/// made, which the heartbeat tick does as it queues the pass, not when it
-/// first runs: a pass queued before the node started over, and still
-/// waiting for its turn, its fetch or a join handoff when the reset comes,
-/// belongs to the old membership. It then installs nothing, parks nothing
-/// and flags nothing.
+/// Its place among the passes and the reset count
+/// (`DiscoveryContact::queue_pass`) are taken as the future is made, which
+/// the heartbeat tick does as it queues the pass, not when it first runs: a
+/// pass queued before the node started over, and still waiting for its turn,
+/// its fetch or a join handoff when the reset comes, belongs to the old
+/// membership. It then installs nothing, parks nothing and flags nothing.
 fn spawn_or_supersede_rereplication(
     node_context: NodeContext,
     discovery_addr: String,
     before_ring: Arc<HashRing>,
     after: Arc<Membership>,
-    shutdown_rx: watch::Receiver<bool>,
-    takes_over_stopped: bool,
+    mut shutdown_rx: watch::Receiver<bool>,
+    rerun_if_fetch_fails: bool,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let generation = node_context.discovery_contact.resets();
+    let turn = node_context.discovery_contact.queue_pass();
+    let generation = turn.generation;
     async move {
         let (addresses, tokens) =
             match fetch_rereplication_roster(&node_context, &discovery_addr).await {
@@ -12881,8 +12926,9 @@ fn spawn_or_supersede_rereplication(
                          {discovery_addr} {error} — giving up on this pass; the next ring \
                          change's pass covers this change too"
                     ));
+                    turn.wait(&mut shutdown_rx).await;
                     if park_rereplication_baseline(&node_context, before_ring, generation)
-                        && takes_over_stopped
+                        && rerun_if_fetch_fails
                     {
                         flag_stopped_pass_again(&node_context, generation);
                     }
@@ -12890,12 +12936,13 @@ fn spawn_or_supersede_rereplication(
                 }
             };
 
+        turn.wait(&mut shutdown_rx).await;
         wait_for_migration_to_clear(&node_context).await;
 
         let after_ring = Arc::clone(&after.ring);
         run_superseding_rereplication(
             node_context,
-            generation,
+            turn,
             before_ring,
             after_ring,
             after.replication,
@@ -12930,16 +12977,17 @@ fn spawn_or_supersede_rereplication(
 /// parked run: a pass that took it over is running or has finished, and a
 /// node that started over (`reset_to_fresh_joiner`) emptied it.
 ///
-/// Like `spawn_or_supersede_rereplication`, it reads the reset count as the
-/// future is made, and a rerun queued before the node started over does
+/// Like `spawn_or_supersede_rereplication`, it takes both as the future is
+/// made, and a rerun queued before the node started over does
 /// nothing more once it sees the count moved.
 fn rerun_stopped_rereplication(
     node_context: NodeContext,
     discovery_addr: String,
     current: Arc<Membership>,
-    shutdown_rx: watch::Receiver<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> impl Future<Output = ()> + Send + 'static {
-    let generation = node_context.discovery_contact.resets();
+    let turn = node_context.discovery_contact.queue_pass();
+    let generation = turn.generation;
     async move {
         let newest_parked = || -> Option<Arc<HashRing>> {
             let slot = node_context
@@ -12975,6 +13023,7 @@ fn rerun_stopped_rereplication(
                 }
             };
 
+        turn.wait(&mut shutdown_rx).await;
         wait_for_migration_to_clear(&node_context).await;
 
         // Read again: the fetch and the wait take time, and a reset or
@@ -12985,7 +13034,7 @@ fn rerun_stopped_rereplication(
         };
         run_superseding_rereplication(
             node_context,
-            generation,
+            turn,
             before_ring,
             Arc::clone(&current.ring),
             current.replication,
@@ -34261,6 +34310,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_m_that_flips_a_known_ring_still_listing_an_evicted_member_triggers_rereplication() {
+        join_flip_rereplicates(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_flip_whose_roster_fetch_fails_rereplicates_after_the_next_heartbeat() {
+        join_flip_rereplicates(true).await;
+    }
+
+    async fn join_flip_rereplicates(first_fetch_fails: bool) {
         // Issue #266 end to end: this node ("node-x")'s own `known_ring`
         // still lists "dead-node" (its next heartbeat ack hasn't caught
         // up to the eviction yet — a restart+rejoin can outrace it), but
@@ -34468,7 +34526,31 @@ mod tests {
             .expect(
                 "the sender is still alive — node_context.clone() inside run_migration holds it",
             );
+        if first_fetch_fails {
+            node_context
+                .gates
+                .failed_rereplication_fetches
+                .store(1, Ordering::SeqCst);
+        }
         task.await;
+        assert_eq!(
+            node_context
+                .discovery_contact
+                .pass_stopped
+                .swap(false, Ordering::SeqCst),
+            first_fetch_fails,
+            "the next acknowledged heartbeat reruns a pass that could not fetch"
+        );
+        if first_fetch_fails {
+            let adopted = node_context.known_ring.lock().unwrap().clone().unwrap();
+            rerun_stopped_rereplication(
+                node_context.clone(),
+                node_context.discovery_addr.clone(),
+                adopted,
+                node_context.shutdown_rx.clone(),
+            )
+            .await;
+        }
 
         let frames = y_frames.lock().unwrap().clone();
         let mut sent_keys: Vec<Key> = frames
@@ -40425,7 +40507,7 @@ mod tests {
             Duration::from_secs(30),
             run_superseding_rereplication(
                 node_context.clone(),
-                node_context.discovery_contact.resets(),
+                node_context.discovery_contact.queue_pass(),
                 Arc::clone(&before_ring),
                 Arc::clone(&after_ring),
                 replication,
@@ -40459,7 +40541,7 @@ mod tests {
             Duration::from_secs(30),
             run_superseding_rereplication(
                 node_context.clone(),
-                node_context.discovery_contact.resets(),
+                node_context.discovery_contact.queue_pass(),
                 Arc::clone(&after_ring),
                 Arc::clone(&after_ring),
                 replication,
@@ -40592,7 +40674,7 @@ mod tests {
             Duration::from_secs(30),
             run_superseding_rereplication(
                 node_context.clone(),
-                node_context.discovery_contact.resets(),
+                node_context.discovery_contact.queue_pass(),
                 Arc::clone(&after_ring),
                 Arc::clone(&after_ring),
                 2,
@@ -40640,7 +40722,7 @@ mod tests {
         node_context.gates.pass.hold();
         let running = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             Arc::clone(&before_ring),
             Arc::clone(&after_ring),
             2,
@@ -41365,7 +41447,7 @@ mod tests {
         let after = Arc::new(HashRing::new(vec!["self".to_string(), "peer".to_string()]));
         let queued = run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             before,
             after,
             2,
@@ -41779,7 +41861,7 @@ mod tests {
         let pass = |shutdown_rx| {
             run_superseding_rereplication(
                 node_context.clone(),
-                node_context.discovery_contact.resets(),
+                node_context.discovery_contact.queue_pass(),
                 Arc::clone(&before_ring),
                 Arc::clone(&after_ring),
                 2,
@@ -41966,7 +42048,7 @@ mod tests {
         let ring = Arc::new(HashRing::new(vec!["self".to_string()]));
         let run = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             Arc::clone(&ring),
             ring,
             1,
@@ -43240,7 +43322,7 @@ mod tests {
 
         let first = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             Arc::clone(&ring_a),
             Arc::clone(&ring_b),
             2,
@@ -43261,7 +43343,7 @@ mod tests {
 
         let second = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             Arc::clone(&ring_a),
             Arc::clone(&ring_b),
             2,
@@ -43391,7 +43473,7 @@ mod tests {
         node_context.gates.pass.hold();
         let first_pass = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             Arc::clone(&first),
             Arc::clone(&second),
             replication,
@@ -43412,7 +43494,7 @@ mod tests {
         .expect("the first pass installs itself");
         let second_pass = tokio::spawn(run_superseding_rereplication(
             node_context.clone(),
-            node_context.discovery_contact.resets(),
+            node_context.discovery_contact.queue_pass(),
             Arc::clone(&second),
             Arc::clone(&third),
             replication,
@@ -43438,21 +43520,11 @@ mod tests {
 
         let mut sent: HashSet<(String, String)> = HashSet::new();
         for (peer, frames) in [("b", &frames_b), ("c", &frames_c)] {
-            for frame in frames.lock().unwrap().iter() {
-                let header_end = frame.iter().position(|byte| *byte == b'\n').unwrap();
-                let header = String::from_utf8_lossy(&frame[..header_end]).into_owned();
-                // `U <ns-len> <key-len> <value-len> <token-len> ..`, body
-                // token, namespace, key, value.
-                let lengths: Vec<usize> = header
-                    .split(' ')
-                    .skip(1)
-                    .filter_map(|field| field.parse().ok())
-                    .collect();
-                let body = &frame[header_end + 1..];
-                let name_start = lengths[3] + lengths[0];
-                let name = &body[name_start..name_start + lengths[1]];
-                sent.insert((peer.to_string(), String::from_utf8_lossy(name).into_owned()));
-            }
+            sent.extend(
+                recorded_handoff_keys(frames)
+                    .into_iter()
+                    .map(|name| (peer.to_string(), name)),
+            );
         }
         let mut missing: Vec<_> = both_changes.difference(&sent).collect();
         missing.sort();
@@ -43469,6 +43541,286 @@ mod tests {
         drop(node_context);
         drop(request_tx);
         cache_task.await.unwrap();
+    }
+
+    fn recorded_handoff_keys(frames: &std::sync::Mutex<Vec<Vec<u8>>>) -> HashSet<String> {
+        frames
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|frame| {
+                let header_end = frame.iter().position(|byte| *byte == b'\n').unwrap();
+                let header = String::from_utf8_lossy(&frame[..header_end]).into_owned();
+                // `U <ns-len> <key-len> <value-len> <token-len> ..`, body
+                // token, namespace, key, value.
+                let lengths: Vec<usize> = header
+                    .split(' ')
+                    .skip(1)
+                    .filter_map(|field| field.parse().ok())
+                    .collect();
+                let body = &frame[header_end + 1..];
+                let name_start = lengths[3] + lengths[0];
+                let name = &body[name_start..name_start + lengths[1]];
+                String::from_utf8_lossy(name).into_owned()
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_held_up_by_an_older_one_still_waits_for_a_handoff_that_began_meanwhile() {
+        let (mut node_context, _after_ring, before) = completed_unconfirmed_context(&[]);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        node_context.shutdown_rx = shutdown_rx;
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery.local_addr().unwrap().to_string();
+        let handoff = |completed_at| {
+            let mut slot = node_context.active_migration.lock().unwrap();
+            slot.as_mut().unwrap().completed_at = completed_at;
+        };
+        let older = node_context.discovery_contact.queue_pass();
+        let pass = tokio::spawn(spawn_or_supersede_rereplication(
+            node_context.clone(),
+            discovery_addr,
+            Arc::clone(&before.ring),
+            Arc::clone(&before),
+            node_context.shutdown_rx.clone(),
+            false,
+        ));
+        let (mut fetch, _) = discovery.accept().await.unwrap();
+        let mut request = [0u8; 256];
+        assert!(fetch.read(&mut request).await.unwrap() > 0);
+        fetch.write_all(b"N 0 2\n").await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+
+        handoff(None);
+        drop(older);
+        sleep(Duration::from_millis(300)).await;
+        assert!(
+            node_context.active_rereplication.lock().unwrap().is_none() && !pass.is_finished(),
+            "the pass started in the middle of the handoff"
+        );
+        handoff(Some(Instant::now()));
+        timeout(Duration::from_secs(5), async {
+            while node_context.active_rereplication.lock().unwrap().is_none() && !pass.is_finished()
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pass starts once the handoff has ended");
+        pass.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_rerun_held_up_by_a_pass_that_took_its_work_over_does_nothing() {
+        let (node_context, after_ring, before) = completed_unconfirmed_context(&[]);
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery.local_addr().unwrap().to_string();
+        let resets = node_context.discovery_contact.resets();
+        assert!(park_rereplication_baseline(
+            &node_context,
+            Arc::clone(&after_ring),
+            resets
+        ));
+        let older = node_context.discovery_contact.queue_pass();
+        let rerun = tokio::spawn(rerun_stopped_rereplication(
+            node_context.clone(),
+            discovery_addr,
+            before,
+            node_context.shutdown_rx.clone(),
+        ));
+        let (mut fetch, _) = discovery.accept().await.unwrap();
+        let mut request = [0u8; 256];
+        assert!(fetch.read(&mut request).await.unwrap() > 0);
+        fetch.write_all(b"N 0 2\n").await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+
+        let running = Arc::new(ActiveRereplication {
+            abort_requested: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            unfinished_baselines: Mutex::new(vec![RereplicationBaseline::plain(after_ring)]),
+        });
+        *node_context.active_rereplication.lock().unwrap() = Some(Arc::clone(&running));
+        drop(older);
+        timeout(Duration::from_secs(5), rerun)
+            .await
+            .expect("the rerun ends")
+            .unwrap();
+        assert!(!running.abort_requested.load(Ordering::SeqCst));
+        assert!(node_context.rereplication_forward.lock().unwrap().is_none());
+    }
+
+    enum NewerPass {
+        Fetched,
+        FetchFailed,
+    }
+
+    /// `a` holds 400 keys at R=2; the rings go [a,b,c,d] -> [a,b,c] ->
+    /// [a,c], and the first change's roster fetch is answered 100 ms after
+    /// the second's. Returns how many of the keys either change owes `c`
+    /// never reached it, the next pass included.
+    async fn copies_lost_when_the_older_pass_is_late(newer: NewerPass) -> usize {
+        let (request_tx, request_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_c = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap().to_string();
+        let addr_c = listener_c.local_addr().unwrap().to_string();
+        let (_frames_b, peer_b) = spawn_recording_peer(listener_b);
+        let (frames_c, peer_c) = spawn_recording_peer(listener_c);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let first = ring_of_members(&["a", "b", "c", "d"]);
+        let second = ring_of_members(&["a", "b", "c"]);
+        let third = Arc::new(Membership {
+            ring: ring_of_members(&["a", "c"]),
+            replication: 2,
+        });
+        let mut node_context = test_node_context(
+            "a",
+            "tk-a",
+            Arc::new(Mutex::new(Some(Arc::new(Membership {
+                ring: Arc::clone(&second),
+                replication: 2,
+            })))),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.request_tx = request_tx.clone();
+        node_context.shutdown_rx = shutdown_rx.clone();
+        let mut owed = HashSet::new();
+        for index in 0..400u32 {
+            let name = format!("key-{index}");
+            let key = key(name.as_bytes());
+            let owed_since = |before: &HashRing| {
+                rereplication_targets(before, &third.ring, KeyHash::of(&key), 2, "a") == ["c"]
+            };
+            if owed_since(&first) || owed_since(&second) {
+                owed.insert(name);
+            }
+            send_command(
+                &request_tx,
+                Command::Set {
+                    key,
+                    value: Bytes::from_static(b"v"),
+                    ttl: None,
+                },
+            )
+            .await;
+        }
+
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let discovery_addr = discovery.local_addr().unwrap().to_string();
+        let mut roster = b"N 3 2\n".to_vec();
+        for (name, addr) in [("a", "127.0.0.1:2"), ("b", &*addr_b), ("c", &*addr_c)] {
+            roster.extend(format!("1 {} 5\n{name}{addr}tok-{name}\n", addr.len()).bytes());
+        }
+        let pass = |before: &Arc<HashRing>, after: &Arc<Membership>| {
+            tokio::spawn(spawn_or_supersede_rereplication(
+                node_context.clone(),
+                discovery_addr.clone(),
+                Arc::clone(before),
+                Arc::clone(after),
+                shutdown_rx.clone(),
+                false,
+            ))
+        };
+        let mut request = [0u8; 256];
+
+        node_context.gates.pass.hold();
+        let after_first = node_context.known_ring.lock().unwrap().clone().unwrap();
+        let first_pass = pass(&first, &after_first);
+        let (mut first_fetch, _) = discovery.accept().await.unwrap();
+        assert!(first_fetch.read(&mut request).await.unwrap() > 0);
+
+        *node_context.known_ring.lock().unwrap() = Some(Arc::clone(&third));
+        let second_pass = pass(&second, &third);
+        let (mut second_fetch, _) = discovery.accept().await.unwrap();
+        assert!(second_fetch.read(&mut request).await.unwrap() > 0);
+        if matches!(newer, NewerPass::Fetched) {
+            second_fetch.write_all(&roster).await.unwrap();
+        }
+        drop(second_fetch);
+        sleep(Duration::from_millis(100)).await;
+        first_fetch.write_all(&roster).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+        node_context.gates.pass.release();
+        timeout(Duration::from_secs(30), async {
+            first_pass.await.unwrap();
+            second_pass.await.unwrap();
+        })
+        .await
+        .expect("both passes finish");
+        timeout(
+            Duration::from_secs(30),
+            run_superseding_rereplication(
+                node_context.clone(),
+                node_context.discovery_contact.queue_pass(),
+                Arc::clone(&third.ring),
+                Arc::clone(&third.ring),
+                2,
+                HashMap::from([("c".to_string(), addr_c)]),
+                HashMap::from([("c".to_string(), "tok-c".to_string())]),
+                shutdown_rx.clone(),
+            ),
+        )
+        .await
+        .expect("the next pass finishes");
+
+        assert!(!owed.is_empty());
+        let lost = owed.difference(&recorded_handoff_keys(&frames_c)).count();
+        peer_b.abort();
+        peer_c.abort();
+        drop(node_context);
+        drop(request_tx);
+        cache_task.await.unwrap();
+        lost
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_older_pass_does_not_drop_what_a_newer_one_still_owes() {
+        assert_eq!(
+            copies_lost_when_the_older_pass_is_late(NewerPass::Fetched).await,
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_older_pass_does_not_drop_a_newer_change_whose_fetch_failed() {
+        assert_eq!(
+            copies_lost_when_the_older_pass_is_late(NewerPass::FetchFailed).await,
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn passes_take_their_turns_in_the_order_they_were_queued() {
+        let contact = Arc::new(DiscoveryContact::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let waits = async |turn: &PassTurn| {
+            timeout(Duration::from_secs(60), turn.wait(&mut shutdown_rx.clone()))
+                .await
+                .is_err()
+        };
+        let [first, second, third] = [(); 3].map(|()| contact.queue_pass());
+        assert!(!waits(&first).await);
+        assert!(waits(&second).await);
+        drop(second);
+        assert!(waits(&third).await, "the first has not had its turn");
+        drop(first);
+        assert!(!waits(&third).await);
+
+        let after_third = contact.queue_pass();
+        assert!(waits(&after_third).await);
+        contact.forget();
+        let first_since_the_reset = contact.queue_pass();
+        assert!(
+            !waits(&first_since_the_reset).await,
+            "held up by a pass of the old membership"
+        );
+
+        let held_up = contact.queue_pass();
+        assert!(waits(&held_up).await);
+        shutdown_tx.send_replace(true);
+        assert!(!waits(&held_up).await, "held the exit up");
     }
 
     fn ring_of_members(names: &[&str]) -> Arc<HashRing> {
@@ -43742,7 +44094,7 @@ mod tests {
         for pair in rings.windows(2).take(passes) {
             handles.push(tokio::spawn(run_superseding_rereplication(
                 node_context.clone(),
-                node_context.discovery_contact.resets(),
+                node_context.discovery_contact.queue_pass(),
                 Arc::clone(&pair[0]),
                 Arc::clone(&pair[1]),
                 2,
