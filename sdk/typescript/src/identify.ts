@@ -16,6 +16,8 @@ export interface IdentifyOptions {
   /** Bound on each phase of connecting (dial, handshake read); defaults
    * to `CONNECT_DEADLINE_MS`. Exposed for tests. */
   connectDeadlineMs?: number;
+  /** See `ConnectSocketOptions.signal`. */
+  signal?: AbortSignal;
 }
 
 /** A node's hash-ring identity (a random per-process UUID) and its

@@ -1148,6 +1148,7 @@ export class NanocachedClient {
   private closed = false;
   private lastNodeListFetch = performance.now();
   private nodeListRefresh: Promise<void> | null = null;
+  private preferredAddress: number;
   /** How many node-list/proxy refreshes have been started — lets a forced
    * refresh tell one that began after its failure from one already in
    * flight (issue #1227). */
@@ -1223,6 +1224,10 @@ export class NanocachedClient {
     private readonly readHedgeAfterMs: number | undefined,
   ) {
     this.nodeUrlList = nodeUrls;
+    this.preferredAddress = Math.max(
+      0,
+      addresses.findIndex((address) => targetKey(address) === url),
+    );
     this.startKeepAlive(KEEPALIVE_TUNING.intervalMs);
   }
 
@@ -1233,6 +1238,7 @@ export class NanocachedClient {
   /** Resolves `closing`; called by close(). Declared first: a field
    * initializer below assigns it. */
   private signalClosing!: () => void;
+  private readonly closeSignal = new AbortController();
   /** Resolved by close() (issue #2342): a detached replica follow-up still
    * waiting for its primary's answer stops waiting and sends nothing. */
   private readonly closing = new Promise<void>((resolve) => {
@@ -1613,6 +1619,7 @@ export class NanocachedClient {
     }
     this.closed = true;
     this.signalClosing();
+    this.closeSignal.abort();
 
     if (this.keepAliveTimer !== null) {
       clearInterval(this.keepAliveTimer);
@@ -1728,7 +1735,7 @@ export class NanocachedClient {
    * on. */
   private async getRawInNamespace(namespace: Uint8Array, key: string | Uint8Array): Promise<Buffer | null> {
     if (this.closed) throw new AlreadyClosedError();
-    await this.maybeRefreshNodeList();
+    this.refreshIfStale();
     const started = performance.now();
     let value = await this.withWrongNodeRetry(() =>
       this.target.kind === "cluster"
@@ -2143,7 +2150,7 @@ export class NanocachedClient {
     ttlSeconds: number,
   ): Promise<void> {
     if (this.closed) throw new AlreadyClosedError();
-    await this.maybeRefreshNodeList();
+    this.refreshIfStale();
     const keyBytes = typeof key === "string" ? utf8Bytes(key) : Buffer.from(key);
     const valueBytes = valueBytesOf(value);
     // Validate the *original* value's size before compressing, matching
@@ -2174,7 +2181,7 @@ export class NanocachedClient {
 
   private async deleteInNamespace(namespace: Uint8Array, key: string | Uint8Array): Promise<boolean> {
     if (this.closed) throw new AlreadyClosedError();
-    await this.maybeRefreshNodeList();
+    this.refreshIfStale();
     // Replicas only after the primary answered: a reroute to a replica
     // deleted up front would answer `N` for a key that existed.
     try {
@@ -2252,7 +2259,7 @@ export class NanocachedClient {
           if (!isSwallowable(error)) throw error;
           this.replicaWriteFailures++;
           // Issue #2332: as is one failed on a member the list has since dropped.
-          if (error instanceof WrongNodeError || this.leftTheList(name, error)) fan.refused = true;
+          if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) fan.refused = true;
         }
       }),
     );
@@ -2268,7 +2275,8 @@ export class NanocachedClient {
     if (this.closed) throw new AlreadyClosedError();
     checkTouchTtl(ttlSeconds);
     checkKey(typeof key === "string" ? utf8Bytes(key) : key, namespace);
-    await this.maybeRefreshNodeList();
+    if (ttlSeconds === 0) await this.maybeRefreshNodeList();
+    else this.refreshIfStale();
     // A touch that expires the entry is resent only if never sent (issue #901).
     const expiring = ttlSeconds === 0;
     try {
@@ -2312,7 +2320,8 @@ export class NanocachedClient {
     if (this.closed) throw new AlreadyClosedError();
     checkTouchTtl(ttlSeconds);
     checkKey(typeof key === "string" ? utf8Bytes(key) : key, namespace);
-    await this.maybeRefreshNodeList();
+    if (ttlSeconds === 0) await this.maybeRefreshNodeList();
+    else this.refreshIfStale();
     let value: Buffer | null;
     // See touchInNamespace: ttl 0 is resent only if never sent (issue #901).
     const expiring = ttlSeconds === 0;
@@ -2397,7 +2406,8 @@ export class NanocachedClient {
       checkKey(bytes, namespace);
       return bytes;
     });
-    await this.maybeRefreshNodeList();
+    if (ttlSeconds === 0) await this.maybeRefreshNodeList();
+    else this.refreshIfStale();
 
     // See getManyBytesInNamespace: one decompression budget for the response.
     // A `ttlSeconds === 0` call has already expired every hit on all its
@@ -2700,6 +2710,7 @@ export class NanocachedClient {
             state.lostCause = error;
           }
         }
+        const departed = await this.leftTheList(leg.name, error);
         for (let i = 0; i < leg.indices.length; i++) {
           const index = leg.indices[i];
           const answered = i < resolved && entries[i].kind !== "wrongNode";
@@ -2707,7 +2718,7 @@ export class NanocachedClient {
             if (!answered) this.replicaWriteFailures++;
             // Issue #2332: an unanswered key of a leg failed on a member the
             // list has since dropped counts as refused.
-            if (i < resolved ? entries[i].kind === "wrongNode" : this.leftTheList(leg.name, error)) refused.push(index);
+            if (i < resolved ? entries[i].kind === "wrongNode" : departed) refused.push(index);
           } else if (answered) {
             state.results.set(index, entries[i]);
             state.answeredBy.set(index, leg.name);
@@ -2810,10 +2821,11 @@ export class NanocachedClient {
           false,
         );
         const refused: number[] = [];
+        const departed = await this.leftTheList(name, error);
         for (let i = 0; i < indices.length; i++) {
           if (!(i < resolved && entries[i].kind !== "wrongNode")) this.replicaWriteFailures++;
           // Issue #2332, as in multiTouchPass.
-          if (i < resolved ? entries[i].kind === "wrongNode" : this.leftTheList(name, error)) refused.push(indices[i]);
+          if (i < resolved ? entries[i].kind === "wrongNode" : departed) refused.push(indices[i]);
         }
         return refused;
       };
@@ -2979,7 +2991,7 @@ export class NanocachedClient {
       checkKey(bytes, namespace);
       return bytes;
     });
-    await this.maybeRefreshNodeList();
+    this.refreshIfStale();
 
     const values = new Map<string, Buffer>();
     // Cumulative decompressed bytes across this whole response — see
@@ -3334,7 +3346,7 @@ export class NanocachedClient {
       keyBytes[i] = key;
       valueBytes[i] = this.compress ? compressValue(original, this.compressionThreshold) : original;
     }
-    await this.maybeRefreshNodeList();
+    this.refreshIfStale();
 
     if (this.target.kind !== "cluster") {
       let entries: MultiAckEntry[];
@@ -3592,6 +3604,7 @@ export class NanocachedClient {
           if (error instanceof PartialConnectionLostError) {
             tracker.lastCause = error;
             const partial = error.partialValues as MultiAckEntry[];
+            const departed = await this.leftTheList(name, error);
             for (let i = 0; i < group.indices.length; i++) {
               if (i < partial.length) {
                 if (partial[i].kind === "stored") acknowledge(group.indices[i], group.isPrimary[i]);
@@ -3609,7 +3622,7 @@ export class NanocachedClient {
                 this.replicaWriteFailures++;
                 // Issue #2332: a key the chunk never answered, on a member
                 // the list has since dropped, counts as refused.
-                if (this.leftTheList(name, error)) refused.push(group.indices[i]);
+                if (departed) refused.push(group.indices[i]);
               }
             }
             return refused;
@@ -3620,7 +3633,7 @@ export class NanocachedClient {
           if (!isSwallowable(error)) throw error;
           tracker.lastCause = error;
           // Issue #2332, as above.
-          const leftTheList = this.leftTheList(name, error);
+          const leftTheList = await this.leftTheList(name, error);
           for (let i = 0; i < group.indices.length; i++) {
             if (group.isPrimary[i]) unresolvedPrimary(group.indices[i], false);
             else {
@@ -4193,7 +4206,7 @@ export class NanocachedClient {
         this.replicaWriteFailures++;
         // Issue #2332: a connection error on a member the list has since
         // dropped stands in for the `W` it would have answered.
-        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
           await this.followUpRefusedLeg(fan, background, bytes.key, namespace, (connection) => replicaOp(connection, bytes));
         }
       }
@@ -4318,10 +4331,16 @@ export class NanocachedClient {
    * a node's `En`), and only once the list no longer names the member: a
    * leg to a member still listed (a dead node discovery has not dropped
    * yet) is left short, as before. */
-  private leftTheList(name: string, error: unknown): boolean {
-    return (
-      isConnectionError(error) && !wasRejectedByServer(error) && this.target.kind === "cluster" && !this.target.members.has(name)
-    );
+  private async leftTheList(name: string, error: unknown): Promise<boolean> {
+    if (!isConnectionError(error) || wasRejectedByServer(error)) return false;
+    if (this.nodeListRefresh !== null && this.nodeListIsStale()) {
+      await Promise.race([this.nodeListRefresh.catch(() => {}), this.closing]);
+    }
+    return this.target.kind === "cluster" && !this.target.members.has(name);
+  }
+
+  private nodeListIsStale(): boolean {
+    return performance.now() - this.lastNodeListFetch >= NODE_LIST_STALE_AFTER_MS;
   }
 
   /** A replica leg of `fan` answered `W` (issue #2308), or failed on a
@@ -4614,7 +4633,7 @@ export class NanocachedClient {
         // (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
           await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
         }
       }
@@ -4727,7 +4746,7 @@ export class NanocachedClient {
         // programming bug (isSwallowable) still propagates.
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
           await this.followUpRefusedLeg(fan, background, bytes?.key ?? key, namespace, send);
         }
       }
@@ -4807,7 +4826,7 @@ export class NanocachedClient {
       } catch (error) {
         if (!isSwallowable(error)) throw error;
         this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError || this.leftTheList(name, error)) {
+        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
           await this.followUpRefusedLeg(fan, background, legKey, namespace, send);
         }
       }
@@ -5012,7 +5031,7 @@ export class NanocachedClient {
     if (this.closed) return;
     if (this.target.kind === "proxy") {
       if (!options?.force) return;
-    } else if (!options?.force && performance.now() - this.lastNodeListFetch < NODE_LIST_STALE_AFTER_MS) {
+    } else if (!options?.force && !this.nodeListIsStale()) {
       return;
     }
 
@@ -5073,6 +5092,18 @@ export class NanocachedClient {
     } finally {
       this.nodeListRefresh = null;
     }
+  }
+
+  private refreshIfStale(): void {
+    if (this.nodeListRefresh !== null) return;
+    this.maybeRefreshNodeList().catch(() => {
+      this.refreshFailures++;
+    });
+  }
+
+  private addressesFromLastAnswered(): [number, NanocachedAddress][] {
+    const indexed = [...this.addresses.entries()];
+    return [...indexed.slice(this.preferredAddress), ...indexed.slice(0, this.preferredAddress)];
   }
 
   /** Re-fetches the node list and reconciles `target`'s ring/connections
@@ -5273,13 +5304,15 @@ export class NanocachedClient {
    * see the doc comment on refreshNodeList. The caller counts the refresh
    * in stats().refreshFailures when this returns `null`. */
   private async fetchNodeList(): Promise<{ nodes: DiscoveredNode[]; replication: number } | null> {
-    for (const address of this.addresses) {
+    for (const [index, address] of this.addressesFromLastAnswered()) {
+      if (this.closed) break;
       let identified;
       try {
         identified = await connectAndIdentify({
           host: address.host,
           port: address.port,
           authSecret: this.authSecret,
+          signal: this.closeSignal.signal,
           tls: this.tls,
           ca: this.ca,
         });
@@ -5303,6 +5336,7 @@ export class NanocachedClient {
         continue;
       }
 
+      this.preferredAddress = index;
       return identified;
     }
 
@@ -5318,13 +5352,15 @@ export class NanocachedClient {
    * when this returns `null`. An actual programming bug (isSwallowable)
    * still propagates. */
   private async fetchProxyList(): Promise<DiscoveredNode[] | null> {
-    for (const address of this.addresses) {
+    for (const [index, address] of this.addressesFromLastAnswered()) {
+      if (this.closed) break;
       let result;
       try {
         result = await connectAndListProxies({
           host: address.host,
           port: address.port,
           authSecret: this.authSecret,
+          signal: this.closeSignal.signal,
           tls: this.tls,
           ca: this.ca,
         });
@@ -5345,6 +5381,7 @@ export class NanocachedClient {
         continue;
       }
 
+      this.preferredAddress = index;
       return result.proxies;
     }
 
