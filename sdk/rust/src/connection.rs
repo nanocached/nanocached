@@ -129,6 +129,7 @@ impl From<Error> for SlotError {
 /// untagged connection, and simply unused.
 struct PendingSlot {
     tag: Option<u32>,
+    queued_ms: u64,
     tx: RawResponseSender,
 }
 
@@ -171,8 +172,9 @@ struct Shared {
     /// keep-alive timer checks against its interval.
     last_used_ms: AtomicU64,
     /// Milliseconds since `epoch` at which the read task last parsed a
-    /// complete response of any kind — `Connection::request`'s notion of
-    /// "the connection is making progress" (issue #488). Zero until the
+    /// complete response of any kind — what `Connection::request` and
+    /// `response_overdue` take as "the connection is making progress"
+    /// (issue #488). Zero until the
     /// first response.
     last_response_ms: AtomicU64,
     /// Whether a keep-alive ping is outstanding on this connection — see
@@ -216,7 +218,23 @@ impl Shared {
         }
         let _ = shutdown.send(true);
     }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn response_window_left(&self, timeout: Duration) -> Duration {
+        let Some(queued_ms) = self.pending.lock().unwrap().front().map(|s| s.queued_ms) else {
+            return timeout;
+        };
+        let since = queued_ms.max(self.last_response_ms.load(Ordering::SeqCst));
+        timeout.saturating_sub(Duration::from_millis(
+            self.elapsed_ms().saturating_sub(since),
+        ))
+    }
 }
+
+const ABANDONED_REQUEST_SLACK: Duration = Duration::from_millis(100);
 
 pub(crate) struct Connection {
     shared: Arc<Shared>,
@@ -426,6 +444,7 @@ impl Connection {
             read_shared,
             read_shutdown_tx,
             shutdown_rx,
+            request_timeout + ABANDONED_REQUEST_SLACK,
         ));
 
         Self {
@@ -850,7 +869,7 @@ impl Connection {
             match tokio::time::timeout(wait, &mut pending).await {
                 Ok(result) => return result,
                 Err(_) => {
-                    let now_ms = self.shared.epoch.elapsed().as_millis() as u64;
+                    let now_ms = self.shared.elapsed_ms();
                     let last_ms = self.shared.last_response_ms.load(Ordering::SeqCst);
                     let since_last = Duration::from_millis(now_ms.saturating_sub(last_ms));
                     if last_ms != 0 && since_last < timeout {
@@ -946,10 +965,8 @@ impl Connection {
                     "nanocached: connection is closed".to_string(),
                 ));
             }
-            self.shared.last_used_ms.store(
-                self.shared.epoch.elapsed().as_millis() as u64,
-                Ordering::SeqCst,
-            );
+            let queued_ms = self.shared.elapsed_ms();
+            self.shared.last_used_ms.store(queued_ms, Ordering::SeqCst);
 
             // Echoed response tags: claim this connection's next tag (if tagged) and
             // build the frame in the same critical section that enqueues
@@ -969,7 +986,7 @@ impl Connection {
                 .pending
                 .lock()
                 .unwrap()
-                .push_back(PendingSlot { tag, tx });
+                .push_back(PendingSlot { tag, queued_ms, tx });
             let write_half = state.write_half.as_mut().expect("checked above");
 
             let mut guard = WriteGuard {
@@ -1413,6 +1430,21 @@ fn encode_multi_set<B: AsRef<[u8]>>(
     frame
 }
 
+async fn response_overdue(
+    shared: &Shared,
+    request_timeout: Duration,
+    mut deadline: std::pin::Pin<&mut tokio::time::Sleep>,
+) {
+    loop {
+        deadline.as_mut().await;
+        let left = shared.response_window_left(request_timeout);
+        if left.is_zero() {
+            return;
+        }
+        deadline.as_mut().reset(tokio::time::Instant::now() + left);
+    }
+}
+
 /// This connection's only reader, for its whole lifetime — nothing else
 /// may read from `read_half`. Consumes responses off the wire and
 /// dispatches each to the oldest pending request (FIFO —
@@ -1423,7 +1455,10 @@ async fn read_loop(
     shared: Arc<Shared>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    request_timeout: Duration,
 ) {
+    let deadline = tokio::time::sleep(request_timeout);
+    tokio::pin!(deadline);
     loop {
         let response = tokio::select! {
             biased;
@@ -1439,6 +1474,11 @@ async fn read_loop(
                 // (see read_one_response).
                 MAX_MULTI_GET_RESPONSE_BYTES.load(Ordering::SeqCst),
             ) => result,
+            _ = response_overdue(&shared, request_timeout, deadline.as_mut()) => {
+                shared.mark_closed_because(&shutdown_tx, true);
+                drain_pending(&shared, None).await;
+                return;
+            }
         };
 
         let (marker, value, ttl_seconds, tag, entries) = match response {
@@ -1447,7 +1487,7 @@ async fn read_loop(
                 // for `Connection::request`'s progress-aware deadline.
                 shared
                     .last_response_ms
-                    .store(shared.epoch.elapsed().as_millis() as u64, Ordering::SeqCst);
+                    .store(shared.elapsed_ms(), Ordering::SeqCst);
                 response
             }
             Err(error) => {
@@ -1640,10 +1680,9 @@ fn reject_pending(shared: &Shared, first_error: Option<&SlotError>) {
             // would wait out again if it were redialed and sent again. The
             // other SDKs fail it as timed out too; the client does not
             // resend a timed-out request.
-            None if shared.timed_out.load(Ordering::SeqCst) => Error::ConnectionLostTimedOut(
-                "nanocached: request timed out: a request ahead of it on the connection got no response from the server within the request timeout".to_string(),
-            )
-            .into(),
+            None if shared.timed_out.load(Ordering::SeqCst) => {
+                Error::ConnectionLostTimedOut("nanocached: request timed out: no response from the server within the request timeout".to_string()).into()
+            }
             None => Error::ConnectionLost("nanocached: connection closed".to_string()).into(),
         };
         let _ = slot.tx.send(Err(error));
