@@ -4,7 +4,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
@@ -971,7 +970,7 @@ public final class NanocachedClient implements AutoCloseable {
                                 + " will not be used. Point addresses at discovery servers for cluster"
                                 + " routing and failover.");
                     }
-                    client.single = client.newTrackedConnection(node.socket(), node.tagged());
+                    client.single = client.newTrackedConnection(node);
                     client.singleAddress = key;
                     client.startKeepAlive();
                     return client;
@@ -1237,7 +1236,7 @@ public final class NanocachedClient implements AutoCloseable {
         }
 
         try {
-            return DialOutcome.success(newTrackedConnection(nodeTarget.socket(), nodeTarget.tagged()));
+            return DialOutcome.success(newTrackedConnection(nodeTarget));
         } catch (IOException error) {
             return DialOutcome.tolerable(new NanocachedException.ConnectionLost(
                     "nanocached: could not connect to " + address + ": " + error.getMessage(), error));
@@ -5172,7 +5171,6 @@ public final class NanocachedClient implements AutoCloseable {
         closing.complete(null);
         if (keepAlive != null) {
             keepAlive.shutdownNow();
-            awaitTerminationQuietly(keepAlive);
         }
         // Fire-and-forget replica writes: give background replica writes a chance to
         // finish before their connections are torn out from under them.
@@ -5207,6 +5205,12 @@ public final class NanocachedClient implements AutoCloseable {
             awaitTerminationQuietly(hedgeLegs);
         }
         teardown();
+        // After teardown(): a ping waiting for a node that does not answer
+        // ignores shutdownNow()'s interrupt, and ends when its connection
+        // closes.
+        if (keepAlive != null) {
+            awaitTerminationQuietly(keepAlive);
+        }
         if (replicaWriters != null) {
             awaitTerminationQuietly(replicaWriters);
         }
@@ -5252,8 +5256,8 @@ public final class NanocachedClient implements AutoCloseable {
     // without which close() could return (and teardown() tear the
     // connections out from under a task) before every task genuinely
     // stopped running (audit finding, close() not awaiting
-    // termination). A few seconds is generous for keepAlive (shutdownNow()
-    // interrupted it) and for replicaWriters' *tracked* work (the
+    // termination). A few seconds is generous for keepAlive (teardown()
+    // closed the connections its pings wait on) and for replicaWriters' *tracked* work (the
     // permit-drain above already waited it out). A synchronous leg still
     // running on replicaWriters is awaited only after teardown() has closed
     // its connection, which fails its request at once (issue #2352); its
@@ -5272,8 +5276,8 @@ public final class NanocachedClient implements AutoCloseable {
 
     /**
      * Closes every connection this attempt opened. Called both from {@link #close()} (after it has
-     * drained {@link #backgroundLegs}/{@link #hedgeLegs}/{@link #keepAlive}, and before it waits for
-     * {@link #replicaWriters}, whose legs closing the connections fails) and from {@link #connect}'s catch blocks whenever anything after {@link #openCluster}
+     * drained {@link #backgroundLegs}/{@link #hedgeLegs}, and before it waits for {@link #keepAlive}
+     * and {@link #replicaWriters}, whose pings and legs closing the connections fails) and from {@link #connect}'s catch blocks whenever anything after {@link #openCluster}
      * fails — including {@link #startKeepAlive} itself throwing, which can happen after openCluster
      * already built {@link #replicaWriters} and {@link #backgroundReplicaWritePermits}. That second
      * caller used to leave replicaWriters running (its daemon threads survive until the executor is
@@ -5284,12 +5288,15 @@ public final class NanocachedClient implements AutoCloseable {
      * partially-succeeded connect() attempt could have built, not just its sockets.
      */
     private void teardown() {
+        List<Connection> open = new ArrayList<>();
         synchronized (stateLock) {
-            if (single != null) single.close();
+            if (single != null) open.add(single);
             for (Member member : members.values()) {
-                if (member.connection != null) member.connection.close();
+                if (member.connection != null) open.add(member.connection);
             }
         }
+        // Outside stateLock, which every operation takes to route.
+        for (Connection connection : open) connection.close();
         if (keepAlive != null) {
             keepAlive.shutdownNow();
         }
@@ -6350,9 +6357,9 @@ public final class NanocachedClient implements AutoCloseable {
      * the member: a leg to a member still listed (a dead node discovery has not dropped yet) is left
      * short, as before.
      *
-     * <p>Read under {@code stateLock}: {@link #refreshNodeList} closes a departed member's
-     * connection and removes it from {@code members} under that lock in one step, so a leg failed
-     * by that close cannot see the member still listed here.
+     * <p>Read under {@code stateLock}: {@link #refreshNodeList} removes a departed member from
+     * {@code members} under that lock before it closes the member's connection, so a leg failed by
+     * that close cannot see the member still listed here.
      */
     private boolean leftTheList(String name, Throwable error) {
         if (!(error instanceof NanocachedException.ConnectionLost)
@@ -7196,7 +7203,7 @@ public final class NanocachedClient implements AutoCloseable {
             // connection would then hang off a Member nothing reaches any
             // more (or that teardown() already passed), and its socket and
             // reader thread would live until the server's idle timeout.
-            // Re-checked under the lock both of them close under.
+            // Re-checked under the lock both of them pick what to close under.
             synchronized (stateLock) {
                 if (closed) {
                     connection.close();
@@ -7278,11 +7285,11 @@ public final class NanocachedClient implements AutoCloseable {
             }
             throw new NanocachedException.AlreadyClosed();
         }
-        return newTrackedConnection(node.socket(), node.tagged());
+        return newTrackedConnection(node);
     }
 
     /**
-     * Wraps {@code socket} in a {@link Connection}, incrementing this client's open-sockets count
+     * Wraps {@code node}'s socket in a {@link Connection}, incrementing this client's open-sockets count
      * under {@link #targetKey} and arranging for it to be decremented the moment that connection
      * closes for any reason — self-poisoning on a protocol error, a refresh dropping the node, a
      * lazy redial discarding it, or {@link #close()}.
@@ -7294,15 +7301,19 @@ public final class NanocachedClient implements AutoCloseable {
      * {@code Connection} never got built. On that failure, undo the tracking and close the socket
      * (suppressing a close error — the constructor's is the interesting one) before rethrowing.
      */
-    private Connection newTrackedConnection(Socket socket, boolean tagged) throws IOException {
+    private Connection newTrackedConnection(Identify.NodeTarget node) throws IOException {
         trackOpenTarget(targetKey);
         try {
             return new Connection(
-                    socket, tagged, () -> untrackOpenTarget(targetKey), transientRetries::incrementAndGet);
+                    node.socket(),
+                    node.transport(),
+                    node.tagged(),
+                    () -> untrackOpenTarget(targetKey),
+                    transientRetries::incrementAndGet);
         } catch (IOException | RuntimeException error) {
             untrackOpenTarget(targetKey);
             try {
-                socket.close();
+                node.transport().close();
             } catch (IOException ignored) {
                 // The original failure is the interesting one.
             }
@@ -7441,6 +7452,7 @@ public final class NanocachedClient implements AutoCloseable {
         // Every outcome is gathered first and installed under one lock.
         List<DialOutcome> outcomes = dialConcurrently(toOpen, this::dialRefreshNode);
 
+        List<Connection> departed = new ArrayList<>();
         synchronized (stateLock) {
             if (closed) {
                 // close() ran while we were dialing (issue #10):
@@ -7455,7 +7467,7 @@ public final class NanocachedClient implements AutoCloseable {
                     // null for a member that was never reached (issue #67)
                     // — nothing to close in that case.
                     Connection stale = entry.getValue().connection;
-                    if (stale != null) stale.close();
+                    if (stale != null) departed.add(stale);
                     // Node names are per-process UUIDs; a departed node's
                     // redial gate would otherwise leak forever (issue #12).
                     redialLocks.remove(entry.getKey());
@@ -7508,6 +7520,8 @@ public final class NanocachedClient implements AutoCloseable {
             replication = cluster.replication();
             lastFetchNanos = System.nanoTime();
         }
+        // Outside stateLock, which every operation takes to route.
+        for (Connection connection : departed) connection.close();
     }
 
     /** Walks every address (discovery HA); {@code null} means keep the last-known list. */

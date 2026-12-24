@@ -42,6 +42,16 @@ final class Connection {
     static volatile long requestTimeoutMillis = 30_000;
 
     private final Socket socket;
+
+    /**
+     * The TCP socket under {@link #socket} (the same object without TLS), and the one this class
+     * closes. {@code SSLSocket.close()} first sends a close_notify, which waits for the record lock
+     * a writer blocked in {@code out.write} holds: with a peer that has stopped reading it never
+     * returns. Closing the TCP socket fails that writer and the reader at once. The peer sees the
+     * connection end without a close_notify, which the server expects.
+     */
+    private final Socket transport;
+
     private final InputStream in;
     private final OutputStream out;
     private final Runnable onClose;
@@ -141,15 +151,18 @@ final class Connection {
      * without every call site remembering to decrement it by hand.
      */
     Connection(Socket socket, boolean tagged, Runnable onClose) throws IOException {
-        this(socket, tagged, onClose, () -> {});
+        this(socket, socket, tagged, onClose, () -> {});
     }
 
     /**
      * As {@link #Connection(Socket, boolean, Runnable)}, additionally reporting every {@code R}
-     * response via {@code onTransientRetry} (see that field's doc).
+     * response via {@code onTransientRetry} (see that field's doc). {@code transport} is the TCP
+     * socket under {@code socket} (see {@link #transport}).
      */
-    Connection(Socket socket, boolean tagged, Runnable onClose, Runnable onTransientRetry) throws IOException {
+    Connection(Socket socket, Socket transport, boolean tagged, Runnable onClose, Runnable onTransientRetry)
+            throws IOException {
         this.socket = socket;
+        this.transport = transport;
         this.tagged = tagged;
         this.onClose = onClose;
         this.onTransientRetry = onTransientRetry;
@@ -260,7 +273,7 @@ final class Connection {
                 false,
                 true);
         try {
-            socket.close();
+            transport.close();
         } catch (IOException ignored) {
             // Closing an already-broken socket is fine.
         }
@@ -268,7 +281,7 @@ final class Connection {
     }
 
     boolean isClosed() {
-        return closed || socket.isClosed();
+        return closed || transport.isClosed() || socket.isClosed();
     }
 
     long idleNanos() {
@@ -878,7 +891,7 @@ final class Connection {
         }
         clearDeadline();
         try {
-            socket.close();
+            transport.close();
         } catch (IOException ignored) {
             // Closing an already-broken socket is fine.
         }

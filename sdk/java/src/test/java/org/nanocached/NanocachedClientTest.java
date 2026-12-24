@@ -3941,12 +3941,13 @@ class NanocachedClientTest {
                 // thus Connection's constructor) throw IOException on it.
                 java.net.Socket neverConnected = new java.net.Socket();
 
-                java.lang.reflect.Method newTrackedConnection = NanocachedClient.class.getDeclaredMethod(
-                        "newTrackedConnection", java.net.Socket.class, boolean.class);
+                java.lang.reflect.Method newTrackedConnection =
+                        NanocachedClient.class.getDeclaredMethod("newTrackedConnection", Identify.NodeTarget.class);
                 newTrackedConnection.setAccessible(true);
                 assertThrows(
                         java.lang.reflect.InvocationTargetException.class,
-                        () -> newTrackedConnection.invoke(client, neverConnected, false));
+                        () -> newTrackedConnection.invoke(
+                                client, new Identify.NodeTarget(neverConnected, neverConnected, false)));
 
                 assertEquals(
                         before,

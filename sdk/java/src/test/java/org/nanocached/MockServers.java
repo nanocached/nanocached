@@ -1687,9 +1687,16 @@ final class MockServers {
         volatile long listByteDelayMillis = 0;
 
         MockDiscovery(List<DiscoveredNode> nodes, int replication) throws IOException {
+            this(nodes, replication, null);
+        }
+
+        /** As the two-argument constructor, speaking TLS when {@code serverTls} is not null. */
+        MockDiscovery(List<DiscoveredNode> nodes, int replication, SSLContext serverTls) throws IOException {
             this.nodes = nodes;
             this.replication = replication;
-            this.server = new ServerSocket(0, 50, LOOPBACK);
+            this.server = serverTls == null
+                    ? new ServerSocket(0, 50, LOOPBACK)
+                    : serverTls.getServerSocketFactory().createServerSocket(0, 50, LOOPBACK);
             Thread acceptor = new Thread(this::acceptLoop, "mock-discovery-accept");
             acceptor.setDaemon(true);
             acceptor.start();
