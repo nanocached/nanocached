@@ -305,7 +305,7 @@ export class Connection {
   private writeGate: Promise<void> = Promise.resolve();
   private closed = false;
   private lastError: Error | null = null;
-  private lastUsed = Date.now();
+  private lastUsed = performance.now();
   /** The progress-based request deadline (issue #42): armed when the
    * pending queue goes from empty to non-empty, re-armed by `onData` each
    * time a response is dispatched with more still outstanding, cleared
@@ -682,7 +682,7 @@ export class Connection {
    * what the keep-alive timer checks against the ping interval, so pings
    * only go out on connections real traffic isn't already keeping alive. */
   idleMs(): number {
-    return Date.now() - this.lastUsed;
+    return performance.now() - this.lastUsed;
   }
 
   /** Retryable-error status (issue #125): wraps `sendOnce`, transparently
@@ -725,7 +725,7 @@ export class Connection {
         ),
       );
     }
-    this.lastUsed = Date.now();
+    this.lastUsed = performance.now();
 
     return new Promise((resolve, reject) => {
       // Runs once the socket is writable (its buffered writes are under

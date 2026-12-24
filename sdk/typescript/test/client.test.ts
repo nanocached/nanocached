@@ -1041,7 +1041,7 @@ describe("NanocachedClient reconnect-on-use", () => {
     // to each get their own independent deadlineMs-long timer, so a dial
     // that ate most of the budget still left the read phase a full fresh
     // budget — up to ~2x the configured deadline overall. Simulate a slow
-    // dial by stubbing Date.now to report a large jump right after
+    // dial by stubbing performance.now to report a large jump right after
     // connectSocket resolves (the dial itself is still near-instant on
     // loopback; only the clock the deadline math reads from is fooled),
     // then assert the ack-read phase only gets what's left of the budget.
@@ -1056,9 +1056,9 @@ describe("NanocachedClient reconnect-on-use", () => {
         resolve((silent.address() as { port: number }).port);
       });
     });
-    const realNow = Date.now;
+    const realNow = performance.now.bind(performance);
     let calls = 0;
-    const nowMock = mock.method(Date, "now", () => {
+    const nowMock = mock.method(performance, "now", () => {
       calls++;
       // Call #1 is identifyOnce's `startedAt`, taken before the dial;
       // every call after that (inside remainingDeadline, once the dial
@@ -1088,7 +1088,7 @@ describe("NanocachedClient reconnect-on-use", () => {
     const { remainingDeadline } = await import("../src/identify.js");
     // The clock is passed in: read it inside the function and a
     // millisecond ticking between the two reads makes 500 into 499.
-    const now = Date.now();
+    const now = performance.now();
     assert.equal(remainingDeadline(500, now, now), 500);
     assert.equal(remainingDeadline(500, now - 450, now), 50);
     assert.equal(remainingDeadline(500, now - 999_999, now), 0);
@@ -1765,7 +1765,7 @@ describe("a forced node-list refresh and one already in flight (issue #1227)", (
       const refresh = (force: boolean) => (client as any).maybeRefreshNodeList({ force }) as Promise<void>;
       // An ordinary staleness refresh starts first and stays in flight: it
       // fetched its list before the failures below.
-      (client as any).lastNodeListFetch = 0;
+      (client as any).lastNodeListFetch = Number.NEGATIVE_INFINITY;
       let staleDone = false;
       const stale = refresh(false).then(() => (staleDone = true));
       assert.equal(starts(), 1);
@@ -1793,7 +1793,7 @@ describe("a forced node-list refresh and one already in flight (issue #1227)", (
   it("an ordinary caller still joins whichever refresh is in flight", async () => {
     await withStubbedRefresh(async ({ client, starts, release }) => {
       const refresh = (force: boolean) => (client as any).maybeRefreshNodeList({ force }) as Promise<void>;
-      (client as any).lastNodeListFetch = 0;
+      (client as any).lastNodeListFetch = Number.NEGATIVE_INFINITY;
       const first = refresh(false);
       const second = refresh(false);
       assert.equal(starts(), 1);
@@ -1816,8 +1816,8 @@ describe("the reconnect cooldown map follows the roster (issue #1547)", () => {
         // member was removed (and its cleanup run) before it failed, so it
         // writes the cooldown for an address no roster lists any more.
         const departed = "127.0.0.1:9";
-        cooldowns.set(departed, { until: Date.now() + 60_000, error: new Error("connect timed out") });
-        cooldowns.set(node.address, { until: Date.now() + 60_000, error: new Error("still listed") });
+        cooldowns.set(departed, { until: performance.now() + 60_000, error: new Error("connect timed out") });
+        cooldowns.set(node.address, { until: performance.now() + 60_000, error: new Error("still listed") });
 
         await (client as any).maybeRefreshNodeList({ force: true });
 
@@ -10833,5 +10833,38 @@ describe("a read whose connection is lost in flight is resent once to the same o
       },
       { readRepair: true },
     );
+  });
+});
+
+describe("a backward wall-clock step (issue #2525)", () => {
+  it("does not extend the reconnect cooldown, the staleness window or the idle time", async () => {
+    const node = await startMockNode();
+    const discovery = await startMockDiscovery([{ name: "n1", address: node.address }]);
+    const client = await NanocachedClient.connect({
+      addresses: [{ host: "127.0.0.1", port: discovery.port }],
+      reconnectCooldownMs: 50,
+    });
+    const port = node.port;
+    await node.close();
+    await assert.rejects(client.get("k"));
+    const revived = await startMockNode({ port });
+    const connection = new Connection(new Socket());
+    const realNow = Date.now;
+    const clock = mock.method(Date, "now", () => realNow() - 3_600_000);
+    try {
+      await delay(100);
+      assert.equal(await client.get("k"), null);
+      assert.ok(connection.idleMs() >= 90, `idle for ${connection.idleMs()} ms`);
+
+      const lists = discovery.listCount();
+      (client as any).lastNodeListFetch -= 31_000;
+      await client.get("k");
+      await waitFor(() => discovery.listCount() === lists + 1, "the staleness refresh");
+    } finally {
+      clock.mock.restore();
+      connection.close();
+      await client.close();
+      await Promise.all([discovery.close(), revived.close()]);
+    }
   });
 });

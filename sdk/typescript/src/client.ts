@@ -1146,7 +1146,7 @@ export class NanocachedNamespace {
  */
 export class NanocachedClient {
   private closed = false;
-  private lastNodeListFetch = Date.now();
+  private lastNodeListFetch = performance.now();
   private nodeListRefresh: Promise<void> | null = null;
   /** How many node-list/proxy refreshes have been started — lets a forced
    * refresh tell one that began after its failure from one already in
@@ -1415,7 +1415,7 @@ export class NanocachedClient {
           members.set(outcome.node.name, { address: outcome.node.address, connection: null });
           cooldowns.push([
             outcome.node.address,
-            { until: Date.now() + reconnectCooldownMs, error: outcome.cooldownError ?? outcome.error },
+            { until: performance.now() + reconnectCooldownMs, error: outcome.cooldownError ?? outcome.error },
           ]);
           lastNodeError = outcome.error;
         }
@@ -5012,7 +5012,7 @@ export class NanocachedClient {
     if (this.closed) return;
     if (this.target.kind === "proxy") {
       if (!options?.force) return;
-    } else if (!options?.force && Date.now() - this.lastNodeListFetch < NODE_LIST_STALE_AFTER_MS) {
+    } else if (!options?.force && performance.now() - this.lastNodeListFetch < NODE_LIST_STALE_AFTER_MS) {
       return;
     }
 
@@ -5095,7 +5095,7 @@ export class NanocachedClient {
     const identified = await this.fetchNodeList();
     if (identified === null) {
       this.refreshFailures++;
-      this.lastNodeListFetch = Date.now();
+      this.lastNodeListFetch = performance.now();
       return;
     }
 
@@ -5203,7 +5203,7 @@ export class NanocachedClient {
         // refresh did produce a node list.
         members.set(node.name, { address: node.address, connection: null });
         this.reconnectCooldowns.set(node.address, {
-          until: Date.now() + this.reconnectCooldownMs,
+          until: performance.now() + this.reconnectCooldownMs,
           error: result.reason as Error,
         });
         continue;
@@ -5217,7 +5217,7 @@ export class NanocachedClient {
         // closed by connectAndIdentify).
         members.set(node.name, { address: node.address, connection: null });
         this.reconnectCooldowns.set(node.address, {
-          until: Date.now() + this.reconnectCooldownMs,
+          until: performance.now() + this.reconnectCooldownMs,
           // Connection-classified and never sent (like the dial failure
           // above), so the refresh-and-retry layer reroutes an operation
           // that meets the cached error, even a non-idempotent one.
@@ -5263,7 +5263,7 @@ export class NanocachedClient {
     for (const address of this.reconnectCooldowns.keys()) {
       if (!liveAddresses.has(address)) this.reconnectCooldowns.delete(address);
     }
-    this.lastNodeListFetch = Date.now();
+    this.lastNodeListFetch = performance.now();
   }
 
   /** Walks every configured address (discovery HA) in order for a fresh node
@@ -5379,7 +5379,7 @@ export class NanocachedClient {
     const proxies = await this.fetchProxyList();
     if (proxies === null) {
       this.refreshFailures++;
-      this.lastNodeListFetch = Date.now();
+      this.lastNodeListFetch = performance.now();
       return;
     }
 
@@ -5435,7 +5435,7 @@ export class NanocachedClient {
         address: proxy.address,
       };
       this.nodeUrlList = [proxy.address];
-      this.lastNodeListFetch = Date.now();
+      this.lastNodeListFetch = performance.now();
       // In proxy mode `target.address` is the only address this client
       // ever dials, so reconnectCooldowns should hold at most that one
       // entry at a time — without this, every proxy this client is ever
@@ -5449,7 +5449,7 @@ export class NanocachedClient {
     }
 
     // Every candidate was unreachable — see the doc comment above.
-    this.lastNodeListFetch = Date.now();
+    this.lastNodeListFetch = performance.now();
   }
 
   /** The "ensure connected" path (issue #1) for a single-node target: if
@@ -5600,7 +5600,7 @@ export class NanocachedClient {
     // error the dial itself produced, instead of each paying another full
     // CONNECT_DEADLINE_MS in turn.
     const cooldown = this.reconnectCooldowns.get(address);
-    if (cooldown && Date.now() < cooldown.until) {
+    if (cooldown && performance.now() < cooldown.until) {
       throw cooldown.error;
     }
 
@@ -5610,7 +5610,7 @@ export class NanocachedClient {
         return connection;
       },
       (error: Error) => {
-        this.reconnectCooldowns.set(address, { until: Date.now() + this.reconnectCooldownMs, error });
+        this.reconnectCooldowns.set(address, { until: performance.now() + this.reconnectCooldownMs, error });
         throw error;
       },
     );
