@@ -36,7 +36,7 @@ jobs:
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
       - name: Shellcheck the check script
@@ -62,7 +62,7 @@ jobs:
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
 
       - name: Download TLC
@@ -237,7 +237,7 @@ jobs:
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
@@ -260,7 +260,7 @@ jobs:
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
@@ -283,7 +283,7 @@ jobs:
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
@@ -306,7 +306,7 @@ jobs:
       - name: Set up Java
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
