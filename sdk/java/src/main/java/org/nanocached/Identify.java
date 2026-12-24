@@ -45,7 +45,10 @@ final class Identify {
     // `tagged` (echoed response tags): the node accepted the extended `A ... T`, so
     // this socket's G/S/D traffic must carry tags and its responses echo
     // them; false means an older node answered the plain-`A` fallback.
-    record NodeTarget(Socket socket, boolean tagged) implements Result {}
+    // `transport` is the TCP socket under `socket`: the same object without TLS.
+    record NodeTarget(Socket socket, Socket transport, boolean tagged) implements Result {}
+
+    private record Opened(Socket socket, Socket transport) {}
 
     record ClusterTarget(List<DiscoveredNode> nodes, int replication) implements Result {}
 
@@ -149,13 +152,14 @@ final class Identify {
         // TCP connect, the TLS handshake and every read of the identify
         // exchange share it (see Deadline).
         Deadline deadline = new Deadline(host, port, connectTimeoutMillis);
-        Socket socket;
+        Opened opened;
         try {
-            socket = open(host, port, tls, deadline);
+            opened = open(host, port, tls, deadline);
         } catch (IOException error) {
             deadline.finish();
             throw deadline.translate(error);
         }
+        Socket socket = opened.socket();
         try {
             byte[] secret = authSecret != null ? authSecret : NO_SECRET_PLACEHOLDER;
             OutputStream out = socket.getOutputStream();
@@ -203,7 +207,7 @@ final class Identify {
                 // this is a timeout, not a live connection.
                 if (!deadline.finish()) throw deadline.timeout();
                 socket.setSoTimeout(0);
-                return new NodeTarget(socket, identity.tagged());
+                return new NodeTarget(socket, opened.transport(), identity.tagged());
             }
 
             // A discovery server: one-shot L (or, for viaProxy, Q), then
@@ -468,7 +472,7 @@ final class Identify {
         }
     }
 
-    private static Socket open(String host, int port, SSLContext tls, Deadline deadline) throws IOException {
+    private static Opened open(String host, int port, SSLContext tls, Deadline deadline) throws IOException {
         // Both paths bound the TCP connect (issue #11): the TLS factory's
         // own connect(host, port) has no timeout, so an unresponsive
         // (packet-dropping) address would hang connect()/refresh forever
@@ -489,7 +493,7 @@ final class Identify {
             plain.setTcpNoDelay(true);
             plain.setSoTimeout(deadline.remainingMillis());
             if (tls == null) {
-                return plain;
+                return new Opened(plain, plain);
             }
             SSLSocket socket = (SSLSocket) tls.getSocketFactory().createSocket(plain, host, port, true);
             socket.setSoTimeout(deadline.remainingMillis());
@@ -503,7 +507,7 @@ final class Identify {
             params.setEndpointIdentificationAlgorithm("HTTPS");
             socket.setSSLParameters(params);
             socket.startHandshake();
-            return socket;
+            return new Opened(socket, plain);
         } catch (IOException error) {
             plain.close();
             throw error;
