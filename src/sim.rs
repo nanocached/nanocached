@@ -5741,3 +5741,257 @@ async fn a_drain_held_through_the_silence_does_not_go_on_after_a_restarted_disco
 
 mod schedules;
 mod trace;
+
+async fn run_until_first_promotion(dport: u16, members: usize) -> Vec<(String, String)> {
+    for polls in 1..50_000 {
+        let listed = roster(dport).await;
+        if listed.len() >= members {
+            return listed;
+        }
+        if polls % 100 == 0 {
+            tokio::time::advance(Duration::from_millis(20)).await;
+        }
+    }
+    panic!("no joiner was promoted");
+}
+
+#[derive(Debug)]
+struct BackToBackJoinOutcome {
+    moved: usize,
+    acked_by_both_old_owners: usize,
+    stale_on_joiner: usize,
+}
+
+async fn scenario_back_to_back_joins(second_join: bool) -> BackToBackJoinOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let keys: Vec<String> = (0..200).map(|i| format!("bb{i}")).collect();
+    let (mut dp, mut pa, mut pb, mut pe) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let e = pe.number;
+    let mut trio = trio(&mut dp, &mut pa, &mut pb, &mut pe, &keys).await;
+    for node in &trio.nodes {
+        node.gates.close_window.hold();
+    }
+    let (mut p1, mut p2) = (Port::reserve(), Port::reserve());
+    let joiner_ports = [p1.number, p2.number];
+    let mut joiners = vec![start_node(&mut p1, trio.dport, Some("node-d"))];
+    if second_join {
+        joiners.push(start_node(&mut p2, trio.dport, Some("node-e")));
+    }
+    let roster4 = run_until_first_promotion(trio.dport, 4).await;
+    for node in &trio.nodes {
+        node.gates.transfer.hold();
+    }
+    assert_eq!(roster4.len(), 4, "{roster4:?}");
+    let first_port = joiner_ports
+        .into_iter()
+        .find(|port| {
+            roster4
+                .iter()
+                .any(|(_, addr)| addr.ends_with(&format!(":{port}")))
+        })
+        .unwrap();
+    let first = name_at(&roster4, first_port);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    settle().await;
+    for node in &trio.nodes {
+        node.gates.close_window.release();
+    }
+    settle().await;
+
+    let old_ring = HashRing::new(trio.names.to_vec());
+    let new_ring = HashRing::new(roster4.iter().map(|(name, _)| name.clone()).collect());
+    let old_ports = [trio.a, trio.b, e];
+    let mut acked = Vec::new();
+    let mut moved = 0;
+    for key in &keys {
+        let hashed = Key::unnamespaced(Bytes::from(key.clone()));
+        if !new_ring.owners(&hashed, 2).contains(&first.as_str()) {
+            continue;
+        }
+        moved += 1;
+        let mut all_stored = true;
+        for owner in old_ring.owners(&hashed, 2) {
+            let port = old_ports[trio.names.iter().position(|n| n == owner).unwrap()];
+            all_stored &= trio.client.set(port, key, "v2").await == "S";
+        }
+        if all_stored {
+            acked.push((key.clone(), hashed));
+        }
+    }
+
+    for node in &trio.nodes {
+        node.gates.transfer.release();
+    }
+    let members = if second_join { 5 } else { 4 };
+    run_until_members(trio.dport, members).await;
+    run_for(Duration::from_secs(200)).await;
+    let final_ring = HashRing::new(
+        roster(trio.dport)
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+    );
+    let mut stale_on_joiner = 0;
+    for (key, hashed) in &acked {
+        if final_ring.owners(hashed, 2).contains(&first.as_str())
+            && trio.client.value(first_port, key).await.as_deref() != Some("v2")
+        {
+            stale_on_joiner += 1;
+        }
+    }
+    trio.disc.abort();
+    for node in trio.nodes.iter().chain(&joiners) {
+        node.abort();
+    }
+    BackToBackJoinOutcome {
+        moved,
+        acked_by_both_old_owners: acked.len(),
+        stale_on_joiner,
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_write_both_old_owners_acknowledge_during_back_to_back_joins_reaches_the_first_joiner() {
+    let _spin = spin();
+    let out = scenario_back_to_back_joins(true).await;
+    eprintln!("{out:?}");
+    assert!(out.moved > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.acked_by_both_old_owners, out.stale_on_joiner),
+        (0, 0),
+        "{out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_write_both_old_owners_acknowledge_after_a_single_join_reaches_the_joiner() {
+    let _spin = spin();
+    let out = scenario_back_to_back_joins(false).await;
+    eprintln!("{out:?}");
+    assert!(out.moved > 0, "nothing to check: {out:?}");
+    assert_eq!(out.stale_on_joiner, 0, "{out:?}");
+}
+
+#[derive(Debug)]
+struct WriteDuringFirstHandoffOutcome {
+    second_joiner_keys: usize,
+    stale_on_first_joiner: usize,
+    stale_on_second_joiner: usize,
+}
+
+async fn scenario_write_during_the_first_of_two_joins(
+    old_owners_transfers_held: Duration,
+) -> WriteDuringFirstHandoffOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let keys: Vec<String> = (0..200).map(|i| format!("wf{i}")).collect();
+    let (mut dp, mut pa, mut pb, mut pc) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let c = pc.number;
+    let mut trio = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+    trio.nodes[0].gates.transfer.hold();
+    for node in &trio.nodes {
+        node.gates.forward.hold();
+    }
+    let (mut pd, mut pe) = (Port::reserve(), Port::reserve());
+    let (d, e) = (pd.number, pe.number);
+    let nd = start_node(&mut pd, trio.dport, Some("node-d"));
+    run_for(Duration::from_millis(500)).await;
+    let ne = start_node(&mut pe, trio.dport, Some("node-e"));
+    run_for(Duration::from_millis(500)).await;
+
+    let old_ring = HashRing::new(trio.names.to_vec());
+    let old_ports = [trio.a, trio.b, c];
+    for key in &keys {
+        let hashed = Key::unnamespaced(Bytes::from(key.clone()));
+        for owner in old_ring.owners(&hashed, 2) {
+            let port = old_ports[trio.names.iter().position(|n| n == owner).unwrap()];
+            assert_eq!(trio.client.set(port, key, "v2").await, "S", "{key}");
+        }
+    }
+    trio.nodes[0].gates.transfer.release();
+    run_until_first_promotion(trio.dport, 4).await;
+    for node in &trio.nodes {
+        node.gates.transfer.hold();
+    }
+    run_for(old_owners_transfers_held).await;
+    for node in &trio.nodes {
+        node.gates.transfer.release();
+    }
+    run_for(Duration::from_millis(500)).await;
+    for node in &trio.nodes {
+        node.gates.forward.release();
+    }
+    run_until_members(trio.dport, 5).await;
+    run_for(Duration::from_secs(10)).await;
+
+    let final_ring = HashRing::new(
+        roster(trio.dport)
+            .await
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+    );
+    let mut out = WriteDuringFirstHandoffOutcome {
+        second_joiner_keys: 0,
+        stale_on_first_joiner: 0,
+        stale_on_second_joiner: 0,
+    };
+    for key in &keys {
+        let hashed = Key::unnamespaced(Bytes::from(key.clone()));
+        let owners = final_ring.owners(&hashed, 2);
+        if owners.contains(&"node-d") && trio.client.value(d, key).await.as_deref() != Some("v2") {
+            out.stale_on_first_joiner += 1;
+        }
+        if owners.contains(&"node-e") {
+            out.second_joiner_keys += 1;
+            if trio.client.value(e, key).await.as_deref() != Some("v2") {
+                out.stale_on_second_joiner += 1;
+            }
+        }
+    }
+    trio.disc.abort();
+    for node in trio.nodes.iter().chain([&nd, &ne]) {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_write_still_queued_for_the_first_joiner_reaches_the_second_one() {
+    let _spin = spin();
+    let out = scenario_write_during_the_first_of_two_joins(Duration::from_millis(250)).await;
+    eprintln!("{out:?}");
+    assert!(out.second_joiner_keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.stale_on_first_joiner, out.stale_on_second_joiner),
+        (0, 0),
+        "{out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_write_queued_past_the_first_joiners_fence_reaches_the_second_one() {
+    let _spin = spin();
+    let out = scenario_write_during_the_first_of_two_joins(Duration::from_secs(4)).await;
+    eprintln!("{out:?}");
+    assert!(out.second_joiner_keys > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.stale_on_first_joiner, out.stale_on_second_joiner),
+        (0, 0),
+        "{out:?}"
+    );
+}

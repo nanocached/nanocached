@@ -1395,7 +1395,8 @@ struct CachedResponse {
 /// actually registered when the join began can ever complete it.
 /// `completed` accumulates the names (node identity decoupled from address) of ready nodes that have
 /// reported finishing their handoff via `C`; once it covers all of
-/// `expected`, the joining node is promoted. `started_at` backs the
+/// `expected`, the joining node is promoted. `started_at` (moved
+/// on by every `M` ack, see `credit_migrate_send_result`) backs the
 /// timeout that catches a ready node that's alive but never reports in
 /// (see `abandon_current_join`, `migration_timeout_for`), sized from
 /// `max_entries` — the largest entry count any ready node has reported
@@ -3070,6 +3071,11 @@ async fn try_begin_next_join(
 /// was independently re-discovered and is closed by `handle_complete`'s
 /// own generation check, added alongside this comment's correction — see
 /// its doc comment.
+///
+/// Issue #2515: the timeout counts from here, when the last ready node took
+/// its `M`. A node whose own join is not over refuses the `M` for up to
+/// 30 s, and that time is not the handoff's. A send ends within
+/// `MIGRATE_SEND_WINDOW`, which bounds how far this moves the timeout.
 fn credit_migrate_send_result(
     join_guard: &mut Option<PendingJoin>,
     joining_name: &str,
@@ -3081,6 +3087,7 @@ fn credit_migrate_send_result(
         && pending.generation == generation
     {
         pending.max_entries = pending.max_entries.max(entries);
+        pending.started_at = pending.started_at.max(Instant::now());
     }
 }
 
@@ -13076,6 +13083,31 @@ mod tests {
         // timeout is sized by the largest report seen).
         credit_migrate_send_result(&mut join_guard, "node-x", 2, 10);
         assert_eq!(join_guard.as_ref().unwrap().max_entries, 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_join_times_out_from_when_the_last_member_took_its_m() {
+        let mut join_guard = Some(PendingJoin {
+            joining_name: "node-x".to_string(),
+            expected: HashMap::new(),
+            completed: HashSet::new(),
+            started_at: Instant::now(),
+            max_entries: 0,
+            roster: Arc::new(Vec::new()),
+            late: LateHandoffs::default(),
+            generation: 2,
+        });
+        let timed_out = |join_guard: &Option<PendingJoin>| {
+            let pending = join_guard.as_ref().unwrap();
+            pending.started_at.elapsed() >= migration_timeout_for(pending.max_entries)
+        };
+        tokio::time::advance(Duration::from_secs(30)).await;
+        credit_migrate_send_result(&mut join_guard, "node-x", 1, 0);
+        credit_migrate_send_result(&mut join_guard, "node-x", 2, 0);
+        tokio::time::advance(MIGRATION_TIMEOUT_BASE - Duration::from_secs(1)).await;
+        assert!(!timed_out(&join_guard));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(timed_out(&join_guard));
     }
 
     #[tokio::test(flavor = "current_thread")]
