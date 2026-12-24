@@ -794,7 +794,9 @@ public final class NanocachedClient implements AutoCloseable {
     // yields a momentarily stale replication count.
     private volatile HashRing ring;
     private volatile int replication = 1;
-    private long lastFetchNanos = System.nanoTime();
+    private volatile long lastFetchNanos = System.nanoTime();
+    private final AtomicReference<CompletableFuture<Void>> staleRefresh = new AtomicReference<>();
+    private volatile int preferredAddress;
     // When the current or last refresh began, and when the last one ended
     // (successfully or not), for maybeRefresh (issue #1582). Both are
     // guarded by refreshLock; lastRefreshEnded is false until a refresh has
@@ -956,6 +958,7 @@ public final class NanocachedClient implements AutoCloseable {
 
             try {
                 client.targetKey = key;
+                client.preferredAddress = client.addresses.indexOf(address);
 
                 if (identified instanceof Identify.NodeTarget node) {
                     if (client.addresses.size() > 1) {
@@ -1036,6 +1039,7 @@ public final class NanocachedClient implements AutoCloseable {
             }
 
             client.targetKey = key;
+            client.preferredAddress = client.addresses.indexOf(address);
 
             if (identified instanceof Identify.NodeTarget node) {
                 try {
@@ -3013,7 +3017,7 @@ public final class NanocachedClient implements AutoCloseable {
     boolean touch(byte[] namespace, byte[] key, long ttlSeconds) {
         validateKey(namespace, key);
         Long wireTtl = touchWireTtl(ttlSeconds);
-        beforeOperation();
+        beforeTouch(ttlSeconds);
         // Issue #1255: the op below also runs as a background replica leg.
         byte[] ownedNamespace = ownedForBackground(namespace);
         byte[] ownedKey = ownedForBackground(key);
@@ -3075,7 +3079,7 @@ public final class NanocachedClient implements AutoCloseable {
     Optional<byte[]> getAndTouchBytes(byte[] namespace, byte[] key, long ttlSeconds) {
         validateKey(namespace, key);
         Long wireTtl = touchWireTtl(ttlSeconds);
-        beforeOperation();
+        beforeTouch(ttlSeconds);
         // Issue #1255: both ops below also run as background replica legs.
         byte[] ownedNamespace = ownedForBackground(namespace);
         byte[] ownedKey = ownedForBackground(key);
@@ -3641,7 +3645,7 @@ public final class NanocachedClient implements AutoCloseable {
         for (byte[] key : keys) {
             validateKey(namespace, key);
         }
-        beforeOperation();
+        beforeTouch(ttlSeconds);
 
         boolean single;
         synchronized (stateLock) {
@@ -4835,7 +4839,7 @@ public final class NanocachedClient implements AutoCloseable {
             throw new NanocachedException.CompressionIncompatible();
         }
         validateKey(namespace, key);
-        beforeOperation();
+        beforeOperationOnFreshList();
         Connection.IncrResult result = withWrongNodeRetry(() -> incrPrimaryThenReplicate(namespace, key, delta), false);
         return result == null ? OptionalLong.empty() : OptionalLong.of(result.value());
     }
@@ -4987,7 +4991,7 @@ public final class NanocachedClient implements AutoCloseable {
             throw new IllegalArgumentException("nanocached: ttlSeconds must be non-negative, got " + ttlSeconds);
         }
         validateKeyAndValue(namespace, key, value);
-        beforeOperation();
+        beforeOperationOnFreshList();
         // Correctness (issue #141): a new value written via `k` must go
         // through the exact same compression pipeline set() already uses
         // — writing raw uncompressed bytes here would make a subsequent
@@ -5024,7 +5028,7 @@ public final class NanocachedClient implements AutoCloseable {
     boolean deleteIfMatches(byte[] namespace, byte[] key, String token) {
         validateToken(token);
         validateKey(namespace, key);
-        beforeOperation();
+        beforeOperationOnFreshList();
         return withWrongNodeRetry(() -> casDeletePrimaryThenReplicate(namespace, key, token), false);
     }
 
@@ -5043,7 +5047,7 @@ public final class NanocachedClient implements AutoCloseable {
      * <p>Standalone (single-node) mode sends {@code F} to that one node.
      */
     public void clearAll() {
-        beforeOperation();
+        beforeOperationOnFreshList();
         fanOutClear(null);
     }
 
@@ -5054,7 +5058,7 @@ public final class NanocachedClient implements AutoCloseable {
      */
     void clear(byte[] namespace) {
         validateNamespace(namespace);
-        beforeOperation();
+        beforeOperationOnFreshList();
         fanOutClear(namespace);
     }
 
@@ -5308,7 +5312,54 @@ public final class NanocachedClient implements AutoCloseable {
 
     private void beforeOperation() {
         if (closed) throw new NanocachedException.AlreadyClosed();
+        if (ring == null || !nodeListIsStale() || staleRefresh.get() != null) return;
+        CompletableFuture<Void> ended = new CompletableFuture<>();
+        if (!staleRefresh.compareAndSet(null, ended)) return;
+        Runnable end = () -> {
+            staleRefresh.set(null);
+            ended.complete(null);
+        };
+        Runnable refresh = () -> {
+            try {
+                maybeRefresh(false);
+            } finally {
+                end.run();
+            }
+        };
+        try {
+            Thread thread = new Thread(null, refresh, "nanocached-refresh", 0, false);
+            thread.setDaemon(true);
+            thread.start();
+        } catch (OutOfMemoryError noThread) {
+            refreshFailures.incrementAndGet();
+            end.run();
+        }
+    }
+
+    private void beforeTouch(long ttlSeconds) {
+        if (ttlSeconds == 0) {
+            beforeOperationOnFreshList();
+        } else {
+            beforeOperation();
+        }
+    }
+
+    private void beforeOperationOnFreshList() {
+        if (closed) throw new NanocachedException.AlreadyClosed();
         maybeRefresh(false);
+    }
+
+    private boolean nodeListIsStale() {
+        return System.nanoTime() - lastFetchNanos >= NODE_LIST_STALE_AFTER.toNanos();
+    }
+
+    private List<Integer> addressIndexesFromLastAnswered() {
+        int first = preferredAddress;
+        List<Integer> indexes = new ArrayList<>(addresses.size());
+        for (int offset = 0; offset < addresses.size(); offset++) {
+            indexes.add((first + offset) % addresses.size());
+        }
+        return indexes;
     }
 
     /**
@@ -6308,6 +6359,8 @@ public final class NanocachedClient implements AutoCloseable {
                 || error instanceof NanocachedException.ServerRejected) {
             return false;
         }
+        CompletableFuture<Void> refresh = staleRefresh.get();
+        if (refresh != null) settledUnlessClosing(refresh);
         synchronized (stateLock) {
             return !members.containsKey(name);
         }
@@ -6928,6 +6981,7 @@ public final class NanocachedClient implements AutoCloseable {
         try {
             return dialWithCooldown(previousAddress);
         } catch (RuntimeException sameProxyFailed) {
+            if (endedByInterrupt(sameProxyFailed)) throw sameProxyFailed;
             List<DiscoveredNode> proxies = fetchProxyRoster();
             if (proxies == null || proxies.isEmpty()) {
                 throw sameProxyFailed;
@@ -6995,7 +7049,9 @@ public final class NanocachedClient implements AutoCloseable {
      * to" itself, since that's a legitimate — if inconvenient — answer, not a fetch failure.
      */
     private List<DiscoveredNode> fetchProxyRoster() {
-        for (Address address : addresses) {
+        for (int index : addressIndexesFromLastAnswered()) {
+            if (closed) break;
+            Address address = addresses.get(index);
             Identify.Result identified;
             try {
                 identified = Identify.connectAndIdentify(address.host(), address.port(), authSecret, tls, true);
@@ -7014,7 +7070,10 @@ public final class NanocachedClient implements AutoCloseable {
                 continue;
             }
             List<DiscoveredNode> proxies = ((Identify.ProxyRosterTarget) identified).proxies();
-            if (!proxies.isEmpty()) return proxies;
+            if (!proxies.isEmpty()) {
+                preferredAddress = index;
+                return proxies;
+            }
             // An empty roster from this seed: try the next one, mirroring
             // fetchNodeList's identical treatment of an empty node list.
         }
@@ -7023,6 +7082,24 @@ public final class NanocachedClient implements AutoCloseable {
         // counts by too).
         refreshFailures.incrementAndGet();
         return null;
+    }
+
+    private static boolean endedByInterrupt(Throwable error) {
+        if (!Thread.currentThread().isInterrupted()) return false;
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.io.InterruptedIOException
+                    && !(cause instanceof java.net.SocketTimeoutException)) {
+                return true;
+            }
+            if (cause instanceof java.net.SocketException && "Closed by interrupt".equals(cause.getMessage())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final class RefreshInterrupted extends RuntimeException {
+        private static final long serialVersionUID = 1L;
     }
 
     /**
@@ -7044,7 +7121,7 @@ public final class NanocachedClient implements AutoCloseable {
             reconnectCooldowns.remove(address);
             return connection;
         } catch (RuntimeException error) {
-            armReconnectCooldown(address, error);
+            if (!endedByInterrupt(error)) armReconnectCooldown(address, error);
             throw error;
         }
     }
@@ -7244,7 +7321,7 @@ public final class NanocachedClient implements AutoCloseable {
         // the same entry guard; it is checked again under refreshLock for a
         // caller that queued behind a refresh while close() ran.
         if (closed || ring == null) return;
-        if (!force && System.nanoTime() - lastFetchNanos < NODE_LIST_STALE_AFTER.toNanos()) return;
+        if (!force && !nodeListIsStale()) return;
 
         // Forced refreshes are single-flight: N callers hitting the same
         // dead node used to run N full refreshes one after another (each a
@@ -7266,7 +7343,7 @@ public final class NanocachedClient implements AutoCloseable {
         }
         try {
             if (closed) return;
-            if (!force && System.nanoTime() - lastFetchNanos < NODE_LIST_STALE_AFTER.toNanos()) return;
+            if (!force && !nodeListIsStale()) return;
             if (force && lastFetchStartedNanos - observed >= 0) return;
             if (force && lastRefreshEnded) {
                 // Minimum interval between forced refreshes, measured from
@@ -7290,12 +7367,20 @@ public final class NanocachedClient implements AutoCloseable {
                     if (closed) return;
                 }
             }
+            long previousFetchStarted = lastFetchStartedNanos;
             lastFetchStartedNanos = System.nanoTime();
+            boolean interrupted = false;
             try {
                 refreshNodeList();
+            } catch (RefreshInterrupted ended) {
+                interrupted = true;
             } finally {
-                lastRefreshEndNanos = System.nanoTime();
-                lastRefreshEnded = true;
+                if (interrupted) {
+                    lastFetchStartedNanos = previousFetchStarted;
+                } else {
+                    lastRefreshEndNanos = System.nanoTime();
+                    lastRefreshEnded = true;
+                }
             }
         } finally {
             refreshLock.unlock();
@@ -7304,8 +7389,8 @@ public final class NanocachedClient implements AutoCloseable {
 
     private void refreshNodeList() {
         Identify.ClusterTarget cluster = fetchNodeList();
-        lastFetchNanos = System.nanoTime();
         if (cluster == null) {
+            lastFetchNanos = System.nanoTime();
             // Every address was unreachable, not a discovery server, or
             // listed no node: one failure for this refresh, as in the Go
             // and Rust SDKs (stats().refreshFailures counts refreshes that
@@ -7421,12 +7506,16 @@ public final class NanocachedClient implements AutoCloseable {
             }
             ring = new HashRing(new ArrayList<>(members.keySet()));
             replication = cluster.replication();
+            lastFetchNanos = System.nanoTime();
         }
     }
 
     /** Walks every address (discovery HA); {@code null} means keep the last-known list. */
     private Identify.ClusterTarget fetchNodeList() {
-        for (Address address : addresses) {
+        boolean interrupted = false;
+        for (int index : addressIndexesFromLastAnswered()) {
+            if (closed) break;
+            Address address = addresses.get(index);
             Identify.Result identified;
             try {
                 identified = Identify.connectAndIdentify(address.host(), address.port(), authSecret, tls);
@@ -7436,6 +7525,7 @@ public final class NanocachedClient implements AutoCloseable {
                 // with client-side replication's eventual-consistency model. The next
                 // refresh retries; counted via stats().refreshFailures (once
                 // per refresh, by refreshNodeList).
+                interrupted |= endedByInterrupt(error);
                 continue;
             }
             if (identified instanceof Identify.NodeTarget node) {
@@ -7450,8 +7540,10 @@ public final class NanocachedClient implements AutoCloseable {
             if (cluster.nodes().isEmpty()) {
                 continue;
             }
+            preferredAddress = index;
             return cluster;
         }
+        if (interrupted) throw new RefreshInterrupted();
         return null;
     }
 
