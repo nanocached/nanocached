@@ -105,7 +105,8 @@ with its language's adapters.
   on its way to it; it now refuses that handoff (`M` answered `R`, which
   discovery resends) until its own join is over. This usually delays the second
   join by a few seconds, and by up to about 30 s while a member it joined does
-  not answer. (#2515)
+  not answer. `nanocached-discovery` counts a join's timeout from the last
+  member's acceptance of the handoff, so that delay does not use it up. (#2515)
 
 - `nanocached-node`: after an abandoned join, an owner could serve a value
   older than the last write it had acknowledged, until the key's next write.

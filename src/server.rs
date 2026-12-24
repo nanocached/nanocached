@@ -7808,15 +7808,15 @@ async fn register_with_discovery(
                             // so it can land while this ack is in flight.
                             // Before that, the drain has fetched no rings, so
                             // the node is still serving and keeps adopting.
+                            let roster = roster.filter(|_| {
+                                matches!(role, DiscoveryRole::Primary(_))
+                                    && !is_leaving(&node_context)
+                            });
+                            let recorded = roster.as_ref().is_none_or(|(members, replication)| {
+                                note_published_roster(&node_context, members, *replication, sent_at)
+                            });
                             if let Some((members, replication)) = roster
-                                && matches!(role, DiscoveryRole::Primary(_))
-                                && !is_leaving(&node_context)
-                                && note_published_roster(
-                                    &node_context,
-                                    &members,
-                                    replication,
-                                    sent_at,
-                                )
+                                && recorded
                             {
                                 let published = members.clone();
                                 let change = adopt_membership(
@@ -7975,8 +7975,15 @@ async fn register_with_discovery(
                             // grew to the interval plus twice that latency.
                             // A tick that ran past the time sends at once,
                             // without catching up on the ones it missed.
-                            let next_in =
-                                (sent_at + interval).saturating_duration_since(Instant::now());
+                            //
+                            // Issue #2515: at once when this ack's roster
+                            // was not recorded, since it may have been the
+                            // newer one after all.
+                            let next_in = if recorded {
+                                (sent_at + interval).saturating_duration_since(Instant::now())
+                            } else {
+                                Duration::ZERO
+                            };
                             if wait_or_shutdown(next_in, &mut shutdown_rx).await {
                                 return;
                             }
@@ -11390,17 +11397,22 @@ async fn close_join_window(
         if !constant_time_eq(token.as_bytes(), joiner_token.as_bytes()) {
             return JoinWindowClose::WrongToken;
         }
-        // Every joiner's queue: a write this node took for a key it is
-        // giving up may be queued for an earlier joiner too, and the
-        // joiner's new-list clients write there directly. Kept across the
-        // awaits below, so a slot replaced meanwhile does not drop them.
-        let queue = std::iter::once(&active.forward_connection)
-            .chain(
-                active
-                    .lingering
-                    .iter()
-                    .map(|lingering| &lingering.forward_connection),
-            )
+        // Its own queue and every earlier joiner's: a write this node took
+        // for a key it is giving up may be queued for an earlier joiner
+        // too, and the joiner's new-list clients write there directly. Not
+        // a later joiner's (issue #2515): that one's own `K` waits for it,
+        // and steady writes can keep it from ever being empty. `lingering`
+        // is in join order. Kept across the awaits below, so a slot
+        // replaced meanwhile does not drop them.
+        let up_to_joiner = active
+            .lingering
+            .iter()
+            .position(|lingering| !in_slot && lingering.joining_name == joining_name)
+            .map_or(active.lingering.len(), |position| position + 1);
+        let queue = active.lingering[..up_to_joiner]
+            .iter()
+            .map(|lingering| &lingering.forward_connection)
+            .chain(in_slot.then_some(&active.forward_connection))
             .map(|connection| Arc::as_ptr(connection) as usize)
             .collect::<Vec<usize>>();
         (queue, in_slot)
@@ -35936,6 +35948,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_joiners_window_closes_while_writes_are_queued_for_the_joiner_after_it() {
+        let (node_context, _after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
+        let next_joiners_connection = {
+            let mut slot = node_context.active_migration.lock().unwrap();
+            let active = slot.as_mut().unwrap();
+            active.lingering.push(LingeringForward {
+                joining_name: "joiner-prev".to_string(),
+                joining_addr: "127.0.0.1:8".to_string(),
+                joining_token: "tok-joiner-prev".to_string(),
+                completed_at: Instant::now(),
+                forwarding_grace: Duration::from_secs(60),
+                forward_connection: Arc::new(AsyncMutex::new(None)),
+                forward_revoked: Arc::new(AtomicBool::new(false)),
+                displaced_nobody: false,
+            });
+            Arc::clone(&active.forward_connection)
+        };
+        let queues = ForwardQueues::default();
+        let target = ForwardTarget {
+            addr: "127.0.0.1:9".to_string(),
+            connection: next_joiners_connection,
+            token: "tok-joiner-0".to_string(),
+            revoked: Arc::new(AtomicBool::new(false)),
+            as_handoff: true,
+        };
+        queues
+            .push(
+                &node_context,
+                target,
+                [OwnedForwardedWrite::Delete {
+                    key: key(b"queued"),
+                }],
+            )
+            .await;
+        assert_eq!(
+            close_join_window(&node_context, &queues, "joiner-prev", "tok-joiner-prev").await,
+            JoinWindowClose::Closed
+        );
+    }
+
     const ROSTER_BEFORE_JOINER_0: &str =
         "2 2\n10 11\nready-node127.0.0.1:1\n10 11\nother-node127.0.0.1:2\n";
 
@@ -35965,6 +36018,7 @@ mod tests {
         let primary_addr = primary.local_addr().unwrap().to_string();
         let (asked_tx, asked_rx) = oneshot::channel();
         let (answer_tx, answer_rx) = oneshot::channel::<()>();
+        let (asked_again_tx, asked_again_rx) = oneshot::channel();
         let discovery = tokio::spawn(async move {
             let (mut connection, _) = primary.accept().await.unwrap();
             let mut buffer = [0u8; 256];
@@ -35975,6 +36029,8 @@ mod tests {
             answer_rx.await.unwrap();
             let ack = format!("A {ROSTER_BEFORE_JOINER_0}K\n");
             connection.write_all(ack.as_bytes()).await.unwrap();
+            assert!(connection.read(&mut buffer).await.unwrap() > 0);
+            asked_again_tx.send(()).unwrap();
             std::future::pending::<()>().await;
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -36015,7 +36071,10 @@ mod tests {
         assert!(wrong_node(&node_context, &taken));
 
         answer_tx.send(()).unwrap();
-        sleep(Duration::from_millis(200)).await;
+        timeout(Duration::from_secs(2), asked_again_rx)
+            .await
+            .expect("asked again without waiting out the interval")
+            .unwrap();
         assert!(
             wrong_node(&node_context, &taken),
             "a key the confirmed join took is served again"
