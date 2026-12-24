@@ -565,7 +565,7 @@ function isLegacyServerSignal(error: unknown): boolean {
 // every read phase after it must draw from what's left of that same
 // budget (issue #47 audit item 3: two independent full-length timers
 // could add up to ~2x the intended per-attempt deadline).
-export function remainingDeadline(budgetMs: number, startedAt: number, nowMs = Date.now()): number {
+export function remainingDeadline(budgetMs: number, startedAt: number, nowMs = performance.now()): number {
   return Math.max(0, budgetMs - (nowMs - startedAt));
 }
 
@@ -640,7 +640,7 @@ async function authenticate(
 
 async function identifyOnce(options: IdentifyOptions, requestTags: boolean, requestRetryable: boolean): Promise<IdentifyResult> {
   const deadlineMs = options.connectDeadlineMs ?? CONNECT_DEADLINE_MS;
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const identified = await authenticate(options, requestTags, requestRetryable, deadlineMs, startedAt);
 
   if (identified.kind === "node") {
@@ -700,7 +700,7 @@ async function listProxiesOnce(
   requestRetryable: boolean,
 ): Promise<ProxyListResult> {
   const deadlineMs = options.connectDeadlineMs ?? CONNECT_DEADLINE_MS;
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const identified = await authenticate(options, requestTags, requestRetryable, deadlineMs, startedAt);
 
   if (identified.kind === "node") {
