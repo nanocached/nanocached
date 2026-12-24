@@ -108,6 +108,13 @@ with its language's adapters.
   not answer. `nanocached-discovery` counts a join's timeout from the last
   member's acceptance of the handoff, so that delay does not use it up. (#2515)
 
+- `nanocached-node`: when two members left the cluster shortly after each
+  other, the re-replication for the first change could start after the one for
+  the second, stop it, and finish against the older node list. The copies the
+  second change still owed were then never sent, and those keys stayed on one
+  copy until the next membership change. Re-replications now start in the
+  order the changes were adopted. (#2515)
+
 - `nanocached-node`: while a node joins, a member that is only a replica of a
   key no longer runs an increment or a compare-and-set on it. It did for every
   key the joiner was taking from it, for as long as the handoff lasted, so a
