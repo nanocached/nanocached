@@ -13,7 +13,7 @@
 //! may have been sent, see issue #225), and an opt-in keep-alive can hold
 //! connections open across the server's 60s idle timeout.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -32,9 +32,9 @@ use crate::identify::{
 use crate::open_targets;
 
 /// How long, in milliseconds, the node list may go without a re-fetch from
-/// discovery before get/set/delete refreshes it first (checked lazily on
+/// discovery before the next operation starts a refresh (checked lazily on
 /// use). Each client starts with this and reads its own copy on every
-/// `maybe_refresh` call (`Inner::node_list_stale_after_ms`), so a test that
+/// `refresh_if_stale` call (`Inner::node_list_stale_after_ms`), so a test that
 /// shortens the window for one client (a `#[doc(hidden)]` test hook) does
 /// not change what the others, running concurrently, see.
 const NODE_LIST_STALE_AFTER_MS: u64 = 30_000;
@@ -1461,22 +1461,14 @@ enum Target {
 
 struct Inner {
     state: Mutex<State>,
-    redials: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    dials: std::sync::Mutex<HashMap<String, SharedDial>>,
     /// Proxy mode: how many `reconnect_proxy` runs found no proxy to dial.
     /// `with_cluster_retry` compares it across an attempt to tell an
     /// attempt whose connection acquisition already failed over in vain
     /// (issue #1864) from one that lost a connection it had.
     proxy_failovers_failed: AtomicU64,
-    /// Single-flight gate for `maybe_refresh`/`refresh_node_list`: without
-    /// it, every concurrent caller that observes a stale (or forced)
-    /// node list independently redials discovery, so a burst of
-    /// concurrent `WrongNode` replies (or requests that all land right as
-    /// the list goes stale) can fan out into many redundant discovery
-    /// round trips at once. Held only across the re-check-then-refresh
-    /// sequence in `maybe_refresh` — never across `state`, and never
-    /// across other I/O — mirroring Go's `Client.refreshMu` (sdk/go's
-    /// `client.go`) and this struct's own `redials` gate for dialing.
-    refresh_gate: Mutex<()>,
+    refresh: std::sync::Mutex<RefreshState>,
+    preferred_address: AtomicUsize,
     /// Per-address reconnect cooldown (see [`Options::reconnect_cooldown`]):
     /// the address of the most recently failed dial, and how long it
     /// stays "down" before another dial to it is attempted. Keyed by
@@ -1541,50 +1533,69 @@ struct Inner {
     /// client opens — including the ones a later refresh/reconnect dials —
     /// so the per-request deadline is per-client, not a shared global.
     request_timeout: Duration,
-    /// When the current or last node-list refresh that ran to completion
-    /// (or is still running) began: a forced refresh reuses only one that
-    /// began after the failure it reacts to. A refresh whose future is
-    /// dropped before it finishes puts back what was here before it began
-    /// (`RefreshStarted`). Never held across an await.
-    last_refresh_started: std::sync::Mutex<Option<Instant>>,
     /// How long the node list may go without a re-fetch before an
-    /// operation refreshes it first; starts at `NODE_LIST_STALE_AFTER_MS`.
+    /// operation starts a refresh; starts at `NODE_LIST_STALE_AFTER_MS`.
     node_list_stale_after_ms: AtomicU64,
 }
 
-/// Records the start of a node-list refresh in `Inner::last_refresh_started`
-/// and, unless `finish` is called, puts the previous value back when
-/// dropped: the future of a forced refresh is dropped when the caller's own
-/// future is (say a `tokio::time::timeout` around the client call), and a
-/// start left behind would make a forced caller that saw its failure before
-/// that point conclude a refresh ran after it.
-struct RefreshStarted<'a> {
-    slot: &'a std::sync::Mutex<Option<Instant>>,
-    previous: Option<Instant>,
-    finished: bool,
+type SharedDial = tokio::sync::watch::Receiver<Option<Result<Arc<Connection>>>>;
+
+struct RunningDial {
+    inner: Arc<Inner>,
+    slot_key: String,
 }
 
-impl<'a> RefreshStarted<'a> {
-    fn begin(slot: &'a std::sync::Mutex<Option<Instant>>) -> Self {
-        let mut started = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let previous = started.replace(Instant::now());
-        Self {
-            slot,
-            previous,
-            finished: false,
-        }
-    }
-
-    fn finish(mut self) {
-        self.finished = true;
-    }
-}
-
-impl Drop for RefreshStarted<'_> {
+impl Drop for RunningDial {
     fn drop(&mut self) {
-        if !self.finished {
-            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = self.previous;
+        self.inner.lock_dials().remove(&self.slot_key);
+    }
+}
+
+#[derive(Default)]
+struct RefreshState {
+    running: Option<RunningRefresh>,
+    last_started: Option<Instant>,
+    last_ended: Option<Instant>,
+}
+
+struct RunningRefresh {
+    starts_at: Instant,
+    ended: tokio::sync::watch::Receiver<()>,
+}
+
+struct RefreshTask {
+    inner: Arc<Inner>,
+    starts_at: Instant,
+    _ended: tokio::sync::watch::Sender<()>,
+}
+
+impl RefreshState {
+    fn join_or_register(
+        &mut self,
+        inner: &Arc<Inner>,
+        wait: Duration,
+    ) -> (tokio::sync::watch::Receiver<()>, Option<RefreshTask>) {
+        if let Some(running) = &self.running {
+            return (running.ended.clone(), None);
         }
+        let starts_at = Instant::now() + wait;
+        let (sender, ended) = tokio::sync::watch::channel(());
+        self.running = Some(RunningRefresh {
+            starts_at,
+            ended: ended.clone(),
+        });
+        let task = RefreshTask {
+            inner: Arc::clone(inner),
+            starts_at,
+            _ended: sender,
+        };
+        (ended, Some(task))
+    }
+}
+
+impl Drop for RefreshTask {
+    fn drop(&mut self) {
+        self.inner.lock_refresh().running = None;
     }
 }
 
@@ -1592,15 +1603,32 @@ impl Inner {
     fn auth_secret_bytes(&self) -> Option<&[u8]> {
         self.auth_secret.as_deref().map(str::as_bytes)
     }
+
+    fn stale_after(&self) -> Duration {
+        Duration::from_millis(self.node_list_stale_after_ms.load(Ordering::SeqCst))
+    }
+
+    fn lock_dials(&self) -> std::sync::MutexGuard<'_, HashMap<String, SharedDial>> {
+        self.dials.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_refresh(&self) -> std::sync::MutexGuard<'_, RefreshState> {
+        self.refresh.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn addresses_from_last_answered(&self) -> impl Iterator<Item = (usize, &(String, u16))> {
+        let first = self.preferred_address.load(Ordering::SeqCst);
+        let (before, from) = self.addresses.split_at(first);
+        from.iter()
+            .enumerate()
+            .map(move |(offset, address)| (first + offset, address))
+            .chain(before.iter().enumerate())
+    }
 }
 
 struct State {
     target: Target,
     last_fetch: Instant,
-    /// When the last node-list refresh finished (success or failed fetch;
-    /// not one that was cancelled): the point `FORCED_REFRESH_MIN_INTERVAL`
-    /// is measured from.
-    last_refresh_end: Option<Instant>,
 }
 
 fn close_all_connections(target: &Target) {
@@ -2172,6 +2200,12 @@ impl NanocachedClient {
             }));
         };
 
+        let preferred_address = options
+            .addresses
+            .iter()
+            .position(|(host, port)| format!("{host}:{port}") == tracking_key)
+            .unwrap_or(0);
+
         let background_replica_cap = MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES.load(Ordering::SeqCst);
         let hedge_loser_cap = MAX_INFLIGHT_HEDGE_LOSER_LEGS.load(Ordering::SeqCst);
         let hedge_suspect_late_legs = HEDGE_SUSPECT_LATE_LEGS.load(Ordering::SeqCst);
@@ -2179,11 +2213,11 @@ impl NanocachedClient {
             state: Mutex::new(State {
                 target,
                 last_fetch: Instant::now(),
-                last_refresh_end: None,
             }),
-            redials: Mutex::new(HashMap::new()),
+            dials: std::sync::Mutex::new(HashMap::new()),
             proxy_failovers_failed: AtomicU64::new(0),
-            refresh_gate: Mutex::new(()),
+            refresh: std::sync::Mutex::new(RefreshState::default()),
+            preferred_address: AtomicUsize::new(preferred_address),
             reconnect_cooldowns: Mutex::new(initial_cooldowns),
             reconnect_cooldown,
             addresses: options.addresses,
@@ -2214,7 +2248,6 @@ impl NanocachedClient {
             },
             via_proxy: options.via_proxy,
             request_timeout,
-            last_refresh_started: std::sync::Mutex::new(None),
             node_list_stale_after_ms: AtomicU64::new(NODE_LIST_STALE_AFTER_MS),
         });
 
@@ -2484,7 +2517,7 @@ impl NanocachedClient {
     #[cfg(feature = "__test_hooks")]
     #[doc(hidden)]
     pub async fn force_refresh_for_test(&self) {
-        self.maybe_refresh(true).await;
+        self.force_refresh().await;
     }
 
     /// Number of per-address reconnect-cooldown entries currently held
@@ -2906,7 +2939,7 @@ impl NanocachedClient {
     ) -> Result<bool> {
         let key = key.as_ref();
         validate_key(namespace, key)?;
-        self.before_operation().await?;
+        self.before_touch(ttl_seconds).await?;
         let result = self
             .with_cluster_retry_undowngraded(|| {
                 self.write(
@@ -3005,7 +3038,7 @@ impl NanocachedClient {
     ) -> Result<Option<Vec<u8>>> {
         let key = key.as_ref();
         validate_key(namespace, key)?;
-        self.before_operation().await?;
+        self.before_touch(ttl_seconds).await?;
         // `WriteBody::Touch`: only the primary's op asks for the value; a
         // replica is sent the plain touch (it has no value to return, and
         // `G` there would only move the value over the wire for nothing).
@@ -3085,7 +3118,7 @@ impl NanocachedClient {
         ttl_seconds: Option<u64>,
     ) -> Result<HashMap<String, bool>> {
         let (distinct, key_bytes) = Self::prepare_touch_batch(namespace, keys)?;
-        self.before_operation().await?;
+        self.before_touch(ttl_seconds).await?;
         let outcome = self
             .multi_touch(namespace, &key_bytes, ttl_seconds, false)
             .await;
@@ -3212,7 +3245,7 @@ impl NanocachedClient {
         ttl_seconds: Option<u64>,
     ) -> Result<HashMap<String, Vec<u8>>> {
         let (distinct, key_bytes) = Self::prepare_touch_batch(namespace, keys)?;
-        self.before_operation().await?;
+        self.before_touch(ttl_seconds).await?;
         let outcome = self
             .multi_touch(namespace, &key_bytes, ttl_seconds, true)
             .await;
@@ -3370,7 +3403,7 @@ impl NanocachedClient {
             // primary that could not be reached gets a fresh view of who
             // the owners are. A touch is idempotent, so the keys go to
             // every owner of the fresh ring again.
-            self.maybe_refresh(true).await;
+            self.force_refresh().await;
             retry = self
                 .multi_touch_pass(namespace, key_bytes, ttl_seconds, get, retry, &state)
                 .await;
@@ -4013,7 +4046,7 @@ impl NanocachedClient {
             // a key whose every owner was unreachable gets one more walk
             // of its (possibly re-ranked) owners, which is what the old
             // same-primary retry amounted to for it.
-            self.maybe_refresh(true).await;
+            self.force_refresh().await;
             let mut pending = outcome.wrong_node;
             pending.extend(outcome.unreachable);
             outcome = self
@@ -4498,7 +4531,7 @@ impl NanocachedClient {
         if retry.is_empty() {
             return Ok(());
         }
-        self.maybe_refresh(true).await;
+        self.force_refresh().await;
         let retry = self
             .multi_set_pass(
                 namespace,
@@ -4967,7 +5000,7 @@ impl NanocachedClient {
         }
         let key = key.as_ref();
         validate_key(namespace, key)?;
-        self.before_operation().await?;
+        self.before_operation_on_fresh_list().await?;
         self.with_cluster_retry(|| self.incr_once(namespace, key, delta))
             .await
     }
@@ -5172,7 +5205,7 @@ impl NanocachedClient {
         } else {
             value
         };
-        self.before_operation().await?;
+        self.before_operation_on_fresh_list().await?;
         self.with_cluster_retry(|| self.cas_set_once(namespace, key, value, ttl_seconds, condition))
             .await
     }
@@ -5270,7 +5303,7 @@ impl NanocachedClient {
     ) -> Result<bool> {
         let key = key.as_ref();
         validate_key(namespace, key)?;
-        self.before_operation().await?;
+        self.before_operation_on_fresh_list().await?;
         self.with_cluster_retry(|| self.cas_delete_once(namespace, key, digest))
             .await
     }
@@ -5339,7 +5372,7 @@ impl NanocachedClient {
     /// (`clear_fanout`, shared with [`Namespace::clear`]) — success here
     /// never means a partial clear.
     pub async fn clear_all(&self) -> Result<()> {
-        self.before_operation().await?;
+        self.before_operation_on_fresh_list().await?;
         self.clear_fanout(|connection: Arc<Connection>| async move { connection.clear_all().await })
             .await
     }
@@ -5351,7 +5384,7 @@ impl NanocachedClient {
     /// valid (if trivial) handle.
     async fn clear_in(&self, namespace: &[u8]) -> Result<()> {
         validate_namespace_for_clear(namespace)?;
-        self.before_operation().await?;
+        self.before_operation_on_fresh_list().await?;
         self.clear_fanout(move |connection: Arc<Connection>| async move {
             connection.clear(namespace).await
         })
@@ -5386,7 +5419,25 @@ impl NanocachedClient {
         if self.is_closed() {
             return Err(Error::AlreadyClosed);
         }
-        self.maybe_refresh(false).await;
+        self.refresh_if_stale().await;
+        Ok(())
+    }
+
+    async fn before_touch(&self, ttl_seconds: Option<u64>) -> Result<()> {
+        if ttl_seconds == Some(0) {
+            self.before_operation_on_fresh_list().await
+        } else {
+            self.before_operation().await
+        }
+    }
+
+    async fn before_operation_on_fresh_list(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::AlreadyClosed);
+        }
+        if let Some(mut ended) = self.refresh_if_stale().await {
+            let _ = ended.changed().await;
+        }
         Ok(())
     }
 
@@ -5466,7 +5517,7 @@ impl NanocachedClient {
                 if !clustered {
                     Err(error)
                 } else {
-                    self.maybe_refresh(true).await;
+                    self.force_refresh().await;
                     operation().await
                 }
             }
@@ -5495,7 +5546,7 @@ impl NanocachedClient {
                 let op = |connection: Arc<Connection>| async move {
                     connection.get(namespace, key).await
                 };
-                return self.apply_reconnecting(None, &op).await;
+                return self.apply_reconnecting_keeping_timeout(None, &op).await;
             }
             Self::owner_names(&state, namespace, key)
         };
@@ -5866,7 +5917,7 @@ impl NanocachedClient {
             if let Target::Single { .. } = state.target {
                 drop(state);
                 return if replay_primary {
-                    self.apply_reconnecting(None, &op).await
+                    self.apply_reconnecting_keeping_timeout(None, &op).await
                 } else {
                     self.apply_reconnecting_no_replay(None, &op).await
                 };
@@ -6156,12 +6207,10 @@ impl NanocachedClient {
         &self,
         settled: impl std::future::Future<Output = Option<T>>,
     ) -> Option<T> {
-        let mut closing = self.inner.closing.subscribe();
-        let settled = tokio::select! {
-            settled = settled => settled,
-            _ = closing.wait_for(|closing| *closing) => None,
-        };
-        settled.filter(|_| !self.inner.closed.load(Ordering::SeqCst))
+        self.unless_closed(settled)
+            .await
+            .flatten()
+            .filter(|_| !self.inner.closed.load(Ordering::SeqCst))
     }
 
     /// Whether a replica leg to `name` that failed with `error` gets the
@@ -6194,6 +6243,7 @@ impl NanocachedClient {
         ) {
             return false;
         }
+        self.await_stale_refresh().await;
         match &self.inner.state.lock().await.target {
             Target::Cluster { members, .. } => !members.contains_key(name),
             Target::Single { .. } => false,
@@ -6215,7 +6265,7 @@ impl NanocachedClient {
         sent: &SentOwners,
         body: &WriteBody<'_>,
     ) {
-        self.maybe_refresh(true).await;
+        self.force_refresh().await;
         let claims: Vec<OwnerClaim> = {
             let state = self.inner.state.lock().await;
             let mut claimed = sent.lock().unwrap();
@@ -6248,7 +6298,7 @@ impl NanocachedClient {
         if items.is_empty() {
             return;
         }
-        self.maybe_refresh(true).await;
+        self.force_refresh().await;
         let mut by_owner: HashMap<String, (OwnerClaim, Vec<&AddedOwnersItem>)> = HashMap::new();
         {
             let state = self.inner.state.lock().await;
@@ -6361,7 +6411,7 @@ impl NanocachedClient {
     ///
     /// On a cluster, if any node fails the first pass, the node list is
     /// refreshed once — the same path a `W`/dead-primary retry already
-    /// uses (`maybe_refresh` counts a failed refresh in
+    /// uses (`refresh_node_list` counts a failed refresh in
     /// `stats().refresh_failures` on its own, so nothing extra is needed
     /// here) — and the whole fan-out is retried once more against every
     /// node of the *refreshed* list, not just the ones that failed: a
@@ -6381,7 +6431,7 @@ impl NanocachedClient {
         }
 
         if self.clear_fanout_once(&op).await.is_some() {
-            self.maybe_refresh(true).await;
+            self.force_refresh().await;
             if let Some(failed) = self.clear_fanout_once(&op).await {
                 return Err(Error::ConnectionLost(format!(
                     "nanocached: clear failed on node(s): {} (even after a node-list refresh and retry)",
@@ -6448,13 +6498,30 @@ impl NanocachedClient {
         // accepted the frame and simply never answered within the request
         // deadline, so a redial-and-resend would most likely stall for
         // another full deadline — see that variant's doc comment.
+        self.apply_reconnecting_keeping_timeout(slot, op)
+            .await
+            .map_err(Self::downgrade_sent_error)
+    }
+
+    async fn apply_reconnecting_keeping_timeout<T, F, Fut>(
+        &self,
+        slot: Option<&str>,
+        op: &F,
+    ) -> Result<T>
+    where
+        F: Fn(Arc<Connection>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
         let result = match op(self.slot_connection(slot).await?).await {
             Err(Error::ConnectionLost(_)) | Err(Error::ConnectionLostAfterSend(_)) => {
                 op(self.slot_connection(slot).await?).await
             }
             outcome => outcome,
         };
-        result.map_err(Self::downgrade_sent_error)
+        result.map_err(|error| match error {
+            Error::ConnectionLostTimedOut(_) => error,
+            other => Self::downgrade_sent_error(other),
+        })
     }
 
     /// As [`Self::apply_reconnecting`], but for the non-idempotent
@@ -6549,15 +6616,48 @@ impl NanocachedClient {
             return Ok(current);
         }
 
-        // Concurrent requests finding the same dead connection share one
-        // dial: the first task in redials, the rest wait then reuse.
-        let slot_lock = {
-            let mut redials = self.inner.redials.lock().await;
-            Arc::clone(redials.entry(slot_key.clone()).or_default())
-        };
-        let _guard = slot_lock.lock().await;
+        let mut dial = self.join_dial(slot_key, address, slot);
+        let outcome = dial.wait_for(Option::is_some).await;
+        match outcome.as_deref() {
+            Ok(Some(outcome)) => outcome.clone(),
+            _ => Err(Error::ConnectionLost(
+                "nanocached: the dial ended without a result".to_string(),
+            )),
+        }
+    }
 
-        // Re-check under the slot lock — another task may have redialed.
+    fn join_dial(&self, slot_key: String, address: String, slot: Option<&str>) -> SharedDial {
+        let (done, outcome) = tokio::sync::watch::channel(None);
+        match self.inner.lock_dials().entry(slot_key.clone()) {
+            Entry::Occupied(running) => return running.get().clone(),
+            Entry::Vacant(slot) => slot.insert(outcome.clone()),
+        };
+        let running = RunningDial {
+            inner: Arc::clone(&self.inner),
+            slot_key,
+        };
+        let client = self.clone();
+        let slot = slot.map(str::to_string);
+        tokio::spawn(async move {
+            let result = client
+                .unless_closed(client.redial(&address, slot.as_deref()))
+                .await
+                .unwrap_or(Err(Error::AlreadyClosed));
+            drop(running);
+            done.send_replace(Some(result));
+        });
+        outcome
+    }
+
+    async fn unless_closed<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        let mut closing = self.inner.closing.subscribe();
+        tokio::select! {
+            done = work => Some(done),
+            _ = closing.wait_for(|closing| *closing) => None,
+        }
+    }
+
+    async fn redial(&self, address: &str, slot: Option<&str>) -> Result<Arc<Connection>> {
         {
             let state = self.inner.state.lock().await;
             let existing = match (&state.target, slot) {
@@ -6574,13 +6674,10 @@ impl NanocachedClient {
             }
         }
 
-        // close() may have run while this task waited for the slot lock (or
-        // for a previous holder's dial): a request poisoned by close() and
-        // retrying would otherwise dial and authenticate a node — up to
-        // CONNECT_DEADLINE — only to be refused afterwards (the checks in
-        // `open_node_stream` and below run after the dial). Check before
-        // the cooldown too, so a closed client reports AlreadyClosed rather
-        // than a cached dial failure.
+        // A request poisoned by close() and retrying would otherwise dial
+        // and authenticate a node. Check before the cooldown too, so a
+        // closed client reports AlreadyClosed rather than a cached dial
+        // failure.
         if self.is_closed() {
             return Err(Error::AlreadyClosed);
         }
@@ -6593,24 +6690,27 @@ impl NanocachedClient {
         // another full `CONNECT_DEADLINE` in turn.
         {
             let cooldowns = self.inner.reconnect_cooldowns.lock().await;
-            if let Some((until, error)) = cooldowns.get(&address) {
+            if let Some((until, error)) = cooldowns.get(address) {
                 if Instant::now() < *until {
                     return Err(error.clone());
                 }
             }
         }
 
-        let dial_result = self.open_node_stream(&address).await;
+        let dial_result = self.open_node_stream(address).await;
         let (stream, tagged) = match dial_result {
             Ok(v) => {
                 let mut cooldowns = self.inner.reconnect_cooldowns.lock().await;
-                cooldowns.remove(&address);
+                cooldowns.remove(address);
                 v
             }
             Err(error) => {
                 if let Some(cooldown) = self.inner.reconnect_cooldown {
                     let mut cooldowns = self.inner.reconnect_cooldowns.lock().await;
-                    cooldowns.insert(address.clone(), (Instant::now() + cooldown, error.clone()));
+                    cooldowns.insert(
+                        address.to_string(),
+                        (Instant::now() + cooldown, error.clone()),
+                    );
                 }
                 // Issue #1845: in proxy mode the redial of the one pinned
                 // proxy address is not the end of the road; fail over to
@@ -6619,17 +6719,16 @@ impl NanocachedClient {
                 // (the bulk ops included, which never reach
                 // `with_cluster_retry`) benefits. Nothing has been written
                 // yet, so it is as safe for a non-idempotent op as the
-                // redial itself. It runs here, still under the dial gate
+                // redial itself. It runs here, inside the shared dial
                 // (issue #1846: single-flight), and only after a dial of
                 // the pinned proxy failed (issue #2169): while that address
                 // is in its cooldown, the check above returns the stored
                 // error without asking discovery, so a proxy-tier outage
                 // costs one roster fetch per cooldown period, not one per
-                // request. A request that waited on the gate meanwhile
-                // finds the failover's connection in the re-check above.
+                // request.
                 if self.inner.via_proxy && slot.is_none() {
                     if let Error::ConnectionLost(_) = &error {
-                        if let Some(connection) = self.reconnect_proxy(&address).await {
+                        if let Some(connection) = self.reconnect_proxy(address).await {
                             return Ok(connection);
                         }
                     }
@@ -6730,112 +6829,115 @@ impl NanocachedClient {
         }
     }
 
-    /// Two-phase check-then-refresh, mirroring Go's `Client.maybeRefresh`:
-    /// the first check (under `state` alone) cheaply short-circuits the
-    /// common case of a fresh list without ever touching `refresh_gate`.
-    /// Once a caller decides a refresh is needed, it queues on
-    /// `refresh_gate` rather than dialing immediately — and, critically,
-    /// re-checks staleness under `state` again *after* acquiring the gate,
-    /// since a concurrent caller may have already refreshed while this one
-    /// was waiting. Without that re-check, N callers that all observed
-    /// staleness at once would simply serialize N redundant discovery
-    /// round trips instead of coalescing into one. Only one lock is ever
-    /// held at a time — `state` is always dropped before awaiting
-    /// `refresh_gate` or any I/O, matching every other lock in this file.
-    async fn maybe_refresh(&self, force: bool) {
-        // A closed client never refreshes: close() does not wait for an
-        // operation already in flight, and a multi-key one whose leg failed
-        // would otherwise run its forced refresh anyway — a discovery round
-        // trip (up to the connect timeout) and dials of new nodes after
-        // close().
-        if self.inner.closed.load(Ordering::SeqCst) {
+    async fn refresh_if_stale(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        let state = self.inner.state.lock().await;
+        if matches!(state.target, Target::Single { .. })
+            || state.last_fetch.elapsed() < self.inner.stale_after()
+        {
+            return None;
+        }
+        let (ended, task) = self
+            .inner
+            .lock_refresh()
+            .join_or_register(&self.inner, Duration::ZERO);
+        drop(state);
+        self.spawn_refresh(task);
+        Some(ended)
+    }
+
+    async fn await_stale_refresh(&self) {
+        let state = self.inner.state.lock().await;
+        if state.last_fetch.elapsed() < self.inner.stale_after() {
             return;
         }
+        let running = self
+            .inner
+            .lock_refresh()
+            .running
+            .as_ref()
+            .map(|refresh| refresh.ended.clone());
+        drop(state);
+        if let Some(mut ended) = running {
+            let _ = ended.changed().await;
+        }
+    }
+
+    async fn force_refresh(&self) {
+        // A closed client never refreshes: close() does not wait for an
+        // operation already in flight, and a multi-key one whose leg failed
+        // would otherwise run its forced refresh anyway.
+        if self.is_closed() || matches!(self.inner.state.lock().await.target, Target::Single { .. })
         {
-            let state = self.inner.state.lock().await;
-            if matches!(state.target, Target::Single { .. }) {
-                return;
-            }
-            if !force
-                && state.last_fetch.elapsed()
-                    < Duration::from_millis(
-                        self.inner.node_list_stale_after_ms.load(Ordering::SeqCst),
-                    )
-            {
-                return;
-            }
+            return;
         }
 
-        // Forced refreshes are single-flight too: a forced caller that
-        // waited for the gate while another refresh ran reuses that
-        // refresh instead of running its own, provided the refresh BEGAN
-        // after the caller saw its failure. Without the single-flight, N
-        // callers hitting the same dead node ran N full refreshes one
-        // after another (each a discovery round trip, up to the connect
-        // timeout when discovery is slow). A refresh that began before the
-        // failure (say the 30 s staleness refresh, already past its
-        // discovery read when the node died) installs the list that still
-        // names the dead node, so it is waited out, not reused.
+        // A forced caller reuses a refresh only if that one began after the
+        // caller saw its failure: one that began before (say the 30 s
+        // staleness refresh, already past its discovery read when the node
+        // died) installs the list that still names the dead node, so it is
+        // waited out instead.
         //
         // Forced refreshes are also `FORCED_REFRESH_MIN_INTERVAL` apart,
         // measured from the END of the last refresh: while discovery still
         // lists a dead node every operation routed to it fails and forces
         // one, and each refresh opens a discovery connection. A caller that
-        // finds the gate free and a refresh finished inside the interval
-        // reuses it (its retry still runs). One that waited out an older
-        // refresh may not (that refresh began before its failure), so it
-        // sits out the rest of the interval holding the gate and runs a
-        // refresh that the callers queued behind it share. Staleness
-        // refreshes are not throttled.
+        // finds a refresh finished inside the interval reuses it (its retry
+        // still runs). One that waited out an older refresh may not, so it
+        // starts a refresh due when the interval ends, which the callers
+        // behind it share.
         let observed = Instant::now();
-        let (_gate, waited_out_older_refresh) = match self.inner.refresh_gate.try_lock() {
-            Ok(gate) => (gate, false),
-            Err(_) => (self.inner.refresh_gate.lock().await, true),
-        };
-        // Checked again under the gate for a caller that queued behind a
-        // refresh while close() ran.
-        if self.inner.closed.load(Ordering::SeqCst) {
-            return;
+        let mut waited_out_older_refresh = false;
+        loop {
+            let (mut ended, task, reusable) = {
+                let mut refresh = self.inner.lock_refresh();
+                let mut wait = Duration::ZERO;
+                if refresh.running.is_none() {
+                    if refresh
+                        .last_started
+                        .is_some_and(|started| started >= observed)
+                    {
+                        return;
+                    }
+                    wait = refresh.last_ended.map_or(Duration::ZERO, |ended| {
+                        FORCED_REFRESH_MIN_INTERVAL.saturating_sub(ended.elapsed())
+                    });
+                    if !wait.is_zero() && !waited_out_older_refresh {
+                        return;
+                    }
+                }
+                let reusable = refresh
+                    .running
+                    .as_ref()
+                    .is_none_or(|running| running.starts_at >= observed);
+                let (ended, task) = refresh.join_or_register(&self.inner, wait);
+                (ended, task, reusable)
+            };
+            self.spawn_refresh(task);
+            let _ = ended.changed().await;
+            if reusable || self.is_closed() {
+                return;
+            }
+            waited_out_older_refresh = true;
         }
-        let wait = {
-            let state = self.inner.state.lock().await;
-            if !force
-                && state.last_fetch.elapsed()
-                    < Duration::from_millis(
-                        self.inner.node_list_stale_after_ms.load(Ordering::SeqCst),
-                    )
-            {
-                // Someone else refreshed while we were waiting for the gate.
-                return;
+    }
+
+    fn spawn_refresh(&self, task: Option<RefreshTask>) {
+        let Some(task) = task else { return };
+        let client = self.clone();
+        tokio::spawn(async move {
+            let refreshed = client
+                .unless_closed(async {
+                    tokio::time::sleep_until(task.starts_at.into()).await;
+                    client.refresh_node_list().await;
+                })
+                .await;
+            if refreshed.is_some() {
+                let mut refresh = client.inner.lock_refresh();
+                refresh.last_started = Some(task.starts_at);
+                refresh.last_ended = Some(Instant::now());
             }
-            if force
-                && self
-                    .inner
-                    .last_refresh_started
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_some_and(|started| started >= observed)
-            {
-                return;
-            }
-            match state.last_refresh_end {
-                Some(end) if force => FORCED_REFRESH_MIN_INTERVAL.saturating_sub(end.elapsed()),
-                _ => Duration::ZERO,
-            }
-        };
-        if !wait.is_zero() {
-            if !waited_out_older_refresh {
-                return;
-            }
-            tokio::time::sleep(wait).await;
-            if self.inner.closed.load(Ordering::SeqCst) {
-                return;
-            }
-        }
-        let started = RefreshStarted::begin(&self.inner.last_refresh_started);
-        self.refresh_node_list().await;
-        started.finish();
-        self.inner.state.lock().await.last_refresh_end = Some(Instant::now());
+            drop(task);
+        });
     }
 
     async fn refresh_node_list(&self) {
@@ -6889,16 +6991,7 @@ impl NanocachedClient {
         };
         drop(state);
 
-        // Node names are per-process UUIDs; departed nodes' redial gates
-        // would otherwise accumulate forever (issue #12).
-        let live: std::collections::HashSet<String> =
-            nodes.iter().map(|node| node.name.clone()).collect();
-        {
-            let mut redials = self.inner.redials.lock().await;
-            redials.retain(|slot, _| slot.is_empty() || live.contains(slot));
-        }
-
-        // Same rationale for the per-address reconnect cooldowns: a departed
+        // A departed
         // node's address would otherwise leave its cooldown entry behind
         // forever in a churny deployment where nodes get a fresh IP:port on
         // every restart (issue #96).
@@ -6918,7 +7011,7 @@ impl NanocachedClient {
     /// every stale check — the caller counts it in
     /// `stats().refresh_failures` instead.
     async fn fetch_node_list(&self) -> Option<(Vec<crate::identify::DiscoveredNode>, usize)> {
-        for (host, port) in &self.inner.addresses {
+        for (index, (host, port)) in self.inner.addresses_from_last_answered() {
             if let Ok(Identified::Cluster { nodes, replication }) = connect_and_identify(
                 host,
                 *port,
@@ -6930,6 +7023,7 @@ impl NanocachedClient {
             .await
             {
                 if !nodes.is_empty() {
+                    self.inner.preferred_address.store(index, Ordering::SeqCst);
                     return Some((nodes, replication));
                 }
             }
@@ -6946,7 +7040,7 @@ impl NanocachedClient {
     /// onto it exactly like `connect_via_proxy` built it in the first
     /// place, and returns the new connection.
     ///
-    /// The caller holds the "" redial gate (issue #1846: single-flight —
+    /// Runs inside the shared dial (issue #1846: single-flight —
     /// with many requests in flight when the proxy dies, each used to
     /// re-fetch `Q`, dial, then close the connection a sibling had just
     /// installed). Swallows every failure the same way `refresh_node_list`
@@ -7006,7 +7100,7 @@ impl NanocachedClient {
         // entry left behind for it — set if the same-address redial that
         // triggered this failover had failed — would otherwise sit in
         // `reconnect_cooldowns` forever. `refresh_node_list`'s own prune
-        // never runs here: `maybe_refresh` early-returns for
+        // never runs here: `force_refresh` early-returns for
         // `Target::Single`, which proxy mode always is. Also covers the
         // (harmless but tidy) case where the freshly dialed address is
         // the same one abandoned — direct proxy dials never consult this
@@ -7043,7 +7137,7 @@ impl NanocachedClient {
         &self,
         pinned: &str,
     ) -> (Option<(String, crate::identify::Stream, bool)>, bool) {
-        for (host, port) in &self.inner.addresses {
+        for (index, (host, port)) in self.inner.addresses_from_last_answered() {
             if let Ok(Identified::Proxies { proxies }) = connect_and_identify(
                 host,
                 *port,
@@ -7055,6 +7149,7 @@ impl NanocachedClient {
             .await
             {
                 if !proxies.is_empty() {
+                    self.inner.preferred_address.store(index, Ordering::SeqCst);
                     {
                         let mut cooldowns = self.inner.reconnect_cooldowns.lock().await;
                         cooldowns.retain(|address, _| {

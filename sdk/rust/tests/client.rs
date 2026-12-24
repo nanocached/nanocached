@@ -9474,8 +9474,9 @@ async fn concurrent_stale_refreshes_coalesce_into_a_single_discovery_round_trip(
         task.await.unwrap().unwrap();
     }
 
-    discovery.l_delay_ms.store(0, Ordering::SeqCst);
     client.set_node_list_stale_after_ms_for_test(DEFAULT_NODE_LIST_STALE_AFTER_MS);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    discovery.l_delay_ms.store(0, Ordering::SeqCst);
 
     assert_eq!(
         discovery.l_requests.load(Ordering::SeqCst) - before,
@@ -10118,7 +10119,7 @@ async fn refresh_purges_cooldowns_for_departed_addresses() {
     // Drop the dead node from the roster: the refresh reconciles membership
     // and must purge its bootstrap-armed cooldown along with it.
     *discovery.nodes.lock().unwrap() = vec![(NAMES[1].to_string(), live.address())];
-    client.get(&live_key).await.unwrap();
+    refresh_until_listed(&client, &live_key, 1).await;
 
     // Bring the node back up at the same address and re-list it.
     let revived = MockNode::start_on_port(dead_port).await;
@@ -10126,7 +10127,7 @@ async fn refresh_purges_cooldowns_for_departed_addresses() {
         (NAMES[0].to_string(), format!("127.0.0.1:{dead_port}")),
         (NAMES[1].to_string(), live.address()),
     ];
-    client.get(&live_key).await.unwrap();
+    refresh_until_listed(&client, &live_key, 2).await;
 
     // A write routed to the rejoined node must redial and land; a lingering
     // cooldown (no purge) would block the redial and fail this.
@@ -10143,6 +10144,15 @@ async fn refresh_purges_cooldowns_for_departed_addresses() {
     discovery.stop();
     live.stop();
     revived.stop();
+}
+
+async fn refresh_until_listed(client: &NanocachedClient, live_key: &str, members: usize) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while client.member_names().await.len() != members {
+        assert!(Instant::now() < deadline, "never saw {members} members");
+        client.get(live_key).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 // ── SDK proxy mode (issue #122) ──────────────────────────────────────
@@ -11666,14 +11676,11 @@ async fn a_forced_refresh_does_not_reuse_one_that_began_before_its_failure() {
 }
 
 #[tokio::test]
-async fn a_dropped_forced_refresh_does_not_make_a_queued_forced_caller_skip_its_own() {
+async fn a_forced_refresh_outlives_the_caller_that_started_it() {
     // Y0's forced refresh is in flight (discovery answers slowly). Y1 and X
-    // fail meanwhile and queue behind it. Y1 gets the gate first, waits out
-    // the interval and starts a refresh, which is dropped by a timeout
-    // around Y1's call. X saw its failure before Y1's refresh began, so a
-    // refresh that never finished must not count as one that ran after it:
-    // X has to refresh itself, find the replacement of the dead node and
-    // reroute.
+    // fail meanwhile and wait it out, then share one refresh of their own.
+    // Y1 gives up on it before discovery answers; X still gets its list,
+    // finds the replacement of the dead node and reroutes.
     let (nodes, discovery, client, key) = dead_listed_primary().await;
     let replacement = MockNode::start().await;
     let before = discovery.l_requests.load(Ordering::SeqCst);
@@ -11703,13 +11710,13 @@ async fn a_dropped_forced_refresh_does_not_make_a_queued_forced_caller_skip_its_
 
     // Y0's refresh finishes (its roster still names the dead node).
     assert!(y0.await.unwrap().is_err());
-    // From here on discovery lists the replacement; Y1's refresh, which
-    // begins after the interval, hangs on discovery until it is dropped.
+    // From here on discovery lists the replacement; the shared refresh,
+    // which begins after the interval, ends after Y1 has given up.
     *discovery.nodes.lock().unwrap() = vec![
         (NAMES[0].to_string(), replacement.address()),
         (NAMES[1].to_string(), node_named(&nodes, NAMES[1]).address()),
     ];
-    discovery.l_delay_ms.store(10_000, Ordering::SeqCst);
+    discovery.l_delay_ms.store(2_000, Ordering::SeqCst);
     while discovery.l_requests.load(Ordering::SeqCst) == before + 1 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -11720,6 +11727,11 @@ async fn a_dropped_forced_refresh_does_not_make_a_queued_forced_caller_skip_its_
         "Y1's call should have been dropped by its timeout"
     );
     x.await.unwrap().unwrap();
+    assert_eq!(
+        discovery.l_requests.load(Ordering::SeqCst) - before,
+        2,
+        "Y0's refresh, then the one Y1 and X share"
+    );
     assert!(replacement
         .state
         .store
@@ -12827,7 +12839,11 @@ async fn a_cancelled_fire_and_forget_write_does_not_leave_its_follow_up_waiting(
 
 /// Waits (bounded) until `done` holds.
 async fn wait_until(what: &str, done: impl Fn() -> bool) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    wait_until_within(Duration::from_secs(5), what, done).await;
+}
+
+async fn wait_until_within(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + limit;
     while !done() {
         assert!(tokio::time::Instant::now() < deadline, "{what}");
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -13642,4 +13658,396 @@ async fn a_follow_up_dropped_mid_send_leaves_the_added_owner_to_a_detached_leg()
     for (_, node) in nodes {
         node.stop();
     }
+}
+
+// ── refresh, dial and request deadline outlive their caller (#2518) ──
+
+struct SilentListener {
+    accepted: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl SilentListener {
+    async fn start_on_port(port: u16) -> Self {
+        let listener = bind_listener(port).await;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        Self { accepted, task }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for SilentListener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn poll_for<F: std::future::Future>(
+    future: std::pin::Pin<&mut F>,
+    duration: Duration,
+) -> bool {
+    tokio::time::timeout(duration, future).await.is_ok()
+}
+
+#[tokio::test]
+async fn a_silent_discovery_does_not_fail_callers_with_a_short_timeout() {
+    let (nodes, discovery) = start_cluster(1).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let port = discovery.port;
+    discovery.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let silent = SilentListener::start_on_port(port).await;
+    client.set_node_list_stale_after_ms_for_test(50);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut timed_out = 0;
+    for _ in 0..10 {
+        if tokio::time::timeout(Duration::from_millis(300), client.get("k"))
+            .await
+            .is_err()
+        {
+            timed_out += 1;
+        }
+    }
+
+    assert_eq!(timed_out, 0, "gets timed out, of 10, with healthy nodes");
+    wait_until("the refresh never reached discovery", || {
+        silent.accepted() == 1
+    })
+    .await;
+    wait_until_within(
+        Duration::from_secs(8),
+        "the failed refresh was never recorded",
+        || client.stats().refresh_failures == 1,
+    )
+    .await;
+
+    client.close().await;
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_silent_first_discovery_address_does_not_stall_a_stale_refresh() {
+    let (nodes, discovery) = start_cluster(1).await;
+    let roster = discovery.nodes.lock().unwrap().clone();
+    let first = MockDiscovery::start(roster, 1).await;
+    let client = NanocachedClient::connect(
+        Options::new().addresses([("127.0.0.1", first.port), ("127.0.0.1", discovery.port)]),
+    )
+    .await
+    .unwrap();
+    let first_port = first.port;
+    first.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let silent = SilentListener::start_on_port(first_port).await;
+    client.set_node_list_stale_after_ms_for_test(50);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    let gets = (0..50).map(|i| {
+        let client = client.clone();
+        tokio::spawn(async move { client.get(format!("k-{i}")).await })
+    });
+    for get in gets.collect::<Vec<_>>() {
+        get.await.unwrap().unwrap();
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "50 concurrent gets took {elapsed:?}"
+    );
+
+    wait_until_within(
+        Duration::from_secs(8),
+        "the refresh never moved on to the second address",
+        || discovery.l_requests.load(Ordering::SeqCst) == 1,
+    )
+    .await;
+    wait_until_get(&client, || discovery.l_requests.load(Ordering::SeqCst) >= 3).await;
+    assert_eq!(
+        silent.accepted(),
+        1,
+        "later refreshes start from the address that last answered"
+    );
+
+    client.close().await;
+    discovery.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_clear_on_a_stale_list_reaches_a_node_that_joined_since() {
+    let (nodes, discovery) = start_cluster(1).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let joined = MockNode::start().await;
+    joined
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .insert(b"k".to_vec(), b"v".to_vec());
+    discovery
+        .nodes
+        .lock()
+        .unwrap()
+        .push(("joined".to_string(), joined.address()));
+    client.set_node_list_stale_after_ms_for_test(50);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    discovery.l_delay_ms.store(200, Ordering::SeqCst);
+
+    client.clear_all().await.unwrap();
+
+    assert!(joined.state.store.lock().unwrap().is_empty());
+    joined.stop();
+    stop_cluster(client, nodes, discovery).await;
+}
+
+async fn wait_until_get(client: &NanocachedClient, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "condition not met within 10 s");
+        client.get("k").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_silent_primary_handshake_falls_through_to_the_replica_for_short_timeouts() {
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(
+        options(discovery.port).reconnect_cooldown(Duration::from_secs(30)),
+    )
+    .await
+    .unwrap();
+    client.set("k", "v", 0).await.unwrap();
+    let primary = node_by_name(&nodes, &owners_of("k")[0]);
+    let port = primary.port;
+    primary.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let silent = SilentListener::start_on_port(port).await;
+
+    let started = Instant::now();
+    let mut answer = None;
+    while answer.is_none() && started.elapsed() < Duration::from_secs(8) {
+        answer = tokio::time::timeout(Duration::from_millis(500), client.get("k"))
+            .await
+            .ok();
+    }
+
+    assert_eq!(
+        answer.expect("every get timed out for 8 s").unwrap(),
+        Some("v".to_string())
+    );
+    assert_eq!(silent.accepted(), 1, "the callers share one dial");
+
+    stop_cluster(client, nodes, discovery).await;
+}
+
+#[tokio::test]
+async fn a_silent_connection_is_given_up_although_every_caller_leaves_early() {
+    let node = MockNode::start().await;
+    let client =
+        NanocachedClient::connect(options(node.port).request_timeout(Duration::from_millis(1000)))
+            .await
+            .unwrap();
+    client.set("k", "v", 0).await.unwrap();
+    node.state.silent.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(700) {
+        let get = tokio::time::timeout(Duration::from_millis(200), client.get("k")).await;
+        assert!(get.is_err(), "a silent node answered: {get:?}");
+    }
+
+    let failed = tokio::time::timeout(Duration::from_millis(700), client.get("k"))
+        .await
+        .expect("the connection outlived the request timeout of its oldest request");
+    assert!(
+        matches!(failed, Err(Error::ConnectionLost(_))),
+        "{failed:?}"
+    );
+
+    node.state.silent.store(false, Ordering::SeqCst);
+    assert_eq!(client.get("k").await.unwrap(), Some("v".to_string()));
+    assert_eq!(node.state.connections.load(Ordering::SeqCst), 2);
+
+    client.close().await;
+    node.stop();
+}
+
+#[tokio::test]
+async fn a_refresh_held_by_an_unpolled_future_does_not_block_other_callers() {
+    let (nodes, discovery) = start_cluster(1).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let primary = node_by_name(&nodes, &owners_of("k")[0]);
+    discovery.l_delay_ms.store(300, Ordering::SeqCst);
+
+    primary.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    let mut unpolled = Box::pin(client.get("k"));
+    assert!(!poll_for(unpolled.as_mut(), Duration::from_millis(100)).await);
+
+    primary.state.wrong_node_replies.store(1, Ordering::SeqCst);
+    let second = tokio::time::timeout(Duration::from_secs(3), client.get("k")).await;
+    second
+        .expect("the second get waited for the unpolled one")
+        .unwrap();
+
+    drop(unpolled);
+    stop_cluster(client, nodes, discovery).await;
+}
+
+#[tokio::test]
+async fn a_dial_held_by_an_unpolled_future_does_not_block_other_callers() {
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    client.set("k", "v", 0).await.unwrap();
+    let primary = node_by_name(&nodes, &owners_of("k")[0]);
+    let port = primary.port;
+    primary.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _silent = SilentListener::start_on_port(port).await;
+
+    let mut unpolled = Box::pin(client.get("k"));
+    assert!(!poll_for(unpolled.as_mut(), Duration::from_millis(100)).await);
+
+    let second = tokio::time::timeout(Duration::from_secs(7), client.get("k")).await;
+    assert_eq!(
+        second
+            .expect("the second get waited for the unpolled one")
+            .unwrap(),
+        Some("v".to_string())
+    );
+
+    drop(unpolled);
+    stop_cluster(client, nodes, discovery).await;
+}
+
+#[tokio::test]
+async fn close_ends_a_dial_whose_caller_is_waiting() {
+    let node = MockNode::start().await;
+    let client = NanocachedClient::connect(options(node.port)).await.unwrap();
+    let port = node.port;
+    node.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let silent = SilentListener::start_on_port(port).await;
+
+    let get = tokio::spawn({
+        let client = client.clone();
+        async move { client.get("k").await }
+    });
+    wait_until("the get never redialed", || silent.accepted() == 1).await;
+    client.close().await;
+
+    let result = tokio::time::timeout(Duration::from_secs(1), get)
+        .await
+        .expect("the dial outlived close()")
+        .unwrap();
+    assert!(matches!(result, Err(Error::AlreadyClosed)), "{result:?}");
+}
+
+// ── a timed-out request is not resent through a proxy (#2518) ─────────
+
+#[tokio::test]
+async fn a_set_that_times_out_through_a_proxy_is_sent_once() {
+    let proxy = MockNode::start().await;
+    let discovery = MockDiscovery::start_with_proxies(
+        vec![],
+        1,
+        vec![("proxy-a".to_string(), proxy.address())],
+    )
+    .await;
+    let client = NanocachedClient::connect(
+        options(discovery.port)
+            .via_proxy(true)
+            .request_timeout(Duration::from_millis(500)),
+    )
+    .await
+    .unwrap();
+    proxy.state.silent.store(true, Ordering::SeqCst);
+
+    let set = client.set("k", "v", 0).await;
+
+    assert!(matches!(set, Err(Error::ConnectionLost(_))), "{set:?}");
+    assert_eq!(proxy.state.held.load(Ordering::SeqCst), 1, "frames sent");
+
+    client.close().await;
+    discovery.stop();
+    proxy.stop();
+}
+
+#[tokio::test]
+async fn a_write_on_a_stale_list_reaches_the_owner_that_replaced_a_dead_replica() {
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    let owners = owners_of("k");
+    let replacement = MockNode::start().await;
+    node_by_name(&nodes, &owners[1]).stop();
+    *discovery.nodes.lock().unwrap() = vec![
+        (
+            owners[0].clone(),
+            node_by_name(&nodes, &owners[0]).address(),
+        ),
+        ("replacement".to_string(), replacement.address()),
+    ];
+    discovery.l_delay_ms.store(300, Ordering::SeqCst);
+    client.set_node_list_stale_after_ms_for_test(50);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    client.set("k", "v", 0).await.unwrap();
+
+    assert!(replacement
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .contains_key(b"k".as_slice()));
+    replacement.stop();
+    stop_cluster(client, nodes, discovery).await;
+}
+
+#[tokio::test]
+async fn a_put_if_absent_on_a_stale_list_goes_to_the_current_primary() {
+    let old = MockNode::start().await;
+    let current = MockNode::start().await;
+    let discovery = MockDiscovery::start(vec![("old".to_string(), old.address())], 1).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    *discovery.nodes.lock().unwrap() = vec![("current".to_string(), current.address())];
+    discovery.l_delay_ms.store(200, Ordering::SeqCst);
+    client.set_node_list_stale_after_ms_for_test(50);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(client.put_if_absent("k", "v", 0).await.unwrap());
+
+    assert!(old.state.store.lock().unwrap().is_empty());
+    assert_eq!(current.state.store.lock().unwrap().len(), 1);
+    client.close().await;
+    discovery.stop();
+    old.stop();
+    current.stop();
 }

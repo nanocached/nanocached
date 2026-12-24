@@ -34,7 +34,10 @@ everyone else's ahead of them.
 ## Addresses and discovery replicas
 
 `Options::addresses` takes every connect target as one list, tried in
-order for both the initial connect and every node-list refresh. A
+order for the initial connect. A node-list refresh starts from the address
+that answered last and moves on to the others only when that one does not
+answer, so an unresponsive address costs its connect timeout once, not at
+every refresh. A
 single-node deployment is a one-element list:
 
 ```rust
@@ -108,7 +111,13 @@ open its own discovery connection. A caller that fails inside the window
 reuses the refresh that just finished (its retry still runs), and callers
 that were waiting on a refresh that began before their failure share one
 follow-up refresh that starts when the window has passed. The 30-second
-staleness refresh is not delayed.
+staleness refresh is not delayed, and runs in the background: the operation
+that finds the list older than that starts it and goes on with the list it
+has, so a discovery server that does not answer delays no operation. Only
+`clear` and `clear_all` wait for it, because a node missing from an old list
+would be left uncleared, and so do the operations that cannot be sent twice
+(`incr`/`decr`, the compare-and-set methods and a touch with TTL 0), because a
+list that has changed could leave their outcome unknown.
 
 A replica that answers `W` does not own the key by its own view of the
 membership, so the node list the write was routed by is out of date and an
@@ -665,7 +674,12 @@ whose replica has stopped reading costs one deadline, not two.
 Every dial (connect, redial, refresh) is bounded by a 5-second
 connect deadline covering the TCP connect and handshake, so a node
 whose address has become a blackhole (a dead cloud instance) fails
-over instead of hanging.
+over instead of hanging. A redial, a refresh and the request deadline of a
+connection do not depend on the call that started them: they are shared by
+every caller that needs them and run to their end when that call is dropped
+(a `tokio::time::timeout` shorter than the deadline, a lost `select!`), so
+the next calls find the outcome instead of starting over. `close()` ends
+them.
 
 An address whose redial just failed is treated as still down for
 `Options::reconnect_cooldown` (default 1 second): requests routed to it
@@ -683,7 +697,8 @@ that genuinely recovers isn't shut out for long. `Duration::ZERO` means
 "use the default" (matching the Go SDK's zero-value `Config`, which
 can't tell "not specified" apart from "explicitly zero"); call
 `.disable_reconnect_cooldown()` to disable it entirely instead (every
-request that finds a dead connection pays its own full dial attempt) —
+request that finds a dead connection pays a full dial attempt, shared only
+with the requests waiting at the same time) —
 the Go SDK's equivalent is a negative `Config.ReconnectCooldown`.
 
 The per-request timeout (30 s, not configurable)
