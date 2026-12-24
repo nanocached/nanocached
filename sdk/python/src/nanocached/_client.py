@@ -891,6 +891,7 @@ class NanocachedClient:
         self._ring: HashRing | None = None
         self._replication = 1
         self._addresses: list[tuple[str, int]] = []
+        self._preferred_address = 0
         self._auth_secret: bytes | None = None
         self._ssl_context: ssl_module.SSLContext | None = None
         self._compress: bool = False
@@ -1025,7 +1026,7 @@ class NanocachedClient:
         # that is unreachable, warming up (`B`, discovery HA), or knows no live
         # nodes is skipped — the next replica may do better.
         last_error: Exception | None = None
-        for address_host, address_port in client._addresses:
+        for index, (address_host, address_port) in enumerate(client._addresses):
             key = f"{address_host}:{address_port}"
             # Only meaningful for a single explicit target: with a
             # multi-address config, another client instance legitimately
@@ -1054,6 +1055,7 @@ class NanocachedClient:
                         f"routing and failover."
                     )
                 client._target_key = key
+                client._preferred_address = index
                 client._single = client._new_connection(
                     identified.reader, identified.writer, identified.tagged
                 )
@@ -1068,6 +1070,7 @@ class NanocachedClient:
                 continue
 
             client._target_key = key
+            client._preferred_address = index
             try:
                 await client._open_cluster(identified)
             except BaseException:
@@ -1097,7 +1100,7 @@ class NanocachedClient:
         turns out unreachable, connect() fails outright rather than
         trying yet another discovery seed for a fresh roster."""
         last_error: Exception | None = None
-        for address_host, address_port in client._addresses:
+        for index, (address_host, address_port) in enumerate(client._addresses):
             key = f"{address_host}:{address_port}"
             if len(client._addresses) == 1 and _has_open_target(key):
                 _warn(
@@ -1133,6 +1136,7 @@ class NanocachedClient:
                 continue
 
             client._target_key = key
+            client._preferred_address = index
             try:
                 await client._connect_to_proxy(identified)
             except BaseException:
@@ -1369,7 +1373,7 @@ class NanocachedClient:
         reuse the SDK's existing counters rather than adding a
         proxy-only one)."""
         answered = False
-        for address_host, address_port in self._addresses:
+        for index, (address_host, address_port) in self._addresses_from_last_answered():
             try:
                 identified = await connect_and_identify_proxy(
                     address_host, address_port, self._auth_secret, self._ssl_context
@@ -1382,6 +1386,7 @@ class NanocachedClient:
             if not identified:
                 answered = True
                 continue
+            self._preferred_address = index
             return identified
         self._refresh_failures += 1
         return [] if answered else None
@@ -1735,7 +1740,7 @@ class NanocachedClient:
         key_bytes = _to_bytes(key)
         _check_key(key_bytes, namespace)
         _check_touch_ttl(ttl_seconds)
-        await self._before_operation()
+        await self._before_touch(ttl_seconds)
 
         def op(connection: Connection) -> Awaitable[bool]:
             return connection.touch(key_bytes, ttl_seconds, namespace)
@@ -1792,7 +1797,7 @@ class NanocachedClient:
         key_bytes = _to_bytes(key)
         _check_key(key_bytes, namespace)
         _check_touch_ttl(ttl_seconds)
-        await self._before_operation()
+        await self._before_touch(ttl_seconds)
         try:
             value = await self._with_wrong_node_retry(
                 lambda: self._write(
@@ -2580,6 +2585,7 @@ class NanocachedClient:
                 tracker.last_cause = error
             leg_retry: list[int] = []
             refused: list[int] = []
+            departed = await self._left_the_list(name, error)
             for idx, primary, entry in zip(leg_indices, is_primary, entries, strict=False):
                 if entry is True:
                     acknowledged.setdefault(idx, set()).add(name)
@@ -2596,7 +2602,7 @@ class NanocachedClient:
                     self._replica_write_failures += 1
                     # Issue #2332: a leg that failed on a member the list
                     # has since dropped is followed up like a refusal.
-                    if entry is WRONG_NODE or self._left_the_list(name, error):
+                    if entry is WRONG_NODE or departed:
                         refused.append(idx)
                 else:
                     if entry is WRONG_NODE:
@@ -2788,7 +2794,7 @@ class NanocachedClient:
             raise ValueError(f"nanocached: {method} requires at least one key")
         _check_touch_ttl(ttl_seconds)
         originals, key_bytes_list = self._dedupe_batch_keys(keys, namespace)
-        await self._before_operation()
+        await self._before_touch(ttl_seconds)
 
         # See get_many_bytes(): one decompression budget for the response.
         budget = [0]
@@ -3081,13 +3087,14 @@ class NanocachedClient:
                         state.lost_cause = error
             leg_retry: list[int] = []
             refused: list[int] = []
+            departed = await self._left_the_list(name, error)
             for pos, (idx, primary) in enumerate(zip(leg_indices, is_primary, strict=True)):
                 answered = pos < resolved and entries[pos] is not WRONG_NODE
                 if not primary:
                     if not answered:
                         self._replica_write_failures += 1
                     if (pos < resolved and entries[pos] is WRONG_NODE) or (
-                        pos >= resolved and self._left_the_list(name, error)
+                        pos >= resolved and departed
                     ):
                         refused.append(idx)
                     continue
@@ -3195,11 +3202,12 @@ class NanocachedClient:
             )
             resolved = len(leg_indices) if error is None else failed_at
             refused: list[int] = []
+            departed = await self._left_the_list(name, error)
             for pos, idx in enumerate(leg_indices):
                 if pos >= resolved or entries[pos] is WRONG_NODE:
                     self._replica_write_failures += 1
                 if (pos < resolved and entries[pos] is WRONG_NODE) or (
-                    pos >= resolved and self._left_the_list(name, error)
+                    pos >= resolved and departed
                 ):
                     refused.append(idx)
             # Issues #2308 and #2332, as in _multi_touch_pass().
@@ -3280,7 +3288,7 @@ class NanocachedClient:
         key_bytes = _to_bytes(key)
         _check_key(key_bytes, namespace)
         _check_delta(delta)
-        await self._before_operation()
+        await self._before_operation_on_fresh_list()
         return await self._with_wrong_node_retry(
             lambda: self._incr_write(namespace, key_bytes, delta), replay_safe=False
         )
@@ -3448,7 +3456,7 @@ class NanocachedClient:
         _check_key_and_value(key_bytes, value_bytes, namespace)
         if self._compress:
             value_bytes = compress_value(value_bytes, self._compression_threshold)
-        await self._before_operation()
+        await self._before_operation_on_fresh_list()
         return await self._with_wrong_node_retry(
             lambda: self._cas_set_write(namespace, key_bytes, value_bytes, cond, ttl_seconds),
             replay_safe=False,
@@ -3513,7 +3521,7 @@ class NanocachedClient:
         key_bytes = _to_bytes(key)
         _check_key(key_bytes, namespace)
         cond = _check_token(token)
-        await self._before_operation()
+        await self._before_operation_on_fresh_list()
         return await self._with_wrong_node_retry(
             lambda: self._cas_delete_write(namespace, key_bytes, cond), replay_safe=False
         )
@@ -3561,7 +3569,7 @@ class NanocachedClient:
         Namespace.clear(), which drops just one. Raises
         AlreadyClosedError after close(), like get/set/delete. See
         _fan_out_clear() for the fan-out and failure semantics."""
-        await self._before_operation()
+        await self._before_operation_on_fresh_list()
         await self._fan_out_clear(lambda connection: connection.clear_all())
 
     async def _clear(self, namespace: bytes) -> None:
@@ -3572,7 +3580,7 @@ class NanocachedClient:
         namespace (`c 0\\n`) rather than being rejected, per the issue
         #106 spec."""
         _check_namespace(namespace)
-        await self._before_operation()
+        await self._before_operation_on_fresh_list()
         await self._fan_out_clear(lambda connection: connection.clear(namespace))
 
     async def _fan_out_clear(self, op: Callable[[Connection], Awaitable[object]]) -> None:
@@ -3672,9 +3680,10 @@ class NanocachedClient:
         finished and the connections are torn down (fire-and-forget replica writes as
         amended by issue #47 item 3 — the drain contract every SDK now
         shares); a coroutine since then, the same shape aiohttp's
-        ``ClientSession.close`` has. This SDK also waits for any in-flight
-        background node-list refresh or redial (issue #1) to finish before
-        returning — a guarantee the other SDKs' close() does not make."""
+        ``ClientSession.close`` has. This SDK also cancels any in-flight
+        node-list refresh and waits for any redial (issue #1) to finish
+        before returning — a guarantee the other SDKs' close() does not
+        make."""
         if self._closed:
             _warn("nanocached: close() called again on an already-closed client")
             return
@@ -3683,7 +3692,7 @@ class NanocachedClient:
         if self._keepalive_task is not None:
             self._keepalive_task.cancel()
 
-        # A node-list refresh or a redial (issue #1) can still be running
+        # A redial (issue #1) can still be running
         # in the background — shielded from whichever caller originally
         # triggered it, per asyncio.shield's own doc comment on _redial —
         # after that caller has already moved on (e.g. a timed-out
@@ -3696,8 +3705,8 @@ class NanocachedClient:
         # "exception was never retrieved" warning with nothing left to
         # report it to.
         #
-        # The keepalive task is gathered here too (issue #189): unlike
-        # the redial/refresh tasks it IS cancelled just above, but that
+        # The keepalive and refresh tasks are gathered here too (issue
+        # #189): unlike the redials they ARE cancelled, but that
         # cancel() only schedules the cancellation — nothing before this
         # ever awaited the task itself, so without this it stayed
         # pending past close() and the loop teardown that usually follows
@@ -3706,6 +3715,7 @@ class NanocachedClient:
         # same way it absorbs a redial/refresh failure above.
         pending: list[asyncio.Task[Any]] = [*self._redials.values()]
         if self._refresh_task is not None:
+            self._refresh_task.cancel()
             pending.append(self._refresh_task)
         if self._keepalive_task is not None:
             pending.append(self._keepalive_task)
@@ -3771,7 +3781,30 @@ class NanocachedClient:
     async def _before_operation(self) -> None:
         if self._closed:
             raise AlreadyClosedError()
+        if self._refresh_is_due() and (self._refresh_task is None or self._refresh_task.done()):
+            self._start_refresh()
+
+    async def _before_touch(self, ttl_seconds: int | None) -> None:
+        if ttl_seconds == 0:
+            await self._before_operation_on_fresh_list()
+        else:
+            await self._before_operation()
+
+    async def _before_operation_on_fresh_list(self) -> None:
+        if self._closed:
+            raise AlreadyClosedError()
         await self._maybe_refresh()
+
+    def _refresh_is_due(self) -> bool:
+        return (
+            self._ring is not None and time.monotonic() - self._last_fetch >= _NODE_LIST_STALE_AFTER
+        )
+
+    def _start_refresh(self) -> asyncio.Task[None]:
+        task = asyncio.ensure_future(self._run_refresh())
+        self._refresh_task = task
+        self._refresh_started = time.monotonic()
+        return task
 
     async def _with_wrong_node_retry(
         self,
@@ -4216,7 +4249,7 @@ class NanocachedClient:
                 # task's outcome). A connection error on a member the list
                 # has since dropped is followed up like a `W` (issue #2332).
                 self._replica_write_failures += 1
-                if self._left_the_list(name, error):
+                if await self._left_the_list(name, error):
                     await follow_up(detached)
 
         replica_tasks: list[asyncio.Task[None]] = []
@@ -4307,7 +4340,7 @@ class NanocachedClient:
                 await asyncio.gather(*waits, return_exceptions=True)
         return settled.is_set() and not self._closed
 
-    def _left_the_list(self, name: str, error: BaseException | None) -> bool:
+    async def _left_the_list(self, name: str, error: BaseException | None) -> bool:
         """Issue #2332: whether a replica leg to ``name`` that failed with
         ``error`` is followed up like one answered ``W``. A refresh that
         drops a member closes its connection, failing the legs in flight
@@ -4315,12 +4348,14 @@ class NanocachedClient:
         a connection error counts (not a node's ``En``), and only once the
         list no longer names the member: a leg to a member still listed
         (a dead node discovery has not dropped yet) is left short, as
-        before."""
-        return (
-            isinstance(error, (ConnectionError, OSError))
-            and not _rejected_by_server(error)
-            and name not in self._members
-        )
+        before. A refresh in flight on a stale list is waited for: the
+        call may have been routed by a list of any age."""
+        if not isinstance(error, (ConnectionError, OSError)) or _rejected_by_server(error):
+            return False
+        task = self._refresh_task
+        if self._refresh_is_due() and task is not None and not task.done():
+            await asyncio.wait({task})
+        return name not in self._members
 
     @staticmethod
     def _warn_unexpected(outcomes: list[object]) -> None:
@@ -4705,7 +4740,7 @@ class NanocachedClient:
             return
         if self._ring is None:
             return
-        if not force and time.monotonic() - self._last_fetch < _NODE_LIST_STALE_AFTER:
+        if not force and not self._refresh_is_due():
             return
 
         # What the caller saw when it decided to refresh. A forced
@@ -4742,16 +4777,16 @@ class NanocachedClient:
                             return
                         await asyncio.sleep(remaining)
                         continue
-                task = asyncio.ensure_future(self._run_refresh())
-                self._refresh_task = task
-                self._refresh_started = time.monotonic()
+                task = self._start_refresh()
             elif force and self._refresh_started < observed:
                 # wait() neither raises the old refresh's error (its own
                 # callers get it) nor cancels it if we are cancelled.
                 await asyncio.wait({task})
                 waited_out_older_refresh = True
                 continue
-            await asyncio.shield(task)
+            await asyncio.wait({task})
+            if not task.cancelled():
+                task.result()
             return
 
     async def _run_refresh(self) -> None:
@@ -4774,8 +4809,8 @@ class NanocachedClient:
 
     async def _refresh_node_list(self) -> None:
         cluster = await self._fetch_node_list()
-        self._last_fetch = time.monotonic()
         if cluster is None:
+            self._last_fetch = time.monotonic()
             # No address produced a usable node list (unreachable, not a
             # discovery server, or an empty roster): one failed refresh,
             # however many addresses were tried, as in the Go and Rust SDKs.
@@ -4889,6 +4924,11 @@ class NanocachedClient:
 
         self._ring = HashRing(list(self._members))
         self._replication = cluster.replication
+        self._last_fetch = time.monotonic()
+
+    def _addresses_from_last_answered(self) -> list[tuple[int, tuple[str, int]]]:
+        indexed = list(enumerate(self._addresses))
+        return indexed[self._preferred_address :] + indexed[: self._preferred_address]
 
     async def _fetch_node_list(self) -> ClusterTarget | None:
         """Walks every address (discovery HA); None means keep the last-known
@@ -4898,7 +4938,7 @@ class NanocachedClient:
         unchanged either way, it just happens without a warning. A None
         result is counted once in stats().refresh_failures by
         _refresh_node_list, however many addresses failed."""
-        for address_host, address_port in self._addresses:
+        for index, (address_host, address_port) in self._addresses_from_last_answered():
             try:
                 identified = await connect_and_identify(
                     address_host, address_port, self._auth_secret, self._ssl_context
@@ -4911,6 +4951,7 @@ class NanocachedClient:
                 continue
             if not identified.nodes:
                 continue
+            self._preferred_address = index
             return identified
         return None
 

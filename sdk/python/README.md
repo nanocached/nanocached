@@ -52,10 +52,12 @@ raises `UnicodeDecodeError` rather than silently mangling it. Use
 ## Discovery replicas
 
 When the cluster runs more than one discovery server, pass them all in
-`addresses`; both the initial connect and every node-list refresh try them
-in order. An address that is warming up after a restart (answers `B`) is
-skipped like an unreachable one; if every address is warming up, `connect()`
-raises `DiscoveryBusyError` — retry shortly.
+`addresses`; the initial connect tries them in order, and a node-list
+refresh starts from the one that answered last, so an unresponsive address
+does not cost its connect timeout at every refresh. An address that is
+warming up after a restart (answers `B`) is skipped like an unreachable one;
+if every address is warming up, `connect()` raises `DiscoveryBusyError` —
+retry shortly.
 
 ```python
 client = await NanocachedClient.connect([("10.0.0.1", 8357), ("10.0.0.2", 8357)])
@@ -65,11 +67,18 @@ The node list is refreshed when it is more than 30 seconds old, and when an
 operation fails against it (a wrong-node answer, or a node that cannot be
 reached) before that operation is retried once. Forced refreshes are at
 least 200 ms apart per client: while discovery still lists a node that has
-died, operations routed to it keep failing, and one that fails within
-200 ms of the last refresh reuses that refresh's list rather than opening
-another discovery connection. The retry still runs, and a refresh that was
-already under way when the operation failed is not taken as an answer to
-it: the caller waits for the interval to pass and a fresh refresh runs.
+died, operations routed to it keep failing, and one that fails within 200 ms
+of the last refresh reuses that refresh's list rather than opening another
+discovery connection. The retry still runs, and a refresh that was already
+under way when the operation failed is not taken as an answer to it: the
+caller waits for the interval to pass and a fresh refresh runs. The refresh
+of a list more than 30 seconds old runs in the background: the operation
+that finds it starts it and goes on with the list it has, so a discovery
+server that does not answer delays no operation. Two kinds of operation wait
+for it: `clear`/`clear_all`, because a node missing from an old list would
+be left uncleared, and the ones that cannot be sent twice (`incr`/`decr`,
+the compare-and-set calls and a touch with TTL 0), because a list that has
+changed could leave their outcome unknown.
 
 ## Proxy mode
 
@@ -759,8 +768,8 @@ produce a value the protocol can't safely round-trip — see "Counters
 - Only what `nanocached` exports (`__all__`) is public. Every module is private, including `nanocached._client`, `_connection` and `_hashring`; in particular `HashRing` and `DiscoveredNode` are not part of the API. The package ships a `py.typed` marker, so type checkers use its annotations.
 - `close()` is a coroutine (like aiohttp's `ClientSession.close`): it
   returns only after any in-flight background replica writes finish and
-  every connection is torn down. It also waits for an in-flight
-  node-list refresh or redial to finish before returning — a guarantee
+  every connection is torn down. It also cancels an in-flight
+  node-list refresh and waits for a redial to finish before returning — a guarantee
   the other SDKs' `close()` does not make — a deliberate Python-only
   guarantee, kept because asyncio makes it cheap here and
   it would slow `close()` down elsewhere. It is idempotent, but calling it again
