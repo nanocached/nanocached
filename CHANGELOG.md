@@ -95,6 +95,18 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-node`: a client write acknowledged while two nodes join one
+  right after the other is no longer lost on either of them. Between the two
+  joins, the older members could go on accepting writes for the keys the first
+  joiner had taken without forwarding them, because the node list they judged
+  by was older than the join; a node now records the list that confirms a join
+  before it acts on it, and an older list no longer replaces a newer one. The
+  first joiner could also hand the second one a value older than a write still
+  on its way to it; it now refuses that handoff (`M` answered `R`, which
+  discovery resends) until its own join is over. This usually delays the second
+  join by a few seconds, and by up to about 30 s while a member it joined does
+  not answer. (#2515)
+
 - `nanocached-node`: after an abandoned join, an owner could serve a value
   older than the last write it had acknowledged, until the key's next write.
   A re-replication pass that had read the key before that write could deliver

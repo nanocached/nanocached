@@ -1148,6 +1148,11 @@ const LEAVE_FENCE_HOLD: Duration = Duration::from_secs(2);
 /// reasoning as `LEAVE_FENCE_HOLD`: past it the joiner takes the writes,
 /// and a forward still queued somewhere may land after one of them.
 const JOIN_FENCE_HOLD: Duration = Duration::from_secs(2);
+/// Issue #2515: how long past its promotion a joiner refuses to be the
+/// source of the next join's handoff while an old owner has not closed its
+/// forwarding window. Under discovery's `MIGRATE_SEND_WINDOW` (45 s), so
+/// the refused `M` is still being resent when this runs out.
+const JOIN_WINDOWS_CLOSE_LIMIT: Duration = Duration::from_secs(30);
 
 /// How soon a joiner asks again, or a member looks at the published roster
 /// again, while the join is not published yet.
@@ -2237,6 +2242,19 @@ struct LeaveFence {
     /// One `wait_for_writes_past` at a time: each waits for the parity the
     /// next one will count new writes in.
     epoch_turn: tokio::sync::Mutex<()>,
+    /// Issue #2515, join fence only: joins of this node whose old owners
+    /// have not all closed their forwarding windows. Stays up after the
+    /// fence has given up holding client writes.
+    windows_open: AtomicUsize,
+}
+
+/// Counted in `LeaveFence::windows_open` until dropped.
+struct WindowsOpenGuard(Arc<LeaveFence>);
+
+impl Drop for WindowsOpenGuard {
+    fn drop(&mut self) {
+        self.0.windows_open.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 const LEAVE_FENCE_OPEN: u8 = 0;
@@ -2254,6 +2272,7 @@ impl Default for LeaveFence {
             in_epoch: [AtomicUsize::new(0), AtomicUsize::new(0)],
             epoch_idle: tokio::sync::Notify::new(),
             epoch_turn: tokio::sync::Mutex::new(()),
+            windows_open: AtomicUsize::new(0),
         }
     }
 }
@@ -2286,6 +2305,11 @@ impl Drop for LeaveFenceGuard {
 }
 
 impl LeaveFence {
+    fn count_open_windows(self: &Arc<Self>) -> WindowsOpenGuard {
+        self.windows_open.fetch_add(1, Ordering::SeqCst);
+        WindowsOpenGuard(Arc::clone(self))
+    }
+
     /// Lets a client write through, waiting while the fence holds. The
     /// count is taken before the state is read, so a write that saw the
     /// fence open is one `fence_and_leave` waits for.
@@ -4844,6 +4868,11 @@ async fn serve_connection(
                     ));
                 }
 
+                if !own_join_finished(&node_context).await {
+                    write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
+                    continue;
+                }
+
                 let (before_ring, after_ring) =
                     migration_rings(&node_context, &joining_name, &joined);
                 let after_ring = Arc::new(after_ring);
@@ -4865,6 +4894,7 @@ async fn serve_connection(
                     .as_ref()
                     .filter(|active| !active.remnant)
                     .map(|active| active.joining_name.clone());
+                note_roster_confirming_previous_join(&node_context, &joined, replication);
                 let migration_guard = match MigrationGuard::new(
                     Arc::clone(&node_context.active_migration),
                     joining_name.clone(),
@@ -7600,6 +7630,7 @@ async fn register_with_discovery(
                                 tokio::spawn(hold_writes_until_old_owners_close(
                                     node_context.clone(),
                                     discovery_addr.clone(),
+                                    node_context.join_fence.count_open_windows(),
                                 ));
                             }
                             promoted_tx.send_replace(true);
@@ -7780,12 +7811,14 @@ async fn register_with_discovery(
                             if let Some((members, replication)) = roster
                                 && matches!(role, DiscoveryRole::Primary(_))
                                 && !is_leaving(&node_context)
+                                && note_published_roster(
+                                    &node_context,
+                                    &members,
+                                    replication,
+                                    sent_at,
+                                )
                             {
                                 let published = members.clone();
-                                note_published_roster(&node_context, &published, replication);
-                                node_context.roster_refresh.note_heartbeat();
-                                #[cfg(test)]
-                                let mut published = members.clone();
                                 let change = adopt_membership(
                                     &node_context.known_ring,
                                     &node_context.active_migration,
@@ -7795,6 +7828,7 @@ async fn register_with_discovery(
                                 );
                                 #[cfg(test)]
                                 {
+                                    let mut published = published.clone();
                                     published.sort_unstable();
                                     published.dedup();
                                     if node_context.view() == published {
@@ -8346,16 +8380,34 @@ fn published_membership(
 /// What `adopt_membership` actually applied — see its own doc comment.
 /// Records the roster discovery just published as `NodeContext::latest_published`,
 /// ahead of (and regardless of) its adoption — see that field.
-fn note_published_roster(node_context: &NodeContext, roster: &[String], replication: usize) {
+///
+/// Issue #2515: `asked_at` is when it was asked for. A different roster asked
+/// for before the one held was received may be the older of the two: it is
+/// not recorded, and the answer is false.
+fn note_published_roster(
+    node_context: &NodeContext,
+    roster: &[String],
+    replication: usize,
+    asked_at: Instant,
+) -> bool {
     let mut latest = node_context
         .latest_published
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if latest
+    let mut received_at = node_context
+        .roster_refresh
+        .received_at
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let unchanged = latest
         .as_ref()
-        .is_some_and(|current| same_members(current, roster, replication))
-    {
-        return;
+        .is_some_and(|current| same_members(current, roster, replication));
+    if !unchanged && received_at.is_some_and(|received_at| asked_at < received_at) {
+        return false;
+    }
+    *received_at = Some(Instant::now());
+    if unchanged {
+        return true;
     }
     let published = Arc::new(Membership {
         ring: Arc::new(HashRing::new(roster.to_vec())),
@@ -8369,6 +8421,39 @@ fn note_published_roster(node_context: &NodeContext, roster: &[String], replicat
     node_context.observer.record(Observed::GotList {
         members: roster.to_vec(),
     });
+    true
+}
+
+/// Issue #2515: the roster an `M` carries is discovery's word that the
+/// handoff before it was confirmed. It is recorded before
+/// `MigrationGuard::new` acts on that word: from then on this node forwards
+/// nothing to that joiner, so it must already refuse the keys it took.
+fn note_roster_confirming_previous_join(
+    node_context: &NodeContext,
+    joined: &[(String, String)],
+    replication: usize,
+) {
+    let previous_joiner = node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|active| !active.confirmed && active.completed_at.is_some())
+        .map(|active| active.joining_name.clone());
+    let Some(previous_joiner) = previous_joiner else {
+        return;
+    };
+    let already_noted = node_context
+        .latest_published
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|published| published.ring.nodes().contains(&previous_joiner));
+    if already_noted || !joined.iter().any(|(name, _)| *name == previous_joiner) {
+        return;
+    }
+    let roster: Vec<String> = joined.iter().map(|(name, _)| name.clone()).collect();
+    note_published_roster(node_context, &roster, replication, Instant::now());
 }
 
 struct RingChange {
@@ -11323,6 +11408,7 @@ async fn close_join_window(
     let deadline = Instant::now() + JOIN_FENCE_HOLD;
     if in_slot {
         loop {
+            let asked_at = Instant::now();
             let fetched = tokio::time::timeout_at(
                 deadline,
                 fetch_published_roster_once(node_context, &node_context.discovery_addr),
@@ -11330,8 +11416,8 @@ async fn close_join_window(
             .await;
             if let Ok(Ok(Some((names, replication)))) = &fetched
                 && names.iter().any(|name| name == joining_name)
+                && note_published_roster(node_context, names, *replication, asked_at)
             {
-                note_published_roster(node_context, names, *replication);
                 break;
             }
             if Instant::now() + JOIN_FENCE_RETRY >= deadline {
@@ -11384,6 +11470,26 @@ async fn close_join_window(
     }
 }
 
+/// Issue #2515: until this node's own join is over, writes its old owners
+/// took are still queued for it, and what it holds may be older than what
+/// they acknowledged. Handing that on to the next joiner would leave the
+/// older value there: the handoff is put-if-absent, and the queued write
+/// goes no further than this node once the next join is confirmed.
+/// Discovery can send the next join's `M` before this node has read its own
+/// promotion. Waits up to `JOIN_FENCE_HOLD`; on false the `M` is refused
+/// with `R`, and discovery resends it.
+async fn own_join_finished(node_context: &NodeContext) -> bool {
+    tokio::time::timeout(JOIN_FENCE_HOLD, async {
+        while !node_context.promoted.load(Ordering::SeqCst)
+            || node_context.join_fence.windows_open.load(Ordering::SeqCst) > 0
+        {
+            sleep(JOIN_FENCE_RETRY).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// Issue #2289: run by a joiner discovery has just promoted, which holds
 /// client writes from the promotion on (`NodeContext::join_fence`): asks
 /// every other published member to close its forwarding window for it
@@ -11391,8 +11497,17 @@ async fn close_join_window(
 /// them have, or after `JOIN_FENCE_HOLD`. A member that answers anything
 /// but `A` or `N` (a version without `K` answers `E` and closes) is not
 /// waited for; one that cannot be reached is asked again until the bound.
-async fn hold_writes_until_old_owners_close(node_context: NodeContext, discovery_addr: String) {
-    let outcome = tokio::time::timeout(JOIN_FENCE_HOLD, async {
+///
+/// Issue #2515: past `JOIN_FENCE_HOLD` the members are still asked, for up
+/// to `JOIN_WINDOWS_CLOSE_LIMIT` in all: until they answer, `windows_open`
+/// keeps this node from handing its copies on (`own_join_finished`).
+async fn hold_writes_until_old_owners_close(
+    node_context: NodeContext,
+    discovery_addr: String,
+    _windows_open: WindowsOpenGuard,
+) {
+    let give_up_at = Instant::now() + JOIN_WINDOWS_CLOSE_LIMIT;
+    let mut all_answered = std::pin::pin!(async {
         let members = loop {
             match fetch_joined_roster(&node_context, &discovery_addr).await {
                 Ok((members, _)) => break members,
@@ -11413,8 +11528,8 @@ async fn hold_writes_until_old_owners_close(node_context: NodeContext, discovery
             closed += usize::from(matches!(answer, Ok(true)));
         }
         (closed, asked)
-    })
-    .await;
+    });
+    let outcome = tokio::time::timeout(JOIN_FENCE_HOLD, &mut all_answered).await;
     node_context.join_fence.set(LEAVE_FENCE_OPEN);
     #[cfg(test)]
     node_context
@@ -11431,11 +11546,26 @@ async fn hold_writes_until_old_owners_close(node_context: NodeContext, discovery
              may still replace a newer write",
             asked - closed
         ),
-        Err(_) => eprintln!(
-            "WARN join: the members did not all close their forwarding windows within {}s; \
-             taking writes anyway, and a forward still queued may replace a newer write",
-            JOIN_FENCE_HOLD.as_secs()
-        ),
+        Err(_) => {
+            eprintln!(
+                "WARN join: the members did not all close their forwarding windows within {}s; \
+                 taking writes anyway, and a forward still queued may replace a newer write",
+                JOIN_FENCE_HOLD.as_secs()
+            );
+            let mut shutdown_rx = node_context.shutdown_rx.clone();
+            let gave_up = tokio::select! {
+                _ = shutdown_requested(&mut shutdown_rx) => false,
+                answered = tokio::time::timeout_at(give_up_at, all_answered) => answered.is_err(),
+            };
+            if gave_up {
+                eprintln!(
+                    "WARN join: the members did not all close their forwarding windows within \
+                     {}s; taking part in the next join anyway, and it may be handed a value \
+                     older than a forward still queued",
+                    JOIN_WINDOWS_CLOSE_LIMIT.as_secs()
+                );
+            }
+        }
     }
 }
 
@@ -15295,13 +15425,9 @@ const ROSTER_REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
 struct RosterRefresh {
     in_flight: AsyncMutex<()>,
     last: Mutex<Option<Instant>>,
-    /// Bumped by the heartbeat loop each time it notes a roster
-    /// (`note_heartbeat`): a fetch that started before such a note holds
-    /// an older view than the heartbeat delivered meanwhile, and must not
-    /// put it back — `latest_published` widens what this node serves, so
-    /// an older roster could re-refuse a key the newer one grants until
-    /// the next heartbeat.
-    heartbeats: AtomicU64,
+    /// Issue #2515: when the roster held as `latest_published` was last
+    /// received — see `note_published_roster`.
+    received_at: Mutex<Option<Instant>>,
 }
 
 impl RosterRefresh {
@@ -15310,11 +15436,6 @@ impl RosterRefresh {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some_and(|at| at.elapsed() < ROSTER_REFRESH_COOLDOWN)
-    }
-
-    /// The heartbeat loop just noted a roster — see `heartbeats`.
-    fn note_heartbeat(&self) {
-        self.heartbeats.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -15344,7 +15465,7 @@ async fn refresh_published_roster(node_context: &NodeContext) {
     if refresh.cooling_down() {
         return;
     }
-    let heartbeats_before = refresh.heartbeats.load(Ordering::SeqCst);
+    let asked_at = Instant::now();
     let fetched = timeout(
         ROSTER_REFRESH_TIMEOUT,
         fetch_published_roster_once(node_context, &node_context.discovery_addr),
@@ -15354,12 +15475,8 @@ async fn refresh_published_roster(node_context: &NodeContext) {
         .last
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
-    if let Ok(Ok(Some((names, replication)))) = fetched
-        // A heartbeat ack that landed while this fetch ran is the newer
-        // view; what the fetch returned must not replace it.
-        && refresh.heartbeats.load(Ordering::SeqCst) == heartbeats_before
-    {
-        note_published_roster(node_context, &names, replication);
+    if let Ok(Ok(Some((names, replication)))) = fetched {
+        note_published_roster(node_context, &names, replication, asked_at);
     }
 }
 
@@ -22590,7 +22707,12 @@ mod tests {
             wrong_node(&node_context, &theirs),
             "stale adopted ring alone refuses"
         );
-        note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 2);
+        note_published_roster(
+            &node_context,
+            &["b".to_string(), "c".to_string()],
+            2,
+            Instant::now(),
+        );
         assert!(
             !wrong_node(&node_context, &theirs),
             "owned under the published ring"
@@ -22612,6 +22734,7 @@ mod tests {
             &node_context,
             &["a".to_string(), "b".to_string(), "c".to_string()],
             1,
+            Instant::now(),
         );
         let only_adopted = key_owned_only_under(&adopted.ring, "c", 1, &published.ring, 1);
         assert!(!wrong_node(&node_context, &only_adopted));
@@ -22626,14 +22749,24 @@ mod tests {
     fn note_published_roster_keeps_the_ring_it_has_for_an_unchanged_roster() {
         let node_context = reclaim_test_context(mpsc::channel(1).0);
         let latest = &node_context.latest_published;
-        note_published_roster(&node_context, &["a".to_string(), "b".to_string()], 2);
+        note_published_roster(
+            &node_context,
+            &["a".to_string(), "b".to_string()],
+            2,
+            Instant::now(),
+        );
         let first = latest.lock().unwrap().clone().expect("recorded");
-        note_published_roster(&node_context, &["b".to_string(), "a".to_string()], 2);
+        note_published_roster(
+            &node_context,
+            &["b".to_string(), "a".to_string()],
+            2,
+            Instant::now(),
+        );
         assert!(Arc::ptr_eq(
             &first,
             latest.lock().unwrap().as_ref().unwrap()
         ));
-        note_published_roster(&node_context, &["b".to_string()], 2);
+        note_published_roster(&node_context, &["b".to_string()], 2, Instant::now());
         assert!(!Arc::ptr_eq(
             &first,
             latest.lock().unwrap().as_ref().unwrap()
@@ -22898,8 +23031,7 @@ mod tests {
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
         // The heartbeat loop, meanwhile.
-        note_published_roster(&node_context, &["c".to_string()], 1);
-        node_context.roster_refresh.note_heartbeat();
+        note_published_roster(&node_context, &["c".to_string()], 1, Instant::now());
         tokio::time::timeout(Duration::from_secs(5), refreshing)
             .await
             .expect("the refresh completes")
@@ -34644,7 +34776,7 @@ mod tests {
 
     fn publish(node_context: &NodeContext, roster: &[&str]) {
         let roster: Vec<String> = roster.iter().map(|name| name.to_string()).collect();
-        note_published_roster(node_context, &roster, 1);
+        note_published_roster(node_context, &roster, 1, Instant::now());
     }
 
     async fn write_admitted(node_context: &NodeContext, key: &Key) {
@@ -35648,10 +35780,15 @@ mod tests {
         let started = Instant::now();
         timeout(
             JOIN_FENCE_HOLD + Duration::from_secs(1),
-            hold_writes_until_old_owners_close(node_context.clone(), discovery_addr),
+            hold_writes_until_old_owners_close(
+                node_context.clone(),
+                discovery_addr,
+                node_context.join_fence.count_open_windows(),
+            ),
         )
         .await
         .expect("the join fence is bounded");
+        assert!(own_join_finished(&node_context).await);
         assert!(
             started.elapsed() < JOIN_FENCE_HOLD,
             "waited for a member that never closes"
@@ -35685,20 +35822,42 @@ mod tests {
         let holding = tokio::spawn(hold_writes_until_old_owners_close(
             node_context.clone(),
             discovery_addr,
+            node_context.join_fence.count_open_windows(),
         ));
         sleep(JOIN_FENCE_HOLD - Duration::from_millis(500)).await;
         assert_eq!(
             node_context.join_fence.state.load(Ordering::SeqCst),
             LEAVE_FENCE_HOLDING
         );
-        timeout(Duration::from_secs(2), holding)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            node_context.join_fence.state.load(Ordering::SeqCst),
-            LEAVE_FENCE_OPEN
+        drop(
+            timeout(Duration::from_secs(2), node_context.join_fence.enter())
+                .await
+                .expect("the join fence is bounded"),
         );
+        tokio::time::pause();
+        assert!(!own_join_finished(&node_context).await);
+        tokio::time::advance(JOIN_WINDOWS_CLOSE_LIMIT - JOIN_FENCE_HOLD * 3).await;
+        assert!(
+            !own_join_finished(&node_context).await,
+            "handed its copies on before the limit"
+        );
+        tokio::time::advance(JOIN_FENCE_HOLD * 2).await;
+        holding.await.unwrap();
+        assert!(own_join_finished(&node_context).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_node_that_has_not_read_its_promotion_does_not_hand_its_copies_on() {
+        let node_context = test_node_context(
+            "joiner-0",
+            "tok-joiner-0",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.promoted.store(false, Ordering::SeqCst);
+        assert!(!own_join_finished(&node_context).await);
+        node_context.promoted.store(true, Ordering::SeqCst);
+        assert!(own_join_finished(&node_context).await);
     }
 
     // Real time, for the same reason as the test below.
@@ -35774,6 +35933,136 @@ mod tests {
         assert!(
             !joiner_confirmed(&node_context),
             "the slot's own join is not confirmed by another joiner's K"
+        );
+    }
+
+    const ROSTER_BEFORE_JOINER_0: &str =
+        "2 2\n10 11\nready-node127.0.0.1:1\n10 11\nother-node127.0.0.1:2\n";
+
+    async fn confirm_joiner_0_by_its_fence(node_context: &NodeContext) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut asking = node_context.clone();
+        asking.discovery_addr = listener.local_addr().unwrap().to_string();
+        let discovery = spawn_join_publishing_discovery(listener, true);
+        assert_eq!(
+            close_join_window(
+                &asking,
+                &ForwardQueues::default(),
+                "joiner-0",
+                "tok-joiner-0"
+            )
+            .await,
+            JoinWindowClose::Closed
+        );
+        discovery.abort();
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_ack_older_than_a_confirmed_join_does_not_undo_it() {
+        let (node_context, after_ring, before) = completed_unconfirmed_context(&[]);
+        let taken = key_owned_only_under(&before.ring, "ready-node", 2, &after_ring, 2);
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = primary.local_addr().unwrap().to_string();
+        let (asked_tx, asked_rx) = oneshot::channel();
+        let (answer_tx, answer_rx) = oneshot::channel::<()>();
+        let discovery = tokio::spawn(async move {
+            let (mut connection, _) = primary.accept().await.unwrap();
+            let mut buffer = [0u8; 256];
+            assert!(connection.read(&mut buffer).await.unwrap() > 0);
+            connection.write_all(b"R\n").await.unwrap();
+            assert!(connection.read(&mut buffer).await.unwrap() > 0);
+            asked_tx.send(()).unwrap();
+            answer_rx.await.unwrap();
+            let ack = format!("A {ROSTER_BEFORE_JOINER_0}K\n");
+            connection.write_all(ack.as_bytes()).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let heartbeats = tokio::spawn(send_heartbeats(
+            HeartbeatConfig {
+                discovery_addrs: vec![primary_addr],
+                port: 8356,
+                interval: Duration::from_secs(5),
+                auth_secret: None,
+                tls_connector: None,
+            },
+            node_context.clone(),
+            mpsc::channel::<RereplicationTask>(4).1,
+            shutdown_rx,
+            mpsc::channel(1).0,
+        ));
+        timeout(Duration::from_secs(5), asked_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        confirm_joiner_0_by_its_fence(&node_context).await;
+        let joined = ["ready-node", "other-node", "joiner-0"]
+            .map(|name| (name.to_string(), "127.0.0.1:1".to_string()));
+        let _next_join = MigrationGuard::new(
+            Arc::clone(&node_context.active_migration),
+            "joiner-1".to_string(),
+            "127.0.0.1:10".to_string(),
+            "tok-joiner-1".to_string(),
+            Arc::new(migration_rings(&node_context, "joiner-1", &joined).1),
+            2,
+            None,
+            &joined,
+            &node_context.known_ring,
+            &node_context.ring_history,
+        )
+        .unwrap_new();
+        assert!(wrong_node(&node_context, &taken));
+
+        answer_tx.send(()).unwrap();
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            wrong_node(&node_context, &taken),
+            "a key the confirmed join took is served again"
+        );
+        assert!(
+            node_context
+                .active_migration
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .lingering
+                .iter()
+                .any(|lingering| lingering.joining_name == "joiner-0"),
+            "the confirmed joiner was dropped as if evicted"
+        );
+        shutdown_tx.send_replace(true);
+        heartbeats.await.unwrap();
+        discovery.abort();
+    }
+
+    #[tokio::test]
+    async fn a_roster_fetch_older_than_a_confirmed_join_does_not_undo_it() {
+        let (mut node_context, after_ring, before) = completed_unconfirmed_context(&[]);
+        let taken = key_owned_only_under(&before.ring, "ready-node", 2, &after_ring, 2);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        node_context.discovery_addr = listener.local_addr().unwrap().to_string();
+        let refreshing = {
+            let node_context = node_context.clone();
+            tokio::spawn(async move { refresh_published_roster(&node_context).await })
+        };
+        let (mut connection, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 2];
+        connection.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"L\n");
+
+        confirm_joiner_0_by_its_fence(&node_context).await;
+        assert!(wrong_node(&node_context, &taken));
+
+        connection
+            .write_all(format!("N {ROSTER_BEFORE_JOINER_0}").as_bytes())
+            .await
+            .unwrap();
+        refreshing.await.unwrap();
+        assert!(
+            wrong_node(&node_context, &taken),
+            "a key the confirmed join took is served again"
         );
     }
 
@@ -36027,7 +36316,12 @@ mod tests {
                 Arc::new(Mutex::new(None)),
             );
             if published_known {
-                note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 2);
+                note_published_roster(
+                    &node_context,
+                    &["b".to_string(), "c".to_string()],
+                    2,
+                    Instant::now(),
+                );
             }
             let theirs = (0..10_000)
                 .map(|i| key(format!("key-{i}").as_bytes()))
@@ -36058,7 +36352,12 @@ mod tests {
             .find(|k| !adopted.ring.is_owner(k, "c", 1) && published.ring.is_owner(k, "c", 1))
             .expect("some key c leads only under the published ring");
         assert!(not_the_primary(&node_context, &now_its_own));
-        note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 1);
+        note_published_roster(
+            &node_context,
+            &["b".to_string(), "c".to_string()],
+            1,
+            Instant::now(),
+        );
         assert!(!not_the_primary(&node_context, &now_its_own));
     }
 
@@ -36091,7 +36390,12 @@ mod tests {
         assert!(!wrong_node(&node_context, &promoted));
         // Nothing published yet: c is a replica, so `W`.
         assert!(not_the_primary(&node_context, &promoted));
-        note_published_roster(&node_context, &["b".to_string(), "c".to_string()], 2);
+        note_published_roster(
+            &node_context,
+            &["b".to_string(), "c".to_string()],
+            2,
+            Instant::now(),
+        );
         assert!(!wrong_node(&node_context, &promoted));
         assert!(!not_the_primary(&node_context, &promoted));
 
