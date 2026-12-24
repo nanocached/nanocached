@@ -108,6 +108,18 @@ with its language's adapters.
   not answer. `nanocached-discovery` counts a join's timeout from the last
   member's acceptance of the handoff, so that delay does not use it up. (#2515)
 
+- `nanocached-node`: `/readyz` no longer answers `200` while an evicted node
+  is joining again. It did if the node had been handing keys to a joiner when
+  it learnt of its eviction: that handoff went on, and its node list counted as
+  a membership although the node was empty and answered `W` to every key.
+  Readiness now also requires the join to have completed, and the handoff is
+  stopped. (#2515)
+- `nanocached-node`: a batch write that arrived just before a node learnt of
+  its eviction could be stored after the node had dropped its cache to join
+  again. The join does not replace a key the node already holds, so a value
+  rewritten or deleted elsewhere in the meantime came back. The node now
+  answers `W` for such a batch. (#2515)
+
 - `nanocached-node`: when two members left the cluster shortly after each
   other, the re-replication for the first change could start after the one for
   the second, stop it, and finish against the older node list. The copies the

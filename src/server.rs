@@ -3123,10 +3123,7 @@ pub(crate) async fn run_with_hooks(
                 request_tx.clone(),
                 Arc::clone(&connection_limit),
                 limits.max_connections,
-                Arc::clone(&known_ring),
-                node_context
-                    .as_ref()
-                    .map(|node_context| Arc::clone(&node_context.join_fence)),
+                node_context.as_ref().map(ClusterReadiness::of),
                 shutdown_rx.clone(),
                 metrics_connection_limit,
             )))
@@ -4028,6 +4025,34 @@ async fn reject_oversized_request(stream: &mut ConnStream, reason: String) -> io
     error
 }
 
+/// What `/readyz` asks of a cluster node.
+#[derive(Clone)]
+struct ClusterReadiness {
+    known_ring: KnownRing,
+    join_fence: Arc<LeaveFence>,
+    promoted: Arc<AtomicBool>,
+}
+
+impl ClusterReadiness {
+    fn of(node_context: &NodeContext) -> Self {
+        Self {
+            known_ring: Arc::clone(&node_context.known_ring),
+            join_fence: Arc::clone(&node_context.join_fence),
+            promoted: Arc::clone(&node_context.promoted),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.promoted.load(Ordering::SeqCst)
+            && !self.join_fence.holding()
+            && self
+                .known_ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some()
+    }
+}
+
 /// Echoed response tags: a `G`/`S`/`D` response on a tagged-mode connection echoes
 /// the request's tag; untagged connections keep the original encoding.
 /// Issue #124: the node's operations endpoint — a deliberately minimal,
@@ -4040,11 +4065,12 @@ async fn reject_oversized_request(stream: &mut ConnStream, reason: String) -> io
 ///   live namespace (see `Cache::stats`).
 /// - `GET /healthz` — liveness: `200` while the process serves at all.
 /// - `GET /readyz` — readiness: `200` once this node can serve clients —
-///   standalone immediately, a cluster node once it has adopted a
-///   membership view (`known_ring`) and is not holding client writes
-///   for its join (`join_fence`, at most `JOIN_FENCE_HOLD`); `503`
-///   before that, so an orchestrator keeps it out of rotation, and a
-///   rollout does not move on, while it is still joining.
+///   standalone immediately, a cluster node once discovery has promoted
+///   it, it has adopted a membership view (`known_ring`) and is not holding
+///   client writes for its join (`join_fence`, at most `JOIN_FENCE_HOLD`);
+///   `503` before that, and again while an evicted node joins anew, so an
+///   orchestrator keeps it out of rotation, and a rollout does not move on,
+///   while it is still joining.
 ///
 /// Runs on its own listener (`--metrics-port`): scrapes never compete
 /// for, or count against, client connection permits, and the port can
@@ -4056,8 +4082,7 @@ async fn run_metrics_server(
     request_tx: mpsc::Sender<CacheRequest>,
     connection_limit: Arc<Semaphore>,
     max_connections: usize,
-    known_ring: KnownRing,
-    join_fence: Option<Arc<LeaveFence>>,
+    cluster: Option<ClusterReadiness>,
     mut shutdown_rx: watch::Receiver<bool>,
     metrics_connection_limit: Arc<Semaphore>,
 ) {
@@ -4120,8 +4145,7 @@ async fn run_metrics_server(
 
         let request_tx = request_tx.clone();
         let connection_limit = Arc::clone(&connection_limit);
-        let known_ring = Arc::clone(&known_ring);
-        let join_fence = join_fence.clone();
+        let cluster = cluster.clone();
         connection_tasks.spawn(async move {
             let _metrics_permit = metrics_permit;
             let _ = timeout(
@@ -4131,8 +4155,7 @@ async fn run_metrics_server(
                     request_tx,
                     connection_limit,
                     max_connections,
-                    known_ring,
-                    join_fence,
+                    cluster,
                 ),
             )
             .await;
@@ -4145,8 +4168,7 @@ async fn serve_metrics_connection(
     request_tx: mpsc::Sender<CacheRequest>,
     connection_limit: Arc<Semaphore>,
     max_connections: usize,
-    known_ring: KnownRing,
-    join_fence: Option<Arc<LeaveFence>>,
+    cluster: Option<ClusterReadiness>,
 ) -> io::Result<()> {
     let path = read_http_request_path(&mut stream).await?;
 
@@ -4174,15 +4196,7 @@ async fn serve_metrics_connection(
         },
         "/healthz" => ("200 OK", "ok\n".to_string()),
         "/readyz" => {
-            // A cluster node (it has a join fence) is ready once it has a
-            // membership view and its join's write hold is over.
-            let ready = join_fence.is_none_or(|join_fence| {
-                !join_fence.holding()
-                    && known_ring
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .is_some()
-            });
+            let ready = cluster.is_none_or(|cluster| cluster.ready());
             if ready {
                 ("200 OK", "ok\n".to_string())
             } else {
@@ -7405,6 +7419,20 @@ async fn reset_to_fresh_joiner(node_context: &NodeContext) {
     node_context.observer.record(Observed::Rejoined);
     // First, so that nothing is served from what is about to go.
     node_context.promoted.store(false, Ordering::SeqCst);
+    // An outgoing join handoff still in flight is told to stop (issue #2515):
+    // run to its end, it would adopt the old membership's ring in
+    // place of the one this node is about to join under. Discovery abandoned
+    // that join when it evicted this node. What the handoff has already sent
+    // went to a joiner whose token that abandon replaces (`MembershipToken`).
+    if let Some(active) = node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|active| active.completed_at.is_none())
+    {
+        active.abort_requested.store(true, Ordering::SeqCst);
+    }
     // Issue #2383: and nothing sent. The cache is cleared below, but a
     // re-replication pass reads each value just before sending it, so the
     // one it has read may still go out — the key the cluster has deleted
@@ -7412,11 +7440,6 @@ async fn reset_to_fresh_joiner(node_context: &NodeContext) {
     // membership they came from: the slot is emptied, so that no later
     // pass takes them over, and the rerun of a pass stopped for silence is
     // dropped. The pass sees the abort right before its next send.
-    //
-    // An outgoing join handoff (`active_migration`) is left alone: its
-    // abort unwinds marks and rings the reset has already dropped, and
-    // what it may still send goes to a joiner whose token the abandon of
-    // that join replaces (`MembershipToken`).
     //
     // A pass or rerun already queued, still fetching its roster or waiting,
     // is not in the slot yet: `forget` bumps the reset count under the same
@@ -9972,12 +9995,6 @@ async fn run_migration(
     keys: Option<Vec<Key>>,
 ) {
     println!("INFO migration started: handoff to {joining_name} at {joining_addr}");
-    // Issue #2383: the membership this handoff, and the join-flip pass at
-    // its end, belong to. Read before anything awaits: a reset
-    // (`reset_to_fresh_joiner`) any time after, up to the `C` report and
-    // the flip's roster fetch, makes that pass one of the old membership.
-    let resets_at_start = node_context.discovery_contact.resets();
-
     let keys = match keys {
         Some(keys) => keys,
         None => {
@@ -10110,7 +10127,10 @@ async fn run_migration(
     if migration_guard.abort_requested.load(Ordering::SeqCst) {
         roll_back_join(&node_context, &migration_guard, marked_this_run).await;
 
-        eprintln!("WARN migration to {joining_addr} cancelled by discovery; rolled back its marks");
+        eprintln!(
+            "WARN migration to {joining_addr} cancelled (by discovery, or this node is joining \
+             again itself); rolled back its marks"
+        );
 
         return;
     }
@@ -10143,21 +10163,16 @@ async fn run_migration(
     // have if it dropped one. Made here, with the flip, so that it takes its
     // turn before any later ring change's pass (issue #2515).
     //
-    // Issue #2383: not once the node has started over since the handoff
-    // began (`resets_at_start`): a pass of the old membership must not
-    // install itself, open its window or park its ring change in the slot
-    // the reset emptied. A reset after this point is caught as the pass
-    // installs or parks.
+    // Issue #2383: a pass of the old membership must not install itself,
+    // open its window or park its ring change in the slot a reset emptied.
+    // A reset after this point is caught as the pass installs or parks.
     //
     // Its roster fetch runs alongside the `C` report below, so a discovery
     // that is briefly unreachable fails it; no later roster would show the
     // change again, hence the rerun.
     let rereplication: Option<RereplicationTask> = pre_completion_ring
         .as_ref()
-        .filter(|previous| {
-            ring_dropped_a_member(&previous.ring, &after_ring)
-                && node_context.discovery_contact.resets() == resets_at_start
-        })
+        .filter(|previous| ring_dropped_a_member(&previous.ring, &after_ring))
         .map(|previous| {
             Box::pin(spawn_or_supersede_rereplication(
                 node_context.clone(),
@@ -15573,7 +15588,11 @@ async fn wrong_node_refreshed(node_context: &NodeContext, key: &Key) -> bool {
 }
 
 /// `wrong_node_refreshed` for the keys of one `m`/`o` frame: one refresh
-/// for the frame if any key came out wrong, then those keys judged again.
+/// for the frame if any key came out wrong, then every key judged again: a
+/// node that starts over during the refresh (`reset_to_fresh_joiner`) owns
+/// none of them any more, and a write let through would land in the cleared
+/// cache, where the next join's put-if-absent handoff cannot replace it
+/// (issue #2515).
 async fn wrong_nodes_refreshed(node_context: &NodeContext, hashes: &[KeyHash]) -> Vec<bool> {
     let mut wrong: Vec<bool> = hashes
         .iter()
@@ -15585,9 +15604,7 @@ async fn wrong_nodes_refreshed(node_context: &NodeContext, hashes: &[KeyHash]) -
     {
         refresh_published_roster(node_context).await;
         for (wrong, hash) in wrong.iter_mut().zip(hashes) {
-            if *wrong {
-                *wrong = wrong_node_hashed(node_context, *hash);
-            }
+            *wrong = wrong_node_hashed(node_context, *hash);
         }
     }
     wrong
@@ -21323,7 +21340,6 @@ mod tests {
             request_tx.clone(),
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
-            Arc::new(Mutex::new(None)),
             None,
             shutdown_rx,
             Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS)),
@@ -21394,6 +21410,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         let known_ring: KnownRing = Arc::new(Mutex::new(None));
         let join_fence: Arc<LeaveFence> = Arc::default();
+        let promoted = Arc::new(AtomicBool::new(true));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -21402,8 +21419,11 @@ mod tests {
             request_tx,
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
-            Arc::clone(&known_ring),
-            Some(Arc::clone(&join_fence)),
+            Some(ClusterReadiness {
+                known_ring: Arc::clone(&known_ring),
+                join_fence: Arc::clone(&join_fence),
+                promoted: Arc::clone(&promoted),
+            }),
             shutdown_rx,
             Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS)),
         ));
@@ -21428,6 +21448,11 @@ mod tests {
         join_fence.set(LEAVE_FENCE_OPEN);
         let (status, _) = http_get(&addr, "/readyz").await;
         assert_eq!(status, "HTTP/1.1 200 OK");
+
+        // Evicted and joining again: not ready, whatever ring it holds.
+        promoted.store(false, Ordering::SeqCst);
+        let (status, _) = http_get(&addr, "/readyz").await;
+        assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
 
         metrics_task.abort();
     }
@@ -21457,7 +21482,6 @@ mod tests {
             request_tx,
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
-            Arc::new(Mutex::new(None)),
             None,
             shutdown_rx,
             metrics_connection_limit,
@@ -21515,7 +21539,6 @@ mod tests {
             request_tx,
             Arc::new(Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
             DEFAULT_MAX_CONNECTIONS,
-            Arc::new(Mutex::new(None)),
             None,
             shutdown_rx,
             Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS)),
@@ -41476,6 +41499,149 @@ mod tests {
     enum JoinFlipFetch {
         Answered,
         Refused,
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_handoff_that_outlives_a_reset_adopts_no_ring() {
+        a_reset_ends_a_join_handoff(false).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_handoff_accepted_before_a_reset_and_started_after_it_adopts_no_ring() {
+        a_reset_ends_a_join_handoff(true).await;
+    }
+
+    async fn a_reset_ends_a_join_handoff(before_it_starts: bool) {
+        let (request_tx, request_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        for index in 0..20u32 {
+            let command = Command::Set {
+                key: key(format!("key-{index}").as_bytes()),
+                value: Bytes::from_static(b"v"),
+                ttl: None,
+            };
+            send_command(&request_tx, command).await;
+        }
+        let joiner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let joiner_addr = joiner.local_addr().unwrap().to_string();
+        let (_frames, joiner_task) = spawn_recording_joiner(joiner);
+        let mut node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(Some(membership_of(&["self"], 1)))),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.request_tx = request_tx.clone();
+        let joined = [("self".to_string(), "127.0.0.1:1".to_string())];
+        let (before_ring, after_ring) = migration_rings(&node_context, "joiner", &joined);
+        let after_ring = Arc::new(after_ring);
+        let guard = MigrationGuard::new(
+            Arc::clone(&node_context.active_migration),
+            "joiner".to_string(),
+            joiner_addr.clone(),
+            "tok-joiner".to_string(),
+            Arc::clone(&after_ring),
+            1,
+            None,
+            &joined,
+            &node_context.known_ring,
+            &node_context.ring_history,
+        )
+        .unwrap_new();
+        let keys = list_keys(&request_tx).await;
+
+        node_context.gates.transfer.hold();
+        if before_it_starts {
+            reset_to_fresh_joiner(&node_context).await;
+        }
+        let handoff = tokio::spawn(run_migration(
+            node_context.clone(),
+            "joiner".to_string(),
+            joiner_addr,
+            "tok-joiner".to_string(),
+            None,
+            1,
+            before_ring,
+            after_ring,
+            guard,
+            keys,
+        ));
+        sleep(Duration::from_millis(100)).await;
+        if !before_it_starts {
+            reset_to_fresh_joiner(&node_context).await;
+        }
+        node_context.gates.transfer.release();
+        timeout(Duration::from_secs(30), async {
+            while node_context
+                .active_migration
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|active| active.completed_at.is_none())
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the handoff ends");
+
+        assert!(
+            node_context.known_ring.lock().unwrap().is_none(),
+            "the old membership's ring was adopted after the reset"
+        );
+        assert!(
+            node_context.active_migration.lock().unwrap().is_none(),
+            "the old membership's handoff still occupies the slot"
+        );
+        handoff.abort();
+        joiner_task.abort();
+        drop(node_context);
+        drop(request_tx);
+        cache_task.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_batch_is_judged_again_after_a_reset_during_its_roster_refresh() {
+        let (request_tx, request_rx) = mpsc::channel(16);
+        let cache_task = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+        let discovery = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let membership = membership_of(&["self", "other"], 1);
+        let mut node_context = test_node_context(
+            "self",
+            "tok-self",
+            Arc::new(Mutex::new(Some(Arc::clone(&membership)))),
+            Arc::new(Mutex::new(None)),
+        );
+        node_context.request_tx = request_tx.clone();
+        node_context.discovery_addr = discovery.local_addr().unwrap().to_string();
+        let hash_owned_by = |name: &str| {
+            (0..1000)
+                .map(|index| KeyHash::of(&key(format!("key-{index}").as_bytes())))
+                .find(|hash| membership.ring.is_owner_hashed(*hash, name, 1))
+                .unwrap()
+        };
+        let frame = [hash_owned_by("self"), hash_owned_by("other")];
+        for reset in [false, true] {
+            let judging = {
+                let node_context = node_context.clone();
+                tokio::spawn(async move { wrong_nodes_refreshed(&node_context, &frame).await })
+            };
+            let (mut fetch, _) = discovery.accept().await.unwrap();
+            let mut request = [0u8; 2];
+            fetch.read_exact(&mut request).await.unwrap();
+            if reset {
+                reset_to_fresh_joiner(&node_context).await;
+            }
+            fetch
+                .write_all(b"N 2 1\n4 11\nself127.0.0.1:1\n5 11\nother127.0.0.1:2\n")
+                .await
+                .unwrap();
+            assert_eq!(judging.await.unwrap(), [reset, true], "reset: {reset}");
+            sleep(ROSTER_REFRESH_COOLDOWN).await;
+        }
+        drop(node_context);
+        drop(request_tx);
+        cache_task.abort();
     }
 
     /// Issue #2383: a reset that lands while a join handoff reports its
