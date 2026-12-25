@@ -3983,6 +3983,10 @@ func (c *Client) slotConnection(slot string) (*connection, error) {
 		return fresh, nil
 	}
 	if m, ok := c.members[slot]; ok {
+		if !m.connection.isClosed() {
+			fresh.close()
+			return m.connection, nil
+		}
 		m.connection = fresh
 		return fresh, nil
 	}
