@@ -7108,7 +7108,7 @@ class NanocachedClientTest {
 
     // ── write() の結果優先順位 (issue: audit finding, finally-join) ──
 
-    // ConnectionOp is private, so write() is driven reflectively with a
+    // WriteOp is private, so write() is driven reflectively with a
     // dynamic-proxy op — the same technique the pre-fix version of this
     // suite used, kept and shared across the three tests below since
     // they only differ in what the proxy does on each thread. The
@@ -7117,16 +7117,21 @@ class NanocachedClientTest {
     // "nanocached-replica-writer" when it takes the synchronous-fallback
     // path (fireAndForgetReplicas is off in every test below).
 
-    private static Class<?> connectionOpClass() throws ClassNotFoundException {
-        return Class.forName("org.nanocached.NanocachedClient$ConnectionOp");
+    private static Class<?> writeOpClass() throws ClassNotFoundException {
+        return Class.forName("org.nanocached.NanocachedClient$WriteOp");
     }
 
     private static java.lang.reflect.Method writeMethod() throws Exception {
         // Namespaces (issue #105): write() gained a leading namespace
         // parameter — EMPTY_NAMESPACE (via the empty byte[] literal below)
         // exercises exactly the un-namespaced path these tests target.
-        java.lang.reflect.Method write =
-                NanocachedClient.class.getDeclaredMethod("write", byte[].class, byte[].class, connectionOpClass());
+        java.lang.reflect.Method write = NanocachedClient.class.getDeclaredMethod(
+                "write",
+                WriteOrder.Call.class,
+                byte[].class,
+                byte[].class,
+                writeOpClass(),
+                java.util.function.Supplier.class);
         write.setAccessible(true);
         return write;
     }
@@ -7151,8 +7156,8 @@ class NanocachedClientTest {
                 byte[] key = "primary-ok-replica-bug".getBytes(StandardCharsets.UTF_8);
                 byte[] value = "v".getBytes(StandardCharsets.UTF_8);
                 Object op = java.lang.reflect.Proxy.newProxyInstance(
-                        connectionOpClass().getClassLoader(),
-                        new Class<?>[] {connectionOpClass()},
+                        writeOpClass().getClassLoader(),
+                        new Class<?>[] {writeOpClass()},
                         (proxy, method, methodArgs) -> {
                             if (onReplicaWriterThread()) {
                                 throw new ClassCastException("injected programming bug");
@@ -7163,7 +7168,7 @@ class NanocachedClientTest {
                         });
 
                 long before = client.stats().backgroundWriteBugs();
-                writeMethod().invoke(client, new byte[0], key, op); // must not throw
+                writeMethod().invoke(client, WriteOrder.untracked(), new byte[0], key, op, null); // must not throw
                 assertEquals(
                         before + 1,
                         client.stats().backgroundWriteBugs(),
@@ -7184,8 +7189,8 @@ class NanocachedClientTest {
                     connect("127.0.0.1", cluster.discovery().port())) {
                 byte[] key = "primary-fails-replica-bug".getBytes(StandardCharsets.UTF_8);
                 Object op = java.lang.reflect.Proxy.newProxyInstance(
-                        connectionOpClass().getClassLoader(),
-                        new Class<?>[] {connectionOpClass()},
+                        writeOpClass().getClassLoader(),
+                        new Class<?>[] {writeOpClass()},
                         (proxy, method, methodArgs) -> {
                             if (onReplicaWriterThread()) {
                                 throw new ClassCastException("injected programming bug");
@@ -7195,7 +7200,7 @@ class NanocachedClientTest {
 
                 java.lang.reflect.InvocationTargetException thrown = assertThrows(
                         java.lang.reflect.InvocationTargetException.class,
-                        () -> writeMethod().invoke(client, new byte[0], key, op));
+                        () -> writeMethod().invoke(client, WriteOrder.untracked(), new byte[0], key, op, null));
                 assertTrue(
                         thrown.getCause() instanceof ClassCastException,
                         "expected the raw replica-leg bug to propagate directly, got: " + thrown.getCause());

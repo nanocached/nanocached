@@ -1907,7 +1907,7 @@ final class MockServers {
      * A node that answers each {@code t} / {@code y} frame with whatever bytes a script returns for
      * its header line, so a test can put an exact wire reply (the proxy's {@code R}, a bare {@code
      * E}, ...) in front of the client. {@code null} from the script closes the connection. Only the
-     * touch, {@code i} and {@code G} frames are understood after the handshake; each one is counted
+     * touch, {@code i}, {@code G} and {@code o} frames are understood after the handshake; each one is counted
      * in {@link #frames} and recorded in {@link #headers}. Every accepted connection is counted in
      * {@link #connections}.
      */
@@ -1973,6 +1973,10 @@ final class MockServers {
                         body = Integer.parseInt(p[1]) + Integer.parseInt(p[2]);
                     } else if (p[0].equals("G")) {
                         body = Integer.parseInt(p[1]);
+                    } else if (p[0].equals("o")) {
+                        body = Integer.parseInt(p[1]);
+                        int count = Integer.parseInt(p[2]);
+                        for (int i = 0; i < 2 * count; i++) body += Integer.parseInt(p[3 + i]);
                     }
                     in.readNBytes(body);
                     frames.incrementAndGet();
