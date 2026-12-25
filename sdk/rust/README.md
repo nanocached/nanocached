@@ -536,7 +536,14 @@ whole client run in the background at once; past that cap, further
 replica legs run synchronously exactly as with the option off (a
 graceful degrade, not a queue or a drop). `close()` is async and
 returns only after any still-in-flight background replica writes have
-finished and the connections are torn down.
+finished and the connections are torn down. Dropping its future (a
+`tokio::time::timeout` around it) closes the connections at once, and the
+writes still in flight fail.
+
+Dropping a write's future abandons the replica legs it was awaiting. Each key
+its primary had answered and a replica had not counts in
+`stats().replica_write_failures`: that replica may keep the older value until
+the next write or the TTL.
 
 A background leg never overwrites a later write of this client: a key that a
 write, delete, expiring touch or clear begun after the leg's call was

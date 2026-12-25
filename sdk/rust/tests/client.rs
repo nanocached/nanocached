@@ -25,6 +25,7 @@ const NAMES: [&str; 2] = [
 struct NodeState {
     store: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
     connections: AtomicUsize,
+    open_connections: AtomicUsize,
     gets: AtomicUsize,
     wrong_node_replies: AtomicUsize,
     /// Like `wrong_node_replies`, but only consumed by `S` — isolates a
@@ -52,6 +53,9 @@ struct NodeState {
     silent: std::sync::atomic::AtomicBool,
     /// How many request frames `silent` has read and left unanswered.
     held: AtomicUsize,
+    /// Read every `o`/`y` frame after the next N-1 and leave it unanswered
+    /// (0: off).
+    batches_until_silent: AtomicUsize,
     /// When set, every `S`/`s` frame is read in full and then the
     /// connection is closed without a reply — on every connection,
     /// redials included.
@@ -305,10 +309,13 @@ impl MockNode {
                         let conn_state = Arc::clone(&accept_state);
                         let mut conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
+                            let open = Arc::clone(&conn_state);
+                            open.open_connections.fetch_add(1, Ordering::SeqCst);
                             tokio::select! {
                                 _ = conn_shutdown.changed() => {}
                                 _ = serve_node(socket, conn_state) => {}
                             }
+                            open.open_connections.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
                 }
@@ -841,6 +848,11 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 if delay > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
                 }
+                match state.batches_until_silent.load(Ordering::SeqCst) {
+                    0 => {}
+                    1 => continue,
+                    left => state.batches_until_silent.store(left - 1, Ordering::SeqCst),
+                }
                 if state.silent.load(Ordering::SeqCst) {
                     state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
@@ -1129,6 +1141,11 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                 for i in 0..n {
                     keys.push(read_exact(&mut stream, key_lens[i]).await);
                     values.push(read_exact(&mut stream, value_lens[i]).await);
+                }
+                match state.batches_until_silent.load(Ordering::SeqCst) {
+                    0 => {}
+                    1 => continue,
+                    left => state.batches_until_silent.store(left - 1, Ordering::SeqCst),
                 }
                 if state.silent.load(Ordering::SeqCst) {
                     state.held.fetch_add(1, Ordering::SeqCst);
@@ -14167,6 +14184,7 @@ enum KeyWrite {
     PutIfAbsent(&'static str),
     DeleteIfMatches,
     SetMany(&'static str),
+    TouchMany,
     ExpireMany,
     Clear,
     ClearAll,
@@ -14191,6 +14209,7 @@ impl KeyWrite {
                 .set_many(&HashMap::from([(key.to_string(), value.to_string())]), 0)
                 .await
                 .unwrap(),
+            Self::TouchMany => drop(client.touch_many(&[key], Some(30)).await.unwrap()),
             Self::ExpireMany => drop(client.touch_many(&[key], Some(0)).await.unwrap()),
             Self::Clear => client.namespace("").clear().await.unwrap(),
             Self::ClearAll => client.clear_all().await.unwrap(),
@@ -14757,6 +14776,166 @@ async fn both_owners_end_with_the_later_of_two_writes() {
         discovery.stop();
         for (_, node) in nodes {
             node.stop();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_close_still_closes_the_connections() {
+    let key = keys_with_primary_zero(1).remove(0);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let replica = node_named(&nodes, NAMES[1]);
+    replica.state.silent.store(true, Ordering::SeqCst);
+    client.set(&key, "v", 0).await.unwrap();
+
+    tokio::time::timeout(Duration::from_millis(200), client.close())
+        .await
+        .expect_err("close() waits for the replica leg");
+
+    within_five_seconds("every connection to close", async || {
+        nodes
+            .iter()
+            .all(|(_, node)| node.state.open_connections.load(Ordering::SeqCst) == 0)
+    })
+    .await;
+    within_five_seconds("the abandoned leg to be counted", async || {
+        client.stats().replica_write_failures == 1
+    })
+    .await;
+    discovery.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+async fn failures_of_a_write_cancelled_with_a_silent_replica(
+    write: KeyWrite,
+    primary_answers: bool,
+) -> u64 {
+    let key = keys_with_primary_zero(1).remove(0);
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    for (_, node) in &nodes {
+        put(node, &key, "5");
+    }
+    let (primary, replica) = (node_named(&nodes, NAMES[0]), node_named(&nodes, NAMES[1]));
+    replica.state.silent.store(true, Ordering::SeqCst);
+    primary
+        .state
+        .silent
+        .store(!primary_answers, Ordering::SeqCst);
+
+    tokio::time::timeout(Duration::from_millis(300), write.run(&client, &key))
+        .await
+        .expect_err("the write waits for the silent node");
+
+    let failures = client.stats().replica_write_failures;
+    client.close().await;
+    discovery.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+    failures
+}
+
+#[tokio::test]
+async fn a_cancelled_write_counts_the_replicas_that_had_not_answered() {
+    use KeyWrite::*;
+    for write in [
+        Set("9"),
+        Delete,
+        Expire,
+        Incr(1),
+        DeleteIfMatches,
+        SetMany("9"),
+        TouchMany,
+        ExpireMany,
+    ] {
+        let name = format!("{write:?}");
+        assert_eq!(
+            failures_of_a_write_cancelled_with_a_silent_replica(write, true).await,
+            1,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_write_its_primary_never_answered_counts_nothing() {
+    use KeyWrite::*;
+    for write in [
+        Set("9"),
+        Delete,
+        Incr(1),
+        SetMany("9"),
+        TouchMany,
+        ExpireMany,
+    ] {
+        let name = format!("{write:?}");
+        assert_eq!(
+            failures_of_a_write_cancelled_with_a_silent_replica(write, false).await,
+            0,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_batch_counts_only_the_chunks_a_replica_had_not_answered() {
+    const CHUNK: usize = 400;
+    let keys = keys_with_primary_zero(CHUNK + 100);
+    let values: HashMap<String, String> =
+        keys.iter().map(|key| (key.clone(), "9".into())).collect();
+    // (primary's answered chunks, replica's, the failures of set/touch, of an expiring touch)
+    let all = 1000;
+    for (primary_chunks, replica_chunks, failures, expiring_failures) in
+        [(all, 1, 100, 100), (1, 0, CHUNK, CHUNK), (1, all, 0, CHUNK)]
+    {
+        for write in ["set", "touch", "expire"] {
+            let (nodes, discovery) = start_cluster(2).await;
+            for (_, node) in &nodes {
+                for key in &keys {
+                    put(node, key, "5");
+                }
+            }
+            let client = NanocachedClient::connect(options(discovery.port))
+                .await
+                .unwrap();
+            for (name, chunks) in [(NAMES[0], primary_chunks), (NAMES[1], replica_chunks)] {
+                node_named(&nodes, name)
+                    .state
+                    .batches_until_silent
+                    .store(chunks + 1, Ordering::SeqCst);
+            }
+            tokio::time::timeout(Duration::from_millis(500), async {
+                match write {
+                    "set" => client.set_many(&values, 0).await.unwrap(),
+                    "touch" => drop(client.touch_many(&keys, Some(30)).await.unwrap()),
+                    _ => drop(client.touch_many(&keys, Some(0)).await.unwrap()),
+                }
+            })
+            .await
+            .expect_err("the batch waits for the silent node");
+            let want = if write == "expire" {
+                expiring_failures
+            } else {
+                failures
+            };
+            assert_eq!(
+                client.stats().replica_write_failures,
+                want as u64,
+                "{write}: primary {primary_chunks}, replica {replica_chunks}"
+            );
+            client.close().await;
+            discovery.stop();
+            for (_, node) in nodes {
+                node.stop();
+            }
         }
     }
 }

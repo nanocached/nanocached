@@ -1102,6 +1102,49 @@ struct MultiSetOwnerBatch {
     values: Vec<Arc<[u8]>>,
 }
 
+struct LegProgress<'a> {
+    indices: &'a [usize],
+    is_primary: &'a [bool],
+    accepted: std::sync::Mutex<Vec<bool>>,
+}
+
+impl<'a> LegProgress<'a> {
+    fn new(indices: &'a [usize], is_primary: &'a [bool]) -> Self {
+        Self {
+            indices,
+            is_primary,
+            accepted: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Records the next chunk's answers and returns the primary-held
+    /// positions among them.
+    fn record(&self, entries: &[MultiEntry]) -> Vec<usize> {
+        let mut accepted = self.accepted.lock().unwrap();
+        let start = accepted.len();
+        accepted.extend(
+            entries
+                .iter()
+                .map(|entry| !matches!(entry, MultiEntry::WrongNode)),
+        );
+        (start..accepted.len())
+            .filter(|&i| accepted[i] && self.is_primary[i])
+            .map(|i| self.indices[i])
+            .collect()
+    }
+
+    fn replicas_left_short(&self, primary_answered: impl Fn(usize) -> bool) -> usize {
+        let accepted = self.accepted.lock().unwrap();
+        (0..self.indices.len())
+            .filter(|&i| {
+                !self.is_primary[i]
+                    && !accepted.get(i).is_some_and(|&accepted| accepted)
+                    && primary_answered(self.indices[i])
+            })
+            .count()
+    }
+}
+
 /// What one `set_many_bytes` call learns across its two `multi_set_pass`
 /// passes. `acknowledged` records, per position, every owner (by name)
 /// that answered `S` for it, so the retry pass sends a position only to
@@ -1658,6 +1701,29 @@ impl RefreshState {
             _ended: sender,
         };
         (ended, Some(task))
+    }
+}
+
+struct AwaitedReplicaLeg<'a, F: Fn() -> usize> {
+    inner: &'a Inner,
+    short_if_cancelled: F,
+    answered: bool,
+}
+
+impl<F: Fn() -> usize> AwaitedReplicaLeg<'_, F> {
+    fn answered(mut self) {
+        self.answered = true;
+    }
+}
+
+impl<F: Fn() -> usize> Drop for AwaitedReplicaLeg<'_, F> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.inner
+                .stats
+                .replica_write_failures
+                .fetch_add((self.short_if_cancelled)() as u64, Ordering::Relaxed);
+        }
     }
 }
 
@@ -2455,6 +2521,10 @@ impl NanocachedClient {
     /// amended by issue #47 item 3 — the drain contract every SDK now
     /// shares); async since then, which is what lets it actually await
     /// that drain instead of handing teardown to a detached task.
+    ///
+    /// Dropped before it returns (a `tokio::time::timeout` around it), it
+    /// closes the connections at once: the writes still in flight fail
+    /// and are counted in `stats().replica_write_failures`.
     pub async fn close(&self) {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
             eprintln!("nanocached: close() called again on an already-closed client");
@@ -2467,6 +2537,17 @@ impl NanocachedClient {
         if let Some(keepalive) = &self.keepalive {
             keepalive.abort();
         }
+
+        let (draining, drain_ended) = tokio::sync::oneshot::channel::<()>();
+        let inner = Arc::clone(&self.inner);
+        // Close every connection now rather than waiting for the last
+        // `NanocachedClient` clone (and so `Inner`) to drop, both to
+        // release the sockets promptly and to keep open_targets accurate
+        // (see Connection::close).
+        let teardown = tokio::spawn(async move {
+            let _ = drain_ended.await;
+            close_all_connections(&inner.state.lock().await.target);
+        });
 
         // Every in-flight background write holds one permit and releases
         // it on completion, so acquiring all of them waits until every
@@ -2496,12 +2577,8 @@ impl NanocachedClient {
             while hedged.join_next().await.is_some() {}
         }
 
-        // Close every connection now rather than waiting for the last
-        // `NanocachedClient` clone (and so `Inner`) to drop, both to
-        // release the sockets promptly and to keep open_targets accurate
-        // (see Connection::close).
-        let state = self.inner.state.lock().await;
-        close_all_connections(&state.target);
+        drop(draining);
+        let _ = teardown.await;
     }
 
     /// Number of hedge legs currently tracked in `hedged_reads` — finished
@@ -2997,19 +3074,13 @@ impl NanocachedClient {
             Self::owner_names(&state, namespace, key)
         };
         owners.retain(|name| *name != primary);
-        let outcomes = futures_util::future::join_all(
+        let refused = futures_util::future::join_all(
             owners
                 .iter()
-                .map(|name| self.send_replica_leg(call, name, namespace, key, &body)),
+                .map(|name| self.await_replica_leg(call, name, namespace, key, &body, || true)),
         )
-        .await;
-        let mut refused = false;
-        for (name, outcome) in owners.iter().zip(outcomes) {
-            if let Err(error) = outcome {
-                refused |= self.followed_up(name, &error).await;
-                self.count_replica_failure();
-            }
-        }
+        .await
+        .contains(&true);
         // Issues #2308 and #2332, as for every replica leg.
         if refused {
             let sent: SentOwners = Arc::new(std::sync::Mutex::new(
@@ -3498,6 +3569,7 @@ impl NanocachedClient {
                     get,
                     ttl_seconds != Some(0),
                     BatchAdmission::Always,
+                    |_| {},
                 )
                 .await
             {
@@ -3537,6 +3609,23 @@ impl NanocachedClient {
             ..Default::default()
         };
         let indices: Vec<usize> = (0..key_bytes.len()).collect();
+        let replicas_per_key = {
+            let ring_state = self.inner.state.lock().await;
+            Self::owner_names(&ring_state, namespace, &key_bytes[0])
+                .len()
+                .saturating_sub(1)
+        };
+        let before_replicas = AwaitedReplicaLeg {
+            inner: &self.inner,
+            short_if_cancelled: || {
+                if ttl_seconds == Some(0) {
+                    state.primary_answered().len() * replicas_per_key
+                } else {
+                    0
+                }
+            },
+            answered: false,
+        };
         // An expiring touch asks the primaries alone, on both passes
         // (issue #934); the other owners are sent theirs once, below,
         // after the passes, for the keys a primary answered.
@@ -3564,6 +3653,7 @@ impl NanocachedClient {
                 inner.answered_by.contains_key(&idx) || inner.lost.contains(&idx)
             });
         }
+        before_replicas.answered();
         if ttl_seconds == Some(0) {
             self.multi_touch_replica_fanout(namespace, key_bytes, &state)
                 .await;
@@ -3636,6 +3726,7 @@ impl NanocachedClient {
         get: bool,
         replay_safe: bool,
         admission: BatchAdmission<'_>,
+        on_chunk: impl Fn(&[MultiEntry]),
     ) -> std::result::Result<Vec<MultiEntry>, MultiTouchChunkFailure> {
         let mut entries = Vec::with_capacity(keys.len());
         let lengths = chunk_lengths(
@@ -3677,7 +3768,10 @@ impl NanocachedClient {
             })
             .await;
             match result {
-                Ok(chunk_entries) => entries.extend(chunk_entries),
+                Ok(chunk_entries) => {
+                    on_chunk(&chunk_entries);
+                    entries.extend(chunk_entries);
+                }
                 Err(error) => {
                     let written = Self::lost_after_send(&error)
                         || (matches!(error, Error::Protocol(_))
@@ -3982,6 +4076,16 @@ impl NanocachedClient {
         // replica leg is unaffected.
         let holds_primary = leg.is_primary.iter().any(|&primary| primary);
         let replay_safe = ttl_seconds != Some(0) || !holds_primary;
+        let progress = LegProgress::new(&leg.indices, &leg.is_primary);
+        let unfinished = AwaitedReplicaLeg {
+            inner: &self.inner,
+            short_if_cancelled: || {
+                let answered = state.primary_answered();
+                progress
+                    .replicas_left_short(|idx| ttl_seconds == Some(0) || answered.contains(&idx))
+            },
+            answered: false,
+        };
         let (entries, failure, sent_end) = match self
             .multi_touch_chunked(
                 Some(&leg.owner),
@@ -3994,6 +4098,15 @@ impl NanocachedClient {
                     call: &state.writes,
                     node: &leg.owner,
                     namespace,
+                },
+                |entries| {
+                    let primaries = progress.record(entries);
+                    state
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .answered_by
+                        .extend(primaries.into_iter().map(|idx| (idx, leg.owner.clone())));
                 },
             )
             .await
@@ -4012,6 +4125,7 @@ impl NanocachedClient {
             Some(failure) => self.left_the_list(&leg.owner, failure).await,
             None => false,
         };
+        unfinished.answered();
         if let Some(failure) = failure {
             if holds_primary {
                 let mut inner = state.inner.lock().unwrap();
@@ -4632,6 +4746,7 @@ impl NanocachedClient {
                     ttl_seconds,
                     &mut Vec::new(),
                     BatchAdmission::Always,
+                    |_| {},
                 )
                 .await
             {
@@ -4808,6 +4923,7 @@ impl NanocachedClient {
         ttl_seconds: u64,
         lost: &mut Vec<usize>,
         admission: BatchAdmission<'_>,
+        on_chunk: impl Fn(&[MultiEntry]),
     ) -> std::result::Result<Vec<MultiEntry>, (Vec<MultiEntry>, Error)> {
         let mut entries = Vec::with_capacity(keys.len());
         let lengths = chunk_lengths(
@@ -4850,7 +4966,10 @@ impl NanocachedClient {
                 lost.extend((0..len).filter(|&i| !stored(i)).map(|i| start - len + i));
             }
             match answer {
-                Ok(chunk_entries) => entries.extend(chunk_entries),
+                Ok(chunk_entries) => {
+                    on_chunk(&chunk_entries);
+                    entries.extend(chunk_entries);
+                }
                 Err(error) => return Err((entries, error)),
             }
         }
@@ -5134,6 +5253,17 @@ impl NanocachedClient {
         tracker: Option<&MultiSetTracker>,
         call: &WriteCall,
     ) -> MultiSetLegOutcome {
+        let progress = LegProgress::new(&batch.indices, &batch.is_primary);
+        let leg = AwaitedReplicaLeg {
+            inner: &self.inner,
+            short_if_cancelled: || {
+                tracker.map_or(0, |tracker| {
+                    let answered = tracker.primary_answered();
+                    progress.replicas_left_short(|idx| answered.contains(&idx))
+                })
+            },
+            answered: false,
+        };
         let mut outcome = MultiSetLegOutcome::default();
         let mut lost = Vec::new();
         let (entries, failure) = match self
@@ -5148,6 +5278,13 @@ impl NanocachedClient {
                     call,
                     node: name,
                     namespace,
+                },
+                |entries| {
+                    let primaries = progress.record(entries);
+                    if let Some(tracker) = tracker {
+                        let mut inner = tracker.inner.lock().unwrap();
+                        inner.primary_acknowledged.extend(primaries);
+                    }
                 },
             )
             .await
@@ -5164,6 +5301,7 @@ impl NanocachedClient {
             Some(failure) => self.left_the_list(name, failure).await,
             None => false,
         };
+        leg.answered();
         if let (Some(tracker), Some(failure)) = (tracker, failure) {
             tracker.inner.lock().unwrap().last_cause = Some(failure);
         }
@@ -6475,22 +6613,13 @@ impl NanocachedClient {
         if sync_names.is_empty() {
             return None;
         }
-        let outcomes = futures_util::future::join_all(
-            sync_names
-                .iter()
-                .map(|&name| self.send_replica_leg(call, name, namespace, key, &body)),
-        )
-        .await;
-        let mut refused = false;
-        for (name, outcome) in sync_names.iter().zip(outcomes) {
-            match outcome {
-                Ok(()) => {}
-                Err(error) => {
-                    refused |= self.followed_up(name, &error).await;
-                    self.count_replica_failure();
-                }
-            }
-        }
+        let primary_ok = || *primary_outcome.borrow() == Some(true);
+        let refused =
+            futures_util::future::join_all(sync_names.iter().map(|&name| {
+                self.await_replica_leg(call, name, namespace, key, &body, primary_ok)
+            }))
+            .await
+            .contains(&true);
         // The caller follows up (`finish_replica_writes`) once it knows
         // the primary's outcome.
         refused.then_some(sent)
@@ -6515,6 +6644,36 @@ impl NanocachedClient {
         if let (Some(sent), true) = (refused, primary_ok) {
             self.send_to_added_owners(call, None, namespace, key, &sent, &body)
                 .await;
+        }
+    }
+
+    /// Returns whether the leg is to be followed up. A failure is counted,
+    /// and so is a leg dropped before its answer once `primary_ok`: the
+    /// replica may lack a write its primary has.
+    async fn await_replica_leg(
+        &self,
+        call: &WriteCall,
+        name: &str,
+        namespace: &[u8],
+        key: &[u8],
+        body: &WriteBody<'_>,
+        primary_ok: impl Fn() -> bool,
+    ) -> bool {
+        let leg = AwaitedReplicaLeg {
+            inner: &self.inner,
+            short_if_cancelled: || primary_ok().into(),
+            answered: false,
+        };
+        let outcome = self
+            .send_replica_leg(call, name, namespace, key, body)
+            .await;
+        leg.answered();
+        match outcome {
+            Ok(()) => false,
+            Err(error) => {
+                self.count_replica_failure();
+                self.followed_up(name, &error).await
+            }
         }
     }
 
@@ -6823,6 +6982,7 @@ impl NanocachedClient {
                     ttl_seconds,
                     &mut Vec::new(),
                     BatchAdmission::FollowUp(admit),
+                    |_| {},
                 )
                 .await
             {
@@ -6851,6 +7011,7 @@ impl NanocachedClient {
                     false,
                     true,
                     BatchAdmission::FollowUp(admit),
+                    |_| {},
                 )
                 .await
             {
@@ -8280,6 +8441,7 @@ mod tests {
                     0,
                     &mut lost,
                     BatchAdmission::Always,
+                    |_| {},
                 ),
             )
             .await
