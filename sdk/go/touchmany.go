@@ -241,7 +241,7 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 	if single {
 		// Single/proxy mode: no ring to refresh against, so a `W` or a
 		// failure propagates immediately, as in getManyNS.
-		entries, resolved, _, err := c.multiTouchChunked("", namespace, keyBytes, ttlSeconds, get, false)
+		entries, resolved, _, err := c.multiTouchChunked("", namespace, keyBytes, ttlSeconds, get, false, nil)
 		results := make(map[int]multiEntry, len(keys))
 		wrongNode := false
 		for i := 0; i < resolved; i++ {
@@ -260,6 +260,8 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 		return keys, results, nil
 	}
 
+	call := c.beginTouch(namespace, ttlSeconds, keyBytes...)
+	defer call.end()
 	state := &multiTouchState{
 		results: make(map[int]multiEntry, len(keys)), wrongNode: map[int]bool{}, lost: map[int]string{},
 		answeredBy: map[int]string{}, sent: make([]*sentOwners, len(keyBytes)),
@@ -267,12 +269,15 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 	}
 	// Closed after the passes, and on every way out (a panic included), so
 	// no detached leg waits for ever.
-	passesDone := sync.OnceFunc(func() { close(state.passesDone) })
+	passesDone := sync.OnceFunc(func() {
+		call.settleKeys(func() map[string]bool { return state.written(keyBytes) })
+		close(state.passesDone)
+	})
 	defer passesDone()
 	for i := range state.sent {
 		state.sent[i] = newSentOwners(nil)
 	}
-	retry := c.multiTouchPass(namespace, keyBytes, ttlSeconds, get, nil, state)
+	retry := c.multiTouchPass(call, namespace, keyBytes, ttlSeconds, get, nil, state)
 	if len(retry) > 0 {
 		// One bounded refresh-and-retry over everything a primary left
 		// unresolved: a `W` is stale routing the refresh fixes, a primary
@@ -280,14 +285,14 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 		// are. A touch is idempotent, so the keys go to every owner of the
 		// fresh ring again.
 		c.maybeRefresh(true)
-		retry = c.multiTouchPass(namespace, keyBytes, ttlSeconds, get, retry, state)
+		retry = c.multiTouchPass(call, namespace, keyBytes, ttlSeconds, get, retry, state)
 	}
 	passesDone()
 	if ttlSeconds == 0 {
-		c.touchReplicasAfterPrimary(namespace, keyBytes, state)
+		c.touchReplicasAfterPrimary(call, namespace, keyBytes, state)
 	}
 	if followed := state.followedUp(state.refused); len(followed) > 0 {
-		c.sendTouchKeysToAddedOwners(namespace, followed, keyBytes, ttlSeconds, state.sent)
+		c.sendTouchKeysToAddedOwners(call, nil, namespace, followed, keyBytes, ttlSeconds, state.sent)
 	}
 	if state.rejected {
 		return keys, state.results, errors.Join(ErrServerTooOldBatch, state.lastErr)
@@ -333,7 +338,7 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 // end of that chunk, otherwise the chunk never left and sentEnd is resolved.
 // The positions from resolved to sentEnd are the failed chunk's; the ones
 // from sentEnd on were never sent, whatever the error says (issue #1602).
-func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte, ttlSeconds int64, get bool, replicaOnly bool) (entries []multiEntry, resolved, sentEnd int, err error) {
+func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte, ttlSeconds int64, get bool, replicaOnly bool, admit func() bool) (entries []multiEntry, resolved, sentEnd int, err error) {
 	entries = make([]multiEntry, len(keys))
 	// A touch that expires the keys is resent only if never sent (issue
 	// #901). A frame none of whose keys has this slot as primary (replicaOnly)
@@ -361,7 +366,7 @@ func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte,
 			if get {
 				chunkEntries, opErr = conn.multiGetAndTouchNS(namespace, keys[start:end], ttlSeconds)
 			} else {
-				chunkEntries, opErr = conn.multiTouchNS(namespace, keys[start:end], ttlSeconds)
+				chunkEntries, opErr = conn.multiTouchNS(namespace, keys[start:end], ttlSeconds, admit)
 			}
 			return opErr
 		})
@@ -444,6 +449,21 @@ func (s *multiTouchState) followedUp(refused []int) []int {
 	return out
 }
 
+// written returns the keys a primary touched or reported missing, or whose
+// reply was lost after the frame was written.
+func (s *multiTouchState) written(keys [][]byte) map[string]bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	written := make(map[string]bool, len(s.answeredBy)+len(s.lost))
+	for idx := range s.answeredBy {
+		written[string(keys[idx])] = true
+	}
+	for idx := range s.lost {
+		written[string(keys[idx])] = true
+	}
+	return written
+}
+
 // multiTouchPass runs one pass of the cluster routing of TouchMany and
 // GetManyAndTouch (with ttlSeconds == 0, to the primary legs only — the rest
 // follows in touchReplicasAfterPrimary, issue #934): every key still needing
@@ -466,7 +486,7 @@ func (s *multiTouchState) followedUp(refused []int) []int {
 // ring). state learns which of the two it was, and whether a primary was a
 // node that predates `y`.
 func (c *Client) multiTouchPass(
-	namespace []byte, keyBytes [][]byte, ttlSeconds int64, get bool,
+	call *writeCall, namespace []byte, keyBytes [][]byte, ttlSeconds int64, get bool,
 	retryIndices []int, state *multiTouchState,
 ) []int {
 	indices := retryIndices
@@ -516,7 +536,7 @@ func (c *Client) multiTouchPass(
 		}
 	}
 
-	runLeg := func(leg *touchLeg, retry *[]int, detached bool) {
+	runLeg := func(leg *touchLeg, retry *[]int, slot *backgroundSlot) {
 		groupKeys := make([][]byte, len(leg.indices))
 		for i, idx := range leg.indices {
 			groupKeys[i] = keyBytes[idx]
@@ -525,7 +545,7 @@ func (c *Client) multiTouchPass(
 		for _, isPrimary := range leg.isPrimary {
 			anyPrimary = anyPrimary || isPrimary
 		}
-		entries, resolved, sentEnd, err := c.multiTouchChunked(leg.name, namespace, groupKeys, ttlSeconds, leg.get, !anyPrimary)
+		entries, resolved, sentEnd, err := c.multiTouchChunked(leg.name, namespace, groupKeys, ttlSeconds, leg.get, !anyPrimary, nil)
 		// Issue #2332: a leg failed by the refresh that dropped this owner
 		// counts its unanswered replica keys (those of chunks never sent
 		// included) as refused.
@@ -538,15 +558,15 @@ func (c *Client) multiTouchPass(
 		// state.mu is released and the passes are over.
 		var refused []int
 		defer func() {
-			if detached && len(refused) > 0 && c.settledUnlessClosing(state.passesDone) {
+			if slot != nil && len(refused) > 0 && c.settledUnlessClosing(state.passesDone) {
 				if followed := state.followedUp(refused); len(followed) > 0 {
-					c.sendTouchKeysToAddedOwners(namespace, followed, keyBytes, ttlSeconds, state.sent)
+					c.sendTouchKeysToAddedOwners(call, slot, namespace, followed, keyBytes, ttlSeconds, state.sent)
 				}
 			}
 		}()
 		state.mu.Lock()
 		defer state.mu.Unlock()
-		if !detached {
+		if slot == nil {
 			defer func() { state.refused = append(state.refused, refused...) }()
 		}
 		// A touch that expires (ttlSeconds == 0) is not safe to resend once
@@ -613,11 +633,11 @@ func (c *Client) multiTouchPass(
 			}
 		}
 
-		if pureReplica && c.detachReplicaLeg(func() {
+		if pureReplica && c.detachReplicaLeg(call, func(slot *backgroundSlot) {
 			// A pure-replica leg holds no primary key, so it appends
 			// nothing to the retry list.
 			var none []int
-			runLeg(leg, &none, true)
+			runLeg(leg, &none, slot)
 		}) {
 			continue
 		}
@@ -625,7 +645,7 @@ func (c *Client) multiTouchPass(
 		wg.Add(1)
 		go func(leg *touchLeg) {
 			defer wg.Done()
-			runLeg(leg, &legRetry, false)
+			runLeg(leg, &legRetry, nil)
 		}(leg)
 	}
 	wg.Wait()
@@ -638,7 +658,7 @@ func (c *Client) multiTouchPass(
 // still drains them (the same Add-under-c.mu-with-a-closed-recheck ordering
 // multiSetPass and fanReplicas use, which guarantees every Add
 // happens-before Close()'s Wait), and capped by backgroundReplicaSem.
-func (c *Client) detachReplicaLeg(fn func()) bool {
+func (c *Client) detachReplicaLeg(call *writeCall, fn func(slot *backgroundSlot)) bool {
 	if !c.fireAndForgetReplicas {
 		return false
 	}
@@ -648,10 +668,13 @@ func (c *Client) detachReplicaLeg(fn func()) bool {
 		if !c.closed {
 			c.backgroundReplicaWG.Add(1)
 			c.mu.Unlock()
+			call.retain()
 			go func() {
 				defer c.backgroundReplicaWG.Done()
-				defer func() { <-c.backgroundReplicaSem }()
-				fn()
+				slot := &backgroundSlot{c: c}
+				defer slot.free()
+				defer call.release()
+				fn(slot)
 			}()
 			return true
 		}
@@ -689,7 +712,7 @@ func (c *Client) detachReplicaLeg(fn func()) bool {
 // its failure marked errRequestNotSent) gets no leg (issue #2138): nothing
 // was expired, and a resend once discovery has dropped the primary must
 // still find the value.
-func (c *Client) touchReplicasAfterPrimary(namespace []byte, keyBytes [][]byte, state *multiTouchState) {
+func (c *Client) touchReplicasAfterPrimary(call *writeCall, namespace []byte, keyBytes [][]byte, state *multiTouchState) {
 	type group struct {
 		name    string
 		awaited bool
@@ -711,12 +734,12 @@ func (c *Client) touchReplicasAfterPrimary(namespace []byte, keyBytes [][]byte, 
 	}
 	var wg sync.WaitGroup
 	for id, indices := range groups {
-		run := func() {
+		run := func(slot *backgroundSlot) {
 			groupKeys := make([][]byte, len(indices))
 			for i, idx := range indices {
 				groupKeys[i] = keyBytes[idx]
 			}
-			entries, resolved, _, err := c.multiTouchChunked(id.name, namespace, groupKeys, 0, false, true)
+			entries, resolved, _, err := c.multiTouchChunked(id.name, namespace, groupKeys, 0, false, true, nil)
 			left := err != nil && c.leftTheList(id.name, err)
 			var refused []int
 			for i, idx := range indices {
@@ -729,16 +752,16 @@ func (c *Client) touchReplicasAfterPrimary(namespace []byte, keyBytes [][]byte, 
 			}
 			// Issues #2308 and #2332, as for every replica leg.
 			if followed := state.followedUp(refused); len(followed) > 0 {
-				c.sendTouchKeysToAddedOwners(namespace, followed, keyBytes, 0, state.sent)
+				c.sendTouchKeysToAddedOwners(call, slot, namespace, followed, keyBytes, 0, state.sent)
 			}
 		}
-		if !id.awaited && c.detachReplicaLeg(run) {
+		if !id.awaited && c.detachReplicaLeg(call, run) {
 			continue
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			run()
+			run(nil)
 		}()
 	}
 	wg.Wait()
@@ -749,7 +772,7 @@ func (c *Client) touchReplicasAfterPrimary(namespace []byte, keyBytes [][]byte, 
 // refreshed list adds, in `y` frames per added owner. A key the owner does
 // not answer counts in Stats().ReplicaWriteFailures; a `W` it records goes
 // nowhere (one round).
-func (c *Client) sendTouchKeysToAddedOwners(namespace []byte, refused []int, keyBytes [][]byte, ttlSeconds int64, sent []*sentOwners) {
+func (c *Client) sendTouchKeysToAddedOwners(call *writeCall, slot *backgroundSlot, namespace []byte, refused []int, keyBytes [][]byte, ttlSeconds int64, sent []*sentOwners) {
 	c.maybeRefresh(true)
 	byOwner := make(map[string][][]byte)
 	for _, idx := range refused {
@@ -758,16 +781,27 @@ func (c *Client) sendTouchKeysToAddedOwners(namespace []byte, refused []int, key
 		}
 	}
 	var wg sync.WaitGroup
-	for name, groupKeys := range byOwner {
+	for name, ownerKeys := range byOwner {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			entries, resolved, _, _ := c.multiTouchChunked(name, namespace, groupKeys, ttlSeconds, false, true)
-			for i := range groupKeys {
-				if i >= resolved || entries[i].wrongNode {
-					c.stats.replicaWriteFailures.Add(1)
+			c.followUp(call, slot, namespace, ownerKeys, func(positions []int, admit func() bool) (notAdmitted []int) {
+				groupKeys := make([][]byte, len(positions))
+				for i, position := range positions {
+					groupKeys[i] = ownerKeys[position]
 				}
-			}
+				entries, resolved, _, err := c.multiTouchChunked(name, namespace, groupKeys, ttlSeconds, false, true, admit)
+				for i, position := range positions {
+					switch {
+					case i < resolved && !entries[i].wrongNode:
+					case i >= resolved && errors.Is(err, errNotAdmitted):
+						notAdmitted = append(notAdmitted, position)
+					default:
+						c.stats.replicaWriteFailures.Add(1)
+					}
+				}
+				return notAdmitted
+			})
 		}()
 	}
 	wg.Wait()
