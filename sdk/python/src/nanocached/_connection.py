@@ -133,6 +133,8 @@ _REQUEST_TIMEOUT = 30.0
 # unchanged.
 _ResponsePayload = bytes | tuple[bytes, int | None] | list[object] | None
 
+Admit = Callable[[], bool] | None
+
 
 # Echoed response tags: on a tagged-mode connection every request header carries the
 # client's tag as its last field, and the server echoes it in the
@@ -402,6 +404,10 @@ class _ServerRejectedError(NanocachedError):
     ServerTooOldError."""
 
 
+class _NotAdmittedError(NanocachedError):
+    pass
+
+
 class _RequestTimedOutError(ConnectionError):
     """The poison a request timeout (``_REQUEST_TIMEOUT``) fails the
     connection's requests with. Private: it reaches a sent request as the
@@ -549,13 +555,19 @@ class Connection:
             raise WrongNodeError()
         raise self._mismatch(marker)
 
-    async def touch(self, key: bytes, ttl_seconds: int | None, namespace: bytes = b"") -> bool:
+    async def touch(
+        self,
+        key: bytes,
+        ttl_seconds: int | None,
+        namespace: bytes = b"",
+        admit: Admit = None,
+    ) -> bool:
         """Sends one plain ``t`` request to *this* node only (issue #825)
         — cluster fan-out to every owner is the client's job, as for
         set(). Returns ``True`` if the key existed (``S``), ``False`` for
         a missing or expired key (``N``): a touch never creates one."""
         marker, _ = await self._request(
-            lambda tag: _encode_touch(key, ttl_seconds, False, tag, namespace)
+            lambda tag: _encode_touch(key, ttl_seconds, False, tag, namespace), admit
         )
         if marker == b"S":
             return True
@@ -586,17 +598,24 @@ class Connection:
             raise WrongNodeError()
         raise self._mismatch(marker)
 
-    async def set(self, key: bytes, value: bytes, ttl_seconds: int, namespace: bytes = b"") -> None:
+    async def set(
+        self,
+        key: bytes,
+        value: bytes,
+        ttl_seconds: int,
+        namespace: bytes = b"",
+        admit: Admit = None,
+    ) -> None:
         marker, _ = await self._request(
-            lambda tag: _encode_set(key, value, ttl_seconds, tag, namespace)
+            lambda tag: _encode_set(key, value, ttl_seconds, tag, namespace), admit
         )
         if marker == b"W":
             raise WrongNodeError()
         if marker != b"S":
             raise self._mismatch(marker)
 
-    async def delete(self, key: bytes, namespace: bytes = b"") -> bool:
-        marker, _ = await self._request(lambda tag: _encode_delete(key, tag, namespace))
+    async def delete(self, key: bytes, namespace: bytes = b"", admit: Admit = None) -> bool:
+        marker, _ = await self._request(lambda tag: _encode_delete(key, tag, namespace), admit)
         if marker == b"D":
             return True
         if marker == b"N":
@@ -698,6 +717,7 @@ class Connection:
         values: Sequence[bytes],
         ttl_seconds: int,
         namespace: bytes = b"",
+        admit: Admit = None,
     ) -> list[bool | _MultiWrongNode]:
         """Sends one ``o`` request storing every (key, value) pair in
         ``keys``/``values`` under one shared TTL (issues
@@ -706,7 +726,7 @@ class Connection:
         ``W`` — see multi_get(). Same entry-count desync check as
         multi_get() (issue #181)."""
         marker, entries = await self._request(
-            lambda tag: _encode_multi_set(keys, values, ttl_seconds, tag, namespace)
+            lambda tag: _encode_multi_set(keys, values, ttl_seconds, tag, namespace), admit
         )
         if marker == b"O":
             assert entries is not None
@@ -719,7 +739,11 @@ class Connection:
         raise self._mismatch(marker)
 
     async def multi_touch(
-        self, keys: Sequence[bytes], ttl_seconds: int | None, namespace: bytes = b""
+        self,
+        keys: Sequence[bytes],
+        ttl_seconds: int | None,
+        namespace: bytes = b"",
+        admit: Admit = None,
     ) -> list[bool | _MultiWrongNode]:
         """Sends one plain ``y`` request to *this* node only (issue #871)
         — cluster fan-out to every owner is the client's job, as for
@@ -729,7 +753,7 @@ class Connection:
         for that key's own ``W`` — see multi_get(). Same entry-count
         desync check as multi_get() (issue #181)."""
         marker, entries = await self._request(
-            lambda tag: _encode_multi_touch(keys, ttl_seconds, False, tag, namespace)
+            lambda tag: _encode_multi_touch(keys, ttl_seconds, False, tag, namespace), admit
         )
         if marker == b"Y":
             assert entries is not None
@@ -908,7 +932,7 @@ class Connection:
         return tag
 
     async def _request(
-        self, build: Callable[[int | None], bytes]
+        self, build: Callable[[int | None], bytes], admit: Admit = None
     ) -> tuple[bytes, _ResponsePayload]:
         """Sends ``build``'s request and returns its (marker, value)
         answer. Retryable-error status `R` (issue #125): when the answer
@@ -926,7 +950,7 @@ class Connection:
         reordering needed for request pipelining to stay correct."""
         attempt = 0
         while True:
-            future = await self._send(build)
+            future = await self._send(build, admit)
             marker, value = await future
             if marker != b"R":
                 return marker, value
@@ -938,7 +962,7 @@ class Connection:
             await asyncio.sleep(_RETRYABLE_RETRY_DELAYS[attempt - 1])
 
     async def _send(
-        self, build: Callable[[int | None], bytes]
+        self, build: Callable[[int | None], bytes], admit: Admit = None
     ) -> asyncio.Future[tuple[bytes, _ResponsePayload]]:
         """Enqueues one request frame and returns its pending future,
         unawaited — the raw "write one frame, get back a slot to await"
@@ -952,6 +976,8 @@ class Connection:
         async with self._write_lock:
             if self.closed:
                 raise ConnectionError("nanocached: connection is closed")
+            if admit is not None and not admit():
+                raise _NotAdmittedError("nanocached: a later write to the key came first")
             self._last_used = time.monotonic()
             # Echoed response tags: the tag is claimed in the same locked span that
             # enqueues the pending slot and writes the frame, so tag

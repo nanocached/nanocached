@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, TypeVar, cast
 
+from . import _connection
 from ._compression import (
     _MAX_MULTIGET_DECOMPRESSED_BYTES,
     DecompressionError,
@@ -50,7 +51,9 @@ from ._connection import (
     CAS_ABSENT,
     CAS_PRESENT,
     WRONG_NODE,
+    Admit,
     Connection,
+    _NotAdmittedError,
     _RequestTimedOutError,
     _ServerRejectedError,
 )
@@ -78,6 +81,7 @@ from ._identify import (
     connect_and_identify_proxy,
     split_host_port,
 )
+from ._write_order import TrackedWriteCall, WriteCall, WriteOrder
 
 _T = TypeVar("_T")
 # set_many()'s key type. Mapping is invariant in its keys, so a plain
@@ -124,9 +128,10 @@ class _MultiSetTracker:
     to the owners that have not acknowledged it yet. ``primary_unreachable``
     holds the indices whose primary leg's latest outcome was a
     connection failure rather than a `W`; ``primary_acknowledged`` the
-    indices whose primary stored them; ``last_cause`` the most recent
-    leg-level connection failure. Single-threaded (asyncio), so no
-    locking."""
+    indices whose primary stored them; ``primary_lost`` those whose
+    primary may have stored them although no answer said so;
+    ``last_cause`` the most recent leg-level connection failure.
+    Single-threaded (asyncio), so no locking."""
 
     __slots__ = (
         "acknowledged",
@@ -134,6 +139,7 @@ class _MultiSetTracker:
         "last_cause",
         "passes_done",
         "primary_acknowledged",
+        "primary_lost",
         "primary_unreachable",
         "replica_refused",
         "sent",
@@ -143,6 +149,7 @@ class _MultiSetTracker:
         self.acknowledged: dict[int, set[str]] = {}
         self.primary_unreachable: set[int] = set()
         self.primary_acknowledged: set[int] = set()
+        self.primary_lost: set[int] = set()
         self.last_cause: BaseException | None = None
         # Issue #2308: every owner each key was sent to (detached legs
         # included), and the keys an awaited replica leg answered `W`,
@@ -165,10 +172,15 @@ class _MultiSetTracker:
             return []
         return [idx for idx in refused if idx in self.primary_acknowledged]
 
+    def written(self, keys: list[bytes]) -> set[bytes]:
+        return {keys[idx] for idx in self.primary_acknowledged | self.primary_lost}
+
 
 # Per key of a batched write, the owners it was sent to (issue #2308). A
 # module-level alias: inside NanocachedClient ``set`` names the method.
 _SentByKey = dict[int, set[str]]
+
+_ReplicaOp = Callable[[Connection, Admit], Awaitable[object]]
 
 
 class _ReplicaFanout:
@@ -187,16 +199,18 @@ class _ReplicaFanout:
     included, or a detached leg would wait for ever.
     Single-threaded (asyncio), so no locking."""
 
-    __slots__ = ("key", "namespace", "op", "primary_ok", "refused", "sent", "settled")
+    __slots__ = ("call", "key", "namespace", "op", "primary_ok", "refused", "sent", "settled")
 
     def __init__(
         self,
         namespace: bytes,
         key: bytes,
-        op: Callable[[Connection], Awaitable[object]],
+        op: _ReplicaOp,
         sent: list[str],
+        call: WriteCall,
         primary_ok: bool | None = None,
     ) -> None:
+        self.call = call
         self.namespace = namespace
         self.key = key
         self.op = op
@@ -271,6 +285,9 @@ class _MultiTouchState:
         if self.cancelled:
             return []
         return [idx for idx in refused if idx in self.answered_by or idx in self.lost]
+
+    def written(self, keys: list[bytes]) -> set[bytes]:
+        return {keys[idx] for idx in self.answered_by.keys() | self.lost.keys()}
 
 
 @dataclass(frozen=True)
@@ -427,6 +444,7 @@ _KEEPALIVE_INTERVAL = 30.0
 # fallback. Mutable only so tests can shrink it, mirroring
 # _KEEPALIVE_INTERVAL.
 _MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES = 32
+_MAX_WAITING_FOLLOW_UPS = 32
 
 # Hedged reads (issue #64): an owner that has stopped answering is tried
 # last. A hedge "fires" when the timer elapses with no answer; every leg
@@ -761,6 +779,14 @@ def _rejected_by_server(error: BaseException) -> bool:
     return _caused_by(error, _ServerRejectedError)
 
 
+def _may_have_written(error: BaseException) -> bool:
+    return isinstance(error, ConnectionLostError) and not _rejected_by_server(error)
+
+
+def _failed_as_written(error: BaseException) -> bool:
+    return not isinstance(error, _SWALLOWABLE_ERRORS) or _may_have_written(error)
+
+
 def _resend_after_redial(error: BaseException) -> bool:
     """Whether a read that failed with ``error`` is resent once on a new
     connection to the same owner (issue #2185, as Go's, Rust's, Java's and
@@ -911,6 +937,7 @@ class NanocachedClient:
         # Any: replica writes and touch/set_many legs (whose results are
         # ignored) share this pool, and Task is invariant in its result.
         self._background_replica_writes: set[asyncio.Task[Any]] = set()
+        self._write_order = WriteOrder(self._background_replica_writes, _failed_as_written)
         self._read_repair: bool = False
         # Hedged reads (issue #64): None = off. See _read_hedged().
         self._read_hedge_after: float | None = None
@@ -1441,13 +1468,15 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         await self._before_operation()
         started = time.monotonic()
-        value = await self._with_wrong_node_retry(
+        value, primary = await self._with_wrong_node_retry(
             lambda: self._read(
                 namespace, key_bytes, lambda connection: connection.get(key_bytes, namespace)
             )
         )
         if value is None and self._read_repair and self._ring is not None:
-            value = await self._try_read_repair(namespace, key_bytes, time.monotonic() - started)
+            value = await self._try_read_repair(
+                namespace, key_bytes, primary, time.monotonic() - started
+            )
         if value is None or not self._compress:
             return value
         return decompress_value(value)
@@ -1477,27 +1506,34 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         await self._before_operation()
         started = time.monotonic()
-        raw = await self._with_wrong_node_retry(
+        raw, primary = await self._with_wrong_node_retry(
             lambda: self._read(
                 namespace, key_bytes, lambda connection: connection.get(key_bytes, namespace)
             )
         )
         if raw is None and self._read_repair and self._ring is not None:
-            raw = await self._try_read_repair(namespace, key_bytes, time.monotonic() - started)
+            raw = await self._try_read_repair(
+                namespace, key_bytes, primary, time.monotonic() - started
+            )
         if raw is None:
             return None
         token = content_digest(raw)
         return (decompress_value(raw) if self._compress else raw), token
 
     async def _try_read_repair(
-        self, namespace: bytes, key: bytes, primary_read_seconds: float = 0.0
+        self,
+        namespace: bytes,
+        key: bytes,
+        asked_first: str | None,
+        primary_read_seconds: float = 0.0,
     ) -> bytes | None:
         """read repair: probes the remaining owners of ``key`` —
-        every owner but the primary, which the normal read path already
-        probed and got a clean miss from (same as the Rust, Go, Java and
+        every owner but ``asked_first``, the node the read that missed
+        took for the primary (same as the Rust, Go, Java and
         .NET SDKs) — in rank order, for a value the normal read path
         already reported missing. The first owner that has it wins: its value is
-        returned, and — detached from the caller, which already has its
+        returned, and — unless that owner is the primary (a refresh during
+        the read promoted it), and detached from the caller, which already has its
         value — that same value repairs the true primary in the
         background, with TTL _READ_REPAIR_TTL (the original TTL can't be
         recovered from a GET, and TTL 0 would permanently resurrect
@@ -1527,7 +1563,9 @@ class NanocachedClient:
         def probe(connection: Connection) -> Awaitable[bytes | None]:
             return connection.get(key, namespace)
 
-        for name in names[1:]:
+        for name in names:
+            if name == asked_first:
+                continue
             try:
                 value = await self._read_from_owner(name, probe)
             except _SWALLOWABLE_ERRORS:
@@ -1535,7 +1573,7 @@ class NanocachedClient:
             if value is None:
                 continue
 
-            if names:
+            if name != names[0]:
                 primary = names[0]
 
                 wait = _read_repair_recheck_wait(primary_read_seconds)
@@ -1627,13 +1665,18 @@ class NanocachedClient:
         if self._compress:
             value_bytes = compress_value(value_bytes, self._compression_threshold)
         await self._before_operation()
-        await self._with_wrong_node_retry(
-            lambda: self._write(
-                namespace,
-                key_bytes,
-                lambda connection: connection.set(key_bytes, value_bytes, ttl_seconds, namespace),
+        with self._write_call(namespace, [key_bytes]) as call:
+            await self._with_wrong_node_retry(
+                lambda: self._write(
+                    namespace,
+                    key_bytes,
+                    lambda connection, admit: connection.set(
+                        key_bytes, value_bytes, ttl_seconds, namespace, admit
+                    ),
+                    call,
+                ),
+                call=call,
             )
-        )
 
     async def delete(self, key: str | bytes) -> bool:
         """Returns whether the key existed before this call.
@@ -1655,45 +1698,54 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         await self._before_operation()
 
-        def op(connection: Connection) -> Awaitable[bool]:
-            return connection.delete(key_bytes, namespace)
+        def op(connection: Connection, admit: Admit) -> Awaitable[bool]:
+            return connection.delete(key_bytes, namespace, admit)
 
-        try:
-            return await self._with_wrong_node_retry(
-                lambda: self._write(namespace, key_bytes, op, primary_first=True),
-            )
-        except (ConnectionError, OSError):
-            # The primary stayed unreachable through the retry (dead, but
-            # still listed until discovery's liveness timeout), so no
-            # replica was sent the delete, and a read falling back to one
-            # would return the deleted value. A delete is safe to apply at
-            # any time, so the other owners are sent it before the error
-            # is raised; the caller still gets the error, since whether
-            # the key existed is the primary's answer. The legs run
-            # concurrently and are awaited even with
-            # fire_and_forget_replicas, so a read after the error sees them.
-            # A `W` answer is not caught here and keeps its own path.
-            await self._send_to_other_owners_after_lost_primary(namespace, key_bytes, op)
-            raise
+        with self._write_call(namespace, [key_bytes]) as call:
+            try:
+                return await self._with_wrong_node_retry(
+                    lambda: self._write(namespace, key_bytes, op, call, primary_first=True),
+                    call=call,
+                )
+            except (ConnectionError, OSError):
+                # The primary stayed unreachable through the retry (dead, but
+                # still listed until discovery's liveness timeout), so no
+                # replica was sent the delete, and a read falling back to one
+                # would return the deleted value. A delete is safe to apply at
+                # any time, so the other owners are sent it before the error
+                # is raised; the caller still gets the error, since whether
+                # the key existed is the primary's answer. The legs run
+                # concurrently and are awaited even with
+                # fire_and_forget_replicas, so a read after the error sees them.
+                # A `W` answer is not caught here and keeps its own path.
+                await self._send_to_other_owners_after_lost_primary(namespace, key_bytes, op, call)
+                raise
 
     async def _send_to_other_owners_after_lost_primary(
         self,
         namespace: bytes,
         key: bytes,
-        op: Callable[[Connection], Awaitable[object]],
+        op: _ReplicaOp,
+        call: WriteCall,
     ) -> None:
         """The other owners' legs of a primary-first write (a delete, or a
         ``0``-TTL touch) whose primary leg finally failed with a connection
-        error: sent to every owner but the primary on the ring in force
-        now, concurrently, and awaited even with fire_and_forget_replicas,
+        error: sent to every owner on the ring in force now but the node
+        the last attempt was sent to, skipped by name (a refresh may have
+        dropped it, and the new primary is then an owner that must be sent
+        it too), concurrently, and awaited even with fire_and_forget_replicas,
         so a read after the caller's error sees them. A failed leg counts
         in stats().replica_write_failures. Nothing to do against a single
         node or a proxy."""
         if self._ring is None or self._closed:
             return
+        call.settle(True)
         owners = self._owner_names(namespace, key)
-        fan = _ReplicaFanout(namespace, key, op, owners, True)
-        tasks = self._dispatch_replica_writes(owners[1:], op, synchronous=True, fan=fan)
+        others = [name for name in owners if name != call.primary]
+        fan = _ReplicaFanout(namespace, key, op, owners, call, True)
+        if call.primary is not None:
+            fan.sent.add(call.primary)
+        tasks = self._dispatch_replica_writes(others, op, fan, synchronous=True)
         if tasks:
             for outcome in await asyncio.gather(*tasks, return_exceptions=True):
                 if isinstance(outcome, BaseException):
@@ -1742,21 +1794,24 @@ class NanocachedClient:
         _check_touch_ttl(ttl_seconds)
         await self._before_touch(ttl_seconds)
 
-        def op(connection: Connection) -> Awaitable[bool]:
-            return connection.touch(key_bytes, ttl_seconds, namespace)
+        def op(connection: Connection, admit: Admit) -> Awaitable[bool]:
+            return connection.touch(key_bytes, ttl_seconds, namespace, admit)
 
-        try:
-            return await self._with_wrong_node_retry(
-                lambda: self._write(namespace, key_bytes, op, primary_first=ttl_seconds == 0),
-                replay_safe=ttl_seconds != 0,
-            )
-        except (NanocachedError, ConnectionError, OSError) as error:
-            if _rejected_by_server(error):
-                raise ServerTooOldError() from error
-            await self._expire_other_owners_after_lost_primary(
-                namespace, key_bytes, ttl_seconds, error
-            )
-            raise
+        with self._write_call(namespace, [key_bytes], writes=ttl_seconds == 0) as call:
+            try:
+                return await self._with_wrong_node_retry(
+                    lambda: self._write(
+                        namespace, key_bytes, op, call, primary_first=ttl_seconds == 0
+                    ),
+                    replay_safe=ttl_seconds != 0,
+                )
+            except (NanocachedError, ConnectionError, OSError) as error:
+                if _rejected_by_server(error):
+                    raise ServerTooOldError() from error
+                await self._expire_other_owners_after_lost_primary(
+                    namespace, key_bytes, ttl_seconds, error, call
+                )
+                raise
 
     async def get_and_touch_bytes(self, key: str | bytes, ttl_seconds: int | None) -> bytes | None:
         """The raw companion to get_and_touch(): no UTF-8 decoding.
@@ -1798,32 +1853,41 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         _check_touch_ttl(ttl_seconds)
         await self._before_touch(ttl_seconds)
-        try:
-            value = await self._with_wrong_node_retry(
-                lambda: self._write(
-                    namespace,
-                    key_bytes,
-                    lambda connection: connection.get_and_touch(key_bytes, ttl_seconds, namespace),
-                    replica_op=lambda connection: connection.touch(
-                        key_bytes, ttl_seconds, namespace
+        with self._write_call(namespace, [key_bytes], writes=ttl_seconds == 0) as call:
+            try:
+                value = await self._with_wrong_node_retry(
+                    lambda: self._write(
+                        namespace,
+                        key_bytes,
+                        lambda connection, _admit: connection.get_and_touch(
+                            key_bytes, ttl_seconds, namespace
+                        ),
+                        replica_op=lambda connection, admit: connection.touch(
+                            key_bytes, ttl_seconds, namespace, admit
+                        ),
+                        primary_first=ttl_seconds == 0,
+                        call=call,
                     ),
-                    primary_first=ttl_seconds == 0,
-                ),
-                replay_safe=ttl_seconds != 0,
-            )
-        except (NanocachedError, ConnectionError, OSError) as error:
-            if _rejected_by_server(error):
-                raise ServerTooOldError() from error
-            await self._expire_other_owners_after_lost_primary(
-                namespace, key_bytes, ttl_seconds, error
-            )
-            raise
+                    replay_safe=ttl_seconds != 0,
+                )
+            except (NanocachedError, ConnectionError, OSError) as error:
+                if _rejected_by_server(error):
+                    raise ServerTooOldError() from error
+                await self._expire_other_owners_after_lost_primary(
+                    namespace, key_bytes, ttl_seconds, error, call
+                )
+                raise
         if value is None or not self._compress:
             return value
         return decompress_value(value)
 
     async def _expire_other_owners_after_lost_primary(
-        self, namespace: bytes, key: bytes, ttl_seconds: int | None, error: BaseException
+        self,
+        namespace: bytes,
+        key: bytes,
+        ttl_seconds: int | None,
+        error: BaseException,
+        call: WriteCall,
     ) -> None:
         """A ``0``-TTL touch sends the other owners theirs only once the
         primary has answered (issue #934). When the primary's reply is
@@ -1843,10 +1907,10 @@ class NanocachedClient:
         if ttl_seconds != 0 or not isinstance(error, ConnectionLostError):
             return
 
-        def op(connection: Connection) -> Awaitable[bool]:
-            return connection.touch(key, 0, namespace)
+        def op(connection: Connection, admit: Admit) -> Awaitable[bool]:
+            return connection.touch(key, 0, namespace, admit)
 
-        await self._send_to_other_owners_after_lost_primary(namespace, key, op)
+        await self._send_to_other_owners_after_lost_primary(namespace, key, op, call)
 
     # ── Batched get and set (issues #128/#150/#151) ────────────────────
     #
@@ -2205,7 +2269,9 @@ class NanocachedClient:
         _read() takes — is sent to its *next* owner in rank order (once
         _multi_get_chunked's one resend to the same owner has failed too), the
         same walk _read() does for one key, until an owner answers or
-        the key has run out of owners. On a chunked group only the keys
+        the key has run out of owners. The owners that failed are
+        remembered by name, not by rank: a refresh during the pass can
+        change a key's owners. On a chunked group only the keys
         from the failing chunk onward move on (issue #411 / #485; the
         hits earlier chunks returned are kept).
 
@@ -2215,35 +2281,37 @@ class NanocachedClient:
         all (an empty ring view) count as ``W``: a refresh may populate
         it."""
         pending = list(retry_indices) if retry_indices is not None else list(range(len(originals)))
-        rank: dict[int, int] = dict.fromkeys(pending, 0)
+        failed: dict[int, set[str]] = {}
         wrong_node: list[int] = []
         unreachable: list[int] = []
         last_error: BaseException | None = None
 
         async def run_group(
             owner: str, group_indices: list[int]
-        ) -> tuple[list[int], list[bytes | object | None], BaseException | None, int]:
+        ) -> tuple[str, list[int], list[bytes | object | None], BaseException | None, int]:
             group_keys = [key_bytes_list[idx] for idx in group_indices]
             entries, error, failed_at = await self._multi_get_chunked(
                 lambda: self._member_connection(owner), namespace, group_keys, resend=True
             )
-            return group_indices, entries, error, failed_at
+            return owner, group_indices, entries, error, failed_at
 
         while pending:
             groups: dict[str, list[int]] = {}
             for idx in pending:
                 owners = self._owner_names(namespace, key_bytes_list[idx])
+                tried = failed.get(idx, ())
+                owner = next((name for name in owners if name not in tried), None)
                 if not owners:
                     wrong_node.append(idx)
-                elif rank[idx] >= len(owners):
+                elif owner is None:
                     unreachable.append(idx)
                 else:
-                    groups.setdefault(owners[rank[idx]], []).append(idx)
+                    groups.setdefault(owner, []).append(idx)
             pending = []
             results = await asyncio.gather(
                 *(run_group(owner, idxs) for owner, idxs in groups.items())
             )
-            for group_indices, entries, error, failed_at in results:
+            for owner, group_indices, entries, error, failed_at in results:
                 resolved = len(group_indices) if error is None else failed_at
                 for idx, entry in zip(group_indices[:resolved], entries[:resolved], strict=False):
                     if entry is WRONG_NODE:
@@ -2255,7 +2323,7 @@ class NanocachedClient:
                 if error is not None:
                     last_error = error
                     for idx in group_indices[resolved:]:
-                        rank[idx] += 1
+                        failed.setdefault(idx, set()).add(owner)
                         pending.append(idx)
         return wrong_node, unreachable, last_error
 
@@ -2334,7 +2402,7 @@ class NanocachedClient:
         await self._before_operation()
 
         if self._ring is None:
-            entries, error, failed_at = await self._multi_set_chunked(
+            entries, error, failed_at, _sent_end = await self._multi_set_chunked(
                 self._single_connection, namespace, key_bytes_list, value_bytes_list, ttl_seconds
             )
             if error is not None:
@@ -2371,24 +2439,36 @@ class NanocachedClient:
         # concurrent write. get_many keeps its completed chunks the same
         # way.
         tracker = _MultiSetTracker()
-        try:
-            await self._set_many_passes(
-                namespace, key_bytes_list, value_bytes_list, ttl_seconds, originals, tracker
-            )
-        except asyncio.CancelledError:
-            tracker.cancelled = True
-            tracker.passes_done.set()
-            raise
-        except BaseException:
+        with self._write_call(namespace, key_bytes_list) as call:
+            try:
+                await self._set_many_passes(
+                    namespace,
+                    key_bytes_list,
+                    value_bytes_list,
+                    ttl_seconds,
+                    originals,
+                    tracker,
+                    call,
+                )
+            except asyncio.CancelledError:
+                tracker.cancelled = True
+                tracker.passes_done.set()
+                raise
+            except BaseException as error:
+                if isinstance(error, _SWALLOWABLE_ERRORS):
+                    call.settle_keys(tracker.written, key_bytes_list)
+                else:
+                    call.settle(True)
+                tracker.passes_done.set()
+                await self._follow_up_set_many(
+                    namespace, key_bytes_list, value_bytes_list, ttl_seconds, tracker, call
+                )
+                raise
+            call.settle_keys(tracker.written, key_bytes_list)
             tracker.passes_done.set()
             await self._follow_up_set_many(
-                namespace, key_bytes_list, value_bytes_list, ttl_seconds, tracker
+                namespace, key_bytes_list, value_bytes_list, ttl_seconds, tracker, call
             )
-            raise
-        tracker.passes_done.set()
-        await self._follow_up_set_many(
-            namespace, key_bytes_list, value_bytes_list, ttl_seconds, tracker
-        )
 
     async def _follow_up_set_many(
         self,
@@ -2397,6 +2477,7 @@ class NanocachedClient:
         value_bytes_list: list[bytes],
         ttl_seconds: int,
         tracker: _MultiSetTracker,
+        call: WriteCall,
     ) -> None:
         """Issue #2308: once both passes are over, the keys an awaited
         replica leg refused go to the owners the refreshed list adds,
@@ -2410,6 +2491,7 @@ class NanocachedClient:
                 value_bytes_list,
                 ttl_seconds,
                 tracker.sent,
+                call,
             )
 
     async def _set_many_passes(
@@ -2420,17 +2502,18 @@ class NanocachedClient:
         ttl_seconds: int,
         originals: list[str | bytes],
         tracker: _MultiSetTracker,
+        call: WriteCall,
     ) -> None:
         """The two passes of a cluster set_many and the error for what is
         still unresolved after them."""
         retry = await self._multi_set_pass(
-            namespace, key_bytes_list, value_bytes_list, ttl_seconds, None, tracker
+            namespace, key_bytes_list, value_bytes_list, ttl_seconds, None, tracker, call
         )
         if not retry:
             return
         await self._maybe_refresh(force=True)
         retry = await self._multi_set_pass(
-            namespace, key_bytes_list, value_bytes_list, ttl_seconds, retry, tracker
+            namespace, key_bytes_list, value_bytes_list, ttl_seconds, retry, tracker, call
         )
         if not retry:
             return
@@ -2462,7 +2545,8 @@ class NanocachedClient:
         keys: list[bytes],
         values: list[bytes],
         ttl_seconds: int,
-    ) -> tuple[list[bool | object], BaseException | None, int]:
+        admit: Admit = None,
+    ) -> tuple[list[bool | object], BaseException | None, int, int]:
         """_multi_get_chunked's write-side twin: one or more ``o``
         sub-frames against ``connection_getter`` for keys/values (already
         grouped to one owner, or the single/proxy target), split into
@@ -2478,7 +2562,8 @@ class NanocachedClient:
         failed_at (a chunk that actually completed), and the untouched
         default False for every idx >= failed_at, so a caller can tell
         an entry a completed chunk genuinely reported apart from one
-        never attempted, without needing failed_at at all."""
+        never attempted, without needing failed_at at all. The fourth
+        element, ``sent_end``, is _multi_touch_chunked's."""
         entries: list[bool | object] = [False] * len(keys)
         bounds = _batch_chunk_bounds(
             namespace, [len(key) for key in keys], [len(value) for value in values], True
@@ -2487,12 +2572,17 @@ class NanocachedClient:
             try:
                 connection = await connection_getter()
                 chunk_entries = await connection.multi_set(
-                    keys[start:end], values[start:end], ttl_seconds, namespace
+                    keys[start:end], values[start:end], ttl_seconds, namespace, admit
                 )
             except _SWALLOWABLE_ERRORS as error:
-                return entries, error, start
+                return (
+                    entries,
+                    error,
+                    start,
+                    end if isinstance(error, ConnectionLostError) else start,
+                )
             entries[start:end] = chunk_entries
-        return entries, None, len(keys)
+        return entries, None, len(keys), len(keys)
 
     async def _multi_set_pass(
         self,
@@ -2502,6 +2592,7 @@ class NanocachedClient:
         ttl_seconds: int,
         retry_indices: list[int] | None,
         tracker: _MultiSetTracker,
+        call: WriteCall,
     ) -> list[int]:
         """Runs one pass of set_many's cluster routing: for every key
         still needing resolution (every key, when retry_indices is None,
@@ -2574,7 +2665,7 @@ class NanocachedClient:
             # SDKs' leg-runners). `error` itself carries no further
             # per-key information beyond what `entries` already exposes,
             # so it's intentionally not consulted below.
-            entries, error, _failed_at = await self._multi_set_chunked(
+            entries, error, _failed_at, sent_end = await self._multi_set_chunked(
                 lambda: self._member_connection(name),
                 namespace,
                 group_keys,
@@ -2586,7 +2677,10 @@ class NanocachedClient:
             leg_retry: list[int] = []
             refused: list[int] = []
             departed = await self._left_the_list(name, error)
-            for idx, primary, entry in zip(leg_indices, is_primary, entries, strict=False):
+            lost = error is not None and _may_have_written(error)
+            for pos, (idx, primary, entry) in enumerate(
+                zip(leg_indices, is_primary, entries, strict=False)
+            ):
                 if entry is True:
                     acknowledged.setdefault(idx, set()).add(name)
                     if primary:
@@ -2609,6 +2703,8 @@ class NanocachedClient:
                         tracker.primary_unreachable.discard(idx)
                     else:
                         tracker.primary_unreachable.add(idx)
+                        if lost and pos < sent_end:
+                            tracker.primary_lost.add(idx)
                     leg_retry.append(idx)
             # Issue #2308: an awaited leg leaves its refused keys for
             # _set_many to follow up after both passes (a key whose primary
@@ -2625,6 +2721,8 @@ class NanocachedClient:
                         value_bytes_list,
                         ttl_seconds,
                         tracker.sent,
+                        call,
+                        asyncio.current_task(),
                     )
             else:
                 tracker.replica_refused.extend(refused)
@@ -2640,8 +2738,8 @@ class NanocachedClient:
                 and len(self._background_replica_writes) < _MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES
             ):
                 task = asyncio.ensure_future(run_leg(name, leg_indices, is_primary, True))
-                self._background_replica_writes.add(task)
-                task.add_done_callback(self._background_replica_writes.discard)
+                assert isinstance(call, TrackedWriteCall)
+                call.detach(task)
                 continue
             synchronous_legs.append(run_leg(name, leg_indices, is_primary, False))
 
@@ -2865,81 +2963,91 @@ class NanocachedClient:
             return collect(dict(enumerate(entries)))
 
         state = _MultiTouchState()
-        # A detached leg's follow-up waits for passes_done (issue #2308):
-        # set on every way out, cancellation included, so none waits for
-        # ever.
-        try:
-            retry = await self._multi_touch_pass(
-                namespace, key_bytes_list, ttl_seconds, get, None, state
-            )
-            if retry and state.rejected:
-                # An `En` is a final answer from that node: a refresh and a
-                # second pass would only ask it again, so fail now.
+        with self._write_call(namespace, key_bytes_list, writes=ttl_seconds == 0) as call:
+            # A detached leg's follow-up waits for passes_done (issue #2308):
+            # set on every way out, cancellation included, so none waits for
+            # ever.
+            try:
+                retry = await self._multi_touch_pass(
+                    namespace, key_bytes_list, ttl_seconds, get, None, state, call
+                )
+                if retry and state.rejected:
+                    # An `En` is a final answer from that node: a refresh and a
+                    # second pass would only ask it again, so fail now.
+                    call.settle_keys(state.written, key_bytes_list)
+                    state.passes_done.set()
+                    if ttl_seconds == 0:
+                        await self._multi_touch_replica_fan_out(
+                            namespace, key_bytes_list, state, call
+                        )
+                    await self._send_touch_keys_to_added_owners(
+                        namespace,
+                        state.followed_up(state.replica_refused),
+                        key_bytes_list,
+                        ttl_seconds,
+                        state.sent,
+                        call,
+                    )
+                    raise self._too_old("y", get, collect, state)
+                if retry:
+                    # One bounded refresh-and-retry over everything a primary left
+                    # unresolved: a `W` is stale routing the refresh fixes, a
+                    # primary that could not be reached gets a fresh view of who
+                    # the owners are. A touch is idempotent, so the keys go to
+                    # every owner of the fresh ring again.
+                    await self._maybe_refresh(force=True)
+                    retry = await self._multi_touch_pass(
+                        namespace, key_bytes_list, ttl_seconds, get, retry, state, call
+                    )
+                call.settle_keys(state.written, key_bytes_list)
                 state.passes_done.set()
                 if ttl_seconds == 0:
-                    await self._multi_touch_replica_fan_out(namespace, key_bytes_list, state)
+                    # Issue #934: the passes sent the primaries alone; the other
+                    # owners get one plain frame for what a primary answered.
+                    await self._multi_touch_replica_fan_out(namespace, key_bytes_list, state, call)
+                # Issue #2308: what an awaited replica leg refused, after the passes.
                 await self._send_touch_keys_to_added_owners(
                     namespace,
                     state.followed_up(state.replica_refused),
                     key_bytes_list,
                     ttl_seconds,
                     state.sent,
+                    call,
                 )
-                raise self._too_old("y", get, collect, state)
-            if retry:
-                # One bounded refresh-and-retry over everything a primary left
-                # unresolved: a `W` is stale routing the refresh fixes, a
-                # primary that could not be reached gets a fresh view of who
-                # the owners are. A touch is idempotent, so the keys go to
-                # every owner of the fresh ring again.
-                await self._maybe_refresh(force=True)
-                retry = await self._multi_touch_pass(
-                    namespace, key_bytes_list, ttl_seconds, get, retry, state
-                )
-            state.passes_done.set()
-            if ttl_seconds == 0:
-                # Issue #934: the passes sent the primaries alone; the other
-                # owners get one plain frame for what a primary answered.
-                await self._multi_touch_replica_fan_out(namespace, key_bytes_list, state)
-            # Issue #2308: what an awaited replica leg refused, after the passes.
-            await self._send_touch_keys_to_added_owners(
-                namespace,
-                state.followed_up(state.replica_refused),
-                key_bytes_list,
-                ttl_seconds,
-                state.sent,
-            )
-            if not retry and not state.lost:
-                return collect(state.results)
-            if state.rejected:
-                raise self._too_old("y", get, collect, state)
-            if not state.lost and any(idx in state.wrong_node for idx in retry):
-                if get:
-                    raise PartialWrongNodeError(collect(state.results))
-                raise WrongNodeError()
-            # No primary answered `W` for these keys: each one's primary was
-            # unreachable on both passes, or (``ttl_seconds == 0``) lost its
-            # connection after the frame was written and was not resent. That
-            # is a connection loss and is reported as one, as get_many() does.
-            # A lost key's own failure is reported, never a later not-sent one
-            # (a dial that failed in the retry pass): only it says the request
-            # may have been applied, which is what the caller must know before
-            # retrying a ``ttl_seconds == 0`` touch.
-            cause = state.lost_cause if state.lost else state.last_cause
-            if cause is None:
-                cause = ConnectionError("nanocached: no owner is reachable for these keys")
-            if get and state.results:
-                raise PartialConnectionLostError(
-                    collect(state.results),
-                    f"nanocached: get_many_and_touch could not reach the primary of "
-                    f"{len(retry) + len(state.lost)} of {len(key_bytes_list)} keys: {cause}",
-                ) from cause
-            raise cause
-        except asyncio.CancelledError:
-            state.cancelled = True
-            raise
-        finally:
-            state.passes_done.set()
+                if not retry and not state.lost:
+                    return collect(state.results)
+                if state.rejected:
+                    raise self._too_old("y", get, collect, state)
+                if not state.lost and any(idx in state.wrong_node for idx in retry):
+                    if get:
+                        raise PartialWrongNodeError(collect(state.results))
+                    raise WrongNodeError()
+                # No primary answered `W` for these keys: each one's primary was
+                # unreachable on both passes, or (``ttl_seconds == 0``) lost its
+                # connection after the frame was written and was not resent. That
+                # is a connection loss and is reported as one, as get_many() does.
+                # A lost key's own failure is reported, never a later not-sent one
+                # (a dial that failed in the retry pass): only it says the request
+                # may have been applied, which is what the caller must know before
+                # retrying a ``ttl_seconds == 0`` touch.
+                cause = state.lost_cause if state.lost else state.last_cause
+                if cause is None:
+                    cause = ConnectionError("nanocached: no owner is reachable for these keys")
+                if get and state.results:
+                    raise PartialConnectionLostError(
+                        collect(state.results),
+                        f"nanocached: get_many_and_touch could not reach the primary of "
+                        f"{len(retry) + len(state.lost)} of {len(key_bytes_list)} keys: {cause}",
+                    ) from cause
+                raise cause
+            except asyncio.CancelledError:
+                state.cancelled = True
+                raise
+            except _SWALLOWABLE_ERRORS:
+                call.settle_keys(state.written, key_bytes_list)
+                raise
+            finally:
+                state.passes_done.set()
 
     @staticmethod
     def _too_old(
@@ -2967,6 +3075,7 @@ class NanocachedClient:
         keys: list[bytes],
         ttl_seconds: int | None,
         get: bool,
+        admit: Admit = None,
     ) -> tuple[list[object], BaseException | None, int, int]:
         """_multi_get_chunked's twin for ``y``: one or more sub-frames
         against ``connection_getter`` for ``keys`` (already grouped to one
@@ -2997,7 +3106,9 @@ class NanocachedClient:
                         chunk, ttl_seconds, namespace
                     )
                 else:
-                    chunk_entries = await connection.multi_touch(chunk, ttl_seconds, namespace)
+                    chunk_entries = await connection.multi_touch(
+                        chunk, ttl_seconds, namespace, admit
+                    )
             except _SWALLOWABLE_ERRORS as error:
                 return (
                     entries,
@@ -3016,6 +3127,7 @@ class NanocachedClient:
         get: bool,
         retry_indices: list[int] | None,
         state: _MultiTouchState,
+        call: WriteCall,
     ) -> list[int]:
         """Runs one pass of the cluster routing of touch_many and
         get_many_and_touch: every key still needing resolution (every key
@@ -3124,6 +3236,8 @@ class NanocachedClient:
                         key_bytes_list,
                         ttl_seconds,
                         state.sent,
+                        call,
+                        asyncio.current_task(),
                     )
             else:
                 state.replica_refused.extend(refused)
@@ -3138,8 +3252,8 @@ class NanocachedClient:
                 and len(self._background_replica_writes) < _MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES
             ):
                 task = asyncio.ensure_future(run_leg(name, get_form, leg_indices, is_primary, True))
-                self._background_replica_writes.add(task)
-                task.add_done_callback(self._background_replica_writes.discard)
+                assert isinstance(call, TrackedWriteCall)
+                call.detach(task)
                 continue
             synchronous_legs.append(run_leg(name, get_form, leg_indices, is_primary, False))
 
@@ -3148,7 +3262,11 @@ class NanocachedClient:
         return retry
 
     async def _multi_touch_replica_fan_out(
-        self, namespace: bytes, key_bytes_list: list[bytes], state: _MultiTouchState
+        self,
+        namespace: bytes,
+        key_bytes_list: list[bytes],
+        state: _MultiTouchState,
+        call: WriteCall,
     ) -> None:
         """The second half of a ``ttl_seconds == 0`` batch touch (issue
         #934): one plain ``y ... 0`` per other owner, on the ring in force
@@ -3213,7 +3331,13 @@ class NanocachedClient:
             # Issues #2308 and #2332, as in _multi_touch_pass().
             if detached:
                 await self._send_touch_keys_to_added_owners(
-                    namespace, state.followed_up(refused), key_bytes_list, 0, state.sent
+                    namespace,
+                    state.followed_up(refused),
+                    key_bytes_list,
+                    0,
+                    state.sent,
+                    call,
+                    asyncio.current_task(),
                 )
             else:
                 state.replica_refused.extend(refused)
@@ -3227,8 +3351,8 @@ class NanocachedClient:
                 and len(self._background_replica_writes) < _MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES
             ):
                 task = asyncio.ensure_future(run_leg(name, leg_indices, True))
-                self._background_replica_writes.add(task)
-                task.add_done_callback(self._background_replica_writes.discard)
+                assert isinstance(call, TrackedWriteCall)
+                call.detach(task)
                 continue
             synchronous_legs.append(run_leg(name, leg_indices, False))
         for outcome in await asyncio.gather(*synchronous_legs, return_exceptions=True):
@@ -3289,11 +3413,16 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         _check_delta(delta)
         await self._before_operation_on_fresh_list()
-        return await self._with_wrong_node_retry(
-            lambda: self._incr_write(namespace, key_bytes, delta), replay_safe=False
-        )
+        with self._write_call(namespace, [key_bytes]) as call:
+            value = await self._with_wrong_node_retry(
+                lambda: self._incr_write(namespace, key_bytes, delta, call), replay_safe=False
+            )
+            call.settle(value is not None)
+            return value
 
-    async def _incr_write(self, namespace: bytes, key: bytes, delta: int) -> int | None:
+    async def _incr_write(
+        self, namespace: bytes, key: bytes, delta: int, call: WriteCall
+    ) -> int | None:
         """Sends ``i`` to the primary owner only, then — only once that
         succeeds with a real value — forwards its literal result to the
         remaining owners as an ordinary set() (issue #129): replaying the
@@ -3323,10 +3452,11 @@ class NanocachedClient:
         outcome = await connection.incr(key, delta, namespace)
         if outcome is None:
             return None
+        call.settle(True)
         value_bytes, ttl_seconds = outcome
         if replicas:
             await self._replicate_incr_result(
-                replicas, namespace, key, value_bytes, ttl_seconds or 0, primary=primary
+                replicas, namespace, key, value_bytes, ttl_seconds or 0, call, primary=primary
             )
         return int(value_bytes)
 
@@ -3337,6 +3467,7 @@ class NanocachedClient:
         key: bytes,
         value: bytes,
         ttl_seconds: int,
+        call: WriteCall,
         *,
         primary: str,
     ) -> None:
@@ -3355,11 +3486,11 @@ class NanocachedClient:
         raised; the caller's already-successful incr() must not be
         reported as failed because of it."""
 
-        def op(connection: Connection) -> Awaitable[object]:
-            return connection.set(key, value, ttl_seconds, namespace)
+        def op(connection: Connection, admit: Admit) -> Awaitable[object]:
+            return connection.set(key, value, ttl_seconds, namespace, admit)
 
-        fan = _ReplicaFanout(namespace, key, op, [primary, *names], True)
-        tasks = self._dispatch_replica_writes(names, op, fan=fan)
+        fan = _ReplicaFanout(namespace, key, op, [primary, *names], call, True)
+        tasks = self._dispatch_replica_writes(names, op, fan)
         for outcome in await asyncio.gather(*tasks, return_exceptions=True):
             if isinstance(outcome, BaseException):
                 _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
@@ -3457,13 +3588,24 @@ class NanocachedClient:
         if self._compress:
             value_bytes = compress_value(value_bytes, self._compression_threshold)
         await self._before_operation_on_fresh_list()
-        return await self._with_wrong_node_retry(
-            lambda: self._cas_set_write(namespace, key_bytes, value_bytes, cond, ttl_seconds),
-            replay_safe=False,
-        )
+        with self._write_call(namespace, [key_bytes]) as call:
+            stored = await self._with_wrong_node_retry(
+                lambda: self._cas_set_write(
+                    namespace, key_bytes, value_bytes, cond, ttl_seconds, call
+                ),
+                replay_safe=False,
+            )
+            call.settle(stored)
+            return stored
 
     async def _cas_set_write(
-        self, namespace: bytes, key: bytes, value: bytes, cond: bytes, ttl_seconds: int
+        self,
+        namespace: bytes,
+        key: bytes,
+        value: bytes,
+        cond: bytes,
+        ttl_seconds: int,
+        call: WriteCall,
     ) -> bool:
         """Sends ``k`` to the primary owner only, then — only on success —
         forwards its literal new value to the remaining owners as an
@@ -3485,9 +3627,10 @@ class NanocachedClient:
         stored = await connection.cas_set(key, value, cond, ttl_seconds, namespace)
         if not stored:
             return False
+        call.settle(True)
         if replicas:
             await self._replicate_cas_set_result(
-                replicas, namespace, key, value, ttl_seconds, primary=primary
+                replicas, namespace, key, value, ttl_seconds, call, primary=primary
             )
         return True
 
@@ -3498,17 +3641,18 @@ class NanocachedClient:
         key: bytes,
         value: bytes,
         ttl_seconds: int,
+        call: WriteCall,
         *,
         primary: str,
     ) -> None:
         """See _replicate_incr_result() — identical fan-out machinery,
         just forwarding ``k``'s literal result instead of ``i``'s."""
 
-        def op(connection: Connection) -> Awaitable[object]:
-            return connection.set(key, value, ttl_seconds, namespace)
+        def op(connection: Connection, admit: Admit) -> Awaitable[object]:
+            return connection.set(key, value, ttl_seconds, namespace, admit)
 
-        fan = _ReplicaFanout(namespace, key, op, [primary, *names], True)
-        tasks = self._dispatch_replica_writes(names, op, fan=fan)
+        fan = _ReplicaFanout(namespace, key, op, [primary, *names], call, True)
+        tasks = self._dispatch_replica_writes(names, op, fan)
         for outcome in await asyncio.gather(*tasks, return_exceptions=True):
             if isinstance(outcome, BaseException):
                 _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
@@ -3522,11 +3666,16 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         cond = _check_token(token)
         await self._before_operation_on_fresh_list()
-        return await self._with_wrong_node_retry(
-            lambda: self._cas_delete_write(namespace, key_bytes, cond), replay_safe=False
-        )
+        with self._write_call(namespace, [key_bytes]) as call:
+            deleted = await self._with_wrong_node_retry(
+                lambda: self._cas_delete_write(namespace, key_bytes, cond, call), replay_safe=False
+            )
+            call.settle(deleted)
+            return deleted
 
-    async def _cas_delete_write(self, namespace: bytes, key: bytes, cond: bytes) -> bool:
+    async def _cas_delete_write(
+        self, namespace: bytes, key: bytes, cond: bytes, call: WriteCall
+    ) -> bool:
         """Sends ``x`` to the primary owner only, then — only on success —
         forwards a plain delete() to the remaining owners (issue #141) —
         see _cas_set_write()."""
@@ -3543,21 +3692,22 @@ class NanocachedClient:
         deleted = await connection.cas_delete(key, cond, namespace)
         if not deleted:
             return False
+        call.settle(True)
         if replicas:
-            await self._replicate_cas_delete_result(replicas, namespace, key, primary=primary)
+            await self._replicate_cas_delete_result(replicas, namespace, key, call, primary=primary)
         return True
 
     async def _replicate_cas_delete_result(
-        self, names: list[str], namespace: bytes, key: bytes, *, primary: str
+        self, names: list[str], namespace: bytes, key: bytes, call: WriteCall, *, primary: str
     ) -> None:
         """See _replicate_incr_result() — identical fan-out machinery,
         forwarding an ordinary delete() instead of a set()."""
 
-        def op(connection: Connection) -> Awaitable[object]:
-            return connection.delete(key, namespace)
+        def op(connection: Connection, admit: Admit) -> Awaitable[object]:
+            return connection.delete(key, namespace, admit)
 
-        fan = _ReplicaFanout(namespace, key, op, [primary, *names], True)
-        tasks = self._dispatch_replica_writes(names, op, fan=fan)
+        fan = _ReplicaFanout(namespace, key, op, [primary, *names], call, True)
+        tasks = self._dispatch_replica_writes(names, op, fan)
         for outcome in await asyncio.gather(*tasks, return_exceptions=True):
             if isinstance(outcome, BaseException):
                 _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
@@ -3570,7 +3720,11 @@ class NanocachedClient:
         AlreadyClosedError after close(), like get/set/delete. See
         _fan_out_clear() for the fan-out and failure semantics."""
         await self._before_operation_on_fresh_list()
-        await self._fan_out_clear(lambda connection: connection.clear_all())
+        call = self._write_order.begin_clear(None)
+        try:
+            await self._fan_out_clear(lambda connection: connection.clear_all())
+        finally:
+            call.end()
 
     async def _clear(self, namespace: bytes) -> None:
         """The namespace-carrying implementation behind Namespace.clear()
@@ -3581,7 +3735,11 @@ class NanocachedClient:
         #106 spec."""
         _check_namespace(namespace)
         await self._before_operation_on_fresh_list()
-        await self._fan_out_clear(lambda connection: connection.clear(namespace))
+        call = self._write_order.begin_clear(namespace)
+        try:
+            await self._fan_out_clear(lambda connection: connection.clear(namespace))
+        finally:
+            call.end()
 
     async def _fan_out_clear(self, op: Callable[[Connection], Awaitable[object]]) -> None:
         """Shared by clear_all() and _clear() (issue #106): a clear isn't
@@ -3743,6 +3901,7 @@ class NanocachedClient:
         # whole event loop (every other coroutine in the process, the
         # request-timeout timers, the read loops), not just close().
         await _drain_tasks(self._background_replica_writes)
+        await _drain_tasks(self._write_order.waiting)
         await _drain_tasks(self._hedged_reads)
 
         await self._teardown()
@@ -3784,6 +3943,13 @@ class NanocachedClient:
         if self._refresh_is_due() and (self._refresh_task is None or self._refresh_task.done()):
             self._start_refresh()
 
+    def _write_call(
+        self, namespace: bytes, keys: Sequence[bytes], *, writes: bool = True
+    ) -> WriteCall:
+        if self._fire_and_forget_replicas:
+            return self._write_order.begin(namespace, keys, writes)
+        return WriteCall()
+
     async def _before_touch(self, ttl_seconds: int | None) -> None:
         if ttl_seconds == 0:
             await self._before_operation_on_fresh_list()
@@ -3811,6 +3977,7 @@ class NanocachedClient:
         operation: Callable[[], Awaitable[_T]],
         *,
         replay_safe: bool = True,
+        call: WriteCall | None = None,
     ) -> _T:
         """Connection-level failures (and `W`) retry once, after a forced
         node-list refresh: the usual cause is a node death that discovery
@@ -3851,6 +4018,8 @@ class NanocachedClient:
                 raise
             if self._ring is None:
                 raise
+            if call is not None and _may_have_written(error):
+                call.may_have_written = True
             await self._maybe_refresh(force=True)
             return await operation()
 
@@ -3864,15 +4033,17 @@ class NanocachedClient:
 
     async def _read(
         self, namespace: bytes, key: bytes, op: Callable[[Connection], Awaitable[_T]]
-    ) -> _T:
+    ) -> tuple[_T, str | None]:
+        """The read's result and the node it took for the key's primary
+        (None against a single node or a proxy)."""
         if self._ring is None:
-            return await op(await self._single_connection())
+            return await op(await self._single_connection()), None
 
         names = self._owner_names(namespace, key)
         if self._read_hedge_after is not None and len(names) > 1:
             # The winning leg's own result, or None for a miss — which
             # every op hedged here also returns for one.
-            return cast(_T, await self._read_hedged(key, op, names))
+            return cast(_T, await self._read_hedged(key, op, names)), names[0]
 
         # Owners in rank order; fall through only on failure — a replica
         # hedges against a dead holder, not a miss. Each owner gets one
@@ -3880,7 +4051,7 @@ class NanocachedClient:
         last_error: Exception | None = None
         for name in names:
             try:
-                return await self._read_from_owner(name, op)
+                return await self._read_from_owner(name, op), names[0]
             except WrongNodeError:
                 raise
             except (NanocachedError, ConnectionError, OSError) as error:
@@ -4198,10 +4369,10 @@ class NanocachedClient:
     def _dispatch_replica_writes(
         self,
         names: list[str],
-        op: Callable[[Connection], Awaitable[object]],
+        op: _ReplicaOp,
+        fan: _ReplicaFanout,
         *,
         synchronous: bool = False,
-        fan: _ReplicaFanout | None = None,
     ) -> list[asyncio.Task[None]]:
         """Admits each name in ``names`` as a replica leg running ``op`` —
         the fan-out machinery shared by _write()'s own replica legs and
@@ -4223,17 +4394,15 @@ class NanocachedClient:
         for the caller's _finish_replica_writes."""
 
         async def follow_up(detached: bool) -> None:
-            if fan is None:
-                return
             if detached:
                 if await self._settled_unless_closed(fan.settled) and fan.primary_ok:
-                    await self._send_to_added_owners(fan)
+                    await self._send_to_added_owners(fan, asyncio.current_task())
             else:
                 fan.refused = True
 
         async def replica_write(name: str, detached: bool) -> None:
             try:
-                await op(await self._member_connection(name))
+                await op(await self._member_connection(name), None)
             except WrongNodeError:
                 self._replica_write_failures += 1
                 await follow_up(detached)
@@ -4273,8 +4442,8 @@ class NanocachedClient:
                 and len(self._background_replica_writes) < _MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES
             ):
                 task = asyncio.ensure_future(replica_write(name, True))
-                self._background_replica_writes.add(task)
-                task.add_done_callback(self._background_replica_writes.discard)
+                assert isinstance(fan.call, TrackedWriteCall)
+                fan.call.detach(task)
                 continue
             replica_tasks.append(asyncio.ensure_future(replica_write(name, False)))
         return replica_tasks
@@ -4288,9 +4457,11 @@ class NanocachedClient:
         write twice, the second copy possibly over a newer concurrent
         write."""
         if fan.refused and primary_ok:
-            await self._send_to_added_owners(fan)
+            await self._send_to_added_owners(fan, None)
 
-    async def _send_to_added_owners(self, fan: _ReplicaFanout) -> None:
+    async def _send_to_added_owners(
+        self, fan: _ReplicaFanout, leg_task: asyncio.Task[Any] | None
+    ) -> None:
         """A replica answered ``W`` (issue #2308): it does not own the key
         by its own view of the membership, so the list the write was routed
         by is out of date and an owner the current list names may never
@@ -4298,29 +4469,73 @@ class NanocachedClient:
         like every forced refresh) and sends ``fan.op`` to every owner of
         the refreshed list not in ``fan.sent``, claiming them there first.
         One round: a leg that fails, ``W`` included, only counts in
-        stats().replica_write_failures."""
+        stats().replica_write_failures. Sends nothing once a later call has
+        written the key (issue #2516): with fire_and_forget_replicas an
+        added owner may already have acknowledged that write, which this
+        older one would overwrite. The follow-up of a detached leg
+        (``leg_task``) waits for a later call that has not been answered
+        yet (one a call awaits does not, and counts as failed), and is
+        checked again as its frame is written (Connection._send): a write
+        that starts after that goes out behind it on the same connection."""
         try:
             await self._maybe_refresh(force=True)
         except _SWALLOWABLE_ERRORS:
             return
         if self._ring is None:
             return
-        added = [name for name in self._owner_names(fan.namespace, fan.key) if name not in fan.sent]
-        fan.sent.update(added)
 
         async def leg(name: str) -> None:
-            try:
-                await fan.op(await self._member_connection(name))
-            except _SWALLOWABLE_ERRORS:
-                self._replica_write_failures += 1
+            async def send(only: list[int], admit: Admit) -> list[int]:
+                try:
+                    await fan.op(await self._member_connection(name), admit)
+                except _NotAdmittedError:
+                    return only
+                except _SWALLOWABLE_ERRORS:
+                    self._replica_write_failures += 1
+                return []
 
+            await self._follow_up(fan.call, leg_task, [fan.key], send)
+
+        owners = self._owner_names(fan.namespace, fan.key)
+        added = [name for name in owners if name not in fan.sent]
+        fan.sent.update(added)
         self._warn_unexpected(
             await asyncio.gather(*(leg(name) for name in added), return_exceptions=True)
         )
 
-    async def _settled_unless_closed(self, settled: asyncio.Event) -> bool:
+    async def _follow_up(
+        self,
+        call: WriteCall,
+        leg_task: asyncio.Task[Any] | None,
+        keys: list[bytes],
+        send: Callable[[list[int], Admit], Awaitable[list[int]]],
+    ) -> None:
+        remaining = list(range(len(keys)))
+        if not isinstance(call, TrackedWriteCall):
+            await send(remaining, None)
+            return
+        loop = asyncio.get_running_loop()
+        give_up_at = loop.time() + _connection._REQUEST_TIMEOUT
+        while remaining:
+            ready, remaining, wait = call.sort_follow_up(keys, remaining)
+            if ready:
+                remaining += await send(ready, call.admits([keys[idx] for idx in ready]))
+            elif leg_task is None or not self._write_order.park(leg_task, _MAX_WAITING_FOLLOW_UPS):
+                self._replica_write_failures += len(remaining)
+                return
+            elif wait is not None and not await self._settled_unless_closed(
+                wait, give_up_at - loop.time()
+            ):
+                if not self._closed:
+                    self._replica_write_failures += len(remaining)
+                return
+
+    async def _settled_unless_closed(
+        self, settled: asyncio.Event, within: float | None = None
+    ) -> bool:
         """Issue #2342: what a detached replica follow-up waits on before it
-        sends (its primary's answer, or a batch's passes), cut short by
+        sends (its primary's answer, a batch's passes, or, for at most
+        ``within`` seconds, a later call of its key), cut short by
         close(). close() drains the detached legs before it closes any
         connection, and closing them is what would fail a primary that has
         not answered, so a leg left waiting would hold close() for the
@@ -4333,7 +4548,7 @@ class NanocachedClient:
                 asyncio.ensure_future(self._closing.wait()),
             ]
             try:
-                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(waits, timeout=within, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 for wait in waits:
                     wait.cancel()
@@ -4394,12 +4609,16 @@ class NanocachedClient:
         value_bytes_list: list[bytes],
         ttl_seconds: int,
         sent: _SentByKey,
+        call: WriteCall,
+        leg_task: asyncio.Task[Any] | None = None,
     ) -> None:
         """_send_to_added_owners for the keys of a set_many a replica
         refused: one forced refresh for all of them, then each added owner
         gets its keys in ``o`` frames (chunked as usual), since a displaced
         replica refuses its whole share of a batch, not a key or two. A key
-        the owner does not store counts in stats().replica_write_failures."""
+        the owner does not store counts in stats().replica_write_failures.
+        A key a later call has written since is left out, as in
+        _send_to_added_owners."""
         if not refused:
             return
         try:
@@ -4410,14 +4629,20 @@ class NanocachedClient:
             return
 
         async def leg(name: str, indices: list[int]) -> None:
-            entries, _error, _failed_at = await self._multi_set_chunked(
-                lambda: self._member_connection(name),
-                namespace,
-                [key_bytes_list[idx] for idx in indices],
-                [value_bytes_list[idx] for idx in indices],
-                ttl_seconds,
-            )
-            self._replica_write_failures += sum(1 for entry in entries if entry is not True)
+            async def send(positions: list[int], admit: Admit) -> list[int]:
+                entries, error, failed_at, _sent_end = await self._multi_set_chunked(
+                    lambda: self._member_connection(name),
+                    namespace,
+                    [key_bytes_list[indices[pos]] for pos in positions],
+                    [value_bytes_list[indices[pos]] for pos in positions],
+                    ttl_seconds,
+                    admit,
+                )
+                done = failed_at if isinstance(error, _NotAdmittedError) else len(positions)
+                self._replica_write_failures += sum(entry is not True for entry in entries[:done])
+                return positions[done:]
+
+            await self._follow_up(call, leg_task, [key_bytes_list[idx] for idx in indices], send)
 
         by_owner = self._claim_added_owners(namespace, refused, key_bytes_list, sent)
         self._warn_unexpected(
@@ -4434,6 +4659,8 @@ class NanocachedClient:
         key_bytes_list: list[bytes],
         ttl_seconds: int | None,
         sent: _SentByKey,
+        call: WriteCall,
+        leg_task: asyncio.Task[Any] | None = None,
     ) -> None:
         """_send_set_keys_to_added_owners for a batched touch: the refused
         keys go to the added owners in ``y`` frames. A key the owner does
@@ -4449,17 +4676,22 @@ class NanocachedClient:
             return
 
         async def leg(name: str, indices: list[int]) -> None:
-            entries, error, failed_at, _sent_end = await self._multi_touch_chunked(
-                lambda: self._member_connection(name),
-                namespace,
-                [key_bytes_list[idx] for idx in indices],
-                ttl_seconds,
-                False,
-            )
-            resolved = len(indices) if error is None else failed_at
-            self._replica_write_failures += sum(
-                1 for pos in range(len(indices)) if pos >= resolved or entries[pos] is WRONG_NODE
-            )
+            async def send(positions: list[int], admit: Admit) -> list[int]:
+                entries, error, failed_at, _sent_end = await self._multi_touch_chunked(
+                    lambda: self._member_connection(name),
+                    namespace,
+                    [key_bytes_list[indices[pos]] for pos in positions],
+                    ttl_seconds,
+                    False,
+                    admit,
+                )
+                done = failed_at if isinstance(error, _NotAdmittedError) else len(positions)
+                self._replica_write_failures += sum(
+                    pos >= failed_at or entries[pos] is WRONG_NODE for pos in range(done)
+                )
+                return positions[done:]
+
+            await self._follow_up(call, leg_task, [key_bytes_list[idx] for idx in indices], send)
 
         by_owner = self._claim_added_owners(namespace, refused, key_bytes_list, sent)
         self._warn_unexpected(
@@ -4473,8 +4705,9 @@ class NanocachedClient:
         self,
         namespace: bytes,
         key: bytes,
-        op: Callable[[Connection], Awaitable[_T]],
-        replica_op: Callable[[Connection], Awaitable[object]] | None = None,
+        op: Callable[[Connection, Admit], Awaitable[_T]],
+        call: WriteCall,
+        replica_op: _ReplicaOp | None = None,
         primary_first: bool = False,
     ) -> _T:
         """``replica_op`` (issue #825) is what the non-primary owners are
@@ -4494,20 +4727,22 @@ class NanocachedClient:
         run after the primary's answer and outside the pipelined-order
         guarantee, the same class as the retry paths."""
         if self._ring is None:
-            return await op(await self._single_connection())
+            return await op(await self._single_connection(), None)
 
         names = self._owner_names(namespace, key)
         if not names:
             raise ConnectFailedError("nanocached: no owner is reachable for this key")
         primary, replicas = names[0], names[1:]
+        call.primary = primary
 
         if primary_first:
-            result = await op(await self._member_connection(primary))
+            result = await op(await self._member_connection(primary), None)
+            call.settle(True)
             # The ring in force now, not the one the primary was picked
             # from: a refresh may have landed while its answer was awaited.
             others = [name for name in self._owner_names(namespace, key) if name != primary]
-            fan = _ReplicaFanout(namespace, key, replica_op or op, [primary, *others], True)
-            tasks = self._dispatch_replica_writes(others, replica_op or op, fan=fan)
+            fan = _ReplicaFanout(namespace, key, replica_op or op, [primary, *others], call, True)
+            tasks = self._dispatch_replica_writes(others, replica_op or op, fan)
             if tasks:
                 for outcome in await asyncio.gather(*tasks, return_exceptions=True):
                     if isinstance(outcome, BaseException):
@@ -4517,12 +4752,12 @@ class NanocachedClient:
             await self._finish_replica_writes(fan, True)
             return result
 
-        fan = _ReplicaFanout(namespace, key, replica_op or op, names)
-        replica_tasks = self._dispatch_replica_writes(replicas, replica_op or op, fan=fan)
+        fan = _ReplicaFanout(namespace, key, replica_op or op, names, call)
+        replica_tasks = self._dispatch_replica_writes(replicas, replica_op or op, fan)
 
         primary_error: BaseException | None = None
         try:
-            result = await op(await self._member_connection(primary))
+            result = await op(await self._member_connection(primary), None)
         except asyncio.CancelledError:
             # The caller gave up on this call (asyncio.wait_for, task
             # cancellation): propagate right away instead of first
@@ -4548,6 +4783,8 @@ class NanocachedClient:
         except BaseException as error:  # decided below, not swallowed
             # result stays unbound: primary_error is raised below.
             primary_error = error
+        if primary_error is None:
+            call.settle(True)
         fan.settle(primary_error is None)
 
         replica_bug: BaseException | None = None

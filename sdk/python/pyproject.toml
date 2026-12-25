@@ -106,7 +106,9 @@ module = [
   "test_client",
   "test_compression",
   "test_hashring",
+  "test_owner_tracking",
   "test_replica_w_followup",
+  "test_write_order",
   "mock_servers",
 ]
 disallow_untyped_defs = false
