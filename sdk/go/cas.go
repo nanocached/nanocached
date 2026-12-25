@@ -255,6 +255,7 @@ func (c *Client) cas(call *writeCall, namespace, key []byte, value []byte, calle
 		if len(names) == 0 {
 			return false, connectionLost("no owner is reachable for this key", nil)
 		}
+		call.primary = names[0]
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && stored {
 			var callerValue []byte
@@ -351,6 +352,7 @@ func (c *Client) deleteIfMatches(call *writeCall, namespace, key []byte, digest 
 		if len(names) == 0 {
 			return false, connectionLost("no owner is reachable for this key", nil)
 		}
+		call.primary = names[0]
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && deleted {
 			call.settle(true)

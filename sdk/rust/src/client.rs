@@ -32,7 +32,7 @@ use crate::identify::{
     Stream, TlsConfig, CONNECT_DEADLINE,
 };
 use crate::open_targets;
-use crate::write_order::{RunningCall, WriteCall, WriteOrder};
+use crate::write_order::{BatchAdmission, RunningCall, WriteCall, WriteOrder};
 
 /// How long, in milliseconds, the node list may go without a re-fetch from
 /// discovery before the next operation starts a refresh (checked lazily on
@@ -153,6 +153,40 @@ fn get_entry_cost(key: &[u8]) -> usize {
 /// fields `encode_multi_set` writes for them (issue #222).
 fn set_entry_cost(key: &[u8], value: &[u8]) -> usize {
     key.len() + value.len() + 2 + decimal_digits(key.len()) + decimal_digits(value.len())
+}
+
+fn pick<'b, B: AsRef<[u8]>>(items: &'b [B], positions: &[usize]) -> Vec<&'b [u8]> {
+    positions.iter().map(|&i| items[i].as_ref()).collect()
+}
+
+async fn send_without_overtaken<B, F, Fut>(
+    keys: &[B],
+    range: std::ops::Range<usize>,
+    admission: &BatchAdmission<'_>,
+    send: F,
+) -> Result<Vec<MultiEntry>>
+where
+    B: AsRef<[u8]>,
+    F: Fn(Vec<usize>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<MultiEntry>>>,
+{
+    let overtaken = |&position: &usize| admission.overtaken(keys[position].as_ref());
+    loop {
+        let positions: Vec<usize> = range.clone().filter(|i| !overtaken(i)).collect();
+        let answered = if positions.is_empty() {
+            Vec::new()
+        } else {
+            match send(positions.clone()).await {
+                Err(Error::NotAdmitted) if positions.iter().any(overtaken) => continue,
+                answer => answer?,
+            }
+        };
+        let mut entries = vec![MultiEntry::Stored; range.len()];
+        for (position, entry) in positions.into_iter().zip(answered) {
+            entries[position - range.start] = entry;
+        }
+        return Ok(entries);
+    }
 }
 
 /// Batch chunking's byte bound (issue #222): splits `entry_count`
@@ -2874,10 +2908,14 @@ impl NanocachedClient {
                     namespace,
                     key,
                     WriteBody::Set { value, ttl_seconds },
-                    move |connection| async move {
-                        connection
-                            .set(namespace, key, value, ttl_seconds, None)
-                            .await
+                    |connection| {
+                        let call = &call;
+                        async move {
+                            let admit = || call.sending_to(&call.primary());
+                            connection
+                                .set(namespace, key, value, ttl_seconds, Some(&admit))
+                                .await
+                        }
                     },
                 )
             })
@@ -2908,13 +2946,13 @@ impl NanocachedClient {
         let call = self.begin_write(namespace, &[key]);
         let result = self
             .with_cluster_retry(|| {
-                self.write(
-                    &call,
-                    namespace,
-                    key,
-                    WriteBody::Delete,
-                    |connection| async move { connection.delete(namespace, key, None).await },
-                )
+                self.write(&call, namespace, key, WriteBody::Delete, |connection| {
+                    let call = &call;
+                    async move {
+                        let admit = || call.sending_to(&call.primary());
+                        connection.delete(namespace, key, Some(&admit)).await
+                    }
+                })
             })
             .await;
         // Issue #2005: a primary that is dead but still listed (until
@@ -2962,7 +3000,7 @@ impl NanocachedClient {
         let outcomes = futures_util::future::join_all(
             owners
                 .iter()
-                .map(|name| self.apply_body(name, namespace, key, &body, None)),
+                .map(|name| self.send_replica_leg(call, name, namespace, key, &body)),
         )
         .await;
         let mut refused = false;
@@ -3034,8 +3072,14 @@ impl NanocachedClient {
                     namespace,
                     key,
                     WriteBody::Touch { ttl_seconds },
-                    |connection| async move {
-                        connection.touch(namespace, key, ttl_seconds, None).await
+                    |connection| {
+                        let call = &call;
+                        async move {
+                            let admit = || call.sending_to(&call.primary());
+                            connection
+                                .touch(namespace, key, ttl_seconds, Some(&admit))
+                                .await
+                        }
                     },
                 )
             })
@@ -3142,8 +3186,14 @@ impl NanocachedClient {
                     namespace,
                     key,
                     WriteBody::Touch { ttl_seconds },
-                    |connection| async move {
-                        connection.get_and_touch(namespace, key, ttl_seconds).await
+                    |connection| {
+                        let call = &call;
+                        async move {
+                            let admit = || call.sending_to(&call.primary());
+                            connection
+                                .get_and_touch(namespace, key, ttl_seconds, Some(&admit))
+                                .await
+                        }
                     },
                 )
             })
@@ -3447,7 +3497,7 @@ impl NanocachedClient {
                     ttl_seconds,
                     get,
                     ttl_seconds != Some(0),
-                    None,
+                    BatchAdmission::Always,
                 )
                 .await
             {
@@ -3585,7 +3635,7 @@ impl NanocachedClient {
         ttl_seconds: Option<u64>,
         get: bool,
         replay_safe: bool,
-        admit: Admit<'_>,
+        admission: BatchAdmission<'_>,
     ) -> std::result::Result<Vec<MultiEntry>, MultiTouchChunkFailure> {
         let mut entries = Vec::with_capacity(keys.len());
         let lengths = chunk_lengths(
@@ -3596,28 +3646,36 @@ impl NanocachedClient {
         );
         let mut start = 0;
         for len in lengths {
-            let chunk = &keys[start..start + len];
+            let range = start..start + len;
             start += len;
             // Set when `op` itself failed with `Error::Protocol`: a reply
             // that could not be parsed, which only a written frame gets. A
             // `Protocol` that did not come from `op` is the dial's (a
             // handshake that could not be parsed): nothing was sent.
             let bad_reply = AtomicBool::new(false);
-            let op = |connection: Arc<Connection>| {
+            let result = send_without_overtaken(keys, range, &admission, |positions| {
                 let bad_reply = &bad_reply;
+                let admission = &admission;
+                let chunk = pick(keys, &positions);
                 async move {
-                    let result = connection
-                        .multi_touch(namespace, chunk, ttl_seconds, get, admit)
-                        .await;
-                    bad_reply.store(matches!(result, Err(Error::Protocol(_))), Ordering::SeqCst);
-                    result
+                    let chunk = &chunk[..];
+                    let op = |connection: Arc<Connection>| async move {
+                        let admit = || admission.check(chunk);
+                        let result = connection
+                            .multi_touch(namespace, chunk, ttl_seconds, get, Some(&admit))
+                            .await;
+                        let unparsable = matches!(result, Err(Error::Protocol(_)));
+                        bad_reply.store(unparsable, Ordering::SeqCst);
+                        result
+                    };
+                    if replay_safe {
+                        self.apply_reconnecting(slot, &op).await
+                    } else {
+                        self.apply_reconnecting_no_replay(slot, &op).await
+                    }
                 }
-            };
-            let result = if replay_safe {
-                self.apply_reconnecting(slot, &op).await
-            } else {
-                self.apply_reconnecting_no_replay(slot, &op).await
-            };
+            })
+            .await;
             match result {
                 Ok(chunk_entries) => entries.extend(chunk_entries),
                 Err(error) => {
@@ -3745,7 +3803,10 @@ impl NanocachedClient {
                         let writes = Arc::clone(&state.writes);
                         tokio::spawn(async move {
                             let slot = client.background_slot(permit); // held until this task finishes
-                            let own = MultiTouchState::default();
+                            let own = MultiTouchState {
+                                writes: Arc::clone(&writes),
+                                ..Default::default()
+                            };
                             let _ = client
                                 .run_multi_touch_leg(&owned_namespace, &leg, ttl_seconds, &own)
                                 .await;
@@ -3929,7 +3990,11 @@ impl NanocachedClient {
                 ttl_seconds,
                 leg.get,
                 replay_safe,
-                None,
+                BatchAdmission::Leg {
+                    call: &state.writes,
+                    node: &leg.owner,
+                    namespace,
+                },
             )
             .await
         {
@@ -4566,7 +4631,7 @@ impl NanocachedClient {
                     &value_bytes,
                     ttl_seconds,
                     &mut Vec::new(),
-                    None,
+                    BatchAdmission::Always,
                 )
                 .await
             {
@@ -4742,7 +4807,7 @@ impl NanocachedClient {
         values: &[B],
         ttl_seconds: u64,
         lost: &mut Vec<usize>,
-        admit: Admit<'_>,
+        admission: BatchAdmission<'_>,
     ) -> std::result::Result<Vec<MultiEntry>, (Vec<MultiEntry>, Error)> {
         let mut entries = Vec::with_capacity(keys.len());
         let lengths = chunk_lengths(
@@ -4753,23 +4818,29 @@ impl NanocachedClient {
         );
         let mut start = 0;
         for len in lengths {
-            let key_chunk = &keys[start..start + len];
-            let value_chunk = &values[start..start + len];
+            let range = start..start + len;
             start += len;
             let may_have_stored = AtomicBool::new(false);
-            let op = |connection: Arc<Connection>| {
+            let answer = send_without_overtaken(keys, range, &admission, |positions| {
                 let may_have_stored = &may_have_stored;
+                let admission = &admission;
+                let (key_chunk, value_chunk) = (pick(keys, &positions), pick(values, &positions));
                 async move {
-                    let result = connection
-                        .multi_set(namespace, key_chunk, value_chunk, ttl_seconds, admit)
-                        .await;
-                    if result.as_ref().is_err_and(may_have_been_applied) {
-                        may_have_stored.store(true, Ordering::SeqCst);
-                    }
-                    result
+                    let (key_chunk, value_chunk) = (&key_chunk[..], &value_chunk[..]);
+                    let op = |connection: Arc<Connection>| async move {
+                        let admit = || admission.check(key_chunk);
+                        let result = connection
+                            .multi_set(namespace, key_chunk, value_chunk, ttl_seconds, Some(&admit))
+                            .await;
+                        if result.as_ref().is_err_and(may_have_been_applied) {
+                            may_have_stored.store(true, Ordering::SeqCst);
+                        }
+                        result
+                    };
+                    self.apply_reconnecting(slot, &op).await
                 }
-            };
-            let answer = self.apply_reconnecting(slot, &op).await;
+            })
+            .await;
             if may_have_stored.load(Ordering::SeqCst) {
                 let stored = |position: usize| {
                     answer.as_ref().is_ok_and(|entries| {
@@ -4899,6 +4970,7 @@ impl NanocachedClient {
                                     &batch,
                                     ttl_seconds,
                                     None,
+                                    &writes,
                                 )
                                 .await;
                             // Issue #2308: the follow-up runs in this
@@ -4946,7 +5018,14 @@ impl NanocachedClient {
             let owned_namespace = namespace.to_vec();
             joined.push(async move {
                 client
-                    .run_multi_set_leg(&owned_namespace, &name, &batch, ttl_seconds, Some(tracker))
+                    .run_multi_set_leg(
+                        &owned_namespace,
+                        &name,
+                        &batch,
+                        ttl_seconds,
+                        Some(tracker),
+                        &tracker.writes,
+                    )
                     .await
             });
         }
@@ -5053,6 +5132,7 @@ impl NanocachedClient {
         batch: &MultiSetOwnerBatch,
         ttl_seconds: u64,
         tracker: Option<&MultiSetTracker>,
+        call: &WriteCall,
     ) -> MultiSetLegOutcome {
         let mut outcome = MultiSetLegOutcome::default();
         let mut lost = Vec::new();
@@ -5064,7 +5144,11 @@ impl NanocachedClient {
                 &batch.values,
                 ttl_seconds,
                 &mut lost,
-                None,
+                BatchAdmission::Leg {
+                    call,
+                    node: name,
+                    namespace,
+                },
             )
             .await
         {
@@ -5581,9 +5665,7 @@ impl NanocachedClient {
     /// never means a partial clear.
     pub async fn clear_all(&self) -> Result<()> {
         self.before_operation_on_fresh_list().await?;
-        let _call = self.begin_clear(None);
-        self.clear_fanout(|connection: Arc<Connection>| async move { connection.clear_all().await })
-            .await
+        self.clear_fanout(&self.begin_clear(None), None).await
     }
 
     /// The shared implementation behind [`Namespace::clear`] (issue
@@ -5594,11 +5676,8 @@ impl NanocachedClient {
     async fn clear_in(&self, namespace: &[u8]) -> Result<()> {
         validate_namespace_for_clear(namespace)?;
         self.before_operation_on_fresh_list().await?;
-        let _call = self.begin_clear(Some(namespace));
-        self.clear_fanout(move |connection: Arc<Connection>| async move {
-            connection.clear(namespace).await
-        })
-        .await
+        self.clear_fanout(&self.begin_clear(Some(namespace)), Some(namespace))
+            .await
     }
 
     /// A namespaced view onto this client (Namespaces, issue #105):
@@ -6349,7 +6428,7 @@ impl NanocachedClient {
                             let slot = client.background_slot(permit); // held until this task finishes
                             let body = body.as_body();
                             match client
-                                .apply_body(&name, &namespace, &key, &body, None)
+                                .send_replica_leg(&call, &name, &namespace, &key, &body)
                                 .await
                             {
                                 Ok(()) => {}
@@ -6399,7 +6478,7 @@ impl NanocachedClient {
         let outcomes = futures_util::future::join_all(
             sync_names
                 .iter()
-                .map(|&name| self.apply_body(name, namespace, key, &body, None)),
+                .map(|&name| self.send_replica_leg(call, name, namespace, key, &body)),
         )
         .await;
         let mut refused = false;
@@ -6436,6 +6515,24 @@ impl NanocachedClient {
         if let (Some(sent), true) = (refused, primary_ok) {
             self.send_to_added_owners(call, None, namespace, key, &sent, &body)
                 .await;
+        }
+    }
+
+    async fn send_replica_leg(
+        &self,
+        call: &WriteCall,
+        name: &str,
+        namespace: &[u8],
+        key: &[u8],
+        body: &WriteBody<'_>,
+    ) -> Result<()> {
+        let admit = || call.sending_to(name);
+        match self
+            .apply_body(name, namespace, key, body, Some(&admit))
+            .await
+        {
+            Err(Error::NotAdmitted) => Ok(()),
+            answer => answer,
         }
     }
 
@@ -6572,7 +6669,7 @@ impl NanocachedClient {
                 .ready_to_follow_up(call, slot, namespace, &mut remaining, |key| key, give_up)
                 .await
             {
-                let admit = || call.admits(namespace, &ready, |key| key);
+                let admit = || call.admits(&claim.owner, namespace, &ready, |key| key);
                 match self
                     .apply_body(&claim.owner, namespace, key, body, Some(&admit))
                     .await
@@ -6675,7 +6772,7 @@ impl NanocachedClient {
                 )
                 .await
             {
-                let admit = || call.admits(namespace, &ready, |item| &item.key);
+                let admit = || call.admits(&claim.owner, namespace, &ready, |item| &item.key);
                 let not_admitted = self
                     .send_items_to_owner(namespace, &claim.owner, &ready, Some(&admit))
                     .await;
@@ -6725,7 +6822,7 @@ impl NanocachedClient {
                     &values,
                     ttl_seconds,
                     &mut Vec::new(),
-                    admit,
+                    BatchAdmission::FollowUp(admit),
                 )
                 .await
             {
@@ -6753,7 +6850,7 @@ impl NanocachedClient {
                     ttl_seconds,
                     false,
                     true,
-                    admit,
+                    BatchAdmission::FollowUp(admit),
                 )
                 .await
             {
@@ -6798,11 +6895,11 @@ impl NanocachedClient {
     }
 
     /// Namespace clear / flush-everything fan-out (issue #106's `clear`/
-    /// `clear_all`): unlike `write`'s `op`, `op` here (built from
-    /// `Connection::clear`/`Connection::clear_all`) isn't key-addressed —
+    /// `clear_all`): unlike `write`'s `op`, a clear isn't key-addressed —
     /// a namespace's keys are spread over every node by HRW — so instead
-    /// of picking owners for one key, this sends `op` to every node
-    /// currently known and requires all of them to ack.
+    /// of picking owners for one key, this sends it to every node
+    /// currently known and requires all of them to ack. `namespace` is
+    /// `None` for `clear_all`.
     ///
     /// In single-node mode there is exactly one node, so this simply
     /// defers to `apply_reconnecting`'s own transparent redial-and-retry
@@ -6820,19 +6917,15 @@ impl NanocachedClient {
     /// same nodes. A node that still fails after that retry fails the
     /// whole call — this never returns success on a partial clear; the
     /// caller can simply retry the whole operation again.
-    async fn clear_fanout<F, Fut>(&self, op: F) -> Result<()>
-    where
-        F: Fn(Arc<Connection>) -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
-    {
+    async fn clear_fanout(&self, call: &WriteCall, namespace: Option<&[u8]>) -> Result<()> {
         let single = matches!(self.inner.state.lock().await.target, Target::Single { .. });
         if single {
-            return self.apply_reconnecting(None, &op).await;
+            return self.clear_node(call, None, namespace).await;
         }
 
-        if self.clear_fanout_once(&op).await.is_some() {
+        if self.clear_fanout_once(call, namespace).await.is_some() {
             self.force_refresh().await;
-            if let Some(failed) = self.clear_fanout_once(&op).await {
+            if let Some(failed) = self.clear_fanout_once(call, namespace).await {
                 return Err(Error::ConnectionLost(format!(
                     "nanocached: clear failed on node(s): {} (even after a node-list refresh and retry)",
                     failed.join(", ")
@@ -6842,7 +6935,23 @@ impl NanocachedClient {
         Ok(())
     }
 
-    /// One fan-out pass of `op` over every currently known cluster
+    async fn clear_node(
+        &self,
+        call: &WriteCall,
+        node: Option<&str>,
+        namespace: Option<&[u8]>,
+    ) -> Result<()> {
+        let op = |connection: Arc<Connection>| async move {
+            let admit = || call.sending_to(node.unwrap_or_default());
+            match namespace {
+                Some(namespace) => connection.clear(namespace, Some(&admit)).await,
+                None => connection.clear_all(Some(&admit)).await,
+            }
+        };
+        self.apply_reconnecting(node, &op).await
+    }
+
+    /// One fan-out pass of the clear over every currently known cluster
     /// member, concurrently — every member is always attempted regardless
     /// of whether another already failed, so a single pass yields the
     /// complete failure list rather than just the first node to fail.
@@ -6850,18 +6959,19 @@ impl NanocachedClient {
     /// ones that didn't (a connection error, a mismatched reply, or —
     /// though the real protocol never sends one for `c`/`F` — anything
     /// else `apply_reconnecting` surfaces as an error).
-    async fn clear_fanout_once<F, Fut>(&self, op: &F) -> Option<Vec<String>>
-    where
-        F: Fn(Arc<Connection>) -> Fut,
-        Fut: std::future::Future<Output = Result<()>>,
-    {
+    async fn clear_fanout_once(
+        &self,
+        call: &WriteCall,
+        namespace: Option<&[u8]>,
+    ) -> Option<Vec<String>> {
         let names: Vec<String> = match &self.inner.state.lock().await.target {
             Target::Single { .. } => return None,
             Target::Cluster { members, .. } => members.keys().cloned().collect(),
         };
 
         let outcomes = futures_util::future::join_all(names.iter().map(|name| async move {
-            (name.as_str(), self.apply_reconnecting(Some(name), op).await)
+            let answer = self.clear_node(call, Some(name), namespace).await;
+            (name.as_str(), answer)
         }))
         .await;
 
@@ -8162,7 +8272,15 @@ mod tests {
             let mut lost = Vec::new();
             let answer = tokio::time::timeout(
                 Duration::from_secs(5),
-                client.multi_set_chunked(None, b"", &[b"k"], &[b"v"], 0, &mut lost, None),
+                client.multi_set_chunked(
+                    None,
+                    b"",
+                    &[b"k"],
+                    &[b"v"],
+                    0,
+                    &mut lost,
+                    BatchAdmission::Always,
+                ),
             )
             .await
             .unwrap();

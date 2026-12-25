@@ -203,7 +203,7 @@ func (c *Client) getAndTouchBytesNS(namespace []byte, key string, ttlSeconds int
 				_, opErr := conn.touchNS(namespace, keyBytes, ttlSeconds, admit)
 				return opErr
 			}
-			v, found, opErr := conn.getAndTouchNS(namespace, keyBytes, ttlSeconds)
+			v, found, opErr := conn.getAndTouchNS(namespace, keyBytes, ttlSeconds, admit)
 			value, ok = v, found
 			return opErr
 		}, applyPrimary, ttlSeconds == 0)

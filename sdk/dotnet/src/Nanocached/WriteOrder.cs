@@ -76,6 +76,16 @@ internal sealed class WriteOrder
         public int Calls;
         public long Written;
         public readonly List<WriteCall> Undecided = new();
+        public readonly Dictionary<string, long> SentTo = new();
+
+        public void MarkSent(string node, long began) =>
+            SentTo[node] = Math.Max(SentTo.GetValueOrDefault(node), began);
+    }
+
+    internal sealed record BatchAdmission(Func<IReadOnlyList<byte[]>, bool> Check, Func<byte[], bool> Overtaken)
+    {
+        public static BatchAdmission? ForFollowUp(Func<bool>? admit) =>
+            admit is null ? null : new BatchAdmission(_ => admit(), _ => false);
     }
 
     internal sealed class WriteCall : IDisposable
@@ -130,7 +140,9 @@ internal sealed class WriteOrder
                     {
                         KeyWrites entry = _order._keys[_keys[i]];
                         entry.Undecided.Remove(this);
-                        if (wrote(i)) entry.Written = Math.Max(entry.Written, _began);
+                        if (!wrote(i)) continue;
+                        entry.Written = Math.Max(entry.Written, _began);
+                        if (Primary is { } primary) entry.MarkSent(primary, _began);
                     }
                 }
                 _settledSignal?.TrySetResult();
@@ -156,6 +168,34 @@ internal sealed class WriteOrder
             Settle(wrote: true);
             Release();
         }
+
+        public Func<bool>? LegTo(string node) => _order is null ? null : () => Sending(node, _keys);
+
+        public BatchAdmission? BatchLegTo(string node, byte[] namespaceBytes) =>
+            _order is null
+                ? null
+                : new BatchAdmission(
+                    keys => Sending(node, keys.Select(key => new ScopedKey(namespaceBytes, key)).ToArray()),
+                    key =>
+                    {
+                        lock (_order._lock) return OvertakenAt(node, new ScopedKey(namespaceBytes, key));
+                    });
+
+        private bool Sending(string node, ScopedKey[] keys)
+        {
+            lock (_order!._lock)
+            {
+                if (keys.Any(id => OvertakenAt(node, id))) return false;
+                if (_writes)
+                {
+                    foreach (ScopedKey id in keys) _order._keys[id].MarkSent(node, _began);
+                }
+                return true;
+            }
+        }
+
+        private bool OvertakenAt(string node, ScopedKey id) =>
+            _settled && _order!._keys[id].SentTo.GetValueOrDefault(node) > _settledAt;
 
         public (List<int> Ready, List<int> Blocked, Task Wait) SortFollowUp(
             byte[] namespaceBytes, IReadOnlyList<byte[]> keys, IReadOnlyList<int> remaining)
@@ -185,11 +225,17 @@ internal sealed class WriteOrder
             return (ready, blocked, wait);
         }
 
-        public bool Admits(byte[] namespaceBytes, IReadOnlyList<byte[]> keys)
+        public bool Admits(string node, byte[] namespaceBytes, IReadOnlyList<byte[]> keys)
         {
+            ScopedKey[] ids = keys.Select(key => new ScopedKey(namespaceBytes, key)).ToArray();
             lock (_order!._lock)
             {
-                return keys.All(key => Later(new ScopedKey(namespaceBytes, key)) is (false, null));
+                if (!ids.All(id => Later(id) is (false, null))) return false;
+                if (_writes)
+                {
+                    foreach (ScopedKey id in ids) _order._keys[id].MarkSent(node, _began);
+                }
+                return true;
             }
         }
 

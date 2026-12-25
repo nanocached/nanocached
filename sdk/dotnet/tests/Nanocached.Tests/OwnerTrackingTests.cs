@@ -254,7 +254,7 @@ public sealed class OwnerTrackingTests : IDisposable
         (string State, Task Wait) FollowUp()
         {
             (List<int> ready, List<int> blocked, Task wait) = earlier.SortFollowUp(none, Keys(), new[] { 0 });
-            Assert.Equal(ready.Count == 1, earlier.Admits(none, Keys()));
+            Assert.Equal(ready.Count == 1, earlier.Admits("a", none, Keys()));
             return (ready.Count == 1 ? "sent" : blocked.Count == 1 ? "held" : "dropped", wait);
         }
 
@@ -288,7 +288,7 @@ public sealed class OwnerTrackingTests : IDisposable
         Assert.Single(blocked);
 
         later.Settle(wrote: false);
-        Assert.True(earlier.Admits(none, keys));
+        Assert.True(earlier.Admits("a", none, keys));
         later.Dispose();
         earlier.Dispose();
         Assert.Equal(0, order.TrackedKeys);
@@ -338,8 +338,8 @@ public sealed class OwnerTrackingTests : IDisposable
         await Assert.ThrowsAnyAsync<ConnectionLostException>(
             () => client.SetManyAsync(keys.ToDictionary(key => key, _ => "v")).WaitAsync(TimeSpan.FromSeconds(20)));
 
-        Assert.False(earlier.Admits(Array.Empty<byte>(), new[] { keyBytes[0] }));
-        Assert.True(earlier.Admits(Array.Empty<byte>(), new[] { keyBytes[^1] }));
+        Assert.False(earlier.Admits("a", Array.Empty<byte>(), new[] { keyBytes[0] }));
+        Assert.True(earlier.Admits("a", Array.Empty<byte>(), new[] { keyBytes[^1] }));
     }
 
     [Fact]
@@ -425,7 +425,7 @@ public sealed class OwnerTrackingTests : IDisposable
 
         Assert.Equal(wrongNodeAnswers > 0, error is WrongNodeException);
         Assert.Equal((replyLost ? 1 : 0) + Math.Max(1, wrongNodeAnswers), node.MultiSetRequestCount);
-        Assert.Equal(!written, earlier.Admits(Array.Empty<byte>(), keys));
+        Assert.Equal(!written, earlier.Admits("a", Array.Empty<byte>(), keys));
     }
 
     private sealed record HeldFollowUp(

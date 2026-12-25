@@ -272,10 +272,10 @@ func (c *connection) touchNS(namespace, key []byte, ttlSeconds int64, admit ...f
 // getAndTouchNS sends `t ... G` (issue #825): replaces the entry's TTL and
 // returns its raw value. The reply's own TTL field (the TTL now in effect)
 // is read and dropped — the caller just set it.
-func (c *connection) getAndTouchNS(namespace, key []byte, ttlSeconds int64) ([]byte, bool, error) {
+func (c *connection) getAndTouchNS(namespace, key []byte, ttlSeconds int64, admit ...func() bool) ([]byte, bool, error) {
 	marker, value, _, _, err := c.request(func(tag uint32) []byte {
 		return appendTouchFrame(namespace, key, ttlSeconds, true, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -571,10 +571,10 @@ func appendDeleteIfMatchesFrame(namespace, key []byte, digest string, tagged boo
 // no `W` ever answers (docs/protocol.html's "c / F — clear a namespace,
 // flush everything": neither command is key-addressed), so the only
 // well-formed reply is `C`; anything else is a mismatch.
-func (c *connection) clear(namespace []byte) error {
+func (c *connection) clear(namespace []byte, admit ...func() bool) error {
 	marker, _, _, _, err := c.request(func(tag uint32) []byte {
 		return appendClearFrame(namespace, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return err
 	}
@@ -586,10 +586,10 @@ func (c *connection) clear(namespace []byte) error {
 
 // clearAll drops every namespace, the default one included (issue #106's
 // `F` — see clear).
-func (c *connection) clearAll() error {
+func (c *connection) clearAll(admit ...func() bool) error {
 	marker, _, _, _, err := c.request(func(tag uint32) []byte {
 		return appendClearAllFrame(c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return err
 	}
@@ -700,10 +700,10 @@ func (c *connection) multiTouchNS(namespace []byte, keys [][]byte, ttlSeconds in
 // frame's TTL, a miss (or a value the node had no room for in its reply,
 // which it also leaves untouched) is a clean miss, and a per-key `W` stays
 // in the roster. Unlike getAndTouchNS the reply carries no per-key TTL.
-func (c *connection) multiGetAndTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64) ([]multiEntry, error) {
+func (c *connection) multiGetAndTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64, admit ...func() bool) ([]multiEntry, error) {
 	marker, _, _, entries, err := c.request(func(tag uint32) []byte {
 		return appendMultiTouchFrame(namespace, keys, ttlSeconds, true, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return nil, err
 	}

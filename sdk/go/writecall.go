@@ -17,6 +17,14 @@ type keyWrites struct {
 	calls     int
 	written   uint64
 	undecided []*writeCall
+	sentTo    map[string]uint64
+}
+
+func (k *keyWrites) markSent(node string, began uint64) {
+	if k.sentTo == nil {
+		k.sentTo = make(map[string]uint64)
+	}
+	k.sentTo[node] = max(k.sentTo[node], began)
 }
 
 type writeOrder struct {
@@ -143,6 +151,9 @@ func (w *writeCall) settleEach(wrote func(key string) bool) {
 			entry.undecided = slices.DeleteFunc(entry.undecided, func(call *writeCall) bool { return call == w })
 			if wrote(id.key) {
 				entry.written = max(entry.written, w.began)
+				if w.primary != "" {
+					entry.markSent(w.primary, w.began)
+				}
 			}
 		}
 	}
@@ -219,7 +230,7 @@ func (w *writeCall) sortFollowUp(namespace []byte, keys [][]byte, remaining []in
 	return ready, blocked, wait
 }
 
-func (w *writeCall) admits(namespace []byte, keys [][]byte) func() bool {
+func (w *writeCall) admits(node string, namespace []byte, keys [][]byte) func() bool {
 	return func() bool {
 		w.order.mu.Lock()
 		defer w.order.mu.Unlock()
@@ -228,8 +239,103 @@ func (w *writeCall) admits(namespace []byte, keys [][]byte) func() bool {
 				return false
 			}
 		}
+		if w.writes {
+			for _, key := range keys {
+				w.order.keys[scopedKey{string(namespace), string(key)}].markSent(node, w.began)
+			}
+		}
 		return true
 	}
+}
+
+func (w *writeCall) legTo(node string) func() bool {
+	if w.order == nil {
+		return nil
+	}
+	return func() bool { return w.order.sending(w, node, w.keys) }
+}
+
+type batchAdmission struct {
+	check     func(keys [][]byte) bool
+	overtaken func(key []byte) bool
+}
+
+func (w *writeCall) batchLegTo(node string, namespace []byte) batchAdmission {
+	if w.order == nil {
+		return batchAdmission{}
+	}
+	return batchAdmission{
+		check: func(keys [][]byte) bool {
+			sent := make([]scopedKey, len(keys))
+			for i, key := range keys {
+				sent[i] = scopedKey{string(namespace), string(key)}
+			}
+			return w.order.sending(w, node, sent)
+		},
+		overtaken: func(key []byte) bool {
+			w.order.mu.Lock()
+			defer w.order.mu.Unlock()
+			return w.order.overtaken(w, node, scopedKey{string(namespace), string(key)})
+		},
+	}
+}
+
+func (o *writeOrder) sending(w *writeCall, node string, keys []scopedKey) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, id := range keys {
+		if o.overtaken(w, node, id) {
+			return false
+		}
+	}
+	if w.writes {
+		for _, id := range keys {
+			o.keys[id].markSent(node, w.began)
+		}
+	}
+	return true
+}
+
+func (o *writeOrder) overtaken(w *writeCall, node string, id scopedKey) bool {
+	return w.settled && o.keys[id].sentTo[node] > w.settledAt
+}
+
+func followUpAdmission(admit func() bool) batchAdmission {
+	if admit == nil {
+		return batchAdmission{}
+	}
+	return batchAdmission{check: func([][]byte) bool { return admit() }}
+}
+
+func (a batchAdmission) admits(keys [][]byte) func() bool {
+	if a.check == nil {
+		return nil
+	}
+	return func() bool { return a.check(keys) }
+}
+
+func (a batchAdmission) withoutOvertaken(keys [][]byte, start, end int, entries []multiEntry) []int {
+	positions := make([]int, 0, end-start)
+	for i := start; i < end; i++ {
+		if a.overtaken != nil && a.overtaken(keys[i]) {
+			entries[i] = multiEntry{ok: true}
+		} else {
+			positions = append(positions, i)
+		}
+	}
+	return positions
+}
+
+func (a batchAdmission) anyOvertaken(keys [][]byte) bool {
+	return a.overtaken != nil && slices.ContainsFunc(keys, a.overtaken)
+}
+
+func pick(items [][]byte, positions []int) [][]byte {
+	picked := make([][]byte, len(positions))
+	for i, position := range positions {
+		picked[i] = items[position]
+	}
+	return picked
 }
 
 type backgroundSlot struct {
@@ -265,7 +371,7 @@ func (s *backgroundSlot) free() {
 	}
 }
 
-func (c *Client) followUp(call *writeCall, slot *backgroundSlot, namespace []byte, keys [][]byte, send func(indices []int, admit func() bool) (notAdmitted []int)) {
+func (c *Client) followUp(call *writeCall, slot *backgroundSlot, node string, namespace []byte, keys [][]byte, send func(indices []int, admit func() bool) (notAdmitted []int)) {
 	remaining := make([]int, len(keys))
 	for i := range remaining {
 		remaining[i] = i
@@ -286,7 +392,7 @@ func (c *Client) followUp(call *writeCall, slot *backgroundSlot, namespace []byt
 			for i, index := range ready {
 				readyKeys[i] = keys[index]
 			}
-			remaining = append(remaining, send(ready, call.admits(namespace, readyKeys))...)
+			remaining = append(remaining, send(ready, call.admits(node, namespace, readyKeys))...)
 		}
 		if len(remaining) == 0 {
 			return

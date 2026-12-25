@@ -241,7 +241,7 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 	if single {
 		// Single/proxy mode: no ring to refresh against, so a `W` or a
 		// failure propagates immediately, as in getManyNS.
-		entries, resolved, _, err := c.multiTouchChunked("", namespace, keyBytes, ttlSeconds, get, false, nil)
+		entries, resolved, _, err := c.multiTouchChunked("", namespace, keyBytes, ttlSeconds, get, false, batchAdmission{})
 		results := make(map[int]multiEntry, len(keys))
 		wrongNode := false
 		for i := 0; i < resolved; i++ {
@@ -338,7 +338,7 @@ func (c *Client) multiTouchNS(namespace []byte, keys []string, ttlSeconds int64,
 // end of that chunk, otherwise the chunk never left and sentEnd is resolved.
 // The positions from resolved to sentEnd are the failed chunk's; the ones
 // from sentEnd on were never sent, whatever the error says (issue #1602).
-func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte, ttlSeconds int64, get bool, replicaOnly bool, admit func() bool) (entries []multiEntry, resolved, sentEnd int, err error) {
+func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte, ttlSeconds int64, get bool, replicaOnly bool, admission batchAdmission) (entries []multiEntry, resolved, sentEnd int, err error) {
 	entries = make([]multiEntry, len(keys))
 	// A touch that expires the keys is resent only if never sent (issue
 	// #901). A frame none of whose keys has this slot as primary (replicaOnly)
@@ -360,23 +360,34 @@ func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte,
 			total += cost
 			end++
 		}
+		positions := admission.withoutOvertaken(keys, start, end, entries)
+		if len(positions) == 0 {
+			start = end
+			continue
+		}
+		chunkKeys := pick(keys, positions)
 		var chunkEntries []multiEntry
 		err := apply(slot, func(conn *connection) error {
 			var opErr error
 			if get {
-				chunkEntries, opErr = conn.multiGetAndTouchNS(namespace, keys[start:end], ttlSeconds)
+				chunkEntries, opErr = conn.multiGetAndTouchNS(namespace, chunkKeys, ttlSeconds, admission.admits(chunkKeys))
 			} else {
-				chunkEntries, opErr = conn.multiTouchNS(namespace, keys[start:end], ttlSeconds, admit)
+				chunkEntries, opErr = conn.multiTouchNS(namespace, chunkKeys, ttlSeconds, admission.admits(chunkKeys))
 			}
 			return opErr
 		})
+		if errors.Is(err, errNotAdmitted) && admission.anyOvertaken(chunkKeys) {
+			continue
+		}
 		if err != nil {
 			if touchFrameMayHaveBeenApplied(err) {
 				return entries, start, end, err
 			}
 			return entries, start, start, err
 		}
-		copy(entries[start:end], chunkEntries)
+		for i, entry := range chunkEntries {
+			entries[positions[i]] = entry
+		}
 		start = end
 	}
 	return entries, len(keys), len(keys), nil
@@ -545,7 +556,7 @@ func (c *Client) multiTouchPass(
 		for _, isPrimary := range leg.isPrimary {
 			anyPrimary = anyPrimary || isPrimary
 		}
-		entries, resolved, sentEnd, err := c.multiTouchChunked(leg.name, namespace, groupKeys, ttlSeconds, leg.get, !anyPrimary, nil)
+		entries, resolved, sentEnd, err := c.multiTouchChunked(leg.name, namespace, groupKeys, ttlSeconds, leg.get, !anyPrimary, call.batchLegTo(leg.name, namespace))
 		// Issue #2332: a leg failed by the refresh that dropped this owner
 		// counts its unanswered replica keys (those of chunks never sent
 		// included) as refused.
@@ -739,7 +750,7 @@ func (c *Client) touchReplicasAfterPrimary(call *writeCall, namespace []byte, ke
 			for i, idx := range indices {
 				groupKeys[i] = keyBytes[idx]
 			}
-			entries, resolved, _, err := c.multiTouchChunked(id.name, namespace, groupKeys, 0, false, true, nil)
+			entries, resolved, _, err := c.multiTouchChunked(id.name, namespace, groupKeys, 0, false, true, call.batchLegTo(id.name, namespace))
 			left := err != nil && c.leftTheList(id.name, err)
 			var refused []int
 			for i, idx := range indices {
@@ -785,12 +796,12 @@ func (c *Client) sendTouchKeysToAddedOwners(call *writeCall, slot *backgroundSlo
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c.followUp(call, slot, namespace, ownerKeys, func(positions []int, admit func() bool) (notAdmitted []int) {
+			c.followUp(call, slot, name, namespace, ownerKeys, func(positions []int, admit func() bool) (notAdmitted []int) {
 				groupKeys := make([][]byte, len(positions))
 				for i, position := range positions {
 					groupKeys[i] = ownerKeys[position]
 				}
-				entries, resolved, _, err := c.multiTouchChunked(name, namespace, groupKeys, ttlSeconds, false, true, admit)
+				entries, resolved, _, err := c.multiTouchChunked(name, namespace, groupKeys, ttlSeconds, false, true, followUpAdmission(admit))
 				for i, position := range positions {
 					switch {
 					case i < resolved && !entries[i].wrongNode:
