@@ -229,6 +229,7 @@ class MockNode:
         # other new node behind it.
         self._auth_delay = 0.0
         self._silent = False
+        self.batches_until_silent: int | None = None
         self.last_set_ttl = 0
         self._server: asyncio.Server | None = None
         self._sockets: set[asyncio.StreamWriter] = set()
@@ -1104,6 +1105,10 @@ class MockNode:
                         await writer.drain()
                         writer.close()
                         return
+                    if self.batches_until_silent is not None:
+                        if self.batches_until_silent == 0:
+                            continue
+                        self.batches_until_silent -= 1
                     if self._silent:
                         continue
                     if self._multi_touch_fail_after is not None:
@@ -1178,6 +1183,10 @@ class MockNode:
                         len(header) + len(namespace) + sum(key_lengths) + sum(value_lengths)
                     )
                     self.multi_set_key_counts.append(count)
+                    if self.batches_until_silent is not None:
+                        if self.batches_until_silent == 0:
+                            continue
+                        self.batches_until_silent -= 1
                     if self._silent:
                         continue
                     if self.fail_all_multi_sets:
