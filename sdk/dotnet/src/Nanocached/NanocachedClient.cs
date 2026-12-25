@@ -6189,6 +6189,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             }
             else if (_members.TryGetValue(slot, out Member? member))
             {
+                if (member.Connection is { IsClosed: false } installed)
+                {
+                    fresh.Close();
+                    return installed;
+                }
                 member.Connection = fresh;
             }
             else

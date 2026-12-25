@@ -18,6 +18,7 @@ public sealed class MockNode : IDisposable
 {
     public ConcurrentDictionary<string, byte[]> Store { get; } = new();
     public int ConnectionCount => _connectionCount;
+    public int OpenConnectionCount => _clients.Count;
     public int GetCount => _getCount;
 
     /// <summary>The TTL (whole seconds; 0 if omitted on the wire) from
