@@ -14689,3 +14689,74 @@ async fn read_repair_probes_a_new_primary_that_joined_while_the_old_one_answered
         "a repair was written although the primary holds the value"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_owners_end_with_the_later_of_two_writes() {
+    const CALLERS: usize = 8;
+    const KEYS_PER_CALLER: usize = 1000;
+
+    async fn write(client: &NanocachedClient, operation: &str, key: &str, value: &str) {
+        match operation {
+            "set" => client.set(key, value, 0).await.unwrap(),
+            "delete" => drop(client.delete(key).await.unwrap()),
+            "expiring touch" => drop(client.touch(key, Some(0)).await.unwrap()),
+            "incr" => drop(client.incr(key, 1).await.unwrap()),
+            "touch_many" => drop(client.touch_many(&[key], Some(0)).await.unwrap()),
+            "set_many" => {
+                let values = HashMap::from([(key.to_string(), value.to_string())]);
+                client.set_many(&values, 0).await.unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    for (earlier, later, expected) in [
+        ("set", "set", Some("2")),
+        ("set", "delete", None),
+        ("delete", "set", Some("2")),
+        ("set", "expiring touch", None),
+        ("set", "incr", Some("2")),
+        ("set", "set_many", Some("2")),
+        ("set_many", "set", Some("2")),
+        ("set", "touch_many", None),
+        ("touch_many", "set", Some("2")),
+    ] {
+        let (nodes, discovery) = start_cluster(2).await;
+        let client =
+            NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+                .await
+                .unwrap();
+        let callers = (0..CALLERS).map(|caller| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                for i in 0..KEYS_PER_CALLER {
+                    let key = format!("k{caller}-{i}");
+                    write(&client, earlier, &key, "1").await;
+                    write(&client, later, &key, "2").await;
+                }
+            })
+        });
+        for caller in callers.collect::<Vec<_>>() {
+            caller.await.unwrap();
+        }
+        client.close().await;
+        assert_eq!(client.stats().replica_write_failures, 0);
+        let mut wrong = 0;
+        for caller in 0..CALLERS {
+            for i in 0..KEYS_PER_CALLER {
+                for (_, node) in &nodes {
+                    let value = stored_value(node, &format!("k{caller}-{i}"));
+                    wrong += usize::from(value.as_deref() != expected);
+                }
+            }
+        }
+        assert_eq!(
+            wrong, 0,
+            "{earlier}, {later}: copies without the later write"
+        );
+        discovery.stop();
+        for (_, node) in nodes {
+            node.stop();
+        }
+    }
+}

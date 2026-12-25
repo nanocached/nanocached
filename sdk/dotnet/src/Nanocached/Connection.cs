@@ -379,21 +379,21 @@ internal sealed class Connection
     /// this lives in <see cref="NanocachedClient"/>, not here; this
     /// method only speaks for the one node this connection is dialed
     /// to.</summary>
-    internal async Task ClearAsync(byte[] namespaceBytes)
+    internal async Task ClearAsync(byte[] namespaceBytes, Func<bool>? admit = null)
     {
         var (marker, _, _, _) = await RequestAsync(tag =>
-            Frame(ClearHeader(namespaceBytes, tag), namespaceBytes, EmptyNamespace, null))
+            Frame(ClearHeader(namespaceBytes, tag), namespaceBytes, EmptyNamespace, null), admit)
             .ConfigureAwait(false);
         if (marker != (byte)'C') throw Mismatch(marker);
     }
 
     /// <summary>issue #106: drops every namespace on this node, the
-    /// default one included (<c>F\n</c>). See <see cref="ClearAsync(byte[])"/>'s
+    /// default one included (<c>F\n</c>). See <see cref="ClearAsync(byte[], Func{bool}?)"/>'s
     /// doc comment for the shared <c>C</c>-ack/no-<c>W</c> rules.</summary>
-    internal async Task ClearAllAsync()
+    internal async Task ClearAllAsync(Func<bool>? admit = null)
     {
         var (marker, _, _, _) = await RequestAsync(tag =>
-            Encoding.ASCII.GetBytes($"F{TagField(tag)}\n"))
+            Encoding.ASCII.GetBytes($"F{TagField(tag)}\n"), admit)
             .ConfigureAwait(false);
         if (marker != (byte)'C') throw Mismatch(marker);
     }
@@ -472,9 +472,10 @@ internal sealed class Connection
     /// <summary>issue #825: as <see cref="TouchAsync"/> with the <c>G</c>
     /// flag — also returns the value (<c>null</c> on a miss). The reply's
     /// own TTL field (the TTL now in effect) is parsed and not surfaced.</summary>
-    internal async Task<byte[]?> GetAndTouchAsync(byte[] namespaceBytes, byte[] key, long? ttlSeconds)
+    internal async Task<byte[]?> GetAndTouchAsync(
+        byte[] namespaceBytes, byte[] key, long? ttlSeconds, Func<bool>? admit = null)
     {
-        var (marker, value, _, _) = await RequestTouchAsync(namespaceBytes, key, ttlSeconds, withValue: true)
+        var (marker, value, _, _) = await RequestTouchAsync(namespaceBytes, key, ttlSeconds, withValue: true, admit)
             .ConfigureAwait(false);
         return marker switch
         {

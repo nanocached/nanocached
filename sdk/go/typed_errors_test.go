@@ -266,7 +266,7 @@ func TestOperationsRefreshAndRerouteWhenTheirPrimaryAnswersTheHandshakeWithGarba
 func TestATtlZeroTouchChunkWhoseDialFoundGarbageIsNotSent(t *testing.T) {
 	client, _, bad := listNodeAtAddress(t, "k", startGarbageListener(t))
 
-	_, resolved, sentEnd, err := client.multiTouchChunked(bad, nil, [][]byte{[]byte("k")}, 0, false, false, nil)
+	_, resolved, sentEnd, err := client.multiTouchChunked(bad, nil, [][]byte{[]byte("k")}, 0, false, false, batchAdmission{})
 	if err == nil {
 		t.Fatal("multiTouchChunked succeeded against a garbage address")
 	}
@@ -301,7 +301,7 @@ func TestAProxyThatAnswersTheHandshakeWithGarbageLeavesATtlZeroTouchChunkUnsent(
 		time.Sleep(time.Millisecond)
 	}
 
-	_, resolved, sentEnd, err := client.multiTouchChunked("", nil, [][]byte{[]byte("k")}, 0, false, false, nil)
+	_, resolved, sentEnd, err := client.multiTouchChunked("", nil, [][]byte{[]byte("k")}, 0, false, false, batchAdmission{})
 	if err == nil {
 		t.Fatal("multiTouchChunked succeeded with no working proxy")
 	}

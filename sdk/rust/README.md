@@ -538,12 +538,16 @@ graceful degrade, not a queue or a drop). `close()` is async and
 returns only after any still-in-flight background replica writes have
 finished and the connections are torn down.
 
-Background legs of two writes to the same key are not ordered against each
-other: in rare cases the older one reaches the replica last, and that
-replica keeps the older value until the key's next write or its TTL. A leg a
-replica refused, which is sent on to the owners a refreshed node list adds,
-never overwrites a later write of this client: it leaves out the keys
-written since. A call never waits for the follow-up of another.
+A background leg never overwrites a later write of this client: a key that a
+write, delete, expiring touch or clear begun after the leg's call was
+answered has already been sent to that replica for is left out of the leg,
+which does not count as a replica write failure. The same holds for a leg a
+replica refused, which is sent on to the owners a refreshed node list adds.
+The exception is an increment or compare-and-set on a node a refresh has just
+made the key's primary: until that node answers, a leg still pending for it
+can be sent behind the operation and overwrite its result.
+A call never waits for the background leg of another. Writes that run at the
+same time are not ordered.
 
 ## Read repair
 

@@ -1122,16 +1122,19 @@ here.</p>
   never repaired; ordering the legs per key would make each background
   write wait for the one before it. Without fire-and-forget the write waits
   for its replica legs and the race does not exist.</li>
-  <li>Two writes to the same key are not ordered against each other in their
-  fire-and-forget replica legs either. In an SDK that runs each leg as a
-  thread or task of its own, the older write can reach the replica last,
-  even when the caller awaited both, and the replica then keeps the older
-  value until the key&rsquo;s next write or its TTL. Reads see it only when
-  they are served by that replica. In runs of 80,000 pairs of writes against
-  mock nodes, up to about 130 replicas kept the older value with the Go,
-  Rust and .NET SDKs, and about 3,000 with the Java SDK and 8 calling
-  threads (8,900 with 64). The follow-up of a refused replica leg is
-  ordered: it never overwrites a later write of the same client.</li>
+  <li>With fire-and-forget replica writes, a replica can miss two writes when
+  one fails. An SDK that runs each leg as a thread or task of its own does
+  not send a leg to a replica that a later write of the same client to the
+  key has already been sent to, so the older write cannot land last. If the
+  later leg then fails, that replica has neither write and keeps what it held
+  before both, until the key&rsquo;s next write or its TTL; the failure is
+  counted. An increment or compare-and-set counts as sent only once its node
+  has answered that it wrote: if a refresh has just made that node the
+  key&rsquo;s primary, an older leg still pending for it can be sent before
+  the answer and overwrite the result. Making each leg wait for the one before it instead would queue the
+  writes of a busy key behind a slow replica. Only writes that follow each
+  other are ordered: of two that run at the same time, each owner keeps the
+  one that reached it last.</li>
   <li>A touch that changes only the TTL of a key (removes it, shortens it,
   or expires the key) and reaches one owner but not the other is not
   repaired. The leg can fail while a node is leaving or restarting, or the

@@ -45,7 +45,6 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
-import java.util.stream.IntStream;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 
@@ -3112,7 +3111,7 @@ public final class NanocachedClient implements AutoCloseable {
                                 call,
                                 namespace,
                                 key,
-                                (connection, admit) -> connection.getAndTouch(ownedNamespace, ownedKey, wireTtl),
+                                (connection, admit) -> connection.getAndTouch(ownedNamespace, ownedKey, wireTtl, admit),
                                 null,
                                 // A replica is sent the plain touch: it has no value to
                                 // return, and `G` there would only move the value over
@@ -3705,7 +3704,7 @@ public final class NanocachedClient implements AutoCloseable {
             List<Connection.MultiEntry> entries;
             NanocachedException failure = null;
             try {
-                entries = multiTouchChunked(this::singleConnection, namespace, keys, wireTtl, get, null);
+                entries = multiTouchChunked(this::singleConnection, namespace, keys, wireTtl, get, ignored -> null);
             } catch (ChunkedTouchFailure partial) {
                 entries = partial.partialEntries;
                 failure = partial.cause;
@@ -3821,17 +3820,22 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] keys,
             Long wireTtl,
             boolean get,
-            BooleanSupplier admit) {
+            WriteOrder.Admission admission) {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         boolean expiring = expiresAtOnce(wireTtl);
         int start = 0;
         while (start < keys.length) {
             int end = multiGetChunkEnd(namespace.length, keys, start, maxKeysPerNamespaceChunk(namespace.length));
-            byte[][] chunk = Arrays.copyOfRange(keys, start, end);
+            List<Integer> positions = withoutOvertaken(keys, start, end, admission, entries);
+            if (positions.isEmpty()) {
+                start = end;
+                continue;
+            }
+            byte[][] chunk = pick(keys, positions);
             List<Connection.MultiEntry> chunkEntries;
             ConnectionOp<List<Connection.MultiEntry>> chunkOp = connection -> get
-                    ? connection.multiGetAndTouch(namespace, chunk, wireTtl)
-                    : connection.multiTouch(namespace, chunk, wireTtl, admit);
+                    ? connection.multiGetAndTouch(namespace, chunk, wireTtl, admission.check(chunk))
+                    : connection.multiTouch(namespace, chunk, wireTtl, admission.check(chunk));
             try {
                 chunkEntries = expiring
                         ? applyReconnectingUnlessSent(connectionFor, chunkOp)
@@ -3850,11 +3854,12 @@ public final class NanocachedClient implements AutoCloseable {
                 // the purposes of sentEnd, and the earlier chunks' entries
                 // are kept exactly as for a connection failure.
                 throw new ChunkedTouchFailure(entries, retryable, 0);
-            } catch (WriteOrder.NotAdmitted overtaken) {
-                return entries;
+            } catch (WriteOrder.NotAdmitted refused) {
+                if (positions.stream().noneMatch(position -> admission.overtaken(keys[position]))) return entries;
+                continue;
             }
-            for (int i = start; i < end; i++) {
-                entries.set(i, chunkEntries.get(i - start));
+            for (int i = 0; i < positions.size(); i++) {
+                entries.set(positions.get(i), chunkEntries.get(i));
             }
             start = end;
         }
@@ -4046,8 +4051,13 @@ public final class NanocachedClient implements AutoCloseable {
         NanocachedException failure = null;
         int sentEnd = 0;
         try {
-            entries =
-                    multiTouchChunked(() -> memberConnection(leg.owner), namespace, groupKeys, wireTtl, leg.get, null);
+            entries = multiTouchChunked(
+                    () -> memberConnection(leg.owner),
+                    namespace,
+                    groupKeys,
+                    wireTtl,
+                    leg.get,
+                    state.call.batchLegTo(leg.owner));
         } catch (ChunkedTouchFailure partial) {
             entries = partial.partialEntries;
             failure = partial.cause;
@@ -4305,7 +4315,13 @@ public final class NanocachedClient implements AutoCloseable {
             List<Connection.MultiEntry> entries;
             try {
                 entries = multiSetChunked(
-                        this::singleConnection, namespace, keys, valueBytes, wireTtlSeconds, null, position -> {});
+                        this::singleConnection,
+                        namespace,
+                        keys,
+                        valueBytes,
+                        wireTtlSeconds,
+                        ignored -> null,
+                        position -> {});
             } catch (ChunkedConnectionFailure partial) {
                 throw partialConnectionLostSetRaw(partial);
             }
@@ -4455,34 +4471,57 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] keys,
             byte[][] values,
             Long ttlSeconds,
-            BooleanSupplier admit,
+            WriteOrder.Admission admission,
             IntConsumer mayBeStored) {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         int start = 0;
         while (start < keys.length) {
             int end = multiSetChunkEnd(namespace.length, keys, values, start);
-            byte[][] keyChunk = Arrays.copyOfRange(keys, start, end);
-            byte[][] valueChunk = Arrays.copyOfRange(values, start, end);
-            int chunkStart = start;
+            List<Integer> positions = withoutOvertaken(keys, start, end, admission, entries);
+            if (positions.isEmpty()) {
+                start = end;
+                continue;
+            }
+            byte[][] keyChunk = pick(keys, positions);
+            byte[][] valueChunk = pick(values, positions);
             List<Connection.MultiEntry> chunkEntries;
             try {
                 chunkEntries = applyReconnecting(
                         connectionFor,
                         notingLostReply(
-                                connection -> connection.multiSet(namespace, keyChunk, valueChunk, ttlSeconds, admit),
-                                () -> IntStream.range(chunkStart, end).forEach(mayBeStored)));
+                                connection -> connection.multiSet(
+                                        namespace, keyChunk, valueChunk, ttlSeconds, admission.check(keyChunk)),
+                                () -> positions.forEach(mayBeStored::accept)));
             } catch (NanocachedException.ConnectionLost failure) {
-                if (start == 0) throw failure;
+                if (positions.size() == end) throw failure;
                 throw new ChunkedConnectionFailure(entries, failure);
-            } catch (WriteOrder.NotAdmitted overtaken) {
-                return entries;
+            } catch (WriteOrder.NotAdmitted refused) {
+                if (positions.stream().noneMatch(position -> admission.overtaken(keys[position]))) return entries;
+                continue;
             }
-            for (int i = start; i < end; i++) {
-                entries.set(i, chunkEntries.get(i - start));
+            for (int i = 0; i < positions.size(); i++) {
+                entries.set(positions.get(i), chunkEntries.get(i));
             }
             start = end;
         }
         return entries;
+    }
+
+    private static List<Integer> withoutOvertaken(
+            byte[][] keys, int start, int end, WriteOrder.Admission admission, List<Connection.MultiEntry> entries) {
+        List<Integer> positions = new ArrayList<>(end - start);
+        for (int position = start; position < end; position++) {
+            if (admission.overtaken(keys[position])) {
+                entries.set(position, Connection.MultiEntry.ofStored());
+            } else {
+                positions.add(position);
+            }
+        }
+        return positions;
+    }
+
+    private static byte[][] pick(byte[][] items, List<Integer> positions) {
+        return positions.stream().map(position -> items[position]).toArray(byte[][]::new);
     }
 
     /**
@@ -4627,7 +4666,8 @@ public final class NanocachedClient implements AutoCloseable {
                             backgroundValues,
                             ttlSeconds,
                             retry,
-                            null);
+                            null,
+                            tracker.call);
                     if (refused.isEmpty()) return;
                     if (!settledUnlessClosing(tracker.passesDone)) return;
                     sendSetKeysToAddedOwners(
@@ -4660,13 +4700,14 @@ public final class NanocachedClient implements AutoCloseable {
                             backgroundValues,
                             ttlSeconds,
                             retry,
-                            null));
+                            null,
+                            tracker.call));
                 }
                 continue;
             }
 
-            Runnable leg = () -> tracker.replicaRefused.addAll(
-                    runMultiSetLeg(namespace, name, batch, keyBytes, valueBytes, ttlSeconds, retry, tracker));
+            Runnable leg = () -> tracker.replicaRefused.addAll(runMultiSetLeg(
+                    namespace, name, batch, keyBytes, valueBytes, ttlSeconds, retry, tracker, tracker.call));
             legs.add(submitReplicaWrite(leg));
         }
 
@@ -4768,7 +4809,8 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] valueBytes,
             Long ttlSeconds,
             List<Integer> retry,
-            MultiSetTracker tracker) {
+            MultiSetTracker tracker,
+            WriteOrder.Call call) {
         byte[][] groupKeys = new byte[batch.indices.size()][];
         byte[][] groupValues = new byte[batch.indices.size()][];
         for (int i = 0; i < batch.indices.size(); i++) {
@@ -4780,7 +4822,13 @@ public final class NanocachedClient implements AutoCloseable {
         List<Connection.MultiEntry> entries;
         try {
             entries = multiSetChunked(
-                    () -> memberConnection(name), namespace, groupKeys, groupValues, ttlSeconds, null, position -> {
+                    () -> memberConnection(name),
+                    namespace,
+                    groupKeys,
+                    groupValues,
+                    ttlSeconds,
+                    call.batchLegTo(name),
+                    position -> {
                         if (tracker != null && batch.isPrimary.get(position)) {
                             tracker.primaryLost.add(batch.indices.get(position));
                         }
@@ -5163,7 +5211,7 @@ public final class NanocachedClient implements AutoCloseable {
         beforeOperationOnFreshList();
         WriteOrder.Call call = tracksWrites() ? writes.beginClearAll() : WriteOrder.untracked();
         try {
-            fanOutClear(null);
+            fanOutClear(call, null);
         } finally {
             call.close();
         }
@@ -5179,7 +5227,7 @@ public final class NanocachedClient implements AutoCloseable {
         beforeOperationOnFreshList();
         WriteOrder.Call call = tracksWrites() ? writes.beginClear(namespace) : WriteOrder.untracked();
         try {
-            fanOutClear(namespace);
+            fanOutClear(call, namespace);
         } finally {
             call.close();
         }
@@ -6335,7 +6383,7 @@ public final class NanocachedClient implements AutoCloseable {
             WriteOp<?> replicaOp,
             boolean primaryReplaySafe,
             boolean replicasAfterPrimary) {
-        ConnectionOp<T> primaryOp = primaryOp(call, connection -> op.apply(connection, null));
+        ConnectionOp<T> primaryOp = primaryOp(call, connection -> op.apply(connection, call.legTo(call.primary)));
         if (ring == null) {
             return primaryReplaySafe
                     ? applyReconnecting(this::singleConnection, primaryOp)
@@ -6519,7 +6567,10 @@ public final class NanocachedClient implements AutoCloseable {
             String replica, WriteOp<?> op, ReplicaFanout fan, BackgroundSlot slot, byte[] namespace, byte[] key) {
         return () -> {
             try {
-                applyReconnecting(() -> memberConnection(replica), connection -> op.apply(connection, null));
+                applyReconnecting(
+                        () -> memberConnection(replica), connection -> op.apply(connection, fan.call.legTo(replica)));
+            } catch (WriteOrder.NotAdmitted overtaken) {
+                return;
             } catch (NanocachedException failed) {
                 replicaWriteFailures.incrementAndGet();
                 if (failed instanceof NanocachedException.WrongNode || leftTheList(replica, failed)) {
@@ -6620,7 +6671,7 @@ public final class NanocachedClient implements AutoCloseable {
             List<AddedOwner> added = new ArrayList<>();
             for (String owner : ownerNames(namespace, key)) {
                 if (!fan.sent.add(owner)) continue;
-                added.add(new AddedOwner(new byte[][] {key}, (positions, admit) -> {
+                added.add(new AddedOwner(owner, new byte[][] {key}, (positions, admit) -> {
                     try {
                         applyReconnecting(() -> memberConnection(owner), connection -> op.apply(connection, admit));
                     } catch (WriteOrder.NotAdmitted overtaken) {
@@ -6673,13 +6724,15 @@ public final class NanocachedClient implements AutoCloseable {
     }
 
     private static final class AddedOwner {
+        final String name;
         final byte[][] keys;
         final FollowUpSend send;
         List<Integer> remaining = new ArrayList<>();
         CompletableFuture<Void> leg;
         CompletableFuture<Void> undecided;
 
-        AddedOwner(byte[][] keys, FollowUpSend send) {
+        AddedOwner(String name, byte[][] keys, FollowUpSend send) {
+            this.name = name;
             this.keys = keys;
             this.send = send;
             for (int position = 0; position < keys.length; position++) remaining.add(position);
@@ -6746,6 +6799,7 @@ public final class NanocachedClient implements AutoCloseable {
             return;
         }
         BooleanSupplier admit = call.admits(
+                owner.name,
                 sorted.ready().stream().map(position -> owner.keys[position]).toList());
         owner.leg = submitReplicaWrite(
                 () -> owner.remaining.addAll(owner.send.sendExceptNotAdmitted(sorted.ready(), admit)));
@@ -6794,7 +6848,7 @@ public final class NanocachedClient implements AutoCloseable {
             List<AddedOwner> added = new ArrayList<>();
             claimAddedOwners(namespace, refused, keyBytes, batch.sent).forEach((owner, indices) -> {
                 byte[][] ownerKeys = indices.stream().map(idx -> keyBytes[idx]).toArray(byte[][]::new);
-                added.add(new AddedOwner(ownerKeys, (positions, admit) -> {
+                added.add(new AddedOwner(owner, ownerKeys, (positions, admit) -> {
                     byte[][] groupKeys = new byte[positions.size()][];
                     byte[][] groupValues = new byte[positions.size()][];
                     for (int i = 0; i < positions.size(); i++) {
@@ -6810,7 +6864,7 @@ public final class NanocachedClient implements AutoCloseable {
                                 groupKeys,
                                 groupValues,
                                 ttlSeconds,
-                                admit,
+                                ignored -> admit,
                                 position -> {});
                         failed = false;
                     } catch (ChunkedConnectionFailure partial) {
@@ -6853,7 +6907,7 @@ public final class NanocachedClient implements AutoCloseable {
             List<AddedOwner> added = new ArrayList<>();
             claimAddedOwners(namespace, refused, keyBytes, batch.sent).forEach((owner, indices) -> {
                 byte[][] ownerKeys = indices.stream().map(idx -> keyBytes[idx]).toArray(byte[][]::new);
-                added.add(new AddedOwner(ownerKeys, (positions, admit) -> {
+                added.add(new AddedOwner(owner, ownerKeys, (positions, admit) -> {
                     byte[][] groupKeys = new byte[positions.size()][];
                     for (int i = 0; i < positions.size(); i++) {
                         groupKeys[i] = ownerKeys[positions.get(i)];
@@ -6862,7 +6916,7 @@ public final class NanocachedClient implements AutoCloseable {
                     boolean failed = true;
                     try {
                         entries = multiTouchChunked(
-                                () -> memberConnection(owner), namespace, groupKeys, wireTtl, false, admit);
+                                () -> memberConnection(owner), namespace, groupKeys, wireTtl, false, ignored -> admit);
                         failed = false;
                     } catch (ChunkedTouchFailure partial) {
                         entries = partial.partialEntries;
@@ -6943,6 +6997,7 @@ public final class NanocachedClient implements AutoCloseable {
             throw new NanocachedException("nanocached: no owner is reachable for this key");
         }
 
+        call.primary = names.get(0);
         Connection.IncrResult result = applyReconnectingNonIdempotent(
                 () -> memberConnection(names.get(0)),
                 primaryOp(call, connection -> connection.incr(namespace, key, delta)));
@@ -7068,6 +7123,7 @@ public final class NanocachedClient implements AutoCloseable {
             throw new NanocachedException("nanocached: no owner is reachable for this key");
         }
 
+        call.primary = names.get(0);
         boolean stored = applyReconnectingNonIdempotent(
                 () -> memberConnection(names.get(0)),
                 primaryOp(call, connection -> connection.casSet(namespace, key, value, ttlSeconds, cond)));
@@ -7125,6 +7181,7 @@ public final class NanocachedClient implements AutoCloseable {
             throw new NanocachedException("nanocached: no owner is reachable for this key");
         }
 
+        call.primary = names.get(0);
         boolean deleted = applyReconnectingNonIdempotent(
                 () -> memberConnection(names.get(0)),
                 primaryOp(call, connection -> connection.casDelete(namespace, key, cond)));
@@ -7204,28 +7261,28 @@ public final class NanocachedClient implements AutoCloseable {
      * failing after that retry fails this call, naming it, so a clear can never silently report
      * success while one node's data survives.
      */
-    private void fanOutClear(byte[] namespace) {
+    private void fanOutClear(WriteOrder.Call call, byte[] namespace) {
         if (ring == null) {
             applyReconnecting(this::singleConnection, connection -> {
-                sendClear(connection, namespace);
+                sendClear(connection, namespace, null);
                 return null;
             });
             return;
         }
 
-        Set<String> failed = clearFanOutOnce(allMemberNames(), namespace);
+        Set<String> failed = clearFanOutOnce(call, allMemberNames(), namespace);
         if (failed.isEmpty()) return;
 
         maybeRefresh(true);
-        failed = clearFanOutOnce(allMemberNames(), namespace);
+        failed = clearFanOutOnce(call, allMemberNames(), namespace);
         if (!failed.isEmpty()) {
             throw new NanocachedException("nanocached: clear failed on node(s): " + String.join(", ", failed));
         }
     }
 
-    private static void sendClear(Connection connection, byte[] namespace) {
-        if (namespace == null) connection.clearAll();
-        else connection.clear(namespace);
+    private static void sendClear(Connection connection, byte[] namespace, BooleanSupplier admit) {
+        if (namespace == null) connection.clearAll(admit);
+        else connection.clear(namespace, admit);
     }
 
     /**
@@ -7248,14 +7305,14 @@ public final class NanocachedClient implements AutoCloseable {
      * every leg has been joined ({@link #drainLegsKeepingFirstBug}), mirroring {@link #write}'s
      * replicaBug handling via {@link #unwrapReplicaBug}.
      */
-    private Set<String> clearFanOutOnce(List<String> names, byte[] namespace) {
+    private Set<String> clearFanOutOnce(WriteOrder.Call call, List<String> names, byte[] namespace) {
         Set<String> failed = ConcurrentHashMap.newKeySet();
         List<CompletableFuture<Void>> futures = new ArrayList<>(names.size());
         for (String name : names) {
             futures.add(submitReplicaWrite(() -> {
                 try {
                     applyReconnecting(() -> memberConnection(name), connection -> {
-                        sendClear(connection, namespace);
+                        sendClear(connection, namespace, call.legTo(name));
                         return null;
                     });
                 } catch (NanocachedException ignored) {

@@ -41,7 +41,7 @@ func TestAFollowUpIsHeldOrDroppedByWhatLaterCallsDid(t *testing.T) {
 			}
 			state := func() (string, <-chan struct{}) {
 				ready, blocked, wait := earlier.sortFollowUp(nil, k, []int{0})
-				if admitted := earlier.admits(nil, k)(); admitted != (len(ready) == 1) {
+				if admitted := earlier.admits("a", nil, k)(); admitted != (len(ready) == 1) {
 					t.Fatalf("admitted = %v with %d keys ready", admitted, len(ready))
 				}
 				switch {
@@ -88,7 +88,7 @@ func TestABackgroundLegThatEndsFirstDoesNotDecideItsCall(t *testing.T) {
 		t.Fatalf("ready = %v, blocked = %v before the later call was answered, want it to hold the follow-up", ready, blocked)
 	}
 	later.settle(false)
-	if !earlier.admits(nil, k)() {
+	if !earlier.admits("a", nil, k)() {
 		t.Fatal("the follow-up is not admitted although the later call wrote nothing")
 	}
 	later.end()
@@ -139,7 +139,7 @@ func TestABatchedSetRemembersALostReplyWhateverTheResendAnswers(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(client.Close)
-			entries, err := client.multiSetChunked("", nil, [][]byte{[]byte("k")}, [][]byte{[]byte("v")}, -1, nil)
+			entries, err := client.multiSetChunked("", nil, [][]byte{[]byte("k")}, [][]byte{[]byte("v")}, -1, batchAdmission{})
 			if err != nil || node.framesStarting("o ") != 2 {
 				t.Fatalf("err = %v after %d frames, want an answer to the second", err, node.framesStarting("o "))
 			}

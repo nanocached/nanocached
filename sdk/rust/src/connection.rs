@@ -570,9 +570,12 @@ impl Connection {
         namespace: &[u8],
         key: &[u8],
         ttl_seconds: Option<u64>,
+        admit: Admit<'_>,
     ) -> Result<Option<Vec<u8>>> {
         match self
-            .request(|tag| encode_touch(namespace, key, ttl_seconds, true, tag))
+            .request_if(admit, |tag| {
+                encode_touch(namespace, key, ttl_seconds, true, tag)
+            })
             .await
             .map_err(|error| Self::server_too_old(error, "t"))?
         {
@@ -643,8 +646,11 @@ impl Connection {
     /// HRW), so unlike `get`/`set`/`delete` this alone never sees a `W`;
     /// fanning the call out to every node and aggregating the result is
     /// [`crate::client::NanocachedClient`]'s job, not this connection's.
-    pub(crate) async fn clear(&self, namespace: &[u8]) -> Result<()> {
-        match self.request(|tag| encode_clear(namespace, tag)).await? {
+    pub(crate) async fn clear(&self, namespace: &[u8], admit: Admit<'_>) -> Result<()> {
+        match self
+            .request_if(admit, |tag| encode_clear(namespace, tag))
+            .await?
+        {
             ResponseKind::Cleared => Ok(()),
             other => Err(self.mismatch(&other)),
         }
@@ -653,8 +659,8 @@ impl Connection {
     /// Drops every namespace on this one node, the default one included
     /// (issue #106's `F`). See `clear`'s doc comment for the
     /// not-key-addressed / fan-out note, which applies here too.
-    pub(crate) async fn clear_all(&self) -> Result<()> {
-        match self.request(encode_clear_all).await? {
+    pub(crate) async fn clear_all(&self, admit: Admit<'_>) -> Result<()> {
+        match self.request_if(admit, encode_clear_all).await? {
             ResponseKind::Cleared => Ok(()),
             other => Err(self.mismatch(&other)),
         }
@@ -827,10 +833,10 @@ impl Connection {
     /// answers `En`, which surfaces as [`Error::ServerTooOld`]; any other `E`
     /// (the proxy's outcome-unknown, issue #939) as
     /// [`Error::ConnectionLostAfterSend`].
-    pub(crate) async fn multi_touch(
+    pub(crate) async fn multi_touch<B: AsRef<[u8]>>(
         &self,
         namespace: &[u8],
-        keys: &[Vec<u8>],
+        keys: &[B],
         ttl_seconds: Option<u64>,
         with_value: bool,
         admit: Admit<'_>,
@@ -1396,16 +1402,16 @@ fn encode_multi_get(namespace: &[u8], keys: &[Vec<u8>], tag: Option<u32>) -> Vec
 /// omits the TTL field (removes the TTL); `Some(0)` is sent, and expires
 /// the entries at once — the opposite of `encode_multi_set`, where 0 means
 /// no expiry.
-fn encode_multi_touch(
+fn encode_multi_touch<B: AsRef<[u8]>>(
     namespace: &[u8],
-    keys: &[Vec<u8>],
+    keys: &[B],
     ttl_seconds: Option<u64>,
     with_value: bool,
     tag: Option<u32>,
 ) -> Vec<u8> {
     let mut header = format!("y {} {}", namespace.len(), keys.len());
     for key in keys {
-        let _ = write!(header, " {}", key.len());
+        let _ = write!(header, " {}", key.as_ref().len());
     }
     if let Some(ttl_seconds) = ttl_seconds {
         let _ = write!(header, " {ttl_seconds}");
@@ -1420,7 +1426,7 @@ fn encode_multi_touch(
     let mut frame = header.into_bytes();
     frame.extend_from_slice(namespace);
     for key in keys {
-        frame.extend_from_slice(key);
+        frame.extend_from_slice(key.as_ref());
     }
     frame
 }

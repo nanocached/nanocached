@@ -1830,7 +1830,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     private async Task<List<Connection.MultiEntry>> MultiKeysChunkedAsync(
         string? slot, byte[] namespaceBytes, byte[][] keys,
         Func<Connection, IReadOnlyList<byte[]>, Task<List<Connection.MultiEntry>>> send,
-        bool expiring = false, int maxKeys = MaxBatchKeys)
+        bool expiring = false, int maxKeys = MaxBatchKeys, WriteOrder.BatchAdmission? admission = null)
     {
         var entries = new List<Connection.MultiEntry>(new Connection.MultiEntry[keys.Length]);
         int start = 0;
@@ -1845,7 +1845,13 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 total += next;
                 end++;
             }
-            ArraySegment<byte[]> chunk = new(keys, start, end - start);
+            int[] positions = WithoutOvertaken(keys, start, end, admission, entries);
+            if (positions.Length == 0)
+            {
+                start = end;
+                continue;
+            }
+            byte[][] chunk = Pick(keys, positions);
             List<Connection.MultiEntry> chunkEntries;
             try
             {
@@ -1854,6 +1860,10 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                         slot, connection => send(connection, chunk)).ConfigureAwait(false)
                     : await ApplyReconnectingAsync(
                         slot, connection => send(connection, chunk)).ConfigureAwait(false);
+            }
+            catch (NotAdmittedException) when (chunk.Any(key => admission!.Overtaken(key)))
+            {
+                continue;
             }
             catch (UnsafeToReplayException sent)
             {
@@ -1867,14 +1877,29 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             {
                 throw new ChunkedBatchInterruptedException(entries.GetRange(0, start), error);
             }
-            for (int i = start; i < end; i++)
+            for (int i = 0; i < positions.Length; i++)
             {
-                entries[i] = chunkEntries[i - start];
+                entries[positions[i]] = chunkEntries[i];
             }
             start = end;
         }
         return entries;
     }
+
+    private static int[] WithoutOvertaken(
+        byte[][] keys, int start, int end, WriteOrder.BatchAdmission? admission, List<Connection.MultiEntry> entries)
+    {
+        var positions = new List<int>(end - start);
+        for (int i = start; i < end; i++)
+        {
+            if (admission?.Overtaken(keys[i]) == true) entries[i] = Connection.MultiEntry.Stored();
+            else positions.Add(i);
+        }
+        return positions.ToArray();
+    }
+
+    private static byte[][] Pick(byte[][] items, int[] positions) =>
+        Array.ConvertAll(positions, position => items[position]);
 
     /// <summary>One pass of <see cref="GetManyBytesAsync(byte[], IReadOnlyList{string})"/>'s
     /// cluster routing, with the same owner fallback a single
@@ -2341,7 +2366,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             raw = await SettlingClusterRetryAsync(call, () => WriteAsync(
                 call, namespaceBytes, key,
-                (connection, _) => connection.GetAndTouchAsync(namespaceBytes, key, ttlSeconds),
+                (connection, admit) => connection.GetAndTouchAsync(namespaceBytes, key, ttlSeconds, admit),
                 // A replica is sent the plain touch: it has no value to return,
                 // and `G` there would only move the value over the wire for nothing.
                 (connection, admit) => connection.TouchAsync(namespaceBytes, key, ttlSeconds, admit),
@@ -3013,11 +3038,13 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// connection, chunked like <c>m</c> (see
     /// <see cref="MultiKeysChunkedAsync"/>).</summary>
     private Task<List<Connection.MultiEntry>> MultiTouchChunkedAsync(
-        string? slot, byte[] namespaceBytes, byte[][] keys, long? ttlSeconds, bool get, Func<bool>? admit = null) =>
+        string? slot, byte[] namespaceBytes, byte[][] keys, long? ttlSeconds, bool get,
+        WriteOrder.BatchAdmission? admission = null) =>
         MultiKeysChunkedAsync(
             slot, namespaceBytes, keys,
-            (connection, chunk) => connection.MultiTouchAsync(namespaceBytes, chunk, ttlSeconds, get, admit),
-            expiring: ttlSeconds == 0, maxKeys: MaxKeysPerNamespaceFrame(namespaceBytes.Length));
+            (connection, chunk) => connection.MultiTouchAsync(
+                namespaceBytes, chunk, ttlSeconds, get, admission is null ? null : () => admission.Check(chunk)),
+            expiring: ttlSeconds == 0, maxKeys: MaxKeysPerNamespaceFrame(namespaceBytes.Length), admission);
 
     /// <summary>One pass of <see cref="MultiTouchAsync"/>'s cluster
     /// routing: every key still needing resolution (every key when
@@ -3184,7 +3211,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         int sentEnd = 0;
         try
         {
-            entries = (await MultiTouchChunkedAsync(leg.Owner, namespaceBytes, groupKeys, ttlSeconds, leg.Get)
+            entries = (await MultiTouchChunkedAsync(
+                leg.Owner, namespaceBytes, groupKeys, ttlSeconds, leg.Get, state.Call.BatchLegTo(leg.Owner, namespaceBytes))
                 .ConfigureAwait(false)).Select(entry => (Connection.MultiEntry?)entry).ToList();
         }
         catch (ChunkedBatchInterruptedException partial)
@@ -3508,7 +3536,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// failed, a later successful attempt included.</para></summary>
     private async Task<List<Connection.MultiEntry>> MultiSetChunkedAsync(
         string? slot, byte[] namespaceBytes, byte[][] keys, byte[][] values, long ttlSeconds,
-        Func<bool>? admit = null, Action<int, int>? mayHaveStored = null)
+        WriteOrder.BatchAdmission? admission = null, Action<int, int>? mayHaveStored = null)
     {
         var entries = new List<Connection.MultiEntry>(new Connection.MultiEntry[keys.Length]);
         int maxKeys = MaxKeysPerNamespaceFrame(namespaceBytes.Length);
@@ -3524,8 +3552,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 total += next;
                 end++;
             }
-            ArraySegment<byte[]> keyChunk = new(keys, start, end - start);
-            ArraySegment<byte[]> valueChunk = new(values, start, end - start);
+            int[] positions = WithoutOvertaken(keys, start, end, admission, entries);
+            if (positions.Length == 0)
+            {
+                start = end;
+                continue;
+            }
+            byte[][] keyChunk = Pick(keys, positions);
+            byte[][] valueChunk = Pick(values, positions);
             List<Connection.MultiEntry> chunkEntries;
             try
             {
@@ -3533,7 +3567,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 {
                     try
                     {
-                        return await connection.MultiSetAsync(namespaceBytes, keyChunk, valueChunk, ttlSeconds, admit)
+                        return await connection.MultiSetAsync(
+                                namespaceBytes, keyChunk, valueChunk, ttlSeconds,
+                                admission is null ? null : () => admission.Check(keyChunk))
                             .ConfigureAwait(false);
                     }
                     catch (Exception error) when (MayHaveWritten(error))
@@ -3543,14 +3579,18 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     }
                 }).ConfigureAwait(false);
             }
+            catch (NotAdmittedException) when (keyChunk.Any(key => admission!.Overtaken(key)))
+            {
+                continue;
+            }
             catch (Exception error) when (start > 0 && (error is NanocachedException or IOException
                 or System.Net.Sockets.SocketException or ObjectDisposedException))
             {
                 throw new ChunkedBatchInterruptedException(entries.GetRange(0, start), error);
             }
-            for (int idx = start; idx < end; idx++)
+            for (int i = 0; i < positions.Length; i++)
             {
-                entries[idx] = chunkEntries[idx - start];
+                entries[positions[i]] = chunkEntries[i];
             }
             start = end;
         }
@@ -3640,7 +3680,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             async Task RunLegAsync()
             {
                 List<int> refused = await RunMultiSetLegAsync(
-                    namespaceBytes, name, batch, keyBytes, valueBytes, ttlSeconds, retry, slot is null ? tracker : null)
+                    namespaceBytes, name, batch, keyBytes, valueBytes, ttlSeconds, retry, slot is null ? tracker : null,
+                    tracker.Call)
                     .ConfigureAwait(false);
                 if (slot is null)
                 {
@@ -3716,7 +3757,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <c>lock (retry)</c>.</summary>
     private async Task<List<int>> RunMultiSetLegAsync(
         byte[] namespaceBytes, string name, OwnerBatch batch, byte[][] keyBytes, byte[][] valueBytes,
-        long ttlSeconds, List<int> retry, MultiSetTracker? tracker)
+        long ttlSeconds, List<int> retry, MultiSetTracker? tracker, WriteOrder.WriteCall call)
     {
         var groupKeys = new byte[batch.Indices.Count][];
         var groupValues = new byte[batch.Indices.Count][];
@@ -3731,7 +3772,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         try
         {
             entries = await MultiSetChunkedAsync(
-                name, namespaceBytes, groupKeys, groupValues, ttlSeconds, mayHaveStored: (start, end) =>
+                name, namespaceBytes, groupKeys, groupValues, ttlSeconds, call.BatchLegTo(name, namespaceBytes),
+                (start, end) =>
                 {
                     if (tracker is null) return;
                     lock (tracker)
@@ -4036,6 +4078,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             throw new ConnectionLostException("nanocached: no owner is reachable for this key");
         }
 
+        call.Primary = names[0];
         var primaryResult = await ApplyReconnectingNotIdempotentAsync(
             names[0], RecordingAttempts(call, connection => connection.IncrAsync(namespaceBytes, key, delta))).ConfigureAwait(false);
         call.Settle(wrote: primaryResult is not null);
@@ -4403,6 +4446,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             throw new ConnectionLostException("nanocached: no owner is reachable for this key");
         }
 
+        call.Primary = names[0];
         bool stored = await ApplyReconnectingNotIdempotentAsync(
             names[0], RecordingAttempts(call, connection => connection.CasAsync(namespaceBytes, key, value, cond, ttlSeconds)))
             .ConfigureAwait(false);
@@ -4437,6 +4481,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             throw new ConnectionLostException("nanocached: no owner is reachable for this key");
         }
 
+        call.Primary = names[0];
         bool removed = await ApplyReconnectingNotIdempotentAsync(
             names[0], RecordingAttempts(call, connection => connection.RemoveIfMatchesAsync(namespaceBytes, key, digest)))
             .ConfigureAwait(false);
@@ -4459,7 +4504,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     {
         await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         using WriteOrder.WriteCall call = BeginClear(namespaceBytes);
-        await ClearFanOutWithRetryAsync(connection => connection.ClearAsync(namespaceBytes))
+        await ClearFanOutWithRetryAsync(call, (connection, admit) => connection.ClearAsync(namespaceBytes, admit))
             .ConfigureAwait(false);
     }
 
@@ -4476,7 +4521,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     {
         await BeforeOperationOnFreshListAsync().ConfigureAwait(false);
         using WriteOrder.WriteCall call = BeginClear(null);
-        await ClearFanOutWithRetryAsync(connection => connection.ClearAllAsync())
+        await ClearFanOutWithRetryAsync(call, (connection, admit) => connection.ClearAllAsync(admit))
             .ConfigureAwait(false);
     }
 
@@ -4502,13 +4547,13 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// through the same lazy-reconnect path every other operation
     /// uses.</para>
     /// </summary>
-    private async Task ClearFanOutWithRetryAsync(Func<Connection, Task> op)
+    private async Task ClearFanOutWithRetryAsync(WriteOrder.WriteCall call, ReplicaSend op)
     {
         if (_ring is null)
         {
             await ApplyReconnectingAsync<object?>(null, async connection =>
             {
-                await op(connection).ConfigureAwait(false);
+                await op(connection, null).ConfigureAwait(false);
                 return null;
             }).ConfigureAwait(false);
             return;
@@ -4518,13 +4563,13 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         lock (_stateLock) { names = _members.Keys.ToList(); }
 
         IReadOnlyList<(string Name, Exception Error)> failures =
-            await ClearFanOutAsync(names, op).ConfigureAwait(false);
+            await ClearFanOutAsync(call, names, op).ConfigureAwait(false);
         if (failures.Count == 0) return;
 
         await MaybeRefreshAsync(force: true).ConfigureAwait(false);
         lock (_stateLock) { names = _members.Keys.ToList(); }
 
-        failures = await ClearFanOutAsync(names, op).ConfigureAwait(false);
+        failures = await ClearFanOutAsync(call, names, op).ConfigureAwait(false);
         if (failures.Count > 0)
         {
             string detail = string.Join(
@@ -4541,7 +4586,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// whether a first-pass failure warrants a refresh-and-retry or, on a
     /// second pass, is fatal.</summary>
     private async Task<IReadOnlyList<(string Name, Exception Error)>> ClearFanOutAsync(
-        IReadOnlyList<string> names, Func<Connection, Task> op)
+        WriteOrder.WriteCall call, IReadOnlyList<string> names, ReplicaSend op)
     {
         async Task<(string Name, Exception Error)?> RunAsync(string name)
         {
@@ -4549,7 +4594,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             {
                 await ApplyReconnectingAsync<object?>(name, async connection =>
                 {
-                    await op(connection).ConfigureAwait(false);
+                    await op(connection, call.LegTo(name)).ConfigureAwait(false);
                     return null;
                 }).ConfigureAwait(false);
                 return null;
@@ -5413,7 +5458,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
     internal int TrackedWriteKeys => _writes.TrackedKeys;
 
-    private WriteOrder.WriteCall BeginWrite(byte[] namespaceBytes, byte[][] keys, bool writes) =>
+    internal WriteOrder.WriteCall BeginWrite(byte[] namespaceBytes, byte[][] keys, bool writes) =>
         _fireAndForgetReplicas ? _writes.Begin(namespaceBytes, keys, writes) : new WriteOrder.WriteCall();
 
     private WriteOrder.WriteCall BeginClear(byte[]? namespaceBytes) =>
@@ -5479,7 +5524,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // value), so the reroute would answer a miss. These replica legs
         // run after the primary answered, outside the pipelined-order
         // guarantee, the same class as the retry paths.
-        Func<Connection, Task<T>> primaryOp = RecordingAttempts(call, connection => op(connection, null));
+        Func<Connection, Task<T>> primaryOp = RecordingAttempts(
+            call, connection => op(connection, call.Primary is { } primary ? call.LegTo(primary) : null));
 
         if (_ring is null)
         {
@@ -5691,9 +5737,13 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             await ApplyReconnectingAsync<object?>(name, async connection =>
             {
-                await send(connection, null).ConfigureAwait(false);
+                await send(connection, fan.Call.LegTo(name)).ConfigureAwait(false);
                 return null;
             }).ConfigureAwait(false);
+        }
+        catch (NotAdmittedException)
+        {
+            return;
         }
         catch (Exception error) when (error is NanocachedException or IOException
             or System.Net.Sockets.SocketException or ObjectDisposedException)
@@ -5809,7 +5859,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             await MaybeRefreshAsync(force: true).ConfigureAwait(false);
             List<string> added = OwnerNames(namespaceBytes, key).Where(fan.Claim).ToList();
             List<Task> legs = added.Select(name => FollowUpAsync(
-                fan.Call, slot, namespaceBytes, new[] { key }, async (only, admit) =>
+                fan.Call, slot, name, namespaceBytes, new[] { key }, async (only, admit) =>
                 {
                     try
                     {
@@ -5839,7 +5889,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     }
 
     private async Task FollowUpAsync(
-        WriteOrder.WriteCall call, BackgroundSlot? slot, byte[] namespaceBytes, byte[][] keys,
+        WriteOrder.WriteCall call, BackgroundSlot? slot, string node, byte[] namespaceBytes, byte[][] keys,
         Func<List<int>, Func<bool>?, Task<List<int>>> send)
     {
         List<int> remaining = Enumerable.Range(0, keys.Length).ToList();
@@ -5859,7 +5909,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 {
                     byte[][] readyKeys = ready.Select(i => keys[i]).ToArray();
                     remaining.AddRange(
-                        await send(ready, () => call.Admits(namespaceBytes, readyKeys)).ConfigureAwait(false));
+                        await send(ready, () => call.Admits(node, namespaceBytes, readyKeys)).ConfigureAwait(false));
                 }
                 if (remaining.Count == 0) return;
                 if (ready.Count == 0 && slot?.Park() != true)
@@ -5943,7 +5993,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             await MaybeRefreshAsync(force: true).ConfigureAwait(false);
             Dictionary<string, List<int>> byOwner = ClaimAddedOwners(namespaceBytes, refused, keyBytes, batch);
             List<Task> legs = byOwner.Select(group => FollowUpAsync(
-                batch.Call, slot, namespaceBytes, group.Value.Select(idx => keyBytes[idx]).ToArray(),
+                batch.Call, slot, group.Key, namespaceBytes, group.Value.Select(idx => keyBytes[idx]).ToArray(),
                 async (positions, admit) =>
                 {
                     byte[][] groupKeys = positions.Select(position => keyBytes[group.Value[position]]).ToArray();
@@ -5953,7 +6003,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     try
                     {
                         entries = await MultiSetChunkedAsync(
-                            group.Key, namespaceBytes, groupKeys, groupValues, ttlSeconds, admit).ConfigureAwait(false);
+                            group.Key, namespaceBytes, groupKeys, groupValues, ttlSeconds,
+                            WriteOrder.BatchAdmission.ForFollowUp(admit)).ConfigureAwait(false);
                     }
                     catch (ChunkedBatchInterruptedException partial)
                     {
@@ -5996,7 +6047,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             await MaybeRefreshAsync(force: true).ConfigureAwait(false);
             Dictionary<string, List<int>> byOwner = ClaimAddedOwners(namespaceBytes, refused, keyBytes, batch);
             List<Task> legs = byOwner.Select(group => FollowUpAsync(
-                batch.Call, slot, namespaceBytes, group.Value.Select(idx => keyBytes[idx]).ToArray(),
+                batch.Call, slot, group.Key, namespaceBytes, group.Value.Select(idx => keyBytes[idx]).ToArray(),
                 async (positions, admit) =>
                 {
                     byte[][] groupKeys = positions.Select(position => keyBytes[group.Value[position]]).ToArray();
@@ -6005,7 +6056,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     try
                     {
                         entries = await MultiTouchChunkedAsync(
-                            group.Key, namespaceBytes, groupKeys, ttlSeconds, false, admit).ConfigureAwait(false);
+                            group.Key, namespaceBytes, groupKeys, ttlSeconds, false,
+                            WriteOrder.BatchAdmission.ForFollowUp(admit)).ConfigureAwait(false);
                     }
                     catch (ChunkedBatchInterruptedException partial)
                     {

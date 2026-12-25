@@ -12,7 +12,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
@@ -95,7 +94,9 @@ class WriteOrderTest {
     private static String stateOf(WriteOrder.Call call) {
         WriteOrder.Sorted sorted = sort(call);
         assertEquals(
-                !sorted.ready().isEmpty(), call.admits(List.of(KEY)).getAsBoolean(), "admitted differs from ready");
+                !sorted.ready().isEmpty(),
+                call.admits("a", List.of(KEY)).getAsBoolean(),
+                "admitted differs from ready");
         if (!sorted.ready().isEmpty()) return "sent";
         return sorted.blocked().isEmpty() ? "dropped" : "held";
     }
@@ -222,13 +223,14 @@ class WriteOrderTest {
                     byte[][].class,
                     byte[][].class,
                     Long.class,
-                    BooleanSupplier.class,
+                    WriteOrder.Admission.class,
                     IntConsumer.class);
             multiSetChunked.setAccessible(true);
             List<Integer> mayBeStored = new ArrayList<>();
             IntConsumer note = mayBeStored::add;
+            WriteOrder.Admission always = ignored -> null;
             List<?> entries = (List<?>) multiSetChunked.invoke(
-                    client, connection, DEFAULT, new byte[][] {KEY}, new byte[][] {KEY}, null, null, note);
+                    client, connection, DEFAULT, new byte[][] {KEY}, new byte[][] {KEY}, null, always, note);
             assertEquals(2, node.frames.get());
             assertEquals(List.of(0), mayBeStored);
             assertEquals(reply.contains("S"), ((Connection.MultiEntry) entries.get(0)).ok());

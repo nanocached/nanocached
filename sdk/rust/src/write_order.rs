@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use tokio::sync::watch;
 
-use crate::connection::may_have_been_applied;
+use crate::connection::{may_have_been_applied, Admit};
 use crate::error::Result;
 
 #[derive(Default)]
@@ -27,12 +27,20 @@ struct KeyWrites {
     calls: usize,
     written: u64,
     undecided: Vec<u64>,
+    sent_to: HashMap<String, u64>,
 }
 
 enum Later {
     Nothing,
     Undecided(u64),
     Written,
+}
+
+impl KeyWrites {
+    fn mark_sent(&mut self, node: &str, began: u64) {
+        let marked = self.sent_to.entry(node.to_string()).or_default();
+        *marked = began.max(*marked);
+    }
 }
 
 impl OrderState {
@@ -181,11 +189,15 @@ impl WriteCall {
             return;
         }
         let may_have_written = self.may_have_written.load(Ordering::SeqCst);
+        let primary = self.primary();
         for (position, (namespace, key)) in self.keys.iter().enumerate() {
             let entry = state.tracked(namespace, key);
             entry.undecided.retain(|&began| began != self.began);
             if may_have_written || wrote(position) {
                 entry.written = entry.written.max(self.began);
+                if !primary.is_empty() {
+                    entry.mark_sent(&primary, self.began);
+                }
             }
         }
     }
@@ -220,14 +232,112 @@ impl WriteCall {
         (ready, blocked, settled)
     }
 
-    pub(crate) fn admits<T>(&self, namespace: &[u8], items: &[T], key_of: fn(&T) -> &[u8]) -> bool {
+    pub(crate) fn admits<T>(
+        &self,
+        node: &str,
+        namespace: &[u8],
+        items: &[T],
+        key_of: fn(&T) -> &[u8],
+    ) -> bool {
         let Some(order) = &self.order else {
             return true;
         };
         let mut state = order.lock();
-        items
+        let admitted = items
             .iter()
-            .all(|item| matches!(state.later(self, namespace, key_of(item)), Later::Nothing))
+            .all(|item| matches!(state.later(self, namespace, key_of(item)), Later::Nothing));
+        if admitted && self.writes {
+            for item in items {
+                state
+                    .tracked(namespace, key_of(item))
+                    .mark_sent(node, self.began);
+            }
+        }
+        admitted
+    }
+}
+
+pub(crate) enum BatchAdmission<'a> {
+    Always,
+    FollowUp(Admit<'a>),
+    Leg {
+        call: &'a WriteCall,
+        node: &'a str,
+        namespace: &'a [u8],
+    },
+}
+
+impl BatchAdmission<'_> {
+    pub(crate) fn check(&self, keys: &[&[u8]]) -> bool {
+        match self {
+            Self::Always => true,
+            Self::FollowUp(admit) => admit.is_none_or(|admit| admit()),
+            Self::Leg {
+                call,
+                node,
+                namespace,
+            } => call.sending(node, keys.iter().map(|key| (*namespace, *key))),
+        }
+    }
+
+    pub(crate) fn overtaken(&self, key: &[u8]) -> bool {
+        match self {
+            Self::Leg {
+                call,
+                node,
+                namespace,
+            } => call
+                .order
+                .as_ref()
+                .is_some_and(|order| call.overtaken_at(&mut order.lock(), node, namespace, key)),
+            _ => false,
+        }
+    }
+}
+
+impl WriteCall {
+    pub(crate) fn sending_to(&self, node: &str) -> bool {
+        self.sending(
+            node,
+            self.keys
+                .iter()
+                .map(|(namespace, key)| (&namespace[..], &key[..])),
+        )
+    }
+
+    fn sending<'k>(
+        &self,
+        node: &str,
+        keys: impl Iterator<Item = (&'k [u8], &'k [u8])> + Clone,
+    ) -> bool {
+        let Some(order) = &self.order else {
+            return true;
+        };
+        let mut state = order.lock();
+        for (namespace, key) in keys.clone() {
+            if self.overtaken_at(&mut state, node, namespace, key) {
+                return false;
+            }
+        }
+        if self.writes {
+            for (namespace, key) in keys {
+                state.tracked(namespace, key).mark_sent(node, self.began);
+            }
+        }
+        true
+    }
+
+    fn overtaken_at(
+        &self,
+        state: &mut OrderState,
+        node: &str,
+        namespace: &[u8],
+        key: &[u8],
+    ) -> bool {
+        self.settled_at.get().is_some_and(|&settled_at| {
+            let sent_to = &state.tracked(namespace, key).sent_to;
+            sent_to.get(node).is_some_and(|&began| began > settled_at)
+        })
     }
 }
 
@@ -266,7 +376,10 @@ mod tests {
 
     fn follow_up_of(earlier: &WriteCall) -> (FollowUp, Option<watch::Receiver<()>>) {
         let (ready, blocked, settled) = earlier.sort_follow_up(b"", vec![b"k"], |key| *key);
-        assert_eq!(earlier.admits(b"", &[b"k"], |key| *key), ready.len() == 1);
+        assert_eq!(
+            earlier.admits("a", b"", &[b"k"], |key| *key),
+            ready.len() == 1
+        );
         let state = match (ready.len(), blocked.len()) {
             (1, 0) => FollowUp::Sent,
             (0, 1) => FollowUp::Held,
@@ -372,6 +485,115 @@ mod tests {
             assert!(state.namespaces.is_empty(), "{name}: keys still tracked");
             assert!(state.waited_for.is_empty(), "{name}: waits still tracked");
         }
+    }
+
+    #[test]
+    fn a_leg_is_left_out_only_behind_a_later_write_of_its_key_to_its_node() {
+        type Begin = fn(&Arc<WriteOrder>) -> RunningCall;
+        type Round = (&'static str, Begin, bool, &'static str, bool);
+        let write: Begin = |order| order.begin(b"", &[b"k"], true);
+        let rounds: [Round; 7] = [
+            ("same node", write, false, "a", false),
+            ("another node", write, false, "b", true),
+            (
+                "another key",
+                |order| order.begin(b"", &[b"x"], true),
+                false,
+                "a",
+                true,
+            ),
+            (
+                "touch that keeps the key",
+                |order| order.begin(b"", &[b"k"], false),
+                false,
+                "a",
+                true,
+            ),
+            ("began before the answer", write, true, "a", true),
+            (
+                "clear",
+                |order| order.begin_clear(Some(b"")),
+                false,
+                "a",
+                false,
+            ),
+            (
+                "clear of another namespace",
+                |order| order.begin_clear(Some(b"ns")),
+                false,
+                "a",
+                true,
+            ),
+        ];
+        for (name, begin, first, node, sent) in rounds {
+            let order = Arc::new(WriteOrder::default());
+            let earlier = write(&order);
+            let later = if first {
+                let later = begin(&order);
+                earlier.settle(true);
+                later
+            } else {
+                earlier.settle(true);
+                begin(&order)
+            };
+            assert!(earlier.sending_to("a"), "{name}: left out too early");
+            later.sending_to(node);
+            assert_eq!(earlier.sending_to("a"), sent, "{name}");
+            drop(later);
+            drop(earlier);
+            assert!(order.lock().namespaces.is_empty(), "{name}: still tracked");
+        }
+    }
+
+    #[test]
+    fn a_batch_leg_leaves_out_only_the_overtaken_keys() {
+        let order = Arc::new(WriteOrder::default());
+        let batch = order.begin(b"", &[b"a", b"b"], true);
+        batch.settle(true);
+        let later = order.begin(b"", &[b"b"], true);
+        later.sending_to("n");
+        let leg = BatchAdmission::Leg {
+            call: &batch,
+            node: "n",
+            namespace: b"",
+        };
+        assert!(!leg.check(&[b"a", b"b"]));
+        assert!(leg.overtaken(b"b") && !leg.overtaken(b"a"));
+        assert!(leg.check(&[b"a"]));
+    }
+
+    #[test]
+    fn a_call_overtakes_older_legs_on_a_primary_only_if_it_may_have_written_there() {
+        for (wrote, unsure, sent) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let order = Arc::new(WriteOrder::default());
+            let earlier = order.begin(b"", &[b"k"], true);
+            earlier.settle(true);
+            let later = order.begin(b"", &[b"k"], true);
+            later.sent_to_primary("a");
+            if unsure {
+                let lost = Err::<(), _>(Error::ConnectionLostAfterSend("reply lost".to_string()));
+                let _ = later.attempted(lost);
+            }
+            later.settle(wrote);
+            assert_eq!(earlier.sending_to("a"), sent, "{wrote} {unsure}");
+            assert!(earlier.sending_to("b"));
+        }
+    }
+
+    #[test]
+    fn a_follow_up_overtakes_older_legs_to_its_node() {
+        let order = Arc::new(WriteOrder::default());
+        let earlier = order.begin(b"", &[b"k"], true);
+        earlier.settle(true);
+        let later = order.begin(b"", &[b"k"], true);
+        later.settle(true);
+        assert!(later.admits("a", b"", &[b"k"], |key| *key));
+        assert!(!earlier.sending_to("a"));
+        assert!(earlier.sending_to("b"));
     }
 
     #[test]

@@ -8445,9 +8445,9 @@ class NanocachedClientTest {
             Connection connection = new Connection(target.socket(), target.tagged(), () -> {});
             try {
                 byte[] namespace = {(byte) 0xff, 0x00, 0x01}; // binary, not valid UTF-8
-                connection.clear(namespace); // c <len> <tag>\n<namespace>
-                connection.clear(new byte[0]); // c 0 <tag>\n — the default namespace, not rejected
-                connection.clearAll(); // F <tag>\n — no body at all
+                connection.clear(namespace, null); // c <len> <tag>\n<namespace>
+                connection.clear(new byte[0], null); // c 0 <tag>\n — the default namespace, not rejected
+                connection.clearAll(null); // F <tag>\n — no body at all
                 assertEquals(2, node.clearCount.get());
                 assertEquals(1, node.clearAllCount.get());
             } finally {

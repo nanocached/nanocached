@@ -1440,7 +1440,7 @@ func (c *Client) sendToOtherOwnersAfterLostPrimary(call *writeCall, namespace, k
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := c.applyReconnecting(name, func(conn *connection) error { return op(conn, nil) }); err != nil {
+			if err := c.applyReconnecting(name, func(conn *connection) error { return op(conn, call.legTo(name)) }); err != nil && !errors.Is(err, errNotAdmitted) {
 				c.stats.replicaWriteFailures.Add(1)
 				// Issues #2308 and #2332, as for every replica leg.
 				if errors.Is(err, ErrWrongNode) || c.leftTheList(name, err) {
@@ -1576,14 +1576,14 @@ func (c *Client) sendKeysToAddedOwners(call *writeCall, slot *backgroundSlot, na
 			for i, idx := range indices {
 				ownerKeys[i] = keyBytes[idx]
 			}
-			c.followUp(call, slot, namespace, ownerKeys, func(positions []int, admit func() bool) (notAdmitted []int) {
+			c.followUp(call, slot, name, namespace, ownerKeys, func(positions []int, admit func() bool) (notAdmitted []int) {
 				groupKeys := make([][]byte, len(positions))
 				groupValues := make([][]byte, len(positions))
 				for i, position := range positions {
 					groupKeys[i] = keyBytes[indices[position]]
 					groupValues[i] = valueBytes[indices[position]]
 				}
-				entries, err := c.multiSetChunked(name, namespace, groupKeys, groupValues, ttlSeconds, admit)
+				entries, err := c.multiSetChunked(name, namespace, groupKeys, groupValues, ttlSeconds, followUpAdmission(admit))
 				for i, entry := range entries {
 					switch {
 					case entry.ok:
@@ -1648,7 +1648,7 @@ func (c *Client) sendToAddedOwners(call *writeCall, slot *backgroundSlot, namesp
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			c.followUp(call, slot, namespace, [][]byte{key}, func(only []int, admit func() bool) []int {
+			c.followUp(call, slot, name, namespace, [][]byte{key}, func(only []int, admit func() bool) []int {
 				err := c.applyReconnecting(name, func(conn *connection) error { return op(conn, admit) })
 				if errors.Is(err, errNotAdmitted) {
 					return only
@@ -2167,7 +2167,7 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 	stored := make(map[string]bool, len(keys))
 
 	if single {
-		entries, err := c.multiSetChunked("", namespace, keyBytes, valueBytes, wireTTL, nil)
+		entries, err := c.multiSetChunked("", namespace, keyBytes, valueBytes, wireTTL, batchAdmission{})
 		for i, entry := range entries {
 			if entry.ok {
 				stored[keys[i]] = true
@@ -2374,7 +2374,7 @@ func dedupeKeys(keys []string) []string {
 // len(keys) entries; a chunk that fails outright leaves its keys'
 // entries at the zero value and that chunk's error is returned
 // alongside.
-func (c *Client) multiSetChunked(slot string, namespace []byte, keys, values [][]byte, ttlSeconds int64, admit func() bool) ([]multiEntry, error) {
+func (c *Client) multiSetChunked(slot string, namespace []byte, keys, values [][]byte, ttlSeconds int64, admission batchAdmission) ([]multiEntry, error) {
 	entries := make([]multiEntry, len(keys))
 	maxKeys := maxKeysPerOYChunk(namespace)
 	budget := maxRequestBytes - len(namespace) - multiFrameHeaderSlack
@@ -2389,23 +2389,32 @@ func (c *Client) multiSetChunked(slot string, namespace []byte, keys, values [][
 			total += cost
 			end++
 		}
+		positions := admission.withoutOvertaken(keys, start, end, entries)
+		if len(positions) == 0 {
+			start = end
+			continue
+		}
+		chunkKeys, chunkValues := pick(keys, positions), pick(values, positions)
 		var chunkEntries []multiEntry
 		err := c.applyReconnecting(slot, func(conn *connection) error {
 			var opErr error
-			chunkEntries, opErr = conn.multiSetNS(namespace, keys[start:end], values[start:end], ttlSeconds, admit)
+			chunkEntries, opErr = conn.multiSetNS(namespace, chunkKeys, chunkValues, ttlSeconds, admission.admits(chunkKeys))
 			if mayHaveWritten(opErr) {
-				for i := start; i < end; i++ {
+				for _, i := range positions {
 					entries[i].lost = true
 				}
 			}
 			return opErr
 		})
+		if errors.Is(err, errNotAdmitted) && admission.anyOvertaken(chunkKeys) {
+			continue
+		}
 		if err != nil {
 			return entries, err
 		}
 		for i, entry := range chunkEntries {
-			entry.lost = entries[start+i].lost && !entry.ok
-			entries[start+i] = entry
+			entry.lost = entries[positions[i]].lost && !entry.ok
+			entries[positions[i]] = entry
 		}
 		start = end
 	}
@@ -2522,7 +2531,7 @@ func (c *Client) multiSetPass(
 						defer call.release()
 						var refused []int
 						c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
-							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent, &refused)
+							keys, keyBytes, legValues, ttlSeconds, &mu, nil, nil, nil, sent, &refused, call)
 						// Issue #2308: after the passes, so the claim sees
 						// what the retry pass sent and does not send it
 						// again, and only the keys whose primary stored them.
@@ -2544,7 +2553,7 @@ func (c *Client) multiSetPass(
 		go func(name string, batch *ownerBatch) {
 			defer wg.Done()
 			c.runMultiSetLeg(namespace, name, batch.indices, batch.isPrimary,
-				keys, keyBytes, valueBytes, ttlSeconds, &mu, &retry, stored, acknowledged, sent, refused)
+				keys, keyBytes, valueBytes, ttlSeconds, &mu, &retry, stored, acknowledged, sent, refused, call)
 		}(name, batch)
 	}
 	wg.Wait()
@@ -2580,7 +2589,7 @@ func (c *Client) runMultiSetLeg(
 	namespace []byte, name string, indices []int, isPrimary []bool,
 	keys []string, keyBytes, valueBytes [][]byte, ttlSeconds int64,
 	mu *sync.Mutex, retry *[]int, stored map[string]bool, acknowledged *ackTracker,
-	sent []*sentOwners, refusedOut *[]int,
+	sent []*sentOwners, refusedOut *[]int, call *writeCall,
 ) {
 	groupKeys := make([][]byte, len(indices))
 	groupValues := make([][]byte, len(indices))
@@ -2588,7 +2597,7 @@ func (c *Client) runMultiSetLeg(
 		groupKeys[i] = keyBytes[idx]
 		groupValues[i] = valueBytes[idx]
 	}
-	entries, err := c.multiSetChunked(name, namespace, groupKeys, groupValues, ttlSeconds, nil)
+	entries, err := c.multiSetChunked(name, namespace, groupKeys, groupValues, ttlSeconds, call.batchLegTo(name, namespace))
 	if err != nil && acknowledged != nil {
 		acknowledged.fail(err)
 	}
@@ -2765,6 +2774,7 @@ func (c *Client) incr(call *writeCall, namespace, key []byte, delta int64) (valu
 		if len(names) == 0 {
 			return 0, false, connectionLost("no owner is reachable for this key", nil)
 		}
+		call.primary = names[0]
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && ok {
 			call.settle(true)
@@ -2811,8 +2821,8 @@ func (c *Client) clearNS(namespace []byte) error {
 	}
 	call := c.beginClear(func(written string) bool { return written == string(namespace) })
 	defer call.end()
-	return c.clearFanout(func(conn *connection) error {
-		return conn.clear(namespace)
+	return c.clearFanout(call, func(conn *connection, admit func() bool) error {
+		return conn.clear(namespace, admit)
 	})
 }
 
@@ -2827,8 +2837,8 @@ func (c *Client) ClearAll() error {
 	}
 	call := c.beginClear(func(string) bool { return true })
 	defer call.end()
-	return c.clearFanout(func(conn *connection) error {
-		return conn.clearAll()
+	return c.clearFanout(call, func(conn *connection, admit func() bool) error {
+		return conn.clearAll(admit)
 	})
 }
 
@@ -2850,17 +2860,17 @@ func (c *Client) ClearAll() error {
 // second round of failures raises ErrConnectionLost naming the
 // still-failing node(s) — this must never silently succeed on a partial
 // clear, so unlike replica writes there is no swallowing here.
-func (c *Client) clearFanout(op func(conn *connection) error) error {
+func (c *Client) clearFanout(call *writeCall, op func(conn *connection, admit func() bool) error) error {
 	c.mu.Lock()
 	single := c.ring == nil
 	c.mu.Unlock()
 	if single {
-		return c.applyReconnecting("", op)
+		return c.applyReconnecting("", func(conn *connection) error { return op(conn, nil) })
 	}
 
-	if failed := c.clearRound(op); len(failed) > 0 {
+	if failed := c.clearRound(call, op); len(failed) > 0 {
 		c.maybeRefresh(true)
-		if failed := c.clearRound(op); len(failed) > 0 {
+		if failed := c.clearRound(call, op); len(failed) > 0 {
 			sort.Strings(failed)
 			return connectionLost(
 				fmt.Sprintf("clear failed on node(s): %s", strings.Join(failed, ", ")), nil)
@@ -2873,7 +2883,7 @@ func (c *Client) clearFanout(op func(conn *connection) error) error {
 // leg gets applyReconnecting's own one-shot redial-and-retry, exactly
 // like a replica write leg), returning the names of the ones that still
 // failed after that — nil on full success.
-func (c *Client) clearRound(op func(conn *connection) error) []string {
+func (c *Client) clearRound(call *writeCall, op func(conn *connection, admit func() bool) error) []string {
 	c.mu.Lock()
 	names := make([]string, 0, len(c.members))
 	for name := range c.members {
@@ -2888,7 +2898,7 @@ func (c *Client) clearRound(op func(conn *connection) error) []string {
 	for _, name := range names {
 		go func(name string) {
 			defer wg.Done()
-			if err := c.applyReconnecting(name, op); err != nil {
+			if err := c.applyReconnecting(name, func(conn *connection) error { return op(conn, call.legTo(name)) }); err != nil {
 				mu.Lock()
 				failed = append(failed, name)
 				mu.Unlock()
@@ -3734,7 +3744,7 @@ func (c *Client) writeWithValue(
 	c.mu.Lock()
 	single := c.ring == nil
 	c.mu.Unlock()
-	primaryOp := call.tracked(func(conn *connection) error { return op(conn, true, nil, nil) })
+	primaryOp := call.tracked(func(conn *connection) error { return op(conn, true, nil, call.legTo(call.primary)) })
 	if single {
 		return applyPrimary("", primaryOp)
 	}
@@ -3828,7 +3838,7 @@ func (c *Client) fanReplicasValue(call *writeCall, namespace, key []byte, sent *
 		op: func(conn *connection, admit func() bool) error { return op(conn, nil, admit) }, settled: make(chan struct{})}
 	replicaWrite := func(replica string, value []byte, slot *backgroundSlot) {
 		legOp := func(conn *connection, admit func() bool) error { return op(conn, value, admit) }
-		if err := c.applyReconnecting(replica, func(conn *connection) error { return legOp(conn, nil) }); err != nil {
+		if err := c.applyReconnecting(replica, func(conn *connection) error { return legOp(conn, call.legTo(replica)) }); err != nil && !errors.Is(err, errNotAdmitted) {
 			c.stats.replicaWriteFailures.Add(1)
 			// A connection error on a member the list has since dropped
 			// stands in for its `W` (issue #2332).

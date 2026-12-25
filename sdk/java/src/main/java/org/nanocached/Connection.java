@@ -337,9 +337,9 @@ final class Connection {
      * {@code t ... G}: replaces the TTL and returns the raw value, or {@code null} on a miss. The
      * reply's own TTL field (the TTL now in effect) is read and dropped — the caller just set it.
      */
-    byte[] getAndTouch(byte[] namespace, byte[] key, Long ttlSeconds) {
+    byte[] getAndTouch(byte[] namespace, byte[] key, Long ttlSeconds, BooleanSupplier admit) {
         Response response =
-                request(tag -> frame(touchHeader(namespace, key, ttlSeconds, true, tag), namespace, key, null));
+                request(tag -> frame(touchHeader(namespace, key, ttlSeconds, true, tag), namespace, key, null), admit);
         return switch (response.marker) {
             case 'V' -> response.value;
             case 'N' -> null;
@@ -467,14 +467,15 @@ final class Connection {
      * Drops every entry in one namespace on this connection's node — {@code namespace.length == 0}
      * clears the default namespace ({@code c 0}).
      */
-    void clear(byte[] namespace) {
-        Response response = request(tag -> frame("c " + namespace.length + tagSuffix(tag) + "\n", namespace, null));
+    void clear(byte[] namespace, BooleanSupplier admit) {
+        Response response =
+                request(tag -> frame("c " + namespace.length + tagSuffix(tag) + "\n", namespace, null), admit);
         if (response.marker != 'C') throw mismatch(response.marker);
     }
 
     /** Drops every namespace on this connection's node, the default one included. */
-    void clearAll() {
-        Response response = request(tag -> frame("F" + tagSuffix(tag) + "\n"));
+    void clearAll(BooleanSupplier admit) {
+        Response response = request(tag -> frame("F" + tagSuffix(tag) + "\n"), admit);
         if (response.marker != 'C') throw mismatch(response.marker);
     }
 
@@ -793,8 +794,8 @@ final class Connection {
      * in its reply, which it also leaves untouched) is a clean miss, and a per-key {@code W} stays
      * in the roster. Unlike {@link #getAndTouch} the reply carries no per-key TTL.
      */
-    List<MultiEntry> multiGetAndTouch(byte[] namespace, byte[][] keys, Long ttlSeconds) {
-        Response response = request(tag -> buildMultiTouchFrame(namespace, keys, ttlSeconds, true, tag));
+    List<MultiEntry> multiGetAndTouch(byte[] namespace, byte[][] keys, Long ttlSeconds, BooleanSupplier admit) {
+        Response response = request(tag -> buildMultiTouchFrame(namespace, keys, ttlSeconds, true, tag), admit);
         if (response.marker() != 'M') throw mismatch(response.marker());
         if (response.entries().size() != keys.length) {
             throw desyncedEntryCount("multi-get", response.entries().size(), keys.length);
