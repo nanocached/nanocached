@@ -9309,13 +9309,19 @@ fn dispatch_ordered(
     let (mut result_tx, result_rx) = oneshot::channel();
     tokio::spawn(async move {
         let OrderTicket { waits, signal, .. } = ticket;
-        for wait in waits {
+        for wait in waits.clone() {
             tokio::select! {
                 () = order_wait(wait) => {}
                 // The client is gone (its writer dropped the queue): the
                 // request is not applied, like one still in the buffer.
-                () = result_tx.closed() => return,
+                () = result_tx.closed() => {
+                    OrderSlot { signal, after: waits }.release_after_waits();
+                    return;
+                }
             }
+        }
+        if result_tx.is_closed() {
+            return;
         }
         let slot = OrderSlot {
             signal,
@@ -9530,14 +9536,6 @@ async fn handle_client(
                         let _ = fifo_tx.send(ClientReply::protocol_error()).await;
                         break 'connection Ok(());
                     }
-                    // The writer is gone (it answered `E`, or a write
-                    // failed or timed out): the client has been told the
-                    // connection is over, so a frame it already sent must
-                    // not be applied to the backends now — a `S`/`i` here
-                    // would land with no reply ever delivered.
-                    if fifo_tx.is_closed() {
-                        break 'connection Ok(());
-                    }
                     // Admission: reserve the request's worst-case bytes
                     // (this connection's share first, then its source
                     // IP's, then the proxy's) before it is dispatched,
@@ -9600,6 +9598,14 @@ async fn handle_client(
                             }
                         }
                     };
+                    // The writer is gone (it answered `E`, or a write
+                    // failed or timed out): the client has been told the
+                    // connection is over, so a frame it already sent must
+                    // not be applied to the backends now — a `S`/`i` here
+                    // would land with no reply ever delivered.
+                    if fifo_tx.is_closed() {
+                        break 'connection Ok(());
+                    }
                     deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
                     // Dispatch inline (awaiting the ordered backend
                     // enqueues) before parsing the next request — see
@@ -18687,6 +18693,84 @@ mod tests {
         );
     }
 
+    async fn owners_after_a_reset_behind_an_incr(
+        value: &str,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        const KEY: &[u8] = b"counter";
+        let (nodes, proxy) = cluster(2).await;
+        let (primary, replica) = primary_and_replica(&nodes, KEY);
+        let read_from = |node: &MockNode| {
+            let key = (0..)
+                .map(|n| format!("read-{n}"))
+                .find(|key| primary_and_replica(&nodes, key.as_bytes()).0.addr == node.addr)
+                .unwrap();
+            format!("G {}\n{key}", key.len())
+        };
+        let seed = Some(b"0".to_vec());
+        for node in &nodes {
+            node.store
+                .lock()
+                .unwrap()
+                .insert((Vec::new(), KEY.to_vec()), b"0".to_vec());
+        }
+        *replica.get_delay.lock().unwrap() = Duration::from_millis(100);
+        *primary.get_delay.lock().unwrap() = Duration::from_millis(300);
+
+        let (mut client, _buf) = connect_and_auth(&proxy).await;
+        let pipeline = format!(
+            "{}{}i 0 7 1\ncounterD 7\ncounterS 7 {}\ncounter{value}",
+            read_from(replica),
+            read_from(primary),
+            value.len(),
+        );
+        client.write_all(pipeline.as_bytes()).await.unwrap();
+        sleep(Duration::from_millis(30)).await;
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+
+        timeout(Duration::from_secs(5), async {
+            while primary.entry(b"", KEY) == seed || replica.entry(b"", KEY) == seed {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the increment reaches both owners");
+        sleep(Duration::from_millis(100)).await;
+        (primary.entry(b"", KEY), replica.entry(b"", KEY))
+    }
+
+    async fn assert_a_reset_behind_an_incr_leaves_the_owners_equal(value: String) {
+        const ROUNDS: usize = 20;
+        let mut rounds = tokio::task::JoinSet::new();
+        for _ in 0..ROUNDS {
+            let value = value.clone();
+            rounds.spawn(async move { owners_after_a_reset_behind_an_incr(&value).await });
+        }
+        let diverged = rounds
+            .join_all()
+            .await
+            .into_iter()
+            .filter(|(primary, replica)| primary != replica)
+            .count();
+        assert_eq!(
+            diverged, 0,
+            "of {ROUNDS} resets, how many left the replica with an older value than the primary"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_deferred_behind_an_incr_does_not_overtake_it_once_the_client_is_gone() {
+        assert_a_reset_behind_an_incr_leaves_the_owners_equal("new".to_string()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_waiting_for_admission_does_not_overtake_an_incr_once_the_client_is_gone() {
+        let value = "n".repeat(CLIENT_IN_FLIGHT_BYTES / 8);
+        assert_a_reset_behind_an_incr_leaves_the_owners_equal(value).await;
+    }
+
     // `k` and `x` have the same gap: their result is a plain `Set`/`Delete`
     // that used to land after a write pipelined behind them.
     #[tokio::test(flavor = "current_thread")]
@@ -19392,6 +19476,41 @@ mod tests {
         timeout(Duration::from_secs(5), order_wait(behind.waits[0].clone()))
             .await
             .expect("the wait ends once the first incr's signal does");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_deferred_request_given_up_keeps_the_incr_it_follows_in_the_order() {
+        let mut order = ConnectionOrder::new();
+        let incr = order.admit(&order_request("incr", "k"));
+        let deferred = order.admit(&order_request("set", "k"));
+        assert!(deferred.defer);
+        let behind = order.admit(&order_request("set", "k"));
+
+        let budget = InFlightBudget::new(1024);
+        let charge = Arc::new(InFlightCharge::try_charge(1, [&budget, &budget, &budget]).unwrap());
+        let charged = budget.permits.available_permits();
+        let reply = dispatch_ordered(
+            Arc::new(bare_context()),
+            order_request("set", "k"),
+            None,
+            false,
+            charge,
+            deferred,
+        );
+        drop(reply);
+        timeout(Duration::from_secs(5), async {
+            while budget.permits.available_permits() == charged {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request given up frees its charge while the incr is pending");
+        assert!(order_pending(&behind.waits[0]));
+
+        drop(incr);
+        timeout(Duration::from_secs(5), order_wait(behind.waits[0].clone()))
+            .await
+            .expect("the wait ends once the incr's signal does");
     }
 
     #[test]
