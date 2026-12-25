@@ -394,6 +394,7 @@ class OwnerTrackingTest {
         Joining join = new Joining(NanocachedClient.builder().fireAndForgetReplicas(true));
         String key = join.keys.get(0);
         join.refuseWhileARefreshRuns(() -> client.set(key, "old"));
+        waitFor(() -> join.added.store.containsKey(join.keys.get(2)), "the opening key's follow-up");
         join.added.goSilentAfterHandshake();
         CompletableFuture<Void> later = inBackground(() -> {
             client.set(key, "new");
