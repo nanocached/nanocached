@@ -519,6 +519,13 @@ graceful degrade, not a queue or a drop). `close()` gives any
 still-in-flight background replica writes a chance to finish before
 tearing down their connections.
 
+Cancelling a single-key write (`asyncio.wait_for`) does not stop its replica
+legs: they finish in the background. A leg a replica then refuses is counted
+in `stats().replica_write_failures` but not sent on to the owners a refreshed
+list adds, since it could overwrite a later write there. Cancelling a batched
+write does stop them; each key its primary had answered and a replica had not
+counts in `stats().replica_write_failures`.
+
 A leg a replica refused, which is sent on to the owners a refreshed node
 list adds, never overwrites a later write of this client: it leaves out the
 keys written since. A call never waits for the follow-up of another.
@@ -778,7 +785,8 @@ produce a value the protocol can't safely round-trip — see "Counters
   guarantee, kept because asyncio makes it cheap here and
   it would slow `close()` down elsewhere. It is idempotent, but calling it again
   on an already-closed client prints a warning to stderr — usually a sign the client's
-  lifecycle was mismanaged. Likewise, calling `connect()` again for the
+  lifecycle was mismanaged. Cancelled while it waits, it closes every
+  connection at once, and the writes still in flight fail. Likewise, calling `connect()` again for the
   same single address while a previous connection to it is still open
   prints a warning ("was close() forgotten?"); this check is skipped for
   multi-address configs, where concurrent clients sharing an address list

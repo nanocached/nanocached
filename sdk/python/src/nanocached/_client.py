@@ -885,16 +885,8 @@ async def _drain_tasks(tasks: set[asyncio.Task[Any]]) -> None:
     while tasks:
         task = next(iter(tasks))
         tasks.discard(task)
-        try:
-            await task
-        except asyncio.CancelledError:
-            # The task's own cancellation is its outcome, retrieved here
-            # like any other; close() itself being cancelled must still
-            # propagate.
-            if not task.cancelled():
-                raise
-        except Exception:
-            pass
+        await asyncio.wait({task})
+        _retrieve_outcome(task)
 
 
 def _retrieve_outcome(task: asyncio.Task[Any]) -> None:
@@ -1746,10 +1738,7 @@ class NanocachedClient:
         if call.primary is not None:
             fan.sent.add(call.primary)
         tasks = self._dispatch_replica_writes(others, op, fan, synchronous=True)
-        if tasks:
-            for outcome in await asyncio.gather(*tasks, return_exceptions=True):
-                if isinstance(outcome, BaseException):
-                    _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
+        self._warn_unexpected(await self._replica_outcomes(tasks))
         await self._finish_replica_writes(fan, True)
 
     # ── Touch (issue #825) ─────────────────────────────────────────────
@@ -2546,6 +2535,7 @@ class NanocachedClient:
         values: list[bytes],
         ttl_seconds: int,
         admit: Admit = None,
+        on_chunk: Callable[[int, Sequence[object]], None] | None = None,
     ) -> tuple[list[bool | object], BaseException | None, int, int]:
         """_multi_get_chunked's write-side twin: one or more ``o``
         sub-frames against ``connection_getter`` for keys/values (already
@@ -2582,6 +2572,8 @@ class NanocachedClient:
                     end if isinstance(error, ConnectionLostError) else start,
                 )
             entries[start:end] = chunk_entries
+            if on_chunk is not None:
+                on_chunk(start, chunk_entries)
         return entries, None, len(keys), len(keys)
 
     async def _multi_set_pass(
@@ -2665,18 +2657,35 @@ class NanocachedClient:
             # SDKs' leg-runners). `error` itself carries no further
             # per-key information beyond what `entries` already exposes,
             # so it's intentionally not consulted below.
-            entries, error, _failed_at, sent_end = await self._multi_set_chunked(
-                lambda: self._member_connection(name),
-                namespace,
-                group_keys,
-                group_values,
-                ttl_seconds,
-            )
+            accepted: set[int] = set()
+
+            def on_chunk(start: int, chunk_entries: Sequence[object]) -> None:
+                for pos, entry in enumerate(chunk_entries, start):
+                    if entry is True:
+                        accepted.add(leg_indices[pos])
+                        if is_primary[pos]:
+                            tracker.primary_acknowledged.add(leg_indices[pos])
+
+            try:
+                entries, error, _failed_at, sent_end = await self._multi_set_chunked(
+                    lambda: self._member_connection(name),
+                    namespace,
+                    group_keys,
+                    group_values,
+                    ttl_seconds,
+                    on_chunk=on_chunk,
+                )
+                departed = await self._left_the_list(name, error)
+            except asyncio.CancelledError:
+                self._replica_write_failures += sum(
+                    not primary and idx in tracker.primary_acknowledged and idx not in accepted
+                    for idx, primary in zip(leg_indices, is_primary, strict=True)
+                )
+                raise
             if error is not None:
                 tracker.last_cause = error
             leg_retry: list[int] = []
             refused: list[int] = []
-            departed = await self._left_the_list(name, error)
             lost = error is not None and _may_have_written(error)
             for pos, (idx, primary, entry) in enumerate(
                 zip(leg_indices, is_primary, entries, strict=False)
@@ -3042,6 +3051,11 @@ class NanocachedClient:
                 raise cause
             except asyncio.CancelledError:
                 state.cancelled = True
+                if ttl_seconds == 0 and not state.passes_done.is_set():
+                    self._replica_write_failures += sum(
+                        len(self._owner_names(namespace, key_bytes_list[idx])) - 1
+                        for idx in state.answered_by.keys() | state.lost.keys()
+                    )
                 raise
             except _SWALLOWABLE_ERRORS:
                 call.settle_keys(state.written, key_bytes_list)
@@ -3076,6 +3090,7 @@ class NanocachedClient:
         ttl_seconds: int | None,
         get: bool,
         admit: Admit = None,
+        on_chunk: Callable[[int, Sequence[object]], None] | None = None,
     ) -> tuple[list[object], BaseException | None, int, int]:
         """_multi_get_chunked's twin for ``y``: one or more sub-frames
         against ``connection_getter`` for ``keys`` (already grouped to one
@@ -3117,6 +3132,8 @@ class NanocachedClient:
                     end if isinstance(error, ConnectionLostError) else start,
                 )
             entries[start:end] = chunk_entries
+            if on_chunk is not None:
+                on_chunk(start, chunk_entries)
         return entries, None, len(keys), len(keys)
 
     async def _multi_touch_pass(
@@ -3180,9 +3197,31 @@ class NanocachedClient:
             detached: bool,
         ) -> list[int]:
             group_keys = [key_bytes_list[idx] for idx in leg_indices]
-            entries, error, failed_at, sent_end = await self._multi_touch_chunked(
-                lambda: self._member_connection(name), namespace, group_keys, ttl_seconds, get_form
-            )
+            accepted: set[int] = set()
+
+            def on_chunk(start: int, chunk_entries: Sequence[object]) -> None:
+                for pos, entry in enumerate(chunk_entries, start):
+                    if entry is not WRONG_NODE:
+                        accepted.add(leg_indices[pos])
+                        if is_primary[pos]:
+                            state.answered_by[leg_indices[pos]] = name
+
+            try:
+                entries, error, failed_at, sent_end = await self._multi_touch_chunked(
+                    lambda: self._member_connection(name),
+                    namespace,
+                    group_keys,
+                    ttl_seconds,
+                    get_form,
+                    on_chunk=on_chunk,
+                )
+                departed = await self._left_the_list(name, error)
+            except asyncio.CancelledError:
+                self._replica_write_failures += sum(
+                    not primary and idx in state.answered_by and idx not in accepted
+                    for idx, primary in zip(leg_indices, is_primary, strict=True)
+                )
+                raise
             resolved = len(leg_indices) if error is None else failed_at
             # A touch that expires (``ttl_seconds == 0``) is not safe to
             # resend once its frame was written (issue #901): the node may
@@ -3199,7 +3238,6 @@ class NanocachedClient:
                         state.lost_cause = error
             leg_retry: list[int] = []
             refused: list[int] = []
-            departed = await self._left_the_list(name, error)
             for pos, (idx, primary) in enumerate(zip(leg_indices, is_primary, strict=True)):
                 answered = pos < resolved and entries[pos] is not WRONG_NODE
                 if not primary:
@@ -3311,16 +3349,27 @@ class NanocachedClient:
             return
 
         async def run_leg(name: str, leg_indices: list[int], detached: bool) -> None:
-            entries, error, failed_at, _sent_end = await self._multi_touch_chunked(
-                lambda: self._member_connection(name),
-                namespace,
-                [key_bytes_list[idx] for idx in leg_indices],
-                0,
-                False,
-            )
+            accepted = 0
+
+            def on_chunk(_start: int, chunk_entries: Sequence[object]) -> None:
+                nonlocal accepted
+                accepted += sum(entry is not WRONG_NODE for entry in chunk_entries)
+
+            try:
+                entries, error, failed_at, _sent_end = await self._multi_touch_chunked(
+                    lambda: self._member_connection(name),
+                    namespace,
+                    [key_bytes_list[idx] for idx in leg_indices],
+                    0,
+                    False,
+                    on_chunk=on_chunk,
+                )
+                departed = await self._left_the_list(name, error)
+            except asyncio.CancelledError:
+                self._replica_write_failures += len(leg_indices) - accepted
+                raise
             resolved = len(leg_indices) if error is None else failed_at
             refused: list[int] = []
-            departed = await self._left_the_list(name, error)
             for pos, idx in enumerate(leg_indices):
                 if pos >= resolved or entries[pos] is WRONG_NODE:
                     self._replica_write_failures += 1
@@ -3491,9 +3540,7 @@ class NanocachedClient:
 
         fan = _ReplicaFanout(namespace, key, op, [primary, *names], call, True)
         tasks = self._dispatch_replica_writes(names, op, fan)
-        for outcome in await asyncio.gather(*tasks, return_exceptions=True):
-            if isinstance(outcome, BaseException):
-                _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
+        self._warn_unexpected(await self._replica_outcomes(tasks))
         await self._finish_replica_writes(fan, True)
 
     # ── Compare-and-set (issue #141) ──────────────────────────────────
@@ -3653,9 +3700,7 @@ class NanocachedClient:
 
         fan = _ReplicaFanout(namespace, key, op, [primary, *names], call, True)
         tasks = self._dispatch_replica_writes(names, op, fan)
-        for outcome in await asyncio.gather(*tasks, return_exceptions=True):
-            if isinstance(outcome, BaseException):
-                _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
+        self._warn_unexpected(await self._replica_outcomes(tasks))
         await self._finish_replica_writes(fan, True)
 
     async def _cas_delete(self, namespace: bytes, key: str | bytes, token: str) -> bool:
@@ -3708,9 +3753,7 @@ class NanocachedClient:
 
         fan = _ReplicaFanout(namespace, key, op, [primary, *names], call, True)
         tasks = self._dispatch_replica_writes(names, op, fan)
-        for outcome in await asyncio.gather(*tasks, return_exceptions=True):
-            if isinstance(outcome, BaseException):
-                _warn(f"nanocached: a replica write raised an unexpected error: {outcome!r}")
+        self._warn_unexpected(await self._replica_outcomes(tasks))
         await self._finish_replica_writes(fan, True)
 
     async def clear_all(self) -> None:
@@ -3841,12 +3884,20 @@ class NanocachedClient:
         ``ClientSession.close`` has. This SDK also cancels any in-flight
         node-list refresh and waits for any redial (issue #1) to finish
         before returning — a guarantee the other SDKs' close() does not
-        make."""
+        make. Cancelled while it waits (``asyncio.wait_for``), it closes the
+        connections at once: the writes still in flight fail and are counted
+        in ``stats().replica_write_failures``."""
         if self._closed:
             _warn("nanocached: close() called again on an already-closed client")
             return
         self._closed = True
         self._closing.set()
+        try:
+            await self._drain()
+        finally:
+            await self._teardown()
+
+    async def _drain(self) -> None:
         if self._keepalive_task is not None:
             self._keepalive_task.cancel()
 
@@ -3903,8 +3954,6 @@ class NanocachedClient:
         await _drain_tasks(self._background_replica_writes)
         await _drain_tasks(self._write_order.waiting)
         await _drain_tasks(self._hedged_reads)
-
-        await self._teardown()
 
     async def __aenter__(self) -> NanocachedClient:
         return self
@@ -4448,6 +4497,23 @@ class NanocachedClient:
             replica_tasks.append(asyncio.ensure_future(replica_write(name, False)))
         return replica_tasks
 
+    def _leave_to_background(self, replica_tasks: list[asyncio.Task[None]]) -> None:
+        for replica_task in replica_tasks:
+            self._background_replica_writes.add(replica_task)
+            replica_task.add_done_callback(self._background_replica_writes.discard)
+
+    async def _replica_outcomes(
+        self, replica_tasks: list[asyncio.Task[None]]
+    ) -> list[BaseException | None]:
+        if not replica_tasks:
+            return []
+        try:
+            await asyncio.wait(replica_tasks)
+        except asyncio.CancelledError:
+            self._leave_to_background(replica_tasks)
+            raise
+        return await asyncio.gather(*replica_tasks, return_exceptions=True)
+
     async def _finish_replica_writes(self, fan: _ReplicaFanout, primary_ok: bool) -> None:
         """Issue #2308's follow-up to an awaited replica leg that answered
         ``W``, run once the primary's outcome is known and awaited, so the
@@ -4573,7 +4639,7 @@ class NanocachedClient:
         return name not in self._members
 
     @staticmethod
-    def _warn_unexpected(outcomes: list[object]) -> None:
+    def _warn_unexpected(outcomes: Sequence[object]) -> None:
         """A follow-up leg handles every expected failure itself; anything
         else escaping one is a bug, warned about like a replica leg's and
         never raised: the primary has already answered, and raising would
@@ -4743,12 +4809,7 @@ class NanocachedClient:
             others = [name for name in self._owner_names(namespace, key) if name != primary]
             fan = _ReplicaFanout(namespace, key, replica_op or op, [primary, *others], call, True)
             tasks = self._dispatch_replica_writes(others, replica_op or op, fan)
-            if tasks:
-                for outcome in await asyncio.gather(*tasks, return_exceptions=True):
-                    if isinstance(outcome, BaseException):
-                        _warn(
-                            f"nanocached: a replica write raised an unexpected error: {outcome!r}"
-                        )
+            self._warn_unexpected(await self._replica_outcomes(tasks))
             await self._finish_replica_writes(fan, True)
             return result
 
@@ -4775,9 +4836,7 @@ class NanocachedClient:
             # first place (_dispatch_replica_writes above) — so close()
             # still waits for them instead of poisoning a write that was
             # already on its way to succeeding.
-            for replica_task in replica_tasks:
-                self._background_replica_writes.add(replica_task)
-                replica_task.add_done_callback(self._background_replica_writes.discard)
+            self._leave_to_background(replica_tasks)
             fan.settle(False)
             raise
         except BaseException as error:  # decided below, not swallowed
@@ -4804,7 +4863,7 @@ class NanocachedClient:
             # primary.error` (see its own comment for the full
             # reasoning). Only the first such bug is surfaced this way,
             # same as TypeScript; any further ones are still warned.
-            for outcome in await asyncio.gather(*replica_tasks, return_exceptions=True):
+            for outcome in await self._replica_outcomes(replica_tasks):
                 if not isinstance(outcome, BaseException):
                     continue
                 if primary_error is not None and replica_bug is None:

@@ -355,10 +355,9 @@ async def _connect_and_identify(
         # reset or closed the connection, which is what put an error on
         # the close waiter — is waited for; a live connection that failed
         # for another reason (auth refused, malformed ack, the deadline)
-        # is closed as before, with no wait that could outlast the deadline
-        # (a TLS close handshake, for one).
+        # is dropped with no wait that could outlast the deadline.
         already_closing = writer.transport.is_closing()
-        writer.close()
+        writer.transport.abort()
         if already_closing:
             await _retire(writer)
         raise
