@@ -257,6 +257,10 @@ graceful degrade, not a queue or a drop). `close()` gives any
 still-in-flight background replica writes a chance to finish before
 tearing down their connections.
 
+A leg a replica refused, which is sent on to the owners a refreshed node
+list adds, never overwrites a later write of this client: it leaves out the
+keys written since. A call never waits for the follow-up of another.
+
 ### Read repair
 
 Off by default. A clean miss (the key's first-reached owner reports it

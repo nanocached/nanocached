@@ -236,6 +236,8 @@ impl Shared {
 
 const ABANDONED_REQUEST_SLACK: Duration = Duration::from_millis(100);
 
+pub(crate) type Admit<'a> = Option<&'a (dyn Fn() -> bool + Sync)>;
+
 pub(crate) struct Connection {
     shared: Arc<Shared>,
     shutdown: watch::Sender<bool>,
@@ -546,9 +548,12 @@ impl Connection {
         namespace: &[u8],
         key: &[u8],
         ttl_seconds: Option<u64>,
+        admit: Admit<'_>,
     ) -> Result<bool> {
         match self
-            .request(|tag| encode_touch(namespace, key, ttl_seconds, false, tag))
+            .request_if(admit, |tag| {
+                encode_touch(namespace, key, ttl_seconds, false, tag)
+            })
             .await
             .map_err(|error| Self::server_too_old(error, "t"))?
         {
@@ -601,9 +606,12 @@ impl Connection {
         key: &[u8],
         value: &[u8],
         ttl_seconds: u64,
+        admit: Admit<'_>,
     ) -> Result<()> {
         match self
-            .request(|tag| encode_set(namespace, key, value, ttl_seconds, tag))
+            .request_if(admit, |tag| {
+                encode_set(namespace, key, value, ttl_seconds, tag)
+            })
             .await?
         {
             ResponseKind::Stored => Ok(()),
@@ -613,9 +621,14 @@ impl Connection {
 
     /// `namespace` empty means the default namespace — see `encode_delete`
     /// (issue #105).
-    pub(crate) async fn delete(&self, namespace: &[u8], key: &[u8]) -> Result<bool> {
+    pub(crate) async fn delete(
+        &self,
+        namespace: &[u8],
+        key: &[u8],
+        admit: Admit<'_>,
+    ) -> Result<bool> {
         match self
-            .request(|tag| encode_delete(namespace, key, tag))
+            .request_if(admit, |tag| encode_delete(namespace, key, tag))
             .await?
         {
             ResponseKind::Deleted => Ok(true),
@@ -779,15 +792,18 @@ impl Connection {
         keys: &[B],
         values: &[B],
         ttl_seconds: u64,
+        admit: Admit<'_>,
     ) -> Result<Vec<MultiEntry>> {
         match self
-            .request(|tag| encode_multi_set(namespace, keys, values, ttl_seconds, tag))
+            .request_if(admit, |tag| {
+                encode_multi_set(namespace, keys, values, ttl_seconds, tag)
+            })
             .await?
         {
             ResponseKind::Multi(entries) if entries.len() == keys.len() => Ok(entries),
             ResponseKind::Multi(entries) => {
                 self.close();
-                Err(Error::ConnectionLost(format!(
+                Err(Error::ConnectionLostAfterSend(format!(
                     "nanocached: multi-set response roster length {} does not match request key count {} (connection desynced)",
                     entries.len(),
                     keys.len()
@@ -817,9 +833,12 @@ impl Connection {
         keys: &[Vec<u8>],
         ttl_seconds: Option<u64>,
         with_value: bool,
+        admit: Admit<'_>,
     ) -> Result<Vec<MultiEntry>> {
         let response = self
-            .request(|tag| encode_multi_touch(namespace, keys, ttl_seconds, with_value, tag))
+            .request_if(admit, |tag| {
+                encode_multi_touch(namespace, keys, ttl_seconds, with_value, tag)
+            })
             .await
             .map_err(|error| Self::server_too_old(error, "y"))?;
         match response {
@@ -843,6 +862,13 @@ impl Connection {
         }
     }
 
+    async fn request<F>(&self, build: F) -> Result<ResponseKind>
+    where
+        F: Fn(Option<u32>) -> Vec<u8>,
+    {
+        self.request_if(None, build).await
+    }
+
     /// Wraps `request_uncapped` in the request timeout, progress-aware
     /// (issue #488, see `REQUEST_TIMEOUT_MS`): when the timer fires and
     /// the connection has received no response at all for a whole window,
@@ -857,12 +883,12 @@ impl Connection {
     /// response. The pending future is kept alive across re-arms (only
     /// the timer wrapper is recreated), so `WriteGuard`'s
     /// cancelled-mid-write handling is never tripped by a re-arm.
-    async fn request<F>(&self, build: F) -> Result<ResponseKind>
+    async fn request_if<F>(&self, admit: Admit<'_>, build: F) -> Result<ResponseKind>
     where
         F: Fn(Option<u32>) -> Vec<u8>,
     {
         let timeout = self.request_timeout;
-        let pending = self.request_uncapped(build);
+        let pending = self.request_uncapped(admit, build);
         tokio::pin!(pending);
         let mut wait = timeout;
         loop {
@@ -912,13 +938,13 @@ impl Connection {
     /// a retry claims a fresh tag and rebuilds the frame from scratch —
     /// every call site here only ever closes over `Copy` data (references,
     /// a `u64` TTL), so this is free.
-    async fn request_uncapped<F>(&self, build: F) -> Result<ResponseKind>
+    async fn request_uncapped<F>(&self, admit: Admit<'_>, build: F) -> Result<ResponseKind>
     where
         F: Fn(Option<u32>) -> Vec<u8>,
     {
         const ATTEMPTS: usize = Connection::RETRY_DELAYS_MS.len() + 1;
         for attempt in 0..ATTEMPTS {
-            let raw = self.single_attempt(&build).await?;
+            let raw = self.single_attempt(admit, &build).await?;
             if raw.0 != b'R' {
                 return ResponseKind::try_from(raw);
             }
@@ -947,7 +973,7 @@ impl Connection {
     /// Returns the raw `(marker, value)` rather than a [`ResponseKind`] —
     /// `request_uncapped` inspects the marker itself first (`R`, issue
     /// #125, never becomes a `ResponseKind` at all) before converting.
-    async fn single_attempt<F>(&self, build: &F) -> Result<RawResponse>
+    async fn single_attempt<F>(&self, admit: Admit<'_>, build: &F) -> Result<RawResponse>
     where
         F: Fn(Option<u32>) -> Vec<u8>,
     {
@@ -964,6 +990,9 @@ impl Connection {
                 return Err(Error::ConnectionLost(
                     "nanocached: connection is closed".to_string(),
                 ));
+            }
+            if admit.is_some_and(|admit| !admit()) {
+                return Err(Error::NotAdmitted);
             }
             let queued_ms = self.shared.elapsed_ms();
             self.shared.last_used_ms.store(queued_ms, Ordering::SeqCst);
@@ -2047,6 +2076,14 @@ fn split_header_fields(line: &str) -> Option<Vec<&str>> {
 /// (issue #1873) and the touch methods map it to `ServerTooOld`.
 const SERVER_REJECTED_MESSAGE: &str = "nanocached: unexpected response from server: E";
 
+pub(crate) fn may_have_been_applied(error: &Error) -> bool {
+    match error {
+        Error::ConnectionLostAfterSend(_) | Error::ConnectionLostTimedOut(_) => true,
+        Error::Protocol(message) => message != SERVER_REJECTED_MESSAGE,
+        _ => false,
+    }
+}
+
 /// Parses a response's echoed tag (echoed response tags): a `u32` in decimal,
 /// matching the wire width the client itself claims tags from.
 fn parse_tag(field: &str) -> Result<u32> {
@@ -2830,6 +2867,32 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn a_request_that_is_not_admitted_is_not_sent_and_leaves_the_connection_open() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut received = vec![0u8; b"S 1 3\nknew".len()];
+            tcp.read_exact(&mut received).await.unwrap();
+            tcp.write_all(b"S\n").await.unwrap();
+            (received, tcp)
+        });
+        let connection = Connection::new(
+            Stream::Plain(tokio::net::TcpStream::connect(address).await.unwrap()),
+            "127.0.0.1:0".to_string(),
+            false,
+            Arc::new(AtomicU64::new(0)),
+            Duration::from_secs(5),
+        );
+        let refused = connection.set(b"", b"k", b"old", 0, Some(&|| false)).await;
+        assert!(matches!(refused, Err(Error::NotAdmitted)), "{refused:?}");
+        connection.set(b"", b"k", b"new", 0, None).await.unwrap();
+        let (received, _tcp) = server.await.unwrap();
+        assert_eq!(received, b"S 1 3\nknew");
+        connection.close();
+    }
+
     /// A request must be flushed out of the TLS session, not just handed to
     /// it. tokio-rustls's `poll_write` accepts plaintext into rustls and
     /// returns `Ready` once the socket would block, leaving up to ~64 KiB of
@@ -2967,7 +3030,8 @@ mod tests {
 
             let started = Instant::now();
             let result =
-                tokio::time::timeout(REQUEST_TIMEOUT, connection.set(b"", b"k", &value, 0)).await;
+                tokio::time::timeout(REQUEST_TIMEOUT, connection.set(b"", b"k", &value, 0, None))
+                    .await;
             assert!(
                 matches!(result, Ok(Ok(()))),
                 "a {VALUE_LEN}-byte set over TLS did not complete: {result:?} after {:?} \

@@ -1245,6 +1245,7 @@ class MockDiscovery:
         # lets a test update it mid-run (a proxy dying/restarting).
         self.proxies = list(proxies) if proxies else []
         self.warming_up = False
+        self._list_delay = 0.0
         self._unterminated_list_replies = 0
         self.unterminated_list_bytes_sent = 0
         # Counts every `L`/`Q` this discovery receives, regardless of
@@ -1260,6 +1261,10 @@ class MockDiscovery:
         tests that kill one proxy and need discovery to then hand back
         only the survivor(s)."""
         self.proxies = list(proxies)
+
+    def delay_lists(self, seconds: float) -> None:
+        """Hold every future L's reply: a discovery slow to answer."""
+        self._list_delay = seconds
 
     def answer_unterminated_list_once(self) -> None:
         """Reply `N` to the next L, then stream chunks of non-newline
@@ -1297,6 +1302,8 @@ class MockDiscovery:
                     await writer.drain()
                 elif parts[0] == b"L":
                     self.list_count += 1
+                    if self._list_delay > 0:
+                        await asyncio.sleep(self._list_delay)
                     if self.warming_up:
                         writer.write(b"B\n")
                         await writer.drain()

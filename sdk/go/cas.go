@@ -207,12 +207,15 @@ func (c *Client) casNS(namespace []byte, key string, value []byte, cond string, 
 		outgoing = compressValue(value, c.compressionThreshold)
 	}
 	keyBytes := []byte(key)
+	call := c.beginWrite(namespace, keyBytes)
+	defer call.end()
 	var stored bool
 	err := c.withClusterRetryNonIdempotent(func() error {
-		s, casErr := c.cas(namespace, keyBytes, outgoing, !c.compress, cond, wireTTL)
+		s, casErr := c.cas(call, namespace, keyBytes, outgoing, !c.compress, cond, wireTTL)
 		stored = s
 		return casErr
 	})
+	call.settle(stored || call.unsure)
 	return stored, err
 }
 
@@ -232,13 +235,13 @@ func (c *Client) casNS(namespace []byte, key string, value []byte, cond string, 
 // callerOwnsValue says value is the caller's own slice (casNS passes it
 // uncompressed), which a detached replica leg must not read after the call
 // has returned: fanReplicasValue hands such a leg a copy.
-func (c *Client) cas(namespace, key []byte, value []byte, callerOwnsValue bool, cond string, wireTTL int64) (bool, error) {
+func (c *Client) cas(call *writeCall, namespace, key []byte, value []byte, callerOwnsValue bool, cond string, wireTTL int64) (bool, error) {
 	var stored bool
-	primaryOp := func(conn *connection) error {
+	primaryOp := call.tracked(func(conn *connection) error {
 		s, casErr := conn.casNS(namespace, key, value, cond, wireTTL)
 		stored = s
 		return casErr
-	}
+	})
 
 	c.mu.Lock()
 	single := c.ring == nil
@@ -258,11 +261,12 @@ func (c *Client) cas(namespace, key []byte, value []byte, callerOwnsValue bool, 
 			if callerOwnsValue {
 				callerValue = value
 			}
-			c.fanReplicasValue(namespace, key, newSentOwners(names), names[1:], callerValue, func(conn *connection, detached []byte) error {
+			call.settle(true)
+			c.fanReplicasValue(call, namespace, key, newSentOwners(names), names[1:], callerValue, func(conn *connection, detached []byte, admit func() bool) error {
 				if detached == nil {
 					detached = value
 				}
-				return conn.setNS(namespace, key, detached, wireTTL)
+				return conn.setNS(namespace, key, detached, wireTTL, admit)
 			}).finish(true)
 		}
 	}
@@ -309,11 +313,14 @@ func (c *Client) deleteIfMatchesNS(namespace []byte, key string, token CasToken)
 	keyBytes := []byte(key)
 	digest := token.Hex()
 	var deleted bool
+	call := c.beginWrite(namespace, keyBytes)
+	defer call.end()
 	err := c.withClusterRetryNonIdempotent(func() error {
-		d, delErr := c.deleteIfMatches(namespace, keyBytes, digest)
+		d, delErr := c.deleteIfMatches(call, namespace, keyBytes, digest)
 		deleted = d
 		return delErr
 	})
+	call.settle(deleted || call.unsure)
 	return deleted, err
 }
 
@@ -324,13 +331,13 @@ func (c *Client) deleteIfMatchesNS(namespace []byte, key string, token CasToken)
 // could differ, and Delete is unconditional so there is no result to get
 // wrong by replaying it — but replaying `x` itself would still risk a
 // spurious mismatch against a replica that is momentarily behind).
-func (c *Client) deleteIfMatches(namespace, key []byte, digest string) (bool, error) {
+func (c *Client) deleteIfMatches(call *writeCall, namespace, key []byte, digest string) (bool, error) {
 	var deleted bool
-	primaryOp := func(conn *connection) error {
+	primaryOp := call.tracked(func(conn *connection) error {
 		d, err := conn.deleteIfMatchesNS(namespace, key, digest)
 		deleted = d
 		return err
-	}
+	})
 
 	c.mu.Lock()
 	single := c.ring == nil
@@ -346,8 +353,9 @@ func (c *Client) deleteIfMatches(namespace, key []byte, digest string) (bool, er
 		}
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && deleted {
-			c.fanReplicas(namespace, key, newSentOwners(names), names[1:], func(conn *connection) error {
-				_, delErr := conn.deleteNS(namespace, key)
+			call.settle(true)
+			c.fanReplicas(call, namespace, key, newSentOwners(names), names[1:], func(conn *connection, admit func() bool) error {
+				_, delErr := conn.deleteNS(namespace, key, admit)
 				return delErr
 			}).finish(true)
 		}

@@ -18,11 +18,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::cas::{content_digest, CasToken};
 use crate::compression::resolve_compression;
-use crate::connection::{CasCondition, Connection, MultiEntry, REQUEST_TIMEOUT_MS};
+use crate::connection::{
+    may_have_been_applied, Admit, CasCondition, Connection, MultiEntry, REQUEST_TIMEOUT_MS,
+};
 use crate::error::{Error, Result};
 use crate::hash_ring::HashRing;
 use crate::identify::{
@@ -30,6 +32,7 @@ use crate::identify::{
     Stream, TlsConfig, CONNECT_DEADLINE,
 };
 use crate::open_targets;
+use crate::write_order::{RunningCall, WriteCall, WriteOrder};
 
 /// How long, in milliseconds, the node list may go without a re-fetch from
 /// discovery before the next operation starts a refresh (checked lazily on
@@ -363,6 +366,8 @@ fn validate_namespace_for_clear(namespace: &[u8]) -> Result<()> {
 /// `KEEPALIVE_INTERVAL_MS`.
 #[doc(hidden)]
 pub static MAX_INFLIGHT_BACKGROUND_REPLICA_WRITES: AtomicUsize = AtomicUsize::new(32);
+
+const MAX_WAITING_FOLLOW_UPS: usize = 32;
 
 /// Bounds the CUMULATIVE decompressed size of a single
 /// `get_many`/`get_many_bytes` response (issue #386). The per-value cap
@@ -1008,6 +1013,29 @@ impl Drop for OwnerClaim {
     }
 }
 
+struct BackgroundSlot {
+    held: std::sync::Mutex<HeldSlot>,
+    waiting: Arc<Semaphore>,
+}
+
+enum HeldSlot {
+    Running(#[allow(dead_code)] OwnedSemaphorePermit),
+    Waiting(#[allow(dead_code)] OwnedSemaphorePermit),
+}
+
+impl BackgroundSlot {
+    fn park(&self) -> bool {
+        let mut held = self.held.lock().unwrap();
+        if let HeldSlot::Running(_) = *held {
+            let Ok(waiting) = Arc::clone(&self.waiting).try_acquire_owned() else {
+                return false;
+            };
+            *held = HeldSlot::Waiting(waiting);
+        }
+        true
+    }
+}
+
 impl OwnedWriteBody {
     fn as_body(&self) -> WriteBody<'_> {
         match self {
@@ -1050,6 +1078,7 @@ struct MultiSetOwnerBatch {
 /// concurrent write. `primary_unreachable` holds the positions whose
 /// primary leg's latest outcome was a connection failure rather than a
 /// `W`; `primary_acknowledged` the positions whose primary stored them;
+/// `primary_lost` those it may have stored although no answer said so;
 /// `last_cause` the most recent leg-level connection failure. Legs run
 /// concurrently, so everything sits behind one mutex (never held across
 /// an await).
@@ -1057,6 +1086,7 @@ struct MultiSetOwnerBatch {
 struct MultiSetTracker {
     inner: std::sync::Mutex<MultiSetTrackerInner>,
     call: BatchCall,
+    writes: Arc<WriteCall>,
 }
 
 #[derive(Default)]
@@ -1064,6 +1094,7 @@ struct MultiSetTrackerInner {
     acknowledged: HashMap<usize, std::collections::HashSet<String>>,
     primary_unreachable: std::collections::HashSet<usize>,
     primary_acknowledged: std::collections::HashSet<usize>,
+    primary_lost: std::collections::HashSet<usize>,
     last_cause: Option<Error>,
     /// Issue #2308: every owner a pass sent each position to, and the
     /// positions a replica leg refused with `W`, for the follow-up after
@@ -1121,6 +1152,7 @@ struct MultiTouchState {
     /// Shared with the state of the deferred replica fan-out, whose
     /// detached legs belong to the same call.
     call: Arc<BatchCall>,
+    writes: Arc<WriteCall>,
 }
 
 #[derive(Default)]
@@ -1502,6 +1534,8 @@ struct Inner {
     /// its own, i.e. finished.
     background_replica_permits: Arc<Semaphore>,
     background_replica_cap: usize,
+    waiting_follow_up_permits: Arc<Semaphore>,
+    write_order: Arc<WriteOrder>,
     read_repair: bool,
     /// See [`Options::read_hedge_after`]. `None` means hedging is off.
     read_hedge_after: Option<Duration>,
@@ -2231,6 +2265,8 @@ impl NanocachedClient {
             fire_and_forget_replicas: options.fire_and_forget_replicas,
             background_replica_permits: Arc::new(Semaphore::new(background_replica_cap)),
             background_replica_cap,
+            waiting_follow_up_permits: Arc::new(Semaphore::new(MAX_WAITING_FOLLOW_UPS)),
+            write_order: Arc::default(),
             read_repair: options.read_repair,
             read_hedge_after: options.read_hedge_after,
             hedged_reads: Mutex::new(tokio::task::JoinSet::new()),
@@ -2410,6 +2446,11 @@ impl NanocachedClient {
                 .acquire_many_owned(self.inner.background_replica_cap as u32)
                 .await;
         }
+        let _ = self
+            .inner
+            .waiting_follow_up_permits
+            .acquire_many(MAX_WAITING_FOLLOW_UPS as u32)
+            .await;
 
         // Hedged reads (issue #64): the losing leg of a hedge is left
         // running to completion rather than cancelled (see
@@ -2446,6 +2487,28 @@ impl NanocachedClient {
     #[doc(hidden)]
     pub fn late_hedge_legs_total(&self) -> usize {
         self.inner.late_hedge.total.load(Ordering::SeqCst)
+    }
+
+    /// How many detached replica legs hold a background slot, and how many
+    /// a waiting one. Public-but-hidden purely as a test hook.
+    #[cfg(feature = "__test_hooks")]
+    #[doc(hidden)]
+    pub fn background_slots_for_test(&self) -> (usize, usize) {
+        (
+            self.inner.background_replica_cap
+                - self.inner.background_replica_permits.available_permits(),
+            MAX_WAITING_FOLLOW_UPS - self.inner.waiting_follow_up_permits.available_permits(),
+        )
+    }
+
+    /// Takes every free background slot until the result is dropped, so
+    /// replica legs are awaited. Public-but-hidden purely as a test hook.
+    #[cfg(feature = "__test_hooks")]
+    #[doc(hidden)]
+    pub fn take_background_slots_for_test(&self) -> impl Drop {
+        Arc::clone(&self.inner.background_replica_permits)
+            .try_acquire_many_owned(self.inner.background_replica_cap as u32)
+            .unwrap()
     }
 
     /// Hedge legs left running by reads that have returned and not yet
@@ -2592,7 +2655,7 @@ impl NanocachedClient {
     /// server's own digest).
     async fn read_raw_with_repair(&self, namespace: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
         let started = Instant::now();
-        let mut value = self
+        let (mut value, asked_first) = self
             .with_cluster_retry(|| self.read(namespace, key))
             .await?;
         if value.is_none() && self.inner.read_repair {
@@ -2601,7 +2664,9 @@ impl NanocachedClient {
                 let recheck_after = started
                     .elapsed()
                     .clamp(READ_REPAIR_RECHECK_MIN, READ_REPAIR_RECHECK_MAX);
-                value = self.try_read_repair(namespace, key, recheck_after).await;
+                value = self
+                    .try_read_repair(namespace, key, &asked_first, recheck_after)
+                    .await;
             }
         }
         Ok(value)
@@ -2650,12 +2715,13 @@ impl NanocachedClient {
     }
 
     /// Read repair: probes the remaining owners of `(namespace, key)` —
-    /// every owner but the primary, which the normal read path already
-    /// probed and got a clean miss from — in rank order, for a value. The
+    /// every owner but `asked_first`, the node the read that missed took for
+    /// the primary — in rank order, for a value. The
     /// first one that has it wins: its value is returned, and that same
     /// value repairs the true primary in the background (bounded by, and
     /// drained through, the fire-and-forget replica permits — see below)
-    /// with `READ_REPAIR_TTL`. Every failure along the
+    /// with `READ_REPAIR_TTL`, unless it is the primary that has it (a
+    /// refresh during the read promoted it). Every failure along the
     /// way (connection lost, WrongNode, another miss) is swallowed;
     /// nothing here may turn an already-accepted miss into an error. A
     /// failed repair write is counted in `stats().read_repair_failures`.
@@ -2672,6 +2738,7 @@ impl NanocachedClient {
         &self,
         namespace: &[u8],
         key: &[u8],
+        asked_first: &str,
         recheck_after: Duration,
     ) -> Option<Vec<u8>> {
         let owners = {
@@ -2679,14 +2746,14 @@ impl NanocachedClient {
             Self::owner_names(&state, namespace, key)
         };
 
-        for name in owners.iter().skip(1) {
+        for name in owners.iter().filter(|name| *name != asked_first) {
             let probe =
                 |connection: Arc<Connection>| async move { connection.get(namespace, key).await };
             let Ok(Some(value)) = self.apply_reconnecting(Some(name), &probe).await else {
                 continue;
             };
 
-            if let Some(primary) = owners.first() {
+            if let Some(primary) = owners.first().filter(|primary| *primary != name) {
                 // Bounded and tracked exactly like a fire-and-forget replica
                 // write (see `write`): the background repair holds one
                 // `background_replica_permits` permit until it finishes, so
@@ -2737,7 +2804,7 @@ impl NanocachedClient {
                                 let value = Arc::clone(&owned_value);
                                 async move {
                                     connection
-                                        .set(&namespace, &key, &value, READ_REPAIR_TTL)
+                                        .set(&namespace, &key, &value, READ_REPAIR_TTL, None)
                                         .await
                                 }
                             };
@@ -2799,17 +2866,24 @@ impl NanocachedClient {
             value
         };
         self.before_operation().await?;
-        self.with_cluster_retry(|| {
-            self.write(
-                namespace,
-                key,
-                WriteBody::Set { value, ttl_seconds },
-                move |connection| async move {
-                    connection.set(namespace, key, value, ttl_seconds).await
-                },
-            )
-        })
-        .await
+        let call = self.begin_write(namespace, &[key]);
+        let result = self
+            .with_cluster_retry(|| {
+                self.write(
+                    &call,
+                    namespace,
+                    key,
+                    WriteBody::Set { value, ttl_seconds },
+                    move |connection| async move {
+                        connection
+                            .set(namespace, key, value, ttl_seconds, None)
+                            .await
+                    },
+                )
+            })
+            .await;
+        call.settle(result.is_ok());
+        result
     }
 
     /// Returns whether the key existed before this call.
@@ -2831,11 +2905,16 @@ impl NanocachedClient {
         let key = key.as_ref();
         validate_key(namespace, key)?;
         self.before_operation().await?;
+        let call = self.begin_write(namespace, &[key]);
         let result = self
             .with_cluster_retry(|| {
-                self.write(namespace, key, WriteBody::Delete, |connection| async move {
-                    connection.delete(namespace, key).await
-                })
+                self.write(
+                    &call,
+                    namespace,
+                    key,
+                    WriteBody::Delete,
+                    |connection| async move { connection.delete(namespace, key, None).await },
+                )
             })
             .await;
         // Issue #2005: a primary that is dead but still listed (until
@@ -2847,8 +2926,10 @@ impl NanocachedClient {
         // before the error is raised; the caller still gets the error, so
         // the `bool` keeps meaning what the primary answered. A `W` or any
         // other error leaves them alone, as before.
-        if let Err(Error::ConnectionLost(_)) = &result {
-            self.write_other_owners_after_lost_primary(namespace, key, WriteBody::Delete)
+        let lost_primary = matches!(&result, Err(Error::ConnectionLost(_)));
+        call.settle(result.is_ok() || lost_primary);
+        if lost_primary {
+            self.write_other_owners_after_lost_primary(&call, namespace, key, WriteBody::Delete)
                 .await;
         }
         result
@@ -2857,7 +2938,9 @@ impl NanocachedClient {
     /// The other owners' legs of a delete whose primary leg finally failed
     /// with a connection error, or of an expiring touch whose primary's
     /// reply was lost after the send (issues #2005, #2054, #2141): every
-    /// owner but the primary in the ring in force now, each
+    /// owner in the ring in force now but the node the last attempt was
+    /// sent to, skipped by name since a refresh may have dropped it and
+    /// promoted an owner that must be sent the write too, each
     /// sent `op` through a plain reconnecting call, all at once. The legs
     /// are awaited even with `fire_and_forget_replicas`, so they have been
     /// answered when the caller gets the primary's error; a failed leg
@@ -2865,23 +2948,25 @@ impl NanocachedClient {
     /// other owners, so nothing is sent there.
     async fn write_other_owners_after_lost_primary(
         &self,
+        call: &Arc<WriteCall>,
         namespace: &[u8],
         key: &[u8],
         body: WriteBody<'_>,
     ) {
-        let owners: Vec<String> = {
+        let primary = call.primary();
+        let mut owners: Vec<String> = {
             let state = self.inner.state.lock().await;
             Self::owner_names(&state, namespace, key)
         };
+        owners.retain(|name| *name != primary);
         let outcomes = futures_util::future::join_all(
             owners
                 .iter()
-                .skip(1)
-                .map(|name| self.apply_body(name, namespace, key, &body)),
+                .map(|name| self.apply_body(name, namespace, key, &body, None)),
         )
         .await;
         let mut refused = false;
-        for (name, outcome) in owners.iter().skip(1).zip(outcomes) {
+        for (name, outcome) in owners.iter().zip(outcomes) {
             if let Err(error) = outcome {
                 refused |= self.followed_up(name, &error).await;
                 self.count_replica_failure();
@@ -2889,9 +2974,10 @@ impl NanocachedClient {
         }
         // Issues #2308 and #2332, as for every replica leg.
         if refused {
-            let sent: SentOwners =
-                Arc::new(std::sync::Mutex::new(owners.iter().cloned().collect()));
-            self.send_to_added_owners(namespace, key, &sent, &body)
+            let sent: SentOwners = Arc::new(std::sync::Mutex::new(
+                owners.into_iter().chain([primary]).collect(),
+            ));
+            self.send_to_added_owners(call, None, namespace, key, &sent, &body)
                 .await;
         }
     }
@@ -2940,18 +3026,23 @@ impl NanocachedClient {
         let key = key.as_ref();
         validate_key(namespace, key)?;
         self.before_touch(ttl_seconds).await?;
+        let call = self.begin_touch(namespace, &[key], ttl_seconds);
         let result = self
             .with_cluster_retry_undowngraded(|| {
                 self.write(
+                    &call,
                     namespace,
                     key,
                     WriteBody::Touch { ttl_seconds },
-                    |connection| async move { connection.touch(namespace, key, ttl_seconds).await },
+                    |connection| async move {
+                        connection.touch(namespace, key, ttl_seconds, None).await
+                    },
                 )
             })
             .await;
+        call.settle(result.is_ok());
         if ttl_seconds == Some(0) && result.as_ref().is_err_and(Self::lost_after_send) {
-            self.expire_on_other_owners(namespace, key).await;
+            self.expire_on_other_owners(&call, namespace, key).await;
         }
         result.map_err(Self::downgrade_sent_error)
     }
@@ -2972,8 +3063,9 @@ impl NanocachedClient {
     /// `ConnectionLost` invites must still find the value on them once
     /// discovery has dropped the primary. A `W` or any other error leaves
     /// them alone too.
-    async fn expire_on_other_owners(&self, namespace: &[u8], key: &[u8]) {
+    async fn expire_on_other_owners(&self, call: &Arc<WriteCall>, namespace: &[u8], key: &[u8]) {
         self.write_other_owners_after_lost_primary(
+            call,
             namespace,
             key,
             WriteBody::Touch {
@@ -3039,12 +3131,14 @@ impl NanocachedClient {
         let key = key.as_ref();
         validate_key(namespace, key)?;
         self.before_touch(ttl_seconds).await?;
+        let call = self.begin_touch(namespace, &[key], ttl_seconds);
         // `WriteBody::Touch`: only the primary's op asks for the value; a
         // replica is sent the plain touch (it has no value to return, and
         // `G` there would only move the value over the wire for nothing).
         let result = self
             .with_cluster_retry_undowngraded(|| {
                 self.write(
+                    &call,
                     namespace,
                     key,
                     WriteBody::Touch { ttl_seconds },
@@ -3054,8 +3148,9 @@ impl NanocachedClient {
                 )
             })
             .await;
+        call.settle(result.is_ok());
         if ttl_seconds == Some(0) && result.as_ref().is_err_and(Self::lost_after_send) {
-            self.expire_on_other_owners(namespace, key).await;
+            self.expire_on_other_owners(&call, namespace, key).await;
         }
         let raw = result.map_err(Self::downgrade_sent_error)?;
         match raw {
@@ -3352,6 +3447,7 @@ impl NanocachedClient {
                     ttl_seconds,
                     get,
                     ttl_seconds != Some(0),
+                    None,
                 )
                 .await
             {
@@ -3385,7 +3481,11 @@ impl NanocachedClient {
             };
         }
 
-        let state = MultiTouchState::default();
+        let call = self.begin_touch(namespace, key_bytes, ttl_seconds);
+        let state = MultiTouchState {
+            writes: Arc::clone(&call),
+            ..Default::default()
+        };
         let indices: Vec<usize> = (0..key_bytes.len()).collect();
         // An expiring touch asks the primaries alone, on both passes
         // (issue #934); the other owners are sent theirs once, below,
@@ -3408,6 +3508,12 @@ impl NanocachedClient {
                 .multi_touch_pass(namespace, key_bytes, ttl_seconds, get, retry, &state)
                 .await;
         }
+        {
+            let inner = state.inner.lock().unwrap();
+            call.settle_each(|idx| {
+                inner.answered_by.contains_key(&idx) || inner.lost.contains(&idx)
+            });
+        }
         if ttl_seconds == Some(0) {
             self.multi_touch_replica_fanout(namespace, key_bytes, &state)
                 .await;
@@ -3429,7 +3535,8 @@ impl NanocachedClient {
                 })
                 .collect()
         };
-        self.send_keys_to_added_owners(namespace, items).await;
+        self.send_keys_to_added_owners(&state.writes, None, namespace, items)
+            .await;
         // The detached legs follow up from here on (issue #2343).
         state.call.finish(answered);
         let inner = state.inner.lock().unwrap();
@@ -3469,6 +3576,7 @@ impl NanocachedClient {
     /// already answered; a chunk that never left (a failed dial, an
     /// address that stopped identifying as a node) and every chunk after
     /// it were not written, so `sent_end` is just the answered count.
+    #[allow(clippy::too_many_arguments)]
     async fn multi_touch_chunked(
         &self,
         slot: Option<&str>,
@@ -3477,6 +3585,7 @@ impl NanocachedClient {
         ttl_seconds: Option<u64>,
         get: bool,
         replay_safe: bool,
+        admit: Admit<'_>,
     ) -> std::result::Result<Vec<MultiEntry>, MultiTouchChunkFailure> {
         let mut entries = Vec::with_capacity(keys.len());
         let lengths = chunk_lengths(
@@ -3498,7 +3607,7 @@ impl NanocachedClient {
                 let bad_reply = &bad_reply;
                 async move {
                     let result = connection
-                        .multi_touch(namespace, chunk, ttl_seconds, get)
+                        .multi_touch(namespace, chunk, ttl_seconds, get, admit)
                         .await;
                     bad_reply.store(matches!(result, Err(Error::Protocol(_))), Ordering::SeqCst);
                     result
@@ -3633,8 +3742,9 @@ impl NanocachedClient {
                                 .collect()
                         };
                         let call = state.call.waiter();
+                        let writes = Arc::clone(&state.writes);
                         tokio::spawn(async move {
-                            let _permit = permit; // held until this task finishes
+                            let slot = client.background_slot(permit); // held until this task finishes
                             let own = MultiTouchState::default();
                             let _ = client
                                 .run_multi_touch_leg(&owned_namespace, &leg, ttl_seconds, &own)
@@ -3664,7 +3774,12 @@ impl NanocachedClient {
                                 })
                                 .collect();
                             client
-                                .send_keys_to_added_owners(&owned_namespace, items)
+                                .send_keys_to_added_owners(
+                                    &writes,
+                                    Some(&slot),
+                                    &owned_namespace,
+                                    items,
+                                )
                                 .await;
                         });
                         continue;
@@ -3768,6 +3883,7 @@ impl NanocachedClient {
         let unused = MultiTouchState {
             // Their detached legs belong to this call (issue #2343).
             call: Arc::clone(&state.call),
+            writes: Arc::clone(&state.writes),
             ..Default::default()
         };
         // The detached legs read the owners sent to from here.
@@ -3813,6 +3929,7 @@ impl NanocachedClient {
                 ttl_seconds,
                 leg.get,
                 replay_safe,
+                None,
             )
             .await
         {
@@ -4235,7 +4352,7 @@ impl NanocachedClient {
         indices: Vec<usize>,
         budget: &AtomicU64,
     ) -> Result<MultiGetOutcome> {
-        let mut rank: HashMap<usize, usize> = indices.iter().map(|&idx| (idx, 0)).collect();
+        let mut failed: HashMap<usize, Vec<String>> = HashMap::new();
         let mut pending = indices;
         let mut outcome = MultiGetOutcome::default();
 
@@ -4245,10 +4362,14 @@ impl NanocachedClient {
                 let state = self.inner.state.lock().await;
                 for idx in pending.drain(..) {
                     let owners = Self::owner_names(&state, namespace, &key_bytes[idx]);
+                    let tried = failed.get(&idx);
                     if owners.is_empty() {
                         outcome.wrong_node.push(idx);
-                    } else if let Some(owner) = owners.get(rank[&idx]) {
-                        groups.entry(owner.clone()).or_default().push(idx);
+                    } else if let Some(owner) = owners
+                        .into_iter()
+                        .find(|owner| !tried.is_some_and(|names| names.contains(owner)))
+                    {
+                        groups.entry(owner).or_default().push(idx);
                     } else {
                         outcome.unreachable.push(idx);
                     }
@@ -4268,7 +4389,7 @@ impl NanocachedClient {
                 }))
                 .await;
 
-            for leg in legs {
+            for (owner, leg) in groups.keys().zip(legs) {
                 let leg = leg?;
                 outcome.wrong_node.extend(leg.wrong_node);
                 for (key, value) in leg.hits {
@@ -4277,7 +4398,7 @@ impl NanocachedClient {
                 if let Some(error) = leg.error {
                     outcome.last_error = Some(error);
                     for idx in leg.moved {
-                        *rank.get_mut(&idx).expect("every pending index has a rank") += 1;
+                        failed.entry(idx).or_default().push(owner.clone());
                         pending.push(idx);
                     }
                 }
@@ -4438,7 +4559,15 @@ impl NanocachedClient {
         let single = matches!(self.inner.state.lock().await.target, Target::Single { .. });
         if single {
             match self
-                .multi_set_chunked(None, namespace, &key_bytes, &value_bytes, ttl_seconds)
+                .multi_set_chunked(
+                    None,
+                    namespace,
+                    &key_bytes,
+                    &value_bytes,
+                    ttl_seconds,
+                    &mut Vec::new(),
+                    None,
+                )
                 .await
             {
                 Ok(entries) => {
@@ -4475,10 +4604,20 @@ impl NanocachedClient {
             }
         }
 
-        let tracker = MultiSetTracker::default();
+        let call = self.begin_write(namespace, &key_bytes);
+        let tracker = MultiSetTracker {
+            writes: Arc::clone(&call),
+            ..Default::default()
+        };
         let result = self
             .set_many_passes(namespace, &key_bytes, &value_bytes, ttl_seconds, &tracker)
             .await;
+        {
+            let inner = tracker.inner.lock().unwrap();
+            call.settle_each(|idx| {
+                inner.primary_acknowledged.contains(&idx) || inner.primary_lost.contains(&idx)
+            });
+        }
         // Issue #2308: once the passes are done, the keys a replica
         // refused go to the owners the refreshed list adds — awaited, as
         // the legs were. Issue #2343: only the keys whose primary stored
@@ -4500,7 +4639,8 @@ impl NanocachedClient {
                 })
                 .collect()
         };
-        self.send_keys_to_added_owners(namespace, items).await;
+        self.send_keys_to_added_owners(&tracker.writes, None, namespace, items)
+            .await;
         // The detached legs follow up from here on (issue #2343).
         tracker.call.finish(answered);
         result
@@ -4591,6 +4731,9 @@ impl NanocachedClient {
     /// Issue #411: same partial-on-error contract as
     /// [`Self::multi_get_chunked`] — `Err`'s first element is every
     /// entry from the chunk(s) that landed before the one that failed.
+    /// `lost` collects the positions the node may have stored although no
+    /// answer said so, a resend that answered included.
+    #[allow(clippy::too_many_arguments)]
     async fn multi_set_chunked<B: AsRef<[u8]>>(
         &self,
         slot: Option<&str>,
@@ -4598,6 +4741,8 @@ impl NanocachedClient {
         keys: &[B],
         values: &[B],
         ttl_seconds: u64,
+        lost: &mut Vec<usize>,
+        admit: Admit<'_>,
     ) -> std::result::Result<Vec<MultiEntry>, (Vec<MultiEntry>, Error)> {
         let mut entries = Vec::with_capacity(keys.len());
         let lengths = chunk_lengths(
@@ -4611,12 +4756,29 @@ impl NanocachedClient {
             let key_chunk = &keys[start..start + len];
             let value_chunk = &values[start..start + len];
             start += len;
-            let op = |connection: Arc<Connection>| async move {
-                connection
-                    .multi_set(namespace, key_chunk, value_chunk, ttl_seconds)
-                    .await
+            let may_have_stored = AtomicBool::new(false);
+            let op = |connection: Arc<Connection>| {
+                let may_have_stored = &may_have_stored;
+                async move {
+                    let result = connection
+                        .multi_set(namespace, key_chunk, value_chunk, ttl_seconds, admit)
+                        .await;
+                    if result.as_ref().is_err_and(may_have_been_applied) {
+                        may_have_stored.store(true, Ordering::SeqCst);
+                    }
+                    result
+                }
             };
-            match self.apply_reconnecting(slot, &op).await {
+            let answer = self.apply_reconnecting(slot, &op).await;
+            if may_have_stored.load(Ordering::SeqCst) {
+                let stored = |position: usize| {
+                    answer.as_ref().is_ok_and(|entries| {
+                        matches!(entries.get(position), Some(MultiEntry::Stored))
+                    })
+                };
+                lost.extend((0..len).filter(|&i| !stored(i)).map(|i| start - len + i));
+            }
+            match answer {
                 Ok(chunk_entries) => entries.extend(chunk_entries),
                 Err(error) => return Err((entries, error)),
             }
@@ -4727,8 +4889,9 @@ impl NanocachedClient {
                                 .collect()
                         };
                         let call = tracker.call.waiter();
+                        let writes = Arc::clone(&tracker.writes);
                         tokio::spawn(async move {
-                            let _permit = permit; // held until this task finishes
+                            let slot = client.background_slot(permit); // held until this task finishes
                             let refused = client
                                 .run_multi_set_leg(
                                     &owned_namespace,
@@ -4766,7 +4929,12 @@ impl NanocachedClient {
                                 })
                                 .collect();
                             client
-                                .send_keys_to_added_owners(&owned_namespace, items)
+                                .send_keys_to_added_owners(
+                                    &writes,
+                                    Some(&slot),
+                                    &owned_namespace,
+                                    items,
+                                )
                                 .await;
                         });
                         continue;
@@ -4887,6 +5055,7 @@ impl NanocachedClient {
         tracker: Option<&MultiSetTracker>,
     ) -> MultiSetLegOutcome {
         let mut outcome = MultiSetLegOutcome::default();
+        let mut lost = Vec::new();
         let (entries, failure) = match self
             .multi_set_chunked(
                 Some(name),
@@ -4894,6 +5063,8 @@ impl NanocachedClient {
                 &batch.keys,
                 &batch.values,
                 ttl_seconds,
+                &mut lost,
+                None,
             )
             .await
         {
@@ -4911,6 +5082,13 @@ impl NanocachedClient {
         };
         if let (Some(tracker), Some(failure)) = (tracker, failure) {
             tracker.inner.lock().unwrap().last_cause = Some(failure);
+        }
+        if let Some(tracker) = tracker {
+            tracker.inner.lock().unwrap().primary_lost.extend(
+                lost.into_iter()
+                    .filter(|&i| batch.is_primary[i])
+                    .map(|i| batch.indices[i]),
+            );
         }
         for (i, (&idx, &is_primary)) in batch.indices.iter().zip(&batch.is_primary).enumerate() {
             self.apply_multi_set_leg_entry(
@@ -5001,8 +5179,12 @@ impl NanocachedClient {
         let key = key.as_ref();
         validate_key(namespace, key)?;
         self.before_operation_on_fresh_list().await?;
-        self.with_cluster_retry(|| self.incr_once(namespace, key, delta))
-            .await
+        let call = self.begin_write(namespace, &[key]);
+        let result = self
+            .with_cluster_retry(|| self.incr_once(&call, namespace, key, delta))
+            .await;
+        call.settle(matches!(result, Ok(Some(_))));
+        result
     }
 
     /// The primary-then-replicate-result driver behind `incr_in` (issue
@@ -5026,7 +5208,13 @@ impl NanocachedClient {
     /// whole of this method once, which naturally retries only the
     /// primary leg again (replicas are never touched until a primary
     /// succeeds).
-    async fn incr_once(&self, namespace: &[u8], key: &[u8], delta: i64) -> Result<Option<i64>> {
+    async fn incr_once(
+        &self,
+        call: &Arc<WriteCall>,
+        namespace: &[u8],
+        key: &[u8],
+        delta: i64,
+    ) -> Result<Option<i64>> {
         let owners = {
             let state = self.inner.state.lock().await;
             if let Target::Single { .. } = state.target {
@@ -5048,8 +5236,9 @@ impl NanocachedClient {
             ));
         };
 
+        call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            connection.incr(namespace, key, delta).await
+            call.attempted(connection.incr(namespace, key, delta).await)
         };
         let Some((value, ttl_seconds)) = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5057,6 +5246,7 @@ impl NanocachedClient {
         else {
             return Ok(None);
         };
+        call.settle(true);
 
         let value_bytes = value.to_string().into_bytes();
         let body = WriteBody::Set {
@@ -5064,9 +5254,9 @@ impl NanocachedClient {
             ttl_seconds: ttl_seconds.unwrap_or(0),
         };
         let refused = self
-            .replicate_writes(namespace, key, primary, replicas, body, primary_known(true))
+            .replicate_writes(call, namespace, key, replicas, body, primary_known(true))
             .await;
-        self.finish_replica_writes(namespace, key, refused, true, body)
+        self.finish_replica_writes(call, namespace, key, refused, true, body)
             .await;
 
         Ok(Some(value))
@@ -5206,8 +5396,14 @@ impl NanocachedClient {
             value
         };
         self.before_operation_on_fresh_list().await?;
-        self.with_cluster_retry(|| self.cas_set_once(namespace, key, value, ttl_seconds, condition))
-            .await
+        let call = self.begin_write(namespace, &[key]);
+        let result = self
+            .with_cluster_retry(|| {
+                self.cas_set_once(&call, namespace, key, value, ttl_seconds, condition)
+            })
+            .await;
+        call.settle(matches!(result, Ok(true)));
+        result
     }
 
     /// The primary-then-replicate-result driver behind `cas_set_in`
@@ -5223,6 +5419,7 @@ impl NanocachedClient {
     /// written on the primary, so there is nothing to forward.
     async fn cas_set_once(
         &self,
+        call: &Arc<WriteCall>,
         namespace: &[u8],
         key: &[u8],
         value: &[u8],
@@ -5249,10 +5446,13 @@ impl NanocachedClient {
             ));
         };
 
+        call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            connection
-                .cas_set(namespace, key, value, condition, ttl_seconds)
-                .await
+            call.attempted(
+                connection
+                    .cas_set(namespace, key, value, condition, ttl_seconds)
+                    .await,
+            )
         };
         let stored = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5260,12 +5460,13 @@ impl NanocachedClient {
         if !stored {
             return Ok(false);
         }
+        call.settle(true);
 
         let body = WriteBody::Set { value, ttl_seconds };
         let refused = self
-            .replicate_writes(namespace, key, primary, replicas, body, primary_known(true))
+            .replicate_writes(call, namespace, key, replicas, body, primary_known(true))
             .await;
-        self.finish_replica_writes(namespace, key, refused, true, body)
+        self.finish_replica_writes(call, namespace, key, refused, true, body)
             .await;
 
         Ok(true)
@@ -5304,8 +5505,12 @@ impl NanocachedClient {
         let key = key.as_ref();
         validate_key(namespace, key)?;
         self.before_operation_on_fresh_list().await?;
-        self.with_cluster_retry(|| self.cas_delete_once(namespace, key, digest))
-            .await
+        let call = self.begin_write(namespace, &[key]);
+        let result = self
+            .with_cluster_retry(|| self.cas_delete_once(&call, namespace, key, digest))
+            .await;
+        call.settle(matches!(result, Ok(true)));
+        result
     }
 
     /// The primary-then-replicate-result driver behind `cas_delete_in`
@@ -5314,6 +5519,7 @@ impl NanocachedClient {
     /// `delete` instead of a `set`.
     async fn cas_delete_once(
         &self,
+        call: &Arc<WriteCall>,
         namespace: &[u8],
         key: &[u8],
         digest: [u8; 16],
@@ -5336,8 +5542,9 @@ impl NanocachedClient {
             ));
         };
 
+        call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            connection.cas_delete(namespace, key, digest).await
+            call.attempted(connection.cas_delete(namespace, key, digest).await)
         };
         let deleted = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5345,18 +5552,19 @@ impl NanocachedClient {
         if !deleted {
             return Ok(false);
         }
+        call.settle(true);
 
         let refused = self
             .replicate_writes(
+                call,
                 namespace,
                 key,
-                primary,
                 replicas,
                 WriteBody::Delete,
                 primary_known(true),
             )
             .await;
-        self.finish_replica_writes(namespace, key, refused, true, WriteBody::Delete)
+        self.finish_replica_writes(call, namespace, key, refused, true, WriteBody::Delete)
             .await;
 
         Ok(true)
@@ -5373,6 +5581,7 @@ impl NanocachedClient {
     /// never means a partial clear.
     pub async fn clear_all(&self) -> Result<()> {
         self.before_operation_on_fresh_list().await?;
+        let _call = self.begin_clear(None);
         self.clear_fanout(|connection: Arc<Connection>| async move { connection.clear_all().await })
             .await
     }
@@ -5385,6 +5594,7 @@ impl NanocachedClient {
     async fn clear_in(&self, namespace: &[u8]) -> Result<()> {
         validate_namespace_for_clear(namespace)?;
         self.before_operation_on_fresh_list().await?;
+        let _call = self.begin_clear(Some(namespace));
         self.clear_fanout(move |connection: Arc<Connection>| async move {
             connection.clear(namespace).await
         })
@@ -5413,6 +5623,45 @@ impl NanocachedClient {
             client: self.clone(),
             namespace: Arc::from(ns.as_ref()),
         }
+    }
+
+    fn background_slot(&self, permit: OwnedSemaphorePermit) -> BackgroundSlot {
+        BackgroundSlot {
+            held: std::sync::Mutex::new(HeldSlot::Running(permit)),
+            waiting: Arc::clone(&self.inner.waiting_follow_up_permits),
+        }
+    }
+
+    fn begin_write<K: AsRef<[u8]>>(&self, namespace: &[u8], keys: &[K]) -> RunningCall {
+        self.begin_call(namespace, keys, true)
+    }
+
+    fn begin_touch<K: AsRef<[u8]>>(
+        &self,
+        namespace: &[u8],
+        keys: &[K],
+        ttl_seconds: Option<u64>,
+    ) -> RunningCall {
+        self.begin_call(namespace, keys, ttl_seconds == Some(0))
+    }
+
+    fn begin_call<K: AsRef<[u8]>>(
+        &self,
+        namespace: &[u8],
+        keys: &[K],
+        writes: bool,
+    ) -> RunningCall {
+        if !self.inner.fire_and_forget_replicas {
+            return RunningCall::default();
+        }
+        self.inner.write_order.begin(namespace, keys, writes)
+    }
+
+    fn begin_clear(&self, namespace: Option<&[u8]>) -> RunningCall {
+        if !self.inner.fire_and_forget_replicas {
+            return RunningCall::default();
+        }
+        self.inner.write_order.begin_clear(namespace)
     }
 
     async fn before_operation(&self) -> Result<()> {
@@ -5538,7 +5787,7 @@ impl NanocachedClient {
         }
     }
 
-    async fn read(&self, namespace: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
+    async fn read(&self, namespace: &[u8], key: &[u8]) -> Result<(Option<Vec<u8>>, String)> {
         let owners = {
             let state = self.inner.state.lock().await;
             if let Target::Single { .. } = state.target {
@@ -5546,7 +5795,10 @@ impl NanocachedClient {
                 let op = |connection: Arc<Connection>| async move {
                     connection.get(namespace, key).await
                 };
-                return self.apply_reconnecting_keeping_timeout(None, &op).await;
+                return self
+                    .apply_reconnecting_keeping_timeout(None, &op)
+                    .await
+                    .map(|value| (value, String::new()));
             }
             Self::owner_names(&state, namespace, key)
         };
@@ -5557,18 +5809,22 @@ impl NanocachedClient {
         // sequential path below runs exactly as before.
         if let Some(hedge_after) = self.inner.read_hedge_after {
             if owners.len() >= 2 {
-                return self.read_hedged(namespace, key, owners, hedge_after).await;
+                let asked_first = owners[0].clone();
+                return self
+                    .read_hedged(namespace, key, owners, hedge_after)
+                    .await
+                    .map(|value| (value, asked_first));
             }
         }
 
         // Owners in rank order; fall through only on connection-level
         // failure — a replica hedges against a dead holder, not a miss.
         let mut last_error: Option<Error> = None;
-        for name in owners {
+        for name in &owners {
             let op =
                 |connection: Arc<Connection>| async move { connection.get(namespace, key).await };
-            match self.apply_reconnecting(Some(&name), &op).await {
-                Ok(value) => return Ok(value),
+            match self.apply_reconnecting(Some(name), &op).await {
+                Ok(value) => return Ok((value, owners[0].clone())),
                 Err(Error::WrongNode) => return Err(Error::WrongNode),
                 Err(error) => last_error = Some(error),
             }
@@ -5886,6 +6142,7 @@ impl NanocachedClient {
 
     async fn write<T, F, Fut>(
         &self,
+        call: &Arc<WriteCall>,
         namespace: &[u8],
         key: &[u8],
         body: WriteBody<'_>,
@@ -5931,6 +6188,10 @@ impl NanocachedClient {
             ));
         };
 
+        call.sent_to_primary(primary);
+        let op = &op;
+        let op = |connection: Arc<Connection>| async move { call.attempted(op(connection).await) };
+
         // A delete or a touch that expires its entry (issue #934) fans out
         // to the other owners only once the primary has answered. The
         // replicas used to be sent theirs concurrently with the primary,
@@ -5953,6 +6214,7 @@ impl NanocachedClient {
                 self.apply_reconnecting_no_replay(Some(primary), &op).await
             };
             if result.is_ok() {
+                call.settle(true);
                 // The ring in force now, not the one the primary was
                 // picked from: every owner but the one that answered.
                 let others: Vec<String> = {
@@ -5963,9 +6225,9 @@ impl NanocachedClient {
                         .collect()
                 };
                 let refused = self
-                    .replicate_writes(namespace, key, primary, &others, body, primary_known(true))
+                    .replicate_writes(call, namespace, key, &others, body, primary_known(true))
                     .await;
-                self.finish_replica_writes(namespace, key, refused, true, body)
+                self.finish_replica_writes(call, namespace, key, refused, true, body)
                     .await;
             }
             return result;
@@ -5989,14 +6251,17 @@ impl NanocachedClient {
         let (primary_settled, primary_outcome) = tokio::sync::watch::channel(None);
         let primary_write = async {
             let result = primary_write.await;
+            if result.is_ok() {
+                call.settle(true);
+            }
             primary_settled.send_replace(Some(result.is_ok()));
             result
         };
         let replica_writes =
-            self.replicate_writes(namespace, key, primary, replicas, body, primary_outcome);
+            self.replicate_writes(call, namespace, key, replicas, body, primary_outcome);
 
         let (primary_result, refused) = tokio::join!(primary_write, replica_writes);
-        self.finish_replica_writes(namespace, key, refused, primary_result.is_ok(), body)
+        self.finish_replica_writes(call, namespace, key, refused, primary_result.is_ok(), body)
             .await;
         primary_result
     }
@@ -6034,9 +6299,9 @@ impl NanocachedClient {
     /// caller).
     async fn replicate_writes(
         &self,
+        call: &Arc<WriteCall>,
         namespace: &[u8],
         key: &[u8],
-        primary: &str,
         replicas: &[String],
         body: WriteBody<'_>,
         primary_outcome: PrimaryOutcome,
@@ -6044,7 +6309,7 @@ impl NanocachedClient {
         // Every owner this call sends the write to, for the follow-up
         // after a refused leg (issue #2308).
         let sent: SentOwners = Arc::new(std::sync::Mutex::new(
-            std::iter::once(primary.to_string())
+            std::iter::once(call.primary())
                 .chain(replicas.iter().cloned())
                 .collect(),
         ));
@@ -6079,10 +6344,14 @@ impl NanocachedClient {
                         let body = body.to_owned();
                         let sent = Arc::clone(&sent);
                         let primary_outcome = primary_outcome.clone();
+                        let call = Arc::clone(call);
                         tokio::spawn(async move {
-                            let _permit = permit; // held until this task finishes
+                            let slot = client.background_slot(permit); // held until this task finishes
                             let body = body.as_body();
-                            match client.apply_body(&name, &namespace, &key, &body).await {
+                            match client
+                                .apply_body(&name, &namespace, &key, &body, None)
+                                .await
+                            {
                                 Ok(()) => {}
                                 // The follow-up runs in this detached task,
                                 // as unordered as the leg itself, once the
@@ -6104,7 +6373,14 @@ impl NanocachedClient {
                                             .is_some()
                                     {
                                         client
-                                            .send_to_added_owners(&namespace, &key, &sent, &body)
+                                            .send_to_added_owners(
+                                                &call,
+                                                Some(&slot),
+                                                &namespace,
+                                                &key,
+                                                &sent,
+                                                &body,
+                                            )
                                             .await;
                                     }
                                 }
@@ -6123,7 +6399,7 @@ impl NanocachedClient {
         let outcomes = futures_util::future::join_all(
             sync_names
                 .iter()
-                .map(|&name| self.apply_body(name, namespace, key, &body)),
+                .map(|&name| self.apply_body(name, namespace, key, &body, None)),
         )
         .await;
         let mut refused = false;
@@ -6150,6 +6426,7 @@ impl NanocachedClient {
     /// copy possibly over a newer concurrent write.
     async fn finish_replica_writes(
         &self,
+        call: &Arc<WriteCall>,
         namespace: &[u8],
         key: &[u8],
         refused: Option<SentOwners>,
@@ -6157,7 +6434,7 @@ impl NanocachedClient {
         body: WriteBody<'_>,
     ) {
         if let (Some(sent), true) = (refused, primary_ok) {
-            self.send_to_added_owners(namespace, key, &sent, &body)
+            self.send_to_added_owners(call, None, namespace, key, &sent, &body)
                 .await;
         }
     }
@@ -6169,15 +6446,18 @@ impl NanocachedClient {
         namespace: &[u8],
         key: &[u8],
         body: &WriteBody<'_>,
+        admit: Admit<'_>,
     ) -> Result<()> {
         let op = |connection: Arc<Connection>| async move {
             match *body {
                 WriteBody::Set { value, ttl_seconds } => {
-                    connection.set(namespace, key, value, ttl_seconds).await
+                    connection
+                        .set(namespace, key, value, ttl_seconds, admit)
+                        .await
                 }
-                WriteBody::Delete => connection.delete(namespace, key).await.map(|_| ()),
+                WriteBody::Delete => connection.delete(namespace, key, admit).await.map(|_| ()),
                 WriteBody::Touch { ttl_seconds } => connection
-                    .touch(namespace, key, ttl_seconds)
+                    .touch(namespace, key, ttl_seconds, admit)
                     .await
                     .map(|_| ()),
             }
@@ -6257,9 +6537,19 @@ impl NanocachedClient {
     /// minimum interval) and sends `body` to every owner of the refreshed
     /// list that is not in `sent`. One round: a follow-up leg that fails,
     /// `W` included, only counts in `replica_write_failures`. Nothing is
-    /// sent when the refreshed list names no other owner.
+    /// sent when the refreshed list names no other owner, nor once a later
+    /// call has written the key (issue #2516): with
+    /// `fire_and_forget_replicas` that call may already have been
+    /// acknowledged by an added owner, which this older write would
+    /// overwrite. The follow-up of a detached leg waits for a later call
+    /// that has not been answered yet (one a call awaits does not, and
+    /// counts as failed), and is checked again as its frame is written
+    /// (`Connection::single_attempt`): a write that starts after that goes
+    /// out behind it on the same connection.
     async fn send_to_added_owners(
         &self,
+        call: &Arc<WriteCall>,
+        slot: Option<&BackgroundSlot>,
         namespace: &[u8],
         key: &[u8],
         sent: &SentOwners,
@@ -6275,15 +6565,64 @@ impl NanocachedClient {
                 .map(|name| OwnerClaim::new(name, vec![Arc::clone(sent)]))
                 .collect()
         };
-        let outcomes = futures_util::future::join_all(claims.into_iter().map(|claim| async move {
-            let outcome = self.apply_body(&claim.owner, namespace, key, body).await;
+        let legs = claims.into_iter().map(|claim| async move {
+            let mut remaining = vec![key];
+            let give_up = tokio::time::Instant::now() + self.inner.request_timeout;
+            while let Some(ready) = self
+                .ready_to_follow_up(call, slot, namespace, &mut remaining, |key| key, give_up)
+                .await
+            {
+                let admit = || call.admits(namespace, &ready, |key| key);
+                match self
+                    .apply_body(&claim.owner, namespace, key, body, Some(&admit))
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(Error::NotAdmitted) => remaining.push(key),
+                    Err(_) => self.count_replica_failure(),
+                }
+            }
             claim.complete();
-            outcome
-        }))
-        .await;
-        for outcome in outcomes {
-            if outcome.is_err() {
-                self.count_replica_failure();
+        });
+        futures_util::future::join_all(legs).await;
+    }
+
+    async fn ready_to_follow_up<T>(
+        &self,
+        call: &WriteCall,
+        slot: Option<&BackgroundSlot>,
+        namespace: &[u8],
+        remaining: &mut Vec<T>,
+        key_of: fn(&T) -> &[u8],
+        give_up: tokio::time::Instant,
+    ) -> Option<Vec<T>> {
+        loop {
+            let (ready, blocked, settled) =
+                call.sort_follow_up(namespace, std::mem::take(remaining), key_of);
+            *remaining = blocked;
+            let left = ready.len() + remaining.len();
+            if left == 0 {
+                return None;
+            }
+            if tokio::time::Instant::now() >= give_up
+                || ready.is_empty() && !slot.is_some_and(BackgroundSlot::park)
+            {
+                for _ in 0..left {
+                    self.count_replica_failure();
+                }
+                return None;
+            }
+            if !ready.is_empty() {
+                return Some(ready);
+            }
+            let settled = async {
+                if let Some(mut settled) = settled {
+                    let _ = settled.changed().await;
+                }
+            };
+            let waited = tokio::time::timeout_at(give_up, self.unless_closed(settled)).await;
+            if matches!(waited, Ok(None)) {
+                return None;
             }
         }
     }
@@ -6293,8 +6632,15 @@ impl NanocachedClient {
     /// key's body to the owners of the refreshed list not in its `sent`.
     /// Grouped per added owner into the batched frame the write itself
     /// used (`o` for a set, `y` for a touch), since a displaced replica
-    /// refuses its whole share of a batch, not a key or two.
-    async fn send_keys_to_added_owners(&self, namespace: &[u8], items: Vec<AddedOwnersItem>) {
+    /// refuses its whole share of a batch, not a key or two. A key a later
+    /// call has written since is left out.
+    async fn send_keys_to_added_owners(
+        &self,
+        call: &Arc<WriteCall>,
+        slot: Option<&BackgroundSlot>,
+        namespace: &[u8],
+        items: Vec<AddedOwnersItem>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -6316,8 +6662,25 @@ impl NanocachedClient {
             }
         }
         let legs = by_owner.into_values().map(|(claim, items)| async move {
-            self.send_items_to_owner(namespace, &claim.owner, &items)
-                .await;
+            let mut remaining = items;
+            let give_up = tokio::time::Instant::now() + self.inner.request_timeout;
+            while let Some(ready) = self
+                .ready_to_follow_up(
+                    call,
+                    slot,
+                    namespace,
+                    &mut remaining,
+                    |item| &item.key,
+                    give_up,
+                )
+                .await
+            {
+                let admit = || call.admits(namespace, &ready, |item| &item.key);
+                let not_admitted = self
+                    .send_items_to_owner(namespace, &claim.owner, &ready, Some(&admit))
+                    .await;
+                remaining.extend(not_admitted);
+            }
             claim.complete();
         });
         futures_util::future::join_all(legs).await;
@@ -6327,8 +6690,15 @@ impl NanocachedClient {
     /// a batched set or touch when every item is one (with one TTL, as in
     /// the batch that produced them), one frame per key otherwise. Every
     /// key the owner does not store or touch counts in
-    /// `replica_write_failures`.
-    async fn send_items_to_owner(&self, namespace: &[u8], name: &str, items: &[&AddedOwnersItem]) {
+    /// `replica_write_failures`, except the ones `admit` kept back, which
+    /// are returned.
+    async fn send_items_to_owner<'i>(
+        &self,
+        namespace: &[u8],
+        name: &str,
+        items: &[&'i AddedOwnersItem],
+        admit: Admit<'_>,
+    ) -> Vec<&'i AddedOwnersItem> {
         let set_ttl = match items.first().map(|item| &item.body) {
             Some(OwnedWriteBody::Set { ttl_seconds, .. }) => Some(*ttl_seconds),
             _ => None,
@@ -6347,19 +6717,22 @@ impl NanocachedClient {
                     _ => unreachable!("checked above"),
                 })
                 .collect();
-            let stored = match self
-                .multi_set_chunked(Some(name), namespace, &keys, &values, ttl_seconds)
+            let (entries, failure) = match self
+                .multi_set_chunked(
+                    Some(name),
+                    namespace,
+                    &keys,
+                    &values,
+                    ttl_seconds,
+                    &mut Vec::new(),
+                    admit,
+                )
                 .await
             {
-                Ok(entries) | Err((entries, _)) => entries
-                    .iter()
-                    .filter(|entry| matches!(entry, MultiEntry::Stored))
-                    .count(),
+                Ok(entries) => (entries, None),
+                Err((entries, failure)) => (entries, Some(failure)),
             };
-            for _ in stored..keys.len() {
-                self.count_replica_failure();
-            }
-            return;
+            return self.not_admitted(items, &entries, failure);
         }
         let touch_ttl = match items.first().map(|item| &item.body) {
             Some(OwnedWriteBody::Touch { ttl_seconds }) => Some(*ttl_seconds),
@@ -6372,29 +6745,56 @@ impl NanocachedClient {
         });
         if let (true, Some(ttl_seconds)) = (all_touches, touch_ttl) {
             let keys: Vec<Vec<u8>> = items.iter().map(|item| item.key.to_vec()).collect();
-            // A replica-only leg: it counts its own failures, and a `W`
-            // it records goes nowhere — one round.
-            let leg = MultiTouchLeg {
-                owner: name.to_string(),
-                get: false,
-                indices: (0..keys.len()).collect(),
-                is_primary: vec![false; keys.len()],
-                keys,
+            let (entries, failure) = match self
+                .multi_touch_chunked(
+                    Some(name),
+                    namespace,
+                    &keys,
+                    ttl_seconds,
+                    false,
+                    true,
+                    admit,
+                )
+                .await
+            {
+                Ok(entries) => (entries, None),
+                Err(failure) => (failure.entries, Some(failure.error)),
             };
-            self.run_multi_touch_leg(namespace, &leg, ttl_seconds, &MultiTouchState::default())
-                .await;
-            return;
+            return self.not_admitted(items, &entries, failure);
         }
         let outcomes = futures_util::future::join_all(items.iter().map(|item| async move {
             let body = item.body.as_body();
-            self.apply_body(name, namespace, &item.key, &body).await
+            self.apply_body(name, namespace, &item.key, &body, admit)
+                .await
         }))
         .await;
-        for outcome in outcomes {
-            if outcome.is_err() {
-                self.count_replica_failure();
+        let mut not_admitted = Vec::new();
+        for (&item, outcome) in items.iter().zip(outcomes) {
+            match outcome {
+                Ok(()) => {}
+                Err(Error::NotAdmitted) => not_admitted.push(item),
+                Err(_) => self.count_replica_failure(),
             }
         }
+        not_admitted
+    }
+
+    fn not_admitted<'i>(
+        &self,
+        items: &[&'i AddedOwnersItem],
+        entries: &[MultiEntry],
+        failure: Option<Error>,
+    ) -> Vec<&'i AddedOwnersItem> {
+        let mut not_admitted = Vec::new();
+        for (position, &item) in items.iter().enumerate() {
+            match entries.get(position) {
+                Some(MultiEntry::WrongNode) => self.count_replica_failure(),
+                Some(_) => {}
+                None if matches!(failure, Some(Error::NotAdmitted)) => not_admitted.push(item),
+                None => self.count_replica_failure(),
+            }
+        }
+        not_admitted
     }
 
     /// Namespace clear / flush-everything fan-out (issue #106's `clear`/
@@ -7726,5 +8126,51 @@ mod tests {
             validate_key(&namespace, &key),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_batched_set_remembers_a_lost_reply_whatever_the_resend_answers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+
+        for (reply, want_lost) in [("O 1 W\n", vec![0]), ("O 1 S\n", vec![])] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let frames = Arc::new(AtomicUsize::new(0));
+            let received = Arc::clone(&frames);
+            let server = tokio::spawn(async move {
+                loop {
+                    let mut stream = BufReader::new(listener.accept().await.unwrap().0);
+                    while let Ok(line) = crate::connection::read_line(&mut stream).await {
+                        if let Some(rest) = line.strip_prefix("A ") {
+                            let secret = rest.split(' ').next().unwrap().parse().unwrap();
+                            stream.read_exact(&mut vec![0; secret]).await.unwrap();
+                            stream.write_all(b"On\n").await.unwrap();
+                        } else {
+                            assert_eq!(line, "o 0 1 1 1");
+                            stream.read_exact(&mut [0; 2]).await.unwrap();
+                            if received.fetch_add(1, Ordering::SeqCst) == 0 {
+                                break;
+                            }
+                            stream.write_all(reply.as_bytes()).await.unwrap();
+                        }
+                    }
+                }
+            });
+            let client = NanocachedClient::connect(Options::new().addresses([("127.0.0.1", port)]))
+                .await
+                .unwrap();
+            let mut lost = Vec::new();
+            let answer = tokio::time::timeout(
+                Duration::from_secs(5),
+                client.multi_set_chunked(None, b"", &[b"k"], &[b"v"], 0, &mut lost, None),
+            )
+            .await
+            .unwrap();
+            assert!(answer.is_ok(), "{reply:?}: {answer:?}");
+            assert_eq!(frames.load(Ordering::SeqCst), 2, "{reply:?}");
+            assert_eq!(lost, want_lost, "{reply:?}");
+            client.close().await;
+            server.abort();
+        }
     }
 }

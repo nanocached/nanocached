@@ -241,6 +241,8 @@ export interface MockNode extends MockServerBase {
    * timeout (issue #42), mirroring the Go suite's hook of the same
    * name. */
   goSilentAfterHandshake(): void;
+  /** How many requests were read and left unanswered while silent. */
+  silentHeld(): number;
   /** Stop reading the socket after the handshake (`socket.pause()`):
    * once the kernel's receive buffer fills, the peer's window closes and
    * a client's writes stay in its own buffers — a stalled node, from the
@@ -275,6 +277,9 @@ export interface MockDiscovery extends MockServerBase {
   /** How many `L` requests this server has received — lets a test assert
    * proxy mode never touches the node list at all (issue #122). */
   listCount(): number;
+  /** Every `L` read from now on is answered this many milliseconds later,
+   * with the list as it is then. */
+  delayLists(ms: number): void;
   /** How many `Q` requests this server has received (issue #122). */
   listProxiesCount(): number;
 }
@@ -493,6 +498,7 @@ export async function startMockNode(
   let lastSetTtl = 0;
   let lastCommand = "";
   let silent = false;
+  let silentHeld = 0;
   // Retryable-error status (issue #125).
   let retryableReplies = 0;
   let lastAuthHeader = "";
@@ -605,7 +611,10 @@ export async function startMockNode(
               return;
             }
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             const targetStore = storeFor(namespace);
 
@@ -728,7 +737,10 @@ export async function startMockNode(
             lastSetTtl = ttlFieldCount > 0 ? Number(parts[3 + offset]) : 0;
             sets++;
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -799,7 +811,10 @@ export async function startMockNode(
               return;
             }
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -874,7 +889,10 @@ export async function startMockNode(
             multiSetFrameBytes.push(bodyStart + namespaceLength + totalBodyLength);
             multiSetKeyCounts.push(count);
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
             if (failAllMultiSets) {
               socket.destroy();
               return;
@@ -924,7 +942,10 @@ export async function startMockNode(
             const key = buffer.subarray(bodyStart + namespaceLength, bodyStart + namespaceLength + keyLength).toString("utf8");
             buffer = buffer.subarray(bodyStart + namespaceLength + keyLength);
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
             deleteRequests++;
 
             if (retryableReplies > 0) {
@@ -962,7 +983,10 @@ export async function startMockNode(
             buffer = buffer.subarray(bodyStart + namespaceLength + keyLength);
             incrs++;
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -1064,7 +1088,10 @@ export async function startMockNode(
               return;
             }
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -1154,7 +1181,10 @@ export async function startMockNode(
               return;
             }
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (multiTouchFailAfter !== undefined) {
               if (multiTouchFailAfter > 0) {
@@ -1263,7 +1293,10 @@ export async function startMockNode(
             const ttlSeconds = ttlFieldCount > 0 ? Number(parts[5]) : 0;
             casRequests++;
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -1322,7 +1355,10 @@ export async function startMockNode(
             buffer = buffer.subarray(bodyStart + namespaceLength + keyLength);
             casDeleteRequests++;
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -1363,7 +1399,10 @@ export async function startMockNode(
             buffer = buffer.subarray(bodyStart + namespaceLength);
             clears++;
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -1390,7 +1429,10 @@ export async function startMockNode(
             buffer = buffer.subarray(bodyStart);
             clears++;
 
-            if (silent) break;
+            if (silent) {
+              silentHeld++;
+              break;
+            }
 
             if (retryableReplies > 0) {
               retryableReplies--;
@@ -1539,6 +1581,7 @@ export async function startMockNode(
     goSilentAfterHandshake: () => {
       silent = true;
     },
+    silentHeld: () => silentHeld,
     stopReadingAfterHandshake: () => {
       stopReading = true;
     },
@@ -1561,6 +1604,7 @@ export async function startMockDiscovery(
   let listCalls = 0;
   let listProxiesCalls = 0;
   let listHeaderOnce: string | Buffer | undefined;
+  let listDelayMs = 0;
   // Default 1 (no replication) so single-placement assertions in tests
   // stay exact; replication tests opt in explicitly. The real server
   // defaults to 2.
@@ -1618,9 +1662,13 @@ export async function startMockDiscovery(
               return;
             }
 
-            const nodeHeader = listHeaderOnce ?? `N ${nodes.length} ${replication}\n`;
-            listHeaderOnce = undefined;
-            socket.write(Buffer.concat([Buffer.from(nodeHeader), ...encodeEntries(nodes)]));
+            const answerList = (): void => {
+              const nodeHeader = listHeaderOnce ?? `N ${nodes.length} ${replication}\n`;
+              listHeaderOnce = undefined;
+              socket.write(Buffer.concat([Buffer.from(nodeHeader), ...encodeEntries(nodes)]));
+            };
+            if (listDelayMs > 0) setTimeout(answerList, listDelayMs);
+            else answerList();
             break;
           }
 
@@ -1674,6 +1722,9 @@ export async function startMockDiscovery(
       proxies = next;
     },
     listCount: () => listCalls,
+    delayLists: (ms) => {
+      listDelayMs = ms;
+    },
     listProxiesCount: () => listProxiesCalls,
     close,
   };

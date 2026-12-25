@@ -339,6 +339,11 @@ public sealed class MockNode : IDisposable
     public void FailMultiSetFromRequestOnward(int n) => _failMultiSetFromRequest = n;
     private int _failMultiSetFromRequest = int.MaxValue;
 
+    /// <summary>Drops the connection instead of answering the next
+    /// multi-set.</summary>
+    public void FailMultiSetOnce() => Interlocked.Increment(ref _failMultiSets);
+    private int _failMultiSets;
+
     /// <summary>issue #225: makes the next <c>i</c> request that would
     /// otherwise succeed apply its increment to the store (mutating state
     /// exactly as a real node would) and then close the connection
@@ -1163,7 +1168,7 @@ public sealed class MockNode : IDisposable
                         // well-formed), connection then dropped instead of
                         // answered — see FailMultiSetFromRequestOnward's
                         // doc comment.
-                        if (multiSetRequestNumber >= _failMultiSetFromRequest)
+                        if (multiSetRequestNumber >= _failMultiSetFromRequest || TakeOne(ref _failMultiSets))
                         {
                             return;
                         }

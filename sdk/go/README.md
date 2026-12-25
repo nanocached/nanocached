@@ -122,6 +122,13 @@ graceful degrade, not a queue or a drop). `Close()` waits for any
 still-in-flight background replica writes before tearing down
 connections.
 
+Background legs of two writes to the same key are not ordered against each
+other: in rare cases the older one reaches the replica last, and that
+replica keeps the older value until the key's next write or its TTL. A leg a
+replica refused, which is sent on to the owners a refreshed node list adds,
+never overwrites a later write of this client: it leaves out the keys
+written since. A call never waits for the follow-up of another.
+
 A background leg works from its own copy of the value, so a `[]byte`
 passed to `SetBytes`, `SetManyBytes`, `PutIfAbsent`, `ReplaceIfPresent` or
 `Replace` is the caller's again as soon as the call returns. The

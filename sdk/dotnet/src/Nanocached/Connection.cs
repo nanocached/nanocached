@@ -338,10 +338,11 @@ internal sealed class Connection
     /// <summary>issue #105: as the unnamespaced overload, but scoped to
     /// <paramref name="namespaceBytes"/> — see <see cref="GetAsync(byte[], byte[])"/>'s
     /// doc comment for the legacy-vs-namespaced frame rule.</summary>
-    internal async Task SetAsync(byte[] namespaceBytes, byte[] key, byte[] value, long ttlSeconds)
+    internal async Task SetAsync(
+        byte[] namespaceBytes, byte[] key, byte[] value, long ttlSeconds, Func<bool>? admit = null)
     {
         var (marker, _, _, _) = await RequestAsync(tag =>
-            Frame(SetHeader(namespaceBytes, key.Length, value.Length, ttlSeconds, tag), namespaceBytes, key, value))
+            Frame(SetHeader(namespaceBytes, key.Length, value.Length, ttlSeconds, tag), namespaceBytes, key, value), admit)
             .ConfigureAwait(false);
         if (marker == (byte)'W') throw new WrongNodeException();
         if (marker != (byte)'S') throw Mismatch(marker);
@@ -352,10 +353,10 @@ internal sealed class Connection
     /// <summary>issue #105: as the unnamespaced overload, but scoped to
     /// <paramref name="namespaceBytes"/> — see <see cref="GetAsync(byte[], byte[])"/>'s
     /// doc comment for the legacy-vs-namespaced frame rule.</summary>
-    internal async Task<bool> DeleteAsync(byte[] namespaceBytes, byte[] key)
+    internal async Task<bool> DeleteAsync(byte[] namespaceBytes, byte[] key, Func<bool>? admit = null)
     {
         var (marker, _, _, _) = await RequestAsync(tag =>
-            Frame(DeleteHeader(namespaceBytes, key.Length, tag), namespaceBytes, key, null))
+            Frame(DeleteHeader(namespaceBytes, key.Length, tag), namespaceBytes, key, null), admit)
             .ConfigureAwait(false);
         return marker switch
         {
@@ -415,7 +416,7 @@ internal sealed class Connection
     /// has no notion of owners or replicas. It is <see cref="NanocachedClient"/>'s
     /// job to call this against the primary owner only, and — on success —
     /// forward the literal resulting value to the replicas via this same
-    /// connection's <see cref="SetAsync(byte[], byte[], byte[], long)"/>,
+    /// connection's <see cref="SetAsync(byte[], byte[], byte[], long, Func{bool})"/>,
     /// never by sending <c>i</c> to a replica (which could let a replica's
     /// counter drift from the primary's).</para></summary>
     internal async Task<(long Value, long TtlSeconds)?> IncrAsync(byte[] namespaceBytes, byte[] key, long delta)
@@ -454,9 +455,10 @@ internal sealed class Connection
     /// <see cref="NanocachedClient"/> sends it to every owner. A node that
     /// predates the command answers <c>En</c>; that surfaces as
     /// <see cref="ServerTooOldException"/>.</summary>
-    internal async Task<bool> TouchAsync(byte[] namespaceBytes, byte[] key, long? ttlSeconds)
+    internal async Task<bool> TouchAsync(
+        byte[] namespaceBytes, byte[] key, long? ttlSeconds, Func<bool>? admit = null)
     {
-        var (marker, _, _, _) = await RequestTouchAsync(namespaceBytes, key, ttlSeconds, withValue: false)
+        var (marker, _, _, _) = await RequestTouchAsync(namespaceBytes, key, ttlSeconds, withValue: false, admit)
             .ConfigureAwait(false);
         return marker switch
         {
@@ -484,12 +486,12 @@ internal sealed class Connection
     }
 
     private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> RequestTouchAsync(
-        byte[] namespaceBytes, byte[] key, long? ttlSeconds, bool withValue)
+        byte[] namespaceBytes, byte[] key, long? ttlSeconds, bool withValue, Func<bool>? admit = null)
     {
         try
         {
             return await RequestAsync(tag =>
-                Frame(TouchHeader(namespaceBytes, key.Length, ttlSeconds, withValue, tag), namespaceBytes, key, null))
+                Frame(TouchHeader(namespaceBytes, key.Length, ttlSeconds, withValue, tag), namespaceBytes, key, null), admit)
                 .ConfigureAwait(false);
         }
         catch (ServerRejectedException rejected)
@@ -580,9 +582,9 @@ internal sealed class Connection
     /// 32-character lowercase hex digest (exact content match). Returns
     /// <c>true</c> on success (<c>S</c>), <c>false</c> on a condition
     /// mismatch (<c>N</c> — a normal outcome, not an exception, the same
-    /// idiom <see cref="DeleteAsync(byte[], byte[])"/> uses for "nothing to
+    /// idiom <see cref="DeleteAsync(byte[], byte[], Func{bool})"/> uses for "nothing to
     /// act on"). <paramref name="ttlSeconds"/> means exactly what it means
-    /// for <see cref="SetAsync(byte[], byte[], byte[], long)"/> (0 = no
+    /// for <see cref="SetAsync(byte[], byte[], byte[], long, Func{bool})"/> (0 = no
     /// expiry). Always namespaced, like <see cref="IncrAsync"/> — no legacy
     /// uppercase form.
     ///
@@ -594,7 +596,7 @@ internal sealed class Connection
     /// dialed to. It is <see cref="NanocachedClient"/>'s job to call this
     /// against the primary owner only, and — on success — forward the
     /// literal resulting value to the replicas via this same connection's
-    /// <see cref="SetAsync(byte[], byte[], byte[], long)"/>, never by
+    /// <see cref="SetAsync(byte[], byte[], byte[], long, Func{bool})"/>, never by
     /// sending <c>k</c> to a replica (which could let a replica evaluate
     /// <paramref name="cond"/> against its own possibly-different copy and
     /// reach a different outcome than the primary just did).</para></summary>
@@ -616,13 +618,13 @@ internal sealed class Connection
     /// (<paramref name="namespaceBytes"/>, <paramref name="key"/>) only if
     /// <paramref name="digest"/> — always a content digest here; an
     /// absent/present-only conditioned delete is already the plain
-    /// unconditional <see cref="DeleteAsync(byte[], byte[])"/> — matches its
+    /// unconditional <see cref="DeleteAsync(byte[], byte[], Func{bool})"/> — matches its
     /// current stored bytes. Returns <c>true</c> on success (<c>D</c>),
     /// <c>false</c> on a mismatch or a missing key (<c>N</c>). See
     /// <see cref="CasAsync"/>'s doc comment for the shared not-a-lock
     /// caveat and cluster-replication rule (a successful removal is
     /// forwarded to replicas as an ordinary
-    /// <see cref="DeleteAsync(byte[], byte[])"/>, never by replaying
+    /// <see cref="DeleteAsync(byte[], byte[], Func{bool})"/>, never by replaying
     /// <c>x</c>).</summary>
     internal async Task<bool> RemoveIfMatchesAsync(byte[] namespaceBytes, byte[] key, string digest)
     {
@@ -750,7 +752,7 @@ internal sealed class Connection
     /// predates the command answers <c>En</c> and closes the connection,
     /// which surfaces as <see cref="ServerTooOldException"/>.</summary>
     internal async Task<List<MultiEntry>> MultiTouchAsync(
-        byte[] namespaceBytes, IReadOnlyList<byte[]> keys, long? ttlSeconds, bool withValue)
+        byte[] namespaceBytes, IReadOnlyList<byte[]> keys, long? ttlSeconds, bool withValue, Func<bool>? admit = null)
     {
         string fields =
             (ttlSeconds is long seconds ? $" {seconds.ToString(CultureInfo.InvariantCulture)}" : "")
@@ -758,7 +760,7 @@ internal sealed class Connection
         try
         {
             var (marker, _, _, entries) = await RequestAsync(tag =>
-                KeysFrame('y', namespaceBytes, keys, fields, tag)).ConfigureAwait(false);
+                KeysFrame('y', namespaceBytes, keys, fields, tag), admit).ConfigureAwait(false);
             if (marker != (withValue ? (byte)'M' : (byte)'Y')) throw Mismatch(marker);
             if (entries!.Count != keys.Count)
             {
@@ -780,10 +782,11 @@ internal sealed class Connection
     /// <see cref="MultiGetAsync"/> for the same "only a desynced roster
     /// is an error" stance.</summary>
     internal async Task<List<MultiEntry>> MultiSetAsync(
-        byte[] namespaceBytes, IReadOnlyList<byte[]> keys, IReadOnlyList<byte[]> values, long ttlSeconds)
+        byte[] namespaceBytes, IReadOnlyList<byte[]> keys, IReadOnlyList<byte[]> values, long ttlSeconds,
+        Func<bool>? admit = null)
     {
         var (marker, _, _, entries) = await RequestAsync(tag =>
-            MultiSetFrame(namespaceBytes, keys, values, ttlSeconds, tag)).ConfigureAwait(false);
+            MultiSetFrame(namespaceBytes, keys, values, ttlSeconds, tag), admit).ConfigureAwait(false);
         if (marker != (byte)'O') throw Mismatch(marker);
         if (entries!.Count != keys.Count) throw DesyncedEntryCount("multi-set", entries.Count, keys.Count);
         return entries;
@@ -924,11 +927,12 @@ internal sealed class Connection
     /// attempt, so a tagged connection claims a fresh tag per attempt —
     /// see <see cref="SendOnceAsync"/>'s own doc comment for what it does
     /// with it.</summary>
-    private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> RequestAsync(Func<uint?, byte[]> buildFrame)
+    private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> RequestAsync(
+        Func<uint?, byte[]> buildFrame, Func<bool>? admit = null)
     {
         for (int attempt = 1; ; attempt++)
         {
-            (byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries) response = await SendOnceAsync(buildFrame).ConfigureAwait(false);
+            (byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries) response = await SendOnceAsync(buildFrame, admit).ConfigureAwait(false);
             if (response.Marker != (byte)'R')
             {
                 return response;
@@ -967,7 +971,12 @@ internal sealed class Connection
     /// before anything is enqueued — an encoder that rejects its input
     /// must fail with nothing queued, or the next response would resolve
     /// an orphaned waiter and desync the stream (echoed response tags).</param>
-    private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> SendOnceAsync(Func<uint?, byte[]> buildFrame)
+    /// <param name="admit">Asked in the same critical section, on every
+    /// attempt, whether the frame may still go out; when it says no,
+    /// nothing is sent, the connection stays usable and
+    /// <see cref="NotAdmittedException"/> is thrown.</param>
+    private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> SendOnceAsync(
+        Func<uint?, byte[]> buildFrame, Func<bool>? admit = null)
     {
         if (IsClosed)
         {
@@ -994,6 +1003,7 @@ internal sealed class Connection
                 // this call still hasn't written anything.
                 throw new ConnectionLostException("nanocached: connection is closed", requestNotSent: true);
             }
+            if (admit is not null && !admit()) throw new NotAdmittedException();
             _sinceLastUse.Restart();
             // Echoed response tags: the tag is claimed in the same critical section
             // that enqueues the waiter and writes the frame (request pipelining's

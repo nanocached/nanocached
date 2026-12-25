@@ -41,6 +41,7 @@ struct NodeState {
     /// isn't blocked on a slow replica leg (fire-and-forget replica writes). Unlike
     /// get_delay_ms, persistent rather than one-shot.
     set_delay_ms: AtomicUsize,
+    sets_received: AtomicUsize,
     required_secret: Option<Vec<u8>>,
     /// The raw `S ...` header most recently received, so tests can assert
     /// whether the ttl field was present on the wire.
@@ -486,6 +487,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     state.held.fetch_add(1, Ordering::SeqCst);
                     continue;
                 }
+                state.sets_received.fetch_add(1, Ordering::SeqCst);
                 let delay = state.set_delay_ms.load(Ordering::SeqCst);
                 if delay > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
@@ -14050,4 +14052,640 @@ async fn a_put_if_absent_on_a_stale_list_goes_to_the_current_primary() {
     discovery.stop();
     old.stop();
     current.stop();
+}
+
+struct DetachedFollowUp {
+    client: NanocachedClient,
+    discovery: MockDiscovery,
+    primary: MockNode,
+    refusing: MockNode,
+    added: MockNode,
+    keys: Vec<String>,
+}
+
+fn stored_value(node: &MockNode, key: &str) -> Option<String> {
+    let store = node.state.store.lock().unwrap();
+    let value = store.get(&store_key(b"", key.as_bytes()))?;
+    Some(String::from_utf8(value.clone()).unwrap())
+}
+
+fn put(node: &MockNode, key: &str, value: &str) {
+    node.state
+        .store
+        .lock()
+        .unwrap()
+        .insert(store_key(b"", key.as_bytes()), value.into());
+}
+
+async fn within_five_seconds(what: &str, mut holds: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !holds().await {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+fn keys_whose_primary_becomes_added(count: usize) -> Vec<String> {
+    let after = HashRing::new(vec![NAMES[0].to_string(), ADDED.to_string()]);
+    keys_with_primary_zero(200)
+        .into_iter()
+        .filter(|key| after.owners(b"", key.as_bytes(), 2)[0] == ADDED)
+        .take(count)
+        .collect()
+}
+
+impl DetachedFollowUp {
+    async fn start() -> Self {
+        let (mut nodes, discovery) = start_cluster(2).await;
+        let cap_guard = BACKGROUND_CAP.lock().await;
+        let client =
+            NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+                .await
+                .unwrap();
+        drop(cap_guard);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+        let refusing = nodes.remove(1).1;
+        let primary = nodes.remove(0).1;
+        Self {
+            client,
+            discovery,
+            primary,
+            refusing,
+            added,
+            keys: keys_whose_primary_becomes_added(3),
+        }
+    }
+
+    async fn refuse_while_a_refresh_runs(&self, write: impl std::future::Future<Output = ()>) {
+        self.discovery.l_delay_ms.store(200, Ordering::SeqCst);
+        self.refusing
+            .state
+            .set_wrong_node_replies
+            .store(1, Ordering::SeqCst);
+        let fetches = self.discovery.l_requests.load(Ordering::SeqCst);
+        self.client
+            .set(&self.keys[2], "opens the refresh", 0)
+            .await
+            .unwrap();
+        within_five_seconds("the first refresh to start", async || {
+            self.discovery.l_requests.load(Ordering::SeqCst) == fetches + 1
+        })
+        .await;
+        self.refusing
+            .state
+            .wrong_node_replies
+            .store(100, Ordering::SeqCst);
+        write.await;
+        within_five_seconds("the first refresh to install the new list", async || {
+            self.client
+                .member_names()
+                .await
+                .iter()
+                .any(|name| name == ADDED)
+        })
+        .await;
+    }
+
+    async fn stop(self) {
+        self.client.close().await;
+        self.discovery.stop();
+        for node in [self.primary, self.refusing, self.added] {
+            node.stop();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KeyWrite {
+    Set(&'static str),
+    Delete,
+    Expire,
+    Incr(i64),
+    PutIfAbsent(&'static str),
+    DeleteIfMatches,
+    SetMany(&'static str),
+    ExpireMany,
+    Clear,
+    ClearAll,
+}
+
+impl KeyWrite {
+    async fn run(self, client: &NanocachedClient, key: &str) {
+        match self {
+            Self::Set(value) => client.set(key, value, 0).await.unwrap(),
+            Self::Delete => drop(client.delete(key).await.unwrap()),
+            Self::Expire => drop(client.touch(key, Some(0)).await.unwrap()),
+            Self::Incr(delta) => drop(client.incr(key, delta).await.unwrap()),
+            Self::PutIfAbsent(value) => assert!(client
+                .put_if_absent(key, value.as_bytes(), 0)
+                .await
+                .unwrap()),
+            Self::DeleteIfMatches => {
+                let (_, token) = client.get_with_token(key).await.unwrap().unwrap();
+                assert!(client.delete_if_matches(key, token).await.unwrap());
+            }
+            Self::SetMany(value) => client
+                .set_many(&HashMap::from([(key.to_string(), value.to_string())]), 0)
+                .await
+                .unwrap(),
+            Self::ExpireMany => drop(client.touch_many(&[key], Some(0)).await.unwrap()),
+            Self::Clear => client.namespace("").clear().await.unwrap(),
+            Self::ClearAll => client.clear_all().await.unwrap(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_detached_follow_up_leaves_out_a_key_a_later_call_has_written() {
+    use KeyWrite::*;
+    type Round = (
+        Option<&'static str>,
+        KeyWrite,
+        &'static [KeyWrite],
+        Option<&'static str>,
+    );
+    let rounds: [Round; 12] = [
+        (None, Set("old"), &[Set("new")], Some("new")),
+        (None, Set("old"), &[Delete], None),
+        (None, Set("old"), &[Expire], None),
+        (None, Set("old"), &[Clear], None),
+        (None, Set("old"), &[ClearAll], None),
+        (Some("old"), Delete, &[Set("new")], Some("new")),
+        (Some("old"), Expire, &[Set("new")], Some("new")),
+        (Some("5"), Incr(1), &[Incr(5)], Some("10")),
+        (
+            None,
+            PutIfAbsent("old"),
+            &[Set("new"), DeleteIfMatches],
+            None,
+        ),
+        (None, SetMany("old"), &[Set("new")], Some("new")),
+        (None, Set("old"), &[SetMany("new")], Some("new")),
+        (Some("old"), ExpireMany, &[Set("new")], Some("new")),
+    ];
+    let outcomes = futures_util::future::join_all(rounds.map(|(before, earlier, later, want)| {
+        Box::pin(async move {
+            let cluster = DetachedFollowUp::start().await;
+            let (key, untouched) = (&cluster.keys[0], &cluster.keys[1]);
+            if let Some(value) = before {
+                for node in [&cluster.primary, &cluster.refusing, &cluster.added] {
+                    put(node, key, value);
+                }
+            }
+            cluster
+                .refuse_while_a_refresh_runs(async {
+                    earlier.run(&cluster.client, key).await;
+                    cluster.client.set(untouched, "kept", 0).await.unwrap();
+                })
+                .await;
+            for write in later {
+                write.run(&cluster.client, key).await;
+            }
+            if !matches!(later, [Clear] | [ClearAll]) {
+                within_five_seconds("the follow-up of the key written once", async || {
+                    stored(&cluster.added, untouched)
+                })
+                .await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            let got = stored_value(&cluster.added, key);
+            cluster.stop().await;
+            (got.as_deref() != want).then(|| {
+                format!("{earlier:?} then {later:?}: the added owner holds {got:?}, want {want:?}")
+            })
+        })
+    }))
+    .await;
+    let wrong: Vec<String> = outcomes.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_detached_follow_up_of_a_batch_leaves_out_only_the_keys_written_since() {
+    let cluster = DetachedFollowUp::start().await;
+    let (rewritten, untouched) = (&cluster.keys[0], &cluster.keys[1]);
+    cluster
+        .refuse_while_a_refresh_runs(async {
+            let values = HashMap::from([
+                (rewritten.clone(), "old".to_string()),
+                (untouched.clone(), "kept".to_string()),
+            ]);
+            cluster.client.set_many(&values, 0).await.unwrap();
+        })
+        .await;
+    cluster.client.set(rewritten, "new", 0).await.unwrap();
+    within_five_seconds("the follow-up of the key written once", async || {
+        stored(&cluster.added, untouched)
+    })
+    .await;
+    assert_eq!(
+        stored_value(&cluster.added, rewritten).as_deref(),
+        Some("new")
+    );
+    cluster.stop().await;
+}
+
+#[tokio::test]
+async fn a_later_call_that_wrote_nothing_does_not_stop_the_follow_up() {
+    #[derive(Clone, Copy, Debug)]
+    enum Later {
+        IncrOfAMissingKey,
+        PutIfAbsentOfAPresentKey,
+        DeleteIfMatchesOfAnotherValue,
+    }
+    use Later::*;
+    let rounds = [
+        (KeyWrite::Delete, IncrOfAMissingKey, None),
+        (KeyWrite::Set("new"), PutIfAbsentOfAPresentKey, Some("new")),
+        (
+            KeyWrite::Set("new"),
+            DeleteIfMatchesOfAnotherValue,
+            Some("new"),
+        ),
+    ];
+    let outcomes = futures_util::future::join_all(rounds.map(|(earlier, later, want)| {
+        Box::pin(async move {
+            let cluster = DetachedFollowUp::start().await;
+            let (client, key) = (&cluster.client, &cluster.keys[0]);
+            for node in [&cluster.primary, &cluster.refusing, &cluster.added] {
+                put(node, key, "old");
+            }
+            cluster
+                .refuse_while_a_refresh_runs(async {
+                    earlier.run(client, key).await;
+                    let wrote = match later {
+                        IncrOfAMissingKey => client.incr(key, 1).await.unwrap().is_some(),
+                        PutIfAbsentOfAPresentKey => {
+                            client.put_if_absent(key, "other", 0).await.unwrap()
+                        }
+                        DeleteIfMatchesOfAnotherValue => {
+                            client.delete_if_matches(key, [0; 16]).await.unwrap()
+                        }
+                    };
+                    assert!(!wrote, "{later:?}");
+                })
+                .await;
+            let reached = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while stored_value(&cluster.added, key).as_deref() != want {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            })
+            .await;
+            let got = stored_value(&cluster.added, key);
+            cluster.stop().await;
+            reached
+                .is_err()
+                .then(|| format!("{later:?}: the added owner holds {got:?}, want {want:?}"))
+        })
+    }))
+    .await;
+    let wrong: Vec<String> = outcomes.into_iter().flatten().collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+impl DetachedFollowUp {
+    async fn start_a_later_call_answered_late(&self) -> tokio::task::JoinHandle<bool> {
+        self.primary
+            .state
+            .gets_delay_ms
+            .store(2000, Ordering::SeqCst);
+        let gets = self.primary.state.gets.load(Ordering::SeqCst);
+        let (client, key) = (self.client.clone(), self.keys[0].clone());
+        tokio::spawn({
+            let (client, key) = (client.clone(), key.clone());
+            async move { client.get(&key).await }
+        });
+        within_five_seconds("the slow read to reach the primary", async || {
+            self.primary.state.gets.load(Ordering::SeqCst) > gets
+        })
+        .await;
+        tokio::spawn(async move { client.put_if_absent(&key, "other", 0).await.unwrap() })
+    }
+}
+
+#[tokio::test]
+async fn a_follow_up_that_waits_for_a_later_call_gives_its_background_slot_back() {
+    let cluster = DetachedFollowUp::start().await;
+    let key = &cluster.keys[0];
+    let mut later = None;
+    cluster
+        .refuse_while_a_refresh_runs(async {
+            cluster.client.set(key, "new", 0).await.unwrap();
+            later = Some(cluster.start_a_later_call_answered_late().await);
+        })
+        .await;
+    let later = later.unwrap();
+    within_five_seconds("the follow-up to wait outside the slots", async || {
+        cluster.client.background_slots_for_test() == (0, 1)
+    })
+    .await;
+    assert!(!later.is_finished() && !stored(&cluster.added, key));
+    let wrote = tokio::time::timeout(std::time::Duration::from_secs(5), later).await;
+    assert!(!wrote.unwrap().unwrap());
+    within_five_seconds("the earlier write to reach the added owner", async || {
+        stored_value(&cluster.added, key).as_deref() == Some("new")
+            && cluster.client.background_slots_for_test() == (0, 0)
+    })
+    .await;
+    cluster.stop().await;
+}
+
+#[tokio::test]
+async fn close_cuts_short_a_follow_up_that_waits_for_a_later_call() {
+    let cluster = DetachedFollowUp::start().await;
+    let key = &cluster.keys[0];
+    let mut later = None;
+    cluster
+        .refuse_while_a_refresh_runs(async {
+            cluster.client.set(key, "new", 0).await.unwrap();
+            later = Some(cluster.start_a_later_call_answered_late().await);
+        })
+        .await;
+    within_five_seconds("the follow-up to wait outside the slots", async || {
+        cluster.client.background_slots_for_test() == (0, 1)
+    })
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_millis(700),
+        cluster.client.close(),
+    )
+    .await
+    .expect("close() waited for the later call");
+    assert_eq!(cluster.client.background_slots_for_test(), (0, 0));
+    later.unwrap().abort();
+}
+
+#[tokio::test]
+async fn an_awaited_follow_up_does_not_wait_for_a_later_call() {
+    let cluster = DetachedFollowUp::start().await;
+    let slots = cluster.client.take_background_slots_for_test();
+    let key = &cluster.keys[0];
+    cluster.discovery.l_delay_ms.store(400, Ordering::SeqCst);
+    cluster
+        .refusing
+        .state
+        .set_wrong_node_replies
+        .store(1, Ordering::SeqCst);
+    let fetches = cluster.discovery.l_requests.load(Ordering::SeqCst);
+    let earlier = tokio::spawn({
+        let (client, key) = (cluster.client.clone(), key.clone());
+        async move { client.set(&key, "new", 0).await }
+    });
+    within_five_seconds("the follow-up's refresh to start", async || {
+        cluster.discovery.l_requests.load(Ordering::SeqCst) > fetches
+    })
+    .await;
+    let later = cluster.start_a_later_call_answered_late().await;
+    let earlier = tokio::time::timeout(std::time::Duration::from_secs(5), earlier).await;
+    earlier.unwrap().unwrap().unwrap();
+    assert!(
+        !later.is_finished(),
+        "the write waited for the later call to be answered"
+    );
+    assert_eq!(cluster.client.stats().replica_write_failures, 2);
+    let wrote = tokio::time::timeout(std::time::Duration::from_secs(5), later).await;
+    assert!(!wrote.unwrap().unwrap());
+    assert!(!stored(&cluster.added, key));
+    drop(slots);
+    cluster.stop().await;
+}
+
+async fn start_with_a_follow_up_being_sent() -> (DetachedFollowUp, Vec<String>) {
+    let mut cluster = DetachedFollowUp::start().await;
+    let after = HashRing::new(vec![NAMES[0].to_string(), ADDED.to_string()]);
+    cluster.keys = keys_with_primary_zero(200)
+        .into_iter()
+        .filter(|key| after.owners(b"", key.as_bytes(), 2)[0] == NAMES[0])
+        .take(2)
+        .collect();
+    let keys = cluster.keys.clone();
+    cluster
+        .added
+        .state
+        .set_delay_ms
+        .store(1500, Ordering::SeqCst);
+    cluster
+        .refusing
+        .state
+        .wrong_node_replies
+        .store(100, Ordering::SeqCst);
+    cluster.client.set(&keys[0], "old", 0).await.unwrap();
+    within_five_seconds("the follow-up to be sent", async || {
+        cluster.added.state.sets_received.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    (cluster, keys)
+}
+
+#[tokio::test]
+async fn a_write_does_not_wait_for_a_follow_up_being_sent() {
+    let (cluster, keys) = start_with_a_follow_up_being_sent().await;
+    let started = std::time::Instant::now();
+    cluster.client.set(&keys[0], "new", 0).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(700),
+        "the write took {elapsed:?}, want it not to wait for the follow-up"
+    );
+    within_five_seconds("the newer write", async || {
+        cluster.added.state.sets.load(Ordering::SeqCst) == 2
+            && stored_value(&cluster.added, &keys[0]).as_deref() == Some("new")
+    })
+    .await;
+    cluster.stop().await;
+}
+
+#[tokio::test]
+async fn calls_on_a_key_keep_their_order_while_a_follow_up_of_another_key_is_being_sent() {
+    let (cluster, keys) = start_with_a_follow_up_being_sent().await;
+    let first = HashMap::from([
+        (keys[0].clone(), "first".to_string()),
+        (keys[1].clone(), "first".to_string()),
+    ]);
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            cluster.client.set_many(&first, 0),
+            cluster.client.set(&keys[1], "second", 0),
+        )
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(
+        stored_value(&cluster.primary, &keys[1]).as_deref(),
+        Some("second"),
+        "the value the primary ends with"
+    );
+    cluster.stop().await;
+}
+
+#[tokio::test]
+async fn a_later_touch_that_keeps_the_key_does_not_stop_the_follow_up() {
+    let cluster = DetachedFollowUp::start().await;
+    let key = &cluster.keys[0];
+    cluster
+        .refuse_while_a_refresh_runs(async { cluster.client.set(key, "v", 0).await.unwrap() })
+        .await;
+    cluster.client.touch(key, Some(60)).await.unwrap();
+    within_five_seconds("the follow-up", async || stored(&cluster.added, key)).await;
+    cluster.stop().await;
+}
+
+async fn start_ranked_cluster(key: &str) -> (Vec<(String, MockNode)>, MockDiscovery) {
+    let names = ["n-one", "n-two", "n-three"].map(str::to_string).to_vec();
+    let ring = HashRing::new(names);
+    let mut nodes = Vec::new();
+    for name in ring.owners(b"", key.as_bytes(), 3) {
+        nodes.push((name.to_string(), MockNode::start().await));
+    }
+    let discovery = MockDiscovery::start(roster_of(&nodes), 2).await;
+    (nodes, discovery)
+}
+
+fn roster_of(nodes: &[(String, MockNode)]) -> Vec<(String, String)> {
+    nodes
+        .iter()
+        .map(|(name, node)| (name.clone(), node.address()))
+        .collect()
+}
+
+async fn list_only(
+    client: &NanocachedClient,
+    discovery: &MockDiscovery,
+    nodes: &[(String, MockNode)],
+) {
+    *discovery.nodes.lock().unwrap() = roster_of(nodes);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    client.force_refresh_for_test().await;
+}
+
+async fn held_a_request(node: &MockNode) {
+    within_five_seconds("the request to reach the node", async || {
+        node.state.held.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn get_many_asks_the_promoted_owner_when_a_refresh_drops_the_primary_mid_call() {
+    let (nodes, discovery) = start_ranked_cluster("k").await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    put(&nodes[1].1, "k", "v");
+    nodes[0].1.state.silent.store(true, Ordering::SeqCst);
+    let (got, ()) = tokio::join!(client.get_many(&["k"]), async {
+        held_a_request(&nodes[0].1).await;
+        list_only(&client, &discovery, &nodes[1..]).await;
+    });
+    assert_eq!(got.unwrap().get("k").map(String::as_str), Some("v"));
+    client.close().await;
+}
+
+#[tokio::test]
+async fn get_many_still_asks_the_replica_when_the_primary_fails_but_stays_listed() {
+    let (nodes, discovery) = start_ranked_cluster("k").await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    put(&nodes[1].1, "k", "v");
+    nodes[0].1.stop();
+    let got = client.get_many(&["k"]).await.unwrap();
+    assert_eq!(got.get("k").map(String::as_str), Some("v"));
+    assert_eq!(nodes[2].1.state.multi_gets.load(Ordering::SeqCst), 0);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn an_expiring_touch_reaches_the_promoted_owner_when_a_refresh_drops_the_primary_mid_call() {
+    for with_value in [false, true] {
+        let (nodes, discovery) = start_ranked_cluster("k").await;
+        let client = NanocachedClient::connect(options(discovery.port))
+            .await
+            .unwrap();
+        for (_, node) in &nodes {
+            put(node, "k", "v");
+        }
+        nodes[0].1.state.silent.store(true, Ordering::SeqCst);
+        let touch = async {
+            if with_value {
+                client.get_and_touch("k", Some(0)).await.map(drop)
+            } else {
+                client.touch("k", Some(0)).await.map(drop)
+            }
+        };
+        let (result, ()) = tokio::join!(touch, async {
+            held_a_request(&nodes[0].1).await;
+            list_only(&client, &discovery, &nodes[1..]).await;
+        });
+        assert!(
+            matches!(result, Err(Error::ConnectionLost(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            [stored(&nodes[1].1, "k"), stored(&nodes[2].1, "k")],
+            [false, false],
+            "still held by [new primary, new replica], with_value {with_value}"
+        );
+        client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_delete_reaches_the_last_owner_when_refreshes_drop_both_primaries_it_was_sent_to() {
+    let (nodes, discovery) = start_ranked_cluster("k").await;
+    let client = NanocachedClient::connect(options(discovery.port))
+        .await
+        .unwrap();
+    for (_, node) in &nodes {
+        put(node, "k", "v");
+    }
+    nodes[0].1.state.silent.store(true, Ordering::SeqCst);
+    nodes[1].1.state.silent.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(client.delete("k"), async {
+        held_a_request(&nodes[0].1).await;
+        list_only(&client, &discovery, &nodes[1..]).await;
+        held_a_request(&nodes[1].1).await;
+        list_only(&client, &discovery, &nodes[2..]).await;
+    });
+    assert!(
+        matches!(result, Err(Error::ConnectionLost(_))),
+        "{result:?}"
+    );
+    assert!(
+        !stored(&nodes[2].1, "k"),
+        "the remaining owner still holds the deleted value"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn read_repair_probes_a_new_primary_that_joined_while_the_old_one_answered_a_miss() {
+    let key = &keys_whose_primary_becomes_added(1)[0];
+    let (nodes, discovery) = start_cluster(2).await;
+    let client = NanocachedClient::connect(options(discovery.port).read_repair(true))
+        .await
+        .unwrap();
+    let old = &nodes[0].1;
+    old.state.gets_delay_ms.store(600, Ordering::SeqCst);
+    let added = swap_in_added(&discovery, &nodes, NAMES[1]).await;
+    put(&added, key, "v");
+    let (got, ()) = tokio::join!(client.get(key), async {
+        within_five_seconds("the read to reach the old primary", async || {
+            old.state.gets.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        client.force_refresh_for_test().await;
+    });
+    assert_eq!(got.unwrap().as_deref(), Some("v"));
+    client.close().await;
+    assert!(
+        !stored(old, key) && added.state.sets.load(Ordering::SeqCst) == 0,
+        "a repair was written although the primary holds the value"
+    );
 }

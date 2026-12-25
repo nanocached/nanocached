@@ -5549,7 +5549,10 @@ class FireAndForgetReplicaWritesTests(unittest.IsolatedAsyncioTestCase):
             )
             client._closed = True  # simulate close() having already started
             try:
-                await client._write(b"", b"k", lambda connection: connection.set(b"k", b"v", 0))
+                with client._write_call(b"", [b"k"]) as call:
+                    await client._write(
+                        b"", b"k", lambda connection, _admit: connection.set(b"k", b"v", 0), call
+                    )
             finally:
                 client._closed = False  # let the real close() below run cleanly
 
@@ -5809,7 +5812,7 @@ class ReadRepairTests(unittest.IsolatedAsyncioTestCase):
 
             client._closed = True  # simulate close() having already started
             try:
-                value = await client._try_read_repair(b"", b"k")
+                value = await client._try_read_repair(b"", b"k", primary)
             finally:
                 client._closed = False  # let the real close() below run cleanly
 
@@ -7710,7 +7713,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
             replica_connection = client._members[replica].connection
 
             async def boom(
-                key: bytes, value: bytes, ttl_seconds: int, namespace: bytes = b""
+                key: bytes, value: bytes, ttl_seconds: int, namespace: bytes = b"", admit=None
             ) -> None:
                 raise TypeError("injected programming bug")
 
@@ -7769,7 +7772,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
             replica_connection = client._members[replica].connection
 
             async def boom(
-                key: bytes, value: bytes, ttl_seconds: int, namespace: bytes = b""
+                key: bytes, value: bytes, ttl_seconds: int, namespace: bytes = b"", admit=None
             ) -> None:
                 raise TypeError("injected programming bug")
 

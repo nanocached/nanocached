@@ -98,10 +98,14 @@ type roundTripResult struct {
 //     wrongNode is a per-key `W`; neither set is a clean miss (`-`).
 //   - `O`: ok is `S` (stored), wrongNode is `W`; value is always nil —
 //     a set has nothing to echo back.
+//
+// lost is never set by the server's answer: multiSetChunked sets it on the
+// keys of a frame that was written but not answered.
 type multiEntry struct {
 	value     []byte
 	ok        bool
 	wrongNode bool
+	lost      bool
 }
 
 // pendingRequest is one still-outstanding request: the channel its result
@@ -246,10 +250,10 @@ func (c *connection) getNS(namespace, key []byte) ([]byte, bool, error) {
 // the TTL); N >= 0 is sent, and 0 expires the entry at once — unlike
 // setNS, where 0 means no expiry. Returns whether the key existed (`S`);
 // `N` for a missing or expired key — a touch never creates one.
-func (c *connection) touchNS(namespace, key []byte, ttlSeconds int64) (bool, error) {
+func (c *connection) touchNS(namespace, key []byte, ttlSeconds int64, admit ...func() bool) (bool, error) {
 	marker, _, _, _, err := c.request(func(tag uint32) []byte {
 		return appendTouchFrame(namespace, key, ttlSeconds, false, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return false, err
 	}
@@ -334,10 +338,10 @@ func (c *connection) set(key, value []byte, ttlSeconds int64) error {
 }
 
 // setNS is set scoped to namespace (issue #105) — see getNS.
-func (c *connection) setNS(namespace, key, value []byte, ttlSeconds int64) error {
+func (c *connection) setNS(namespace, key, value []byte, ttlSeconds int64, admit ...func() bool) error {
 	marker, _, _, _, err := c.request(func(tag uint32) []byte {
 		return appendSetFrame(namespace, key, value, ttlSeconds, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return err
 	}
@@ -377,10 +381,10 @@ func appendSetFrame(namespace, key, value []byte, ttlSeconds int64, tagged bool,
 }
 
 // deleteNS sends the `D` frame for key in namespace (issue #105) — see getNS.
-func (c *connection) deleteNS(namespace, key []byte) (bool, error) {
+func (c *connection) deleteNS(namespace, key []byte, admit ...func() bool) (bool, error) {
 	marker, _, _, _, err := c.request(func(tag uint32) []byte {
 		return appendDeleteFrame(namespace, key, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return false, err
 	}
@@ -671,10 +675,10 @@ func appendMultiGetFrame(namespace []byte, keys [][]byte, tagged bool, tag uint3
 // request order: ok is `S` (touched), wrongNode is `W`, neither is `N` (no
 // live entry — a touch never creates one). As for multiGetNS, only a
 // desynced roster is an error.
-func (c *connection) multiTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64) ([]multiEntry, error) {
+func (c *connection) multiTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64, admit ...func() bool) ([]multiEntry, error) {
 	marker, _, _, entries, err := c.request(func(tag uint32) []byte {
 		return appendMultiTouchFrame(namespace, keys, ttlSeconds, false, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return nil, err
 	}
@@ -749,10 +753,10 @@ func appendMultiTouchFrame(namespace []byte, keys [][]byte, ttlSeconds int64, ge
 // batch rather than per key (docs/protocol.html#multi). entries[i]
 // answers keys[i]/values[i], in request order; see multiGetNS for the
 // same "only a desynced roster is an error" stance.
-func (c *connection) multiSetNS(namespace []byte, keys, values [][]byte, ttlSeconds int64) ([]multiEntry, error) {
+func (c *connection) multiSetNS(namespace []byte, keys, values [][]byte, ttlSeconds int64, admit ...func() bool) ([]multiEntry, error) {
 	marker, _, _, entries, err := c.request(func(tag uint32) []byte {
 		return appendMultiSetFrame(namespace, keys, values, ttlSeconds, c.tagged, tag)
-	})
+	}, admit...)
 	if err != nil {
 		return nil, err
 	}
@@ -881,9 +885,9 @@ func (c *connection) poisonRejecting(err, rejected error) {
 // retry that follows it succeeds or not — bumps transientRetries. If the
 // budget is exhausted (every attempt answered `R`), returns ErrRetryable
 // without touching the connection's open/closed state.
-func (c *connection) request(build func(tag uint32) []byte) (byte, []byte, int64, []multiEntry, error) {
+func (c *connection) request(build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
 	for attempt := 0; ; attempt++ {
-		marker, value, ttlSeconds, entries, err := c.attemptRequest(build)
+		marker, value, ttlSeconds, entries, err := c.attemptRequest(build, admit...)
 		if err != nil {
 			return 0, nil, 0, nil, err
 		}
@@ -914,7 +918,7 @@ func (c *connection) request(build func(tag uint32) []byte) (byte, []byte, int64
 // applyNonIdempotent (client.go) reads this distinction; every other
 // caller of request()/attemptRequest still just sees ErrConnectionLost/
 // ErrProtocol exactly as before.
-func (c *connection) attemptRequest(build func(tag uint32) []byte) (byte, []byte, int64, []multiEntry, error) {
+func (c *connection) attemptRequest(build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
 	resultCh := make(chan roundTripResult, 1)
 
 	c.writeMu.Lock()
@@ -936,6 +940,13 @@ func (c *connection) attemptRequest(build func(tag uint32) []byte) (byte, []byte
 			err = connectionLost("connection is closed", errors.New(lastErr.Error()))
 		}
 		return 0, nil, 0, nil, notSent(err)
+	}
+	for _, admitted := range admit {
+		if admitted != nil && !admitted() {
+			c.mu.Unlock()
+			c.writeMu.Unlock()
+			return 0, nil, 0, nil, errNotAdmitted
+		}
 	}
 	c.lastUsed = time.Now()
 	tag := c.nextTag

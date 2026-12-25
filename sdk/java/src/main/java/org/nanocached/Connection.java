@@ -17,6 +17,7 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -321,9 +322,9 @@ final class Connection {
      * One plain {@code t} to this node only — cluster fan-out to every owner is the client's job,
      * as for a set. Returns whether the key existed.
      */
-    boolean touch(byte[] namespace, byte[] key, Long ttlSeconds) {
+    boolean touch(byte[] namespace, byte[] key, Long ttlSeconds, BooleanSupplier admit) {
         Response response =
-                request(tag -> frame(touchHeader(namespace, key, ttlSeconds, false, tag), namespace, key, null));
+                request(tag -> frame(touchHeader(namespace, key, ttlSeconds, false, tag), namespace, key, null), admit);
         return switch (response.marker) {
             case 'S' -> true;
             case 'N' -> false;
@@ -359,18 +360,24 @@ final class Connection {
     }
 
     void set(byte[] key, byte[] value, Long ttlSeconds) {
-        Response response = request(tag -> {
-            String header = ttlSeconds == null
-                    ? "S " + key.length + " " + value.length + tagSuffix(tag) + "\n"
-                    : "S " + key.length + " " + value.length + " " + ttlSeconds + tagSuffix(tag) + "\n";
-            return frame(header, key, value);
-        });
+        set(key, value, ttlSeconds, null);
+    }
+
+    private void set(byte[] key, byte[] value, Long ttlSeconds, BooleanSupplier admit) {
+        Response response = request(
+                tag -> {
+                    String header = ttlSeconds == null
+                            ? "S " + key.length + " " + value.length + tagSuffix(tag) + "\n"
+                            : "S " + key.length + " " + value.length + " " + ttlSeconds + tagSuffix(tag) + "\n";
+                    return frame(header, key, value);
+                },
+                admit);
         if (response.marker == 'W') throw new NanocachedException.WrongNode();
         if (response.marker != 'S') throw mismatch(response.marker);
     }
 
-    boolean delete(byte[] key) {
-        Response response = request(tag -> frame("D " + key.length + tagSuffix(tag) + "\n", key, null));
+    private boolean delete(byte[] key, BooleanSupplier admit) {
+        Response response = request(tag -> frame("D " + key.length + tagSuffix(tag) + "\n", key, null), admit);
         return switch (response.marker) {
             case 'D' -> true;
             case 'N' -> false;
@@ -402,33 +409,44 @@ final class Connection {
     }
 
     void set(byte[] namespace, byte[] key, byte[] value, Long ttlSeconds) {
+        set(namespace, key, value, ttlSeconds, null);
+    }
+
+    void set(byte[] namespace, byte[] key, byte[] value, Long ttlSeconds, BooleanSupplier admit) {
         if (namespace.length == 0) {
-            set(key, value, ttlSeconds);
+            set(key, value, ttlSeconds, admit);
             return;
         }
-        Response response = request(tag -> {
-            String header = ttlSeconds == null
-                    ? "s " + namespace.length + " " + key.length + " " + value.length + tagSuffix(tag) + "\n"
-                    : "s "
-                            + namespace.length
-                            + " "
-                            + key.length
-                            + " "
-                            + value.length
-                            + " "
-                            + ttlSeconds
-                            + tagSuffix(tag)
-                            + "\n";
-            return frame(header, namespace, key, value);
-        });
+        Response response = request(
+                tag -> {
+                    String header = ttlSeconds == null
+                            ? "s " + namespace.length + " " + key.length + " " + value.length + tagSuffix(tag) + "\n"
+                            : "s "
+                                    + namespace.length
+                                    + " "
+                                    + key.length
+                                    + " "
+                                    + value.length
+                                    + " "
+                                    + ttlSeconds
+                                    + tagSuffix(tag)
+                                    + "\n";
+                    return frame(header, namespace, key, value);
+                },
+                admit);
         if (response.marker == 'W') throw new NanocachedException.WrongNode();
         if (response.marker != 'S') throw mismatch(response.marker);
     }
 
     boolean delete(byte[] namespace, byte[] key) {
-        if (namespace.length == 0) return delete(key);
+        return delete(namespace, key, null);
+    }
+
+    boolean delete(byte[] namespace, byte[] key, BooleanSupplier admit) {
+        if (namespace.length == 0) return delete(key, admit);
         Response response = request(
-                tag -> frame("d " + namespace.length + " " + key.length + tagSuffix(tag) + "\n", namespace, key, null));
+                tag -> frame("d " + namespace.length + " " + key.length + tagSuffix(tag) + "\n", namespace, key, null),
+                admit);
         return switch (response.marker) {
             case 'D' -> true;
             case 'N' -> false;
@@ -760,8 +778,8 @@ final class Connection {
      * wrongNode()} is {@code W}, neither is {@code N} (no live entry — a touch never creates one).
      * As for {@link #multiGet}, only a desynced roster is an error.
      */
-    List<MultiEntry> multiTouch(byte[] namespace, byte[][] keys, Long ttlSeconds) {
-        Response response = request(tag -> buildMultiTouchFrame(namespace, keys, ttlSeconds, false, tag));
+    List<MultiEntry> multiTouch(byte[] namespace, byte[][] keys, Long ttlSeconds, BooleanSupplier admit) {
+        Response response = request(tag -> buildMultiTouchFrame(namespace, keys, ttlSeconds, false, tag), admit);
         if (response.marker() != 'Y') throw mismatch(response.marker());
         if (response.entries().size() != keys.length) {
             throw desyncedEntryCount("multi-touch", response.entries().size(), keys.length);
@@ -824,8 +842,9 @@ final class Connection {
      * request order; see {@link #multiGet} for the same "only a desynced roster is an error"
      * stance.
      */
-    List<MultiEntry> multiSet(byte[] namespace, byte[][] keys, byte[][] values, Long ttlSeconds) {
-        Response response = request(tag -> buildMultiSetFrame(namespace, keys, values, ttlSeconds, tag));
+    List<MultiEntry> multiSet(
+            byte[] namespace, byte[][] keys, byte[][] values, Long ttlSeconds, BooleanSupplier admit) {
+        Response response = request(tag -> buildMultiSetFrame(namespace, keys, values, ttlSeconds, tag), admit);
         if (response.marker() != 'O') throw mismatch(response.marker());
         if (response.entries().size() != keys.length) {
             throw desyncedEntryCount("multi-set", response.entries().size(), keys.length);
@@ -1020,6 +1039,10 @@ final class Connection {
      * set}/{@code delete}/etc. marker switches), exactly like a normal marker mismatch never is.
      */
     private Response request(Function<Integer, byte[]> build) {
+        return request(build, null);
+    }
+
+    private Response request(Function<Integer, byte[]> build, BooleanSupplier admit) {
         if (isClosed()) {
             // notSent=true (issue #225): this call's frame never touched
             // the wire — the connection was already dead (e.g. an
@@ -1045,6 +1068,7 @@ final class Connection {
                         // check above and this one.
                         throw new NanocachedException.ConnectionLost("nanocached: connection is closed", null, true);
                     }
+                    if (admit != null && !admit.getAsBoolean()) throw new WriteOrder.NotAdmitted();
                     lastUsedNanos = System.nanoTime();
                     if (prepared == null) {
                         // Echoed response tags: the tag is claimed in the same

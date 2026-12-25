@@ -11,6 +11,7 @@ mod error;
 mod hash_ring;
 mod identify;
 mod open_targets;
+mod write_order;
 
 pub use cas::{content_digest, CasToken};
 #[cfg(feature = "__test_hooks")]

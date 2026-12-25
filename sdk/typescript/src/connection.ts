@@ -1,6 +1,7 @@
 import type { Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { NanocachedError, ServerRejectedError } from "./errors.js";
+import { NotAdmittedError, type Admission } from "./writeOrder.js";
 import {
   EMPTY_NAMESPACE,
   encodeCas,
@@ -371,8 +372,13 @@ export class Connection {
    * as for `set`). `null` removes the TTL and `0` expires the entry at
    * once. Returns whether the key existed (`S`); `N` for a missing or
    * expired key — a touch never creates one. */
-  async touch(key: string | Uint8Array, ttlSeconds: number | null, namespace: Uint8Array = EMPTY_NAMESPACE): Promise<boolean> {
-    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, false, tag, namespace));
+  async touch(
+    key: string | Uint8Array,
+    ttlSeconds: number | null,
+    namespace: Uint8Array = EMPTY_NAMESPACE,
+    admit?: Admission,
+  ): Promise<boolean> {
+    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, false, tag, namespace), admit);
     if (response.kind === "stored") return true;
     if (response.kind === "notFound") return false;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -399,15 +405,16 @@ export class Connection {
     value: string | Uint8Array,
     ttlSeconds = 0,
     namespace: Uint8Array = EMPTY_NAMESPACE,
+    admit?: Admission,
   ): Promise<void> {
-    const response = await this.send((tag) => encodeSet(toBytes(key), toBytes(value), ttlSeconds, tag, namespace));
+    const response = await this.send((tag) => encodeSet(toBytes(key), toBytes(value), ttlSeconds, tag, namespace), admit);
     if (response.kind === "wrongNode") throw new WrongNodeError();
     if (response.kind !== "stored") throw this.mismatch(response);
   }
 
   /** Returns whether the key existed before this call. */
-  async delete(key: string | Uint8Array, namespace: Uint8Array = EMPTY_NAMESPACE): Promise<boolean> {
-    const response = await this.send((tag) => encodeDelete(toBytes(key), tag, namespace));
+  async delete(key: string | Uint8Array, namespace: Uint8Array = EMPTY_NAMESPACE, admit?: Admission): Promise<boolean> {
+    const response = await this.send((tag) => encodeDelete(toBytes(key), tag, namespace), admit);
     if (response.kind === "deleted") return true;
     if (response.kind === "notFound") return false;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -549,8 +556,9 @@ export class Connection {
     values: readonly Uint8Array[],
     ttlSeconds = 0,
     namespace: Uint8Array = EMPTY_NAMESPACE,
+    admit?: Admission,
   ): Promise<MultiAckEntry[]> {
-    const response = await this.send((tag) => encodeMultiSet(keys, values, ttlSeconds, tag, namespace));
+    const response = await this.send((tag) => encodeMultiSet(keys, values, ttlSeconds, tag, namespace), admit);
     if (response.kind !== "multiAck" || response.ackEntries === undefined) throw this.mismatch(response);
     if (response.ackEntries.length !== keys.length) {
       throw this.desynced(
@@ -570,8 +578,9 @@ export class Connection {
     keys: readonly Uint8Array[],
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
+    admit?: Admission,
   ): Promise<MultiTouchEntry[]> {
-    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, false, tag, namespace));
+    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, false, tag, namespace), admit);
     if (response.kind !== "multiTouch" || response.touchEntries === undefined) throw this.mismatch(response);
     if (response.touchEntries.length !== keys.length) {
       throw this.desynced(
@@ -694,20 +703,20 @@ export class Connection {
    * retry re-sends the request fresh (a new tag in tagged mode), same as
    * calling `sendOnce` again — the protocol has no concept of resuming a
    * specific prior attempt. */
-  private async send(build: (tag: number | undefined) => Buffer): Promise<ParsedResponse> {
-    let response = await this.sendOnce(build);
+  private async send(build: (tag: number | undefined) => Buffer, admit?: Admission): Promise<ParsedResponse> {
+    let response = await this.sendOnce(build, admit);
     for (let attempt = 0; response.kind === "retryable"; attempt++) {
       this.onTransientRetry?.();
       if (attempt >= RETRYABLE_RETRY_DELAYS_MS.length) {
         throw new RetryableError();
       }
       await sleep(RETRYABLE_RETRY_DELAYS_MS[attempt]);
-      response = await this.sendOnce(build);
+      response = await this.sendOnce(build, admit);
     }
     return response;
   }
 
-  private sendOnce(build: (tag: number | undefined) => Buffer): Promise<ParsedResponse> {
+  private sendOnce(build: (tag: number | undefined) => Buffer, admit?: Admission): Promise<ParsedResponse> {
     if (this.closed) {
       // Issue #225: nothing was ever written for *this* call — this
       // branch returns before ever building a frame or touching the
@@ -725,7 +734,7 @@ export class Connection {
         ),
       );
     }
-    this.lastUsed = performance.now();
+    if (admit === undefined) this.lastUsed = performance.now();
 
     return new Promise((resolve, reject) => {
       // Runs once the socket is writable (its buffered writes are under
@@ -745,6 +754,13 @@ export class Connection {
             ),
           );
           return;
+        }
+        if (admit !== undefined) {
+          if (!admit()) {
+            reject(new NotAdmittedError());
+            return;
+          }
+          this.lastUsed = performance.now();
         }
         // The tag is claimed in the same synchronous span that enqueues the
         // waiter and writes the frame (request pipelining's enqueue+write atomicity),

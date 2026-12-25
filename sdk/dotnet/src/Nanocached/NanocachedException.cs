@@ -350,6 +350,12 @@ internal sealed class ServerRejectedException : ConnectionLostException
         : base("nanocached: unexpected response from server: E") { }
 }
 
+internal sealed class NotAdmittedException : NanocachedException
+{
+    internal NotAdmittedException()
+        : base("nanocached: a later write to the key came first") { }
+}
+
 /// <summary>
 /// issue #321 — INCR/DECR is structurally incompatible with <c>Compress</c>:
 /// a successful increment forwards the primary's literal ASCII result to

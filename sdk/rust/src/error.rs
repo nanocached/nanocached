@@ -77,6 +77,14 @@ pub enum Error {
     /// same reason.
     #[doc(hidden)]
     ConnectionLostTimedOut(String),
+    /// Internal-only: a replica follow-up was not sent, because a later
+    /// call has written, or may be writing, one of its keys. The connection
+    /// is untouched and stays usable. Never returned by a public method.
+    ///
+    /// Hidden from the documentation and **not part of the API**, like
+    /// [`Self::ConnectionLostAfterSend`].
+    #[doc(hidden)]
+    NotAdmitted,
     /// `touch`/`get_and_touch` (issue #825) against a node that predates
     /// the `t` command, and (issue #871) `touch_many`/`get_many_and_touch`
     /// against one that predates `y`: such a node answers `En` and closes
@@ -205,6 +213,7 @@ impl fmt::Display for Error {
             Error::WrongNode => {
                 write!(f, "nanocached: this node does not hold the requested key")
             }
+            Error::NotAdmitted => write!(f, "nanocached: a later write to the key came first"),
             Error::DiscoveryBusy => write!(
                 f,
                 "nanocached: the discovery server is busy: warming up after a restart, or its replication factor disagrees with the cluster's"

@@ -274,7 +274,8 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   owners, and is followed up the same way), they force one node-list refresh and send the same write to every owner of the
   refreshed list they have not sent it to yet — for a batch, once its passes
   are over, per key and only for a key whose primary answered it; with
-  fire-and-forget replicas, in the background leg. An
+  fire-and-forget replicas, in the background leg, leaving out every key a
+  later write of the same client has reached since. An
   SDK treats a replica leg that fails because a refresh dropped its node the
   same way: the refresh closes that node&rsquo;s connection, failing the
   request in flight on it, where the node, having left, would have answered
@@ -1118,9 +1119,19 @@ here.</p>
   <code>set</code>); that copy then outlives the primary&rsquo;s. Rare
   (it needs a touch right after a write of the same key and concurrent
   load) and the same class as a replica that answers <code>N</code> and is
-  never repaired; ordering the legs per key would put a lock on every
-  background write. Without fire-and-forget the write waits for its
-  replica legs and the race does not exist.</li>
+  never repaired; ordering the legs per key would make each background
+  write wait for the one before it. Without fire-and-forget the write waits
+  for its replica legs and the race does not exist.</li>
+  <li>Two writes to the same key are not ordered against each other in their
+  fire-and-forget replica legs either. In an SDK that runs each leg as a
+  thread or task of its own, the older write can reach the replica last,
+  even when the caller awaited both, and the replica then keeps the older
+  value until the key&rsquo;s next write or its TTL. Reads see it only when
+  they are served by that replica. In runs of 80,000 pairs of writes against
+  mock nodes, up to about 130 replicas kept the older value with the Go,
+  Rust and .NET SDKs, and about 3,000 with the Java SDK and 8 calling
+  threads (8,900 with 64). The follow-up of a refused replica leg is
+  ordered: it never overwrites a later write of the same client.</li>
   <li>A touch that changes only the TTL of a key (removes it, shortens it,
   or expires the key) and reaches one owner but not the other is not
   repaired. The leg can fail while a node is leaving or restarting, or the
