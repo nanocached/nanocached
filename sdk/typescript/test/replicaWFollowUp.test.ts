@@ -523,13 +523,13 @@ describe("a replica's W sends the write to the owner the refreshed list adds (is
     const followed: number[] = [];
     const internals = client as unknown as Record<
       string,
-      (namespace: Uint8Array, refused: Iterable<number>, ...rest: unknown[]) => Promise<void>
+      (call: unknown, slot: unknown, namespace: Uint8Array, refused: Iterable<number>, ...rest: unknown[]) => Promise<void>
     >;
     const send = internals[method].bind(client);
-    internals[method] = (namespace, refused, ...rest) => {
+    internals[method] = (call, slot, namespace, refused, ...rest) => {
       const indices = [...refused];
       followed.push(...indices);
-      return send(namespace, indices, ...rest);
+      return send(call, slot, namespace, indices, ...rest);
     };
     return followed;
   }
