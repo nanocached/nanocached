@@ -5,7 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -110,4 +113,88 @@ func TestCorruptDeflateMarkedValueErrors(t *testing.T) {
 	if _, err := decompressValue([]byte{compressionMarkerDeflate, 0xFF, 0xFF, 0xFF, 0xFF}, nil); !strings.Contains(err.Error(), "failed to decompress") {
 		t.Fatalf("err = %v, want a message mentioning the failure", err)
 	}
+}
+
+func compressibleValue(seed, length int) []byte {
+	var value bytes.Buffer
+	for i := seed; value.Len() < length; i++ {
+		fmt.Fprintf(&value, `{"user":%d,"role":"admin"},`, i*7919)
+	}
+	return value.Bytes()[:length]
+}
+
+func allocatedBytesPerCall(calls int, call func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < calls; i++ {
+		call()
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / uint64(calls)
+}
+
+func TestCompressingManyValuesDoesNotAllocateACompressorForEach(t *testing.T) {
+	value := compressibleValue(1, 1024)
+	if got := allocatedBytesPerCall(400, func() { compressValue(value, 256) }); got > 512*1024 {
+		t.Fatalf("compressing a 1 KiB value allocates %d bytes, want at most 512 KiB", got)
+	}
+}
+
+func TestDecompressingManyValuesDoesNotAllocateADecompressorForEach(t *testing.T) {
+	stored := compressValue(compressibleValue(1, 1024), 256)
+	got := allocatedBytesPerCall(400, func() {
+		if _, err := decompressValue(stored, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if got > 20*1024 {
+		t.Fatalf("decompressing to a 1 KiB value allocates %d bytes, want at most 20 KiB", got)
+	}
+}
+
+func TestAValueCompressesToTheSameBytesWhateverWasCompressedBefore(t *testing.T) {
+	value := compressibleValue(1, 4096)
+	want := compressValue(value, 256)
+	if got, err := decompressValue(want, nil); err != nil || !bytes.Equal(got, value) {
+		t.Fatalf("decompressValue = %d bytes, %v, want the %d original bytes", len(got), err, len(value))
+	}
+	for _, other := range [][]byte{value[:300], compressibleValue(2, 100_000), bytes.Repeat([]byte("x"), 1000)} {
+		compressValue(other, 256)
+		if got := compressValue(value, 256); !bytes.Equal(got, want) {
+			t.Fatalf("after a %d-byte value: stored bytes differ (%d bytes, want %d)", len(other), len(got), len(want))
+		}
+	}
+}
+
+func TestAValueDecompressesAfterACorruptOrTruncatedOne(t *testing.T) {
+	value := compressibleValue(1, 4096)
+	stored := compressValue(value, 256)
+	for _, broken := range [][]byte{{compressionMarkerDeflate, 0xFF, 0xFF, 0xFF, 0xFF}, stored[:len(stored)/2]} {
+		if _, err := decompressValue(broken, nil); !errors.Is(err, ErrDecompression) {
+			t.Fatalf("err = %v, want ErrDecompression", err)
+		}
+		got, err := decompressValue(stored, nil)
+		if err != nil || !bytes.Equal(got, value) {
+			t.Fatalf("decompressValue = %d bytes, %v, want the %d original bytes", len(got), err, len(value))
+		}
+	}
+}
+
+func TestConcurrentRoundTripsKeepTheirOwnValues(t *testing.T) {
+	var wg sync.WaitGroup
+	for worker := 0; worker < 16; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				value := compressibleValue(worker*1000+i, 300+i*40)
+				got, err := decompressValue(compressValue(value, 256), nil)
+				if err != nil || !bytes.Equal(got, value) {
+					t.Errorf("worker %d, value %d: got %d bytes, %v", worker, i, len(got), err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
