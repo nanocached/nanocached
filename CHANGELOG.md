@@ -124,6 +124,15 @@ with its language's adapters.
   not answer. `nanocached-discovery` counts a join's timeout from the last
   member's acceptance of the handoff, so that delay does not use it up. (#2515)
 
+- `nanocached-node`: a member no longer stops forwarding client writes to a
+  joiner while the join is still pending. It stopped 60 s (plus 5 ms for each
+  entry it had sent) after its own handoff, but a join lasts longer when
+  another member accepts its handoff late or takes long to finish it. A write
+  both old owners acknowledged after that was missing on the joiner, which
+  served the older value until the key's next write or expiry. The member now
+  goes on forwarding for as long as discovery lists the joiner it handed its
+  keys to, or does not answer. (#2596)
+
 - `nanocached-node`: `/readyz` no longer answers `200` while an evicted node
   is joining again. It did if the node had been handing keys to a joiner when
   it learnt of its eviction: that handoff went on, and its node list counted as
