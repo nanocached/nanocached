@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
@@ -4491,7 +4492,7 @@ public final class NanocachedClient implements AutoCloseable {
                         notingLostReply(
                                 connection -> connection.multiSet(
                                         namespace, keyChunk, valueChunk, ttlSeconds, admission.check(keyChunk)),
-                                () -> positions.forEach(mayBeStored::accept)));
+                                lost -> positions.forEach(mayBeStored::accept)));
             } catch (NanocachedException.ConnectionLost failure) {
                 if (positions.size() == end) throw failure;
                 throw new ChunkedConnectionFailure(entries, failure);
@@ -5541,22 +5542,29 @@ public final class NanocachedClient implements AutoCloseable {
             try {
                 return operation.apply(call);
             } catch (NanocachedException failed) {
-                call.settle(call.mayHaveWritten);
-                throw failed;
+                call.settle(call.mayHaveWritten());
+                throw lostReplyBehind(failed, call);
             }
         }
     }
 
-    private static <T> ConnectionOp<T> primaryOp(WriteOrder.Call call, ConnectionOp<T> op) {
-        return notingLostReply(op, () -> call.mayHaveWritten = true);
+    private static NanocachedException lostReplyBehind(NanocachedException failed, WriteOrder.Call call) {
+        boolean isConnectionLoss = failed instanceof NanocachedException.ConnectionLost
+                && !(failed instanceof NanocachedException.ServerRejected);
+        return isConnectionLoss && call.mayHaveWritten() ? call.lostReply : failed;
     }
 
-    private static <T> ConnectionOp<T> notingLostReply(ConnectionOp<T> op, Runnable mayHaveBeenApplied) {
+    private static <T> ConnectionOp<T> primaryOp(WriteOrder.Call call, ConnectionOp<T> op) {
+        return notingLostReply(op, lost -> call.lostReply = lost);
+    }
+
+    private static <T> ConnectionOp<T> notingLostReply(
+            ConnectionOp<T> op, Consumer<NanocachedException.ConnectionLost> onLostReply) {
         return connection -> {
             try {
                 return op.apply(connection);
             } catch (NanocachedException.ConnectionLost lost) {
-                if (!lost.notSent() && !(lost instanceof NanocachedException.ServerRejected)) mayHaveBeenApplied.run();
+                if (!lost.notSent() && !(lost instanceof NanocachedException.ServerRejected)) onLostReply.accept(lost);
                 throw lost;
             }
         };
@@ -5602,7 +5610,7 @@ public final class NanocachedClient implements AutoCloseable {
      * the key's primary died), forces a node-list refresh and retries the whole operation once
      * against the fresh ranking. The retry window for a dead node is therefore bounded by
      * discovery's liveness timeout — once discovery drops the node, the refreshed ranking routes
-     * around it. A second failure after a fresh refresh propagates. {@code W} is always retried
+     * around it. {@code W} is always retried
      * this way regardless of {@code retryConnectionFailure}: it's a well-formed reply proving the
      * primary applied nothing, so it carries no idempotency concern.
      *

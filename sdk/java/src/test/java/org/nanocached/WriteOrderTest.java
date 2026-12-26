@@ -197,7 +197,7 @@ class WriteOrderTest {
                 assertThrows(InvocationTargetException.class, () -> apply.invoke(wrapped, (Object) null));
             }
         }
-        assertEquals(attempts.mayHaveWritten, call.mayHaveWritten);
+        assertEquals(attempts.mayHaveWritten, call.mayHaveWritten());
     }
 
     @ParameterizedTest

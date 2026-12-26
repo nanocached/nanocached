@@ -106,12 +106,16 @@ final class WriteOrder {
         private long settledAt;
         private boolean settled;
         volatile String primary;
-        volatile boolean mayHaveWritten;
+        volatile NanocachedException.ConnectionLost lostReply;
 
         private Call(WriteOrder order, String namespace, boolean writes) {
             this.order = order;
             this.namespace = namespace;
             this.writes = writes;
+        }
+
+        boolean mayHaveWritten() {
+            return lostReply != null;
         }
 
         void settle(boolean wrote) {
