@@ -1456,10 +1456,14 @@ struct RefresherConfig {
     tls_connector: Option<TlsConnector>,
     announce: Option<(ProxyIdentity, u16)>,
     /// Issue #124: when this flips, the refresher deregisters (`Z`) from
-    /// every replica and exits — running the deregistration in the same
-    /// task that sends announces is what guarantees no `Y` follows the
-    /// `Z` and quietly re-registers a draining proxy.
+    /// every replica and announces no more: the task that sends the
+    /// announces starts the deregistration, which is what guarantees no `Y`
+    /// follows the `Z` and quietly re-registers a draining proxy. It keeps
+    /// refreshing the roster, which the writes still in flight need when a
+    /// node answers them `W`.
     drain: watch::Receiver<bool>,
+    /// Fired once the drain's deregistration is over.
+    deregistered: oneshot::Sender<()>,
     /// One source IP's in-flight byte share (`ip_in_flight_share`), what
     /// `batch_read_share_warning` compares a batched read's worst-case
     /// charge to.
@@ -1548,10 +1552,12 @@ async fn run_refresher(
         discovery,
         secret,
         tls_connector,
-        announce,
+        mut announce,
         mut drain,
+        deregistered,
         ip_in_flight_share,
     } = config;
+    let mut deregistered = Some(deregistered);
     // Said once, the first time the roster is that large.
     let mut warned_about_batch_share = false;
 
@@ -1562,8 +1568,17 @@ async fn run_refresher(
     let mut waiters: Vec<RefreshWaiter> = Vec::new();
 
     loop {
-        if *drain.borrow() {
-            break;
+        let draining = *drain.borrow();
+        if draining && let Some(deregistered) = deregistered.take() {
+            let (discovery, secret, tls_connector) =
+                (discovery.clone(), secret.clone(), tls_connector.clone());
+            let announced = announce.take();
+            tokio::spawn(async move {
+                if let Some((identity, _)) = announced {
+                    deregister_from_all(&discovery, &secret, &tls_connector, &identity).await;
+                }
+                let _ = deregistered.send(());
+            });
         }
 
         match fetch_roster(&discovery, &secret, &tls_connector).await {
@@ -1662,7 +1677,7 @@ async fn run_refresher(
         let nudged = loop {
             tokio::select! {
                 _ = &mut refresh_sleep => break false,
-                () = drained(&mut drain) => break false,
+                () = drained(&mut drain), if !draining => break false,
                 received = refresh_rx.recv() => match received {
                     None => return,
                     Some(waiter) => {
@@ -1687,7 +1702,7 @@ async fn run_refresher(
             loop {
                 tokio::select! {
                     () = &mut floor => break,
-                    () = drained(&mut drain) => break,
+                    () = drained(&mut drain), if !draining => break,
                     () = &mut announcing, if !announce_done => announce_done = true,
                 }
             }
@@ -1696,31 +1711,34 @@ async fn run_refresher(
             }
         }
     }
+}
 
-    // Issue #124: leave `Q` immediately — a stopped proxy must not
-    // linger there until the liveness timeout, where new clients would
-    // keep dialing it. Fanned out concurrently so the shutdown's single
-    // `UPSTREAM_IO_TIMEOUT` budget (see `run`) covers all replicas'
-    // deregistrations in parallel rather than needing their sum, which
-    // would let a slow replica eat the budget before the others' `Z`
-    // frames go out.
-    if let Some((identity, _)) = &announce {
-        let (secret_ref, tls_ref) = (&secret, &tls_connector);
-        let futs: Vec<Pin<Box<dyn Future<Output = ()> + Send>>> = discovery
-            .iter()
-            .map(|addr| {
-                Box::pin(async move {
-                    if let Err(error) = deregister_from(addr, secret_ref, tls_ref, identity).await {
-                        eprintln!(
-                            "WARN proxy deregister to {addr} failed: {error}{}",
-                            plaintext_hint(tls_ref, &error)
-                        );
-                    }
-                }) as Pin<Box<dyn Future<Output = ()> + Send>>
-            })
-            .collect();
-        join_all(futs).await;
-    }
+/// Issue #124: leaves `Q` immediately — a stopped proxy must not linger
+/// there until the liveness timeout, where new clients would keep dialing
+/// it. Fanned out concurrently so the shutdown's single
+/// `UPSTREAM_IO_TIMEOUT` budget (see `run`) covers all replicas'
+/// deregistrations in parallel rather than needing their sum, which would
+/// let a slow replica eat the budget before the others' `Z` frames go out.
+async fn deregister_from_all(
+    discovery: &[String],
+    secret: &Option<Bytes>,
+    tls_connector: &Option<TlsConnector>,
+    identity: &ProxyIdentity,
+) {
+    let futs: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = discovery
+        .iter()
+        .map(|addr| {
+            Box::pin(async move {
+                if let Err(error) = deregister_from(addr, secret, tls_connector, identity).await {
+                    eprintln!(
+                        "WARN proxy deregister to {addr} failed: {error}{}",
+                        plaintext_hint(tls_connector, &error)
+                    );
+                }
+            }) as Pin<Box<dyn Future<Output = ()> + Send + '_>>
+        })
+        .collect();
+    join_all(futs).await;
 }
 
 /// One `Z` deregistration to one discovery replica (issue #124).
@@ -10118,13 +10136,15 @@ async fn run(
     // timeout. And it announces the port the listener bound, not
     // `--port`: with `--port 0` that is the kernel's pick, where `0` itself
     // is refused (`Ed`) and the proxy never appeared in `Q`.
-    let refresher = tokio::spawn(run_refresher(
+    let (deregistered_tx, deregistered_rx) = oneshot::channel();
+    tokio::spawn(run_refresher(
         RefresherConfig {
             discovery: args.discovery.clone(),
             secret: context.secret.clone(),
             tls_connector: context.tls_connector.clone(),
             announce: Some((identity, local.port())),
             drain: drain_rx.clone(),
+            deregistered: deregistered_tx,
             ip_in_flight_share: ip_in_flight_share(args.max_in_flight_bytes),
         },
         ring_tx,
@@ -10146,9 +10166,9 @@ async fn run(
     )
     .await?;
 
-    // The refresher exits after sending the deregistration; give it its
-    // moment so `Z` reliably reaches discovery before the process ends.
-    let _ = timeout(UPSTREAM_IO_TIMEOUT, refresher).await;
+    // Give the deregistration its moment so `Z` reliably reaches discovery
+    // before the process ends.
+    let _ = timeout(UPSTREAM_IO_TIMEOUT, deregistered_rx).await;
     println!("INFO drain complete");
     Ok(())
 }
@@ -14635,6 +14655,7 @@ mod tests {
                 tls_connector: None,
                 announce: announce.map(|identity| (identity, 0)),
                 drain: drain_rx.clone(),
+                deregistered: oneshot::channel().0,
                 ip_in_flight_share: ip_in_flight_share(DEFAULT_MAX_IN_FLIGHT_BYTES),
             },
             ring_tx,
@@ -14821,6 +14842,7 @@ mod tests {
                 tls_connector: None,
                 announce: None,
                 drain: drain_rx.clone(),
+                deregistered: oneshot::channel().0,
                 ip_in_flight_share: ip_in_flight_share(DEFAULT_MAX_IN_FLIGHT_BYTES),
             },
             ring_tx,
@@ -17130,6 +17152,7 @@ mod tests {
                     0,
                 )),
                 drain: drain_rx,
+                deregistered: oneshot::channel().0,
                 ip_in_flight_share: ip_in_flight_share(DEFAULT_MAX_IN_FLIGHT_BYTES),
             },
             ring_tx,
@@ -18477,6 +18500,46 @@ mod tests {
                 Observed::Closed,
             ]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_answered_w_during_a_drain_reaches_the_current_owner() {
+        let old = MockNode::start().await;
+        let new = MockNode::start().await;
+        let discovery =
+            start_mock_discovery_handle(vec![("node-old".to_string(), old.addr.clone())], 1).await;
+        let identity = ProxyIdentity {
+            name: "proxy-under-test".to_string(),
+            token: "tk-drain".to_string(),
+        };
+        let (proxy, drain_tx, _context) =
+            start_proxy_with_drain(&discovery.addr, None, 64, Some(identity)).await;
+        let (mut stream, mut buf) = connect_and_auth(&proxy).await;
+
+        old.wrong_node_once.store(true, Ordering::SeqCst);
+        *old.wrong_node_delay.lock().unwrap() = Duration::from_millis(300);
+        stream.write_all(b"S 1 1\nkv").await.unwrap();
+        sleep(Duration::from_millis(50)).await;
+        *discovery.roster.lock().unwrap() = vec![("node-new".to_string(), new.addr.clone())];
+        drain_tx.send(true).unwrap();
+        timeout(UPSTREAM_IO_TIMEOUT, async {
+            while discovery.deregistered.lock().unwrap().is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the drain deregisters at once, not after the write");
+        let announces = discovery.announces.load(Ordering::SeqCst);
+
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S");
+        assert_eq!(new.entry(b"", b"k"), Some(b"v".to_vec()));
+        assert_eq!(old.entry(b"", b"k"), None);
+        assert_eq!(
+            discovery.announces.load(Ordering::SeqCst),
+            announces,
+            "a refresh during the drain must not register the proxy again"
+        );
+        assert_eq!(discovery.deregistered.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
