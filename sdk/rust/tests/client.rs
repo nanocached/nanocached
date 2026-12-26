@@ -1,6 +1,8 @@
 //! Integration tests against in-process mock servers speaking just enough
 //! of the wire protocol — mirrors the other SDKs' mock-based suites.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,26 @@ const NAMES: [&str; 2] = [
     "5f8a9c2e-1b3d-4e6f-8a90-c1d2e3f4a5b6",
     "0d47b1a9-7e2c-4f58-9b31-6a8d0c9e2f47",
 ];
+
+thread_local! {
+    static ALLOCATED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CountingAllocator;
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATED_BYTES.set(ALLOCATED_BYTES.get().wrapping_add(layout.size()));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 // ── モックノード ──────────────────────────────────────────────────
 
@@ -2294,6 +2316,58 @@ async fn compresses_at_or_above_the_threshold_and_decompresses_back() {
     );
 
     client.close().await;
+    node.stop();
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
+async fn a_compressed_batch_does_not_allocate_codec_state_for_each_value() {
+    const VALUES: usize = 400;
+    const MOST_BYTES_PER_VALUE: usize = 25 * 1024;
+
+    let values: HashMap<String, Vec<u8>> = (0..VALUES)
+        .map(|i| {
+            let value = format!("{{\"user\":{i},\"role\":\"admin\"}},").repeat(40);
+            (format!("key-{i}"), value.into_bytes())
+        })
+        .collect();
+    let keys: Vec<String> = values.keys().cloned().collect();
+
+    let node = MockNode::start().await;
+    let discovery = MockDiscovery::start(vec![(NAMES[0].to_string(), node.address())], 1).await;
+    for (target, port) in [("node", node.port), ("cluster", discovery.port)] {
+        let client = NanocachedClient::connect(options(port).compress(true))
+            .await
+            .unwrap();
+
+        let start = ALLOCATED_BYTES.get();
+        client.set_many_bytes(&values, 0).await.unwrap();
+        let after_set = ALLOCATED_BYTES.get();
+        let read = client.get_many_bytes(&keys).await.unwrap();
+        let after_get = ALLOCATED_BYTES.get();
+        let touched = client
+            .get_many_and_touch_bytes(&keys, Some(60))
+            .await
+            .unwrap();
+        let after_touch = ALLOCATED_BYTES.get();
+
+        assert_eq!(read, values);
+        assert_eq!(touched, values);
+        for (call, allocated) in [
+            ("set_many", after_set - start),
+            ("get_many", after_get - after_set),
+            ("get_many_and_touch", after_touch - after_get),
+        ] {
+            assert!(
+                allocated / VALUES <= MOST_BYTES_PER_VALUE,
+                "{target}: {call} allocated {} bytes per value",
+                allocated / VALUES
+            );
+        }
+        client.close().await;
+    }
+
+    discovery.stop();
     node.stop();
 }
 
