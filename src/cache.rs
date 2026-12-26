@@ -1346,10 +1346,13 @@ impl Cache {
         false
     }
 
-    /// Gives back what `released` bytes of tombstones were charged.
     fn credit_tombstones(&mut self, released: usize) {
         self.used_bytes -= released;
         self.tombstone_bytes -= released;
+        if self.handoff_tombstones.is_empty() {
+            self.handoff_tombstones = HashMap::default();
+            self.tombstone_order = VecDeque::new();
+        }
     }
 
     /// Removes `key`'s tombstone if it still carries `stamped` (a re-delete
@@ -1901,6 +1904,9 @@ impl Cache {
             namespace.used_bytes -= mark_bytes;
             *used_bytes -= mark_bytes;
             *marked -= 1;
+            if namespace.migrated.is_empty() {
+                namespace.migrated = HashMap::default();
+            }
         }
     }
 
@@ -1915,6 +1921,9 @@ impl Cache {
             let digest_bytes = digest_charge(name);
             namespace.used_bytes -= digest_bytes;
             *used_bytes -= digest_bytes;
+            if namespace.digests.is_empty() {
+                namespace.digests = HashMap::default();
+            }
         }
     }
 
@@ -2265,8 +2274,8 @@ impl Cache {
         // Charged to `used_bytes`, which is 0 now; and nothing a handoff
         // read before this clear is anything the clear would not also
         // have covered on the sender.
-        self.handoff_tombstones.clear();
-        self.tombstone_order.clear();
+        self.handoff_tombstones = HashMap::default();
+        self.tombstone_order = VecDeque::new();
         self.tombstone_bytes = 0;
         // `used_bytes` is already 0; the marks' duplicate bytes and the
         // namespace name charges went with everything else.
@@ -4909,6 +4918,98 @@ mod tests {
             "a drained queue keeps room for {} keys",
             cache.pending_removal.capacity()
         );
+    }
+
+    #[test]
+    fn the_last_mark_to_go_gives_the_mark_maps_memory_back() {
+        type Release = fn(&mut Cache, &[Key]);
+        let releases: [Release; 3] = [
+            |cache, _| while cache.sweep() > 0 {},
+            |cache, keys| {
+                cache.unmark_migrated_many(keys);
+            },
+            |cache, keys| {
+                for key in keys {
+                    cache.set(key.clone(), Bytes::from_static(b"new"));
+                }
+            },
+        ];
+        for release in releases {
+            let mut cache = Cache::new(UNBOUNDED);
+            cache.set(key(b"kept"), Bytes::from_static(b"v"));
+            let keys: Vec<Key> = names(10_000).into_iter().map(Key::from).collect();
+            for key in &keys {
+                cache.set(key.clone(), Bytes::from_static(b"v"));
+                cache.mark_migrated(key);
+            }
+            let capacity = |cache: &Cache| -> usize {
+                cache.slots.values().map(|n| n.migrated.capacity()).sum()
+            };
+            assert!(capacity(&cache) >= keys.len());
+
+            release(&mut cache, &keys);
+
+            assert!(cache.contains(&key(b"kept")));
+            assert_eq!(capacity(&cache), 0);
+        }
+    }
+
+    #[test]
+    fn the_last_kept_digest_to_go_gives_the_digest_maps_memory_back() {
+        let mut cache = Cache::new(UNBOUNDED);
+        let value = Bytes::from(vec![b'v'; DIGEST_CACHE_MIN_VALUE_BYTES]);
+        cache.set(key(b"kept"), Bytes::from_static(b"v"));
+        let keys: Vec<Key> = names(1_000).into_iter().map(Key::from).collect();
+        for key in &keys {
+            cache.set(key.clone(), value.clone());
+            assert!(!cache.cas_delete(key, [0; 16]));
+        }
+        let capacity =
+            |cache: &Cache| -> usize { cache.slots.values().map(|n| n.digests.capacity()).sum() };
+        assert!(capacity(&cache) >= keys.len());
+
+        for key in &keys {
+            assert!(cache.delete(key));
+        }
+
+        assert!(cache.contains(&key(b"kept")));
+        assert_eq!(capacity(&cache), 0);
+    }
+
+    #[test]
+    fn the_last_tombstone_to_go_gives_the_tombstones_memory_back() {
+        type Release = fn(&mut Cache, &[Key], Instant);
+        let releases: [Release; 4] = [
+            |cache, _, t0| {
+                cache.sweep_at(t0 + HANDOFF_TOMBSTONE_TTL, true, None);
+            },
+            |cache, keys, _| {
+                for key in keys {
+                    cache.forget_tombstone(key);
+                }
+            },
+            |cache, _, _| {
+                cache.clear(b"");
+            },
+            |cache, _, _| {
+                cache.clear_all();
+            },
+        ];
+        for release in releases {
+            let mut cache = Cache::new(UNBOUNDED);
+            let t0 = Instant::now();
+            let keys: Vec<Key> = names(10_000).into_iter().map(Key::from).collect();
+            for key in &keys {
+                cache.handoff_delete_at(key, t0);
+            }
+            assert!(cache.handoff_tombstones.capacity() >= keys.len());
+            assert!(cache.tombstone_order.capacity() >= keys.len());
+
+            release(&mut cache, &keys, t0);
+
+            assert_eq!(cache.handoff_tombstones.capacity(), 0);
+            assert_eq!(cache.tombstone_order.capacity(), 0);
+        }
     }
 
     #[test]
