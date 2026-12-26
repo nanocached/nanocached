@@ -55,8 +55,8 @@ export interface MockNode extends MockServerBase {
    * a live node lost while a read is in flight. Later reads, on a new
    * connection, are answered normally. */
   dropGetOnce(skip?: number): void;
-  /** `dropGetOnce` for the next `m` (batched get). */
-  dropMultiGetOnce(): void;
+  dropMultiGetOnce(skip?: number): void;
+  dropMultiSetOnce(skip?: number): void;
   /** Issue #225: applies the next `i` request to the store exactly as
    * normal, then destroys the connection instead of writing the `I`
    * reply — the "primary applied it, the ack was lost" shape a
@@ -464,7 +464,8 @@ export async function startMockNode(
   let swallowedGets = 0;
   // Indices (in `gets`) of the `G`s whose connection is destroyed.
   const dropGetsAt = new Set<number>();
-  let dropMultiGet = false;
+  const dropMultiGetsAt = new Set<number>();
+  const dropMultiSetsAt = new Set<number>();
   let malformedValueReplies = 0;
   let plusSignValueLengthReplies = 0;
   let malformedIncrValueReplies = 0;
@@ -608,6 +609,7 @@ export async function startMockNode(
             if (options.rejectGets) {
               socket.write("En\n");
               socket.end();
+              socket.removeAllListeners("data").resume();
               return;
             }
 
@@ -805,8 +807,7 @@ export async function startMockNode(
             // to, header overhead included.
             multiGetFrameBytes.push(bodyStart + namespaceLength + totalKeyLength);
 
-            if (dropMultiGet) {
-              dropMultiGet = false;
+            if (dropMultiGetsAt.delete(multiGets)) {
               socket.destroy();
               return;
             }
@@ -893,7 +894,7 @@ export async function startMockNode(
               silentHeld++;
               break;
             }
-            if (failAllMultiSets) {
+            if (failAllMultiSets || dropMultiSetsAt.delete(multiSets)) {
               socket.destroy();
               return;
             }
@@ -1487,8 +1488,11 @@ export async function startMockNode(
     dropGetOnce: (skip = 0) => {
       dropGetsAt.add(gets + 1 + skip);
     },
-    dropMultiGetOnce: () => {
-      dropMultiGet = true;
+    dropMultiGetOnce: (skip = 0) => {
+      dropMultiGetsAt.add(multiGets + 1 + skip);
+    },
+    dropMultiSetOnce: (skip = 0) => {
+      dropMultiSetsAt.add(multiSets + 1 + skip);
     },
     swallowGetOnce: () => {
       swallowedGets++;
