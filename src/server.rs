@@ -1002,14 +1002,6 @@ fn overdraft_fill_time(growth: usize) -> Duration {
     OVERDRAFT_RECEIVE_GRACE
         + Duration::from_secs_f64(growth as f64 / OVERDRAFT_MIN_RECEIVE_RATE as f64)
 }
-/// Base and per-entry components of how long after this node's own
-/// handoff completes it keeps forwarding concurrent writes to the joiner
-/// (issue #3) — sized the same way, and for the same reason, as
-/// discovery's own size-derived migration timeout (size-derived migration timeout):
-/// by the time it elapses the join has either completed cluster-wide
-/// (the joiner is in `L`, clients route to it directly) or been
-/// abandoned (an `X` cleared the slot), and a bigger handoff needs more
-/// of either to happen. See `forwarding_grace`.
 const FORWARDING_GRACE_BASE: Duration = Duration::from_secs(60);
 const FORWARDING_GRACE_PER_ENTRY: Duration = Duration::from_millis(5);
 
@@ -2811,6 +2803,7 @@ pub(crate) struct SimGates {
     pub(crate) drain_stopped_for_silence: AtomicBool,
     pub(crate) unanswered_migrates: AtomicUsize,
     pub(crate) drop_join: tokio::sync::Notify,
+    pub(crate) drop_heartbeat_connection: AtomicBool,
 }
 
 #[cfg(test)]
@@ -6932,6 +6925,64 @@ fn unconfirmed_completed_joiner(node_context: &NodeContext) -> Option<(String, A
         })
 }
 
+fn renewable_joining_token(
+    node_context: &NodeContext,
+    identity: &Arc<AtomicBool>,
+) -> Option<String> {
+    node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|active| {
+            Arc::ptr_eq(&active.forward_revoked, identity)
+                && active.forwarding_open()
+                && active
+                    .window_left()
+                    .is_some_and(|left| left < FORWARDING_GRACE_BASE)
+        })
+        .map(|active| active.joining_token.clone())
+}
+
+async fn keep_window_open_for_listed_joiner<S>(
+    node_context: &NodeContext,
+    stream: &mut S,
+    joiner: &str,
+    identity: &Arc<AtomicBool>,
+) -> io::Result<()>
+where
+    S: AsyncBufReadExt + AsyncWriteExt + Unpin,
+{
+    let Some(joining_token) = renewable_joining_token(node_context, identity) else {
+        return Ok(());
+    };
+    let (registered, _) = request_roster(node_context, stream).await?;
+    if registered
+        .iter()
+        .any(|(name, _, token)| name == joiner && *token == joining_token)
+    {
+        renew_forwarding_window(node_context, identity);
+    }
+    Ok(())
+}
+
+fn renew_forwarding_window(node_context: &NodeContext, identity: &Arc<AtomicBool>) {
+    let mut slot = node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(active) = slot.as_mut()
+        && Arc::ptr_eq(&active.forward_revoked, identity)
+        && !active.confirmed
+        && active.forwarding_open()
+        && let Some(completed_at) = active.completed_at
+    {
+        active.forwarding_grace = active
+            .forwarding_grace
+            .max(completed_at.elapsed() + FORWARDING_GRACE_BASE);
+    }
+}
+
 /// Issue #1158: `run_decommission` has fixed the drain's rings
 /// (`LeaveState`), and nothing they were computed from may change. Read
 /// it right before acting, not before an await (issue #2149). Before it is
@@ -7763,6 +7814,13 @@ async fn register_with_discovery(
                             #[cfg(test)]
                             if matches!(role, DiscoveryRole::Primary(_)) {
                                 node_context.gates.heartbeat.wait().await;
+                                if node_context
+                                    .gates
+                                    .drop_heartbeat_connection
+                                    .swap(false, Ordering::SeqCst)
+                                {
+                                    break;
+                                }
                             }
                             // Rebuilt every tick, not precomputed once:
                             // this node's belief starts unknown and is set
@@ -7846,7 +7904,27 @@ async fn register_with_discovery(
                                     result = tokio::time::timeout_at(exchange_deadline, read_pending_joiner_verdict(&mut stream)) => result,
                                 };
                                 match verdict {
-                                    Ok(Ok(PendingJoinerVerdict::Known)) => {}
+                                    Ok(Ok(PendingJoinerVerdict::Known)) => {
+                                        if roster.is_none() {
+                                            renew_forwarding_window(&node_context, identity);
+                                        } else {
+                                            let checked = tokio::select! {
+                                                _ = shutdown_rx.changed() => return,
+                                                result = tokio::time::timeout_at(
+                                                    exchange_deadline,
+                                                    keep_window_open_for_listed_joiner(
+                                                        &node_context,
+                                                        &mut stream,
+                                                        joiner,
+                                                        identity,
+                                                    ),
+                                                ) => result,
+                                            };
+                                            if !matches!(checked, Ok(Ok(()))) {
+                                                break;
+                                            }
+                                        }
+                                    }
                                     // Issue #2149: `leaving` is read again
                                     // here, not taken from the top of the
                                     // tick: the drain can have fixed its
@@ -8106,6 +8184,12 @@ async fn register_with_discovery(
                     "WARN failed to connect to discovery server at {discovery_addr}: {error}"
                 );
             }
+        }
+
+        if matches!(role, DiscoveryRole::Primary(_))
+            && let Some((_, identity)) = unconfirmed_completed_joiner(&node_context)
+        {
+            renew_forwarding_window(&node_context, &identity);
         }
 
         // Issue #2253: from the last heartbeat sent, when this connection
@@ -9078,9 +9162,7 @@ struct ActiveMigration {
     /// keep forwarding concurrent writes to the joiner after its own
     /// share is done — a still-stale client that can't see the joiner in
     /// `L` yet would otherwise write to this node without the joiner ever
-    /// learning of it. The window is bounded by `forwarding_grace`
-    /// (matching discovery's migration timeout: past it the join has
-    /// either completed cluster-wide or been abandoned).
+    /// learning of it.
     completed_at: Option<Instant>,
     /// This handoff's own size-derived grace window (`forwarding_grace`),
     /// set together with `completed_at` — not a shared constant, since
@@ -9253,6 +9335,11 @@ impl ActiveMigration {
     fn forwarding_open(&self) -> bool {
         self.completed_at
             .is_none_or(|completed_at| completed_at.elapsed() < self.forwarding_grace)
+    }
+
+    fn window_left(&self) -> Option<Duration> {
+        self.completed_at
+            .map(|completed_at| self.forwarding_grace.saturating_sub(completed_at.elapsed()))
     }
 
     /// Nothing left for this slot to do: the join is confirmed (its
@@ -12152,18 +12239,28 @@ async fn fetch_roster_once(
     node_context: &NodeContext,
     addr: &str,
 ) -> io::Result<(Vec<(String, String, String)>, usize)> {
-    // The entry cap is the module-level `MAX_ROSTER_ENTRIES` (discovery's
-    // registry size), shared with the heartbeat ack: `T` returns every
-    // registered node, so a smaller local cap here made any registry above
-    // it fail every fetch and a draining node leave without a handoff.
-    const MAX_NAME_ADDR_OR_TOKEN_LENGTH: usize = 1024;
-
     let stream = connect_and_authenticate(node_context, addr, AuthPeer::Discovery).await?;
     // Buffered so the bounded line reads below (`infra::read_line_bounded`)
     // and the fixed-size body `read_exact`s share one buffer: any bytes the
     // line read already buffered past a line's `\n` are still there for the
     // next read, exactly as `read_heartbeat_ack` relies on.
     let mut stream = tokio::io::BufReader::new(stream);
+    request_roster(node_context, &mut stream).await
+}
+
+async fn request_roster<S>(
+    node_context: &NodeContext,
+    stream: &mut S,
+) -> io::Result<(Vec<(String, String, String)>, usize)>
+where
+    S: AsyncBufReadExt + AsyncWriteExt + Unpin,
+{
+    // The entry cap is the module-level `MAX_ROSTER_ENTRIES` (discovery's
+    // registry size), shared with the heartbeat ack: `T` returns every
+    // registered node, so a smaller local cap here made any registry above
+    // it fail every fetch and a draining node leave without a handoff.
+    const MAX_NAME_ADDR_OR_TOKEN_LENGTH: usize = 1024;
+
     let token = node_context.token.get();
     let mut request = format!("T {} {}\n", node_context.name.len(), token.len()).into_bytes();
     request.extend_from_slice(node_context.name.as_bytes());
@@ -12178,15 +12275,8 @@ async fn fetch_roster_once(
     // fetch, not hand the leaver a ring built from shifted slices.
     let deadline = outbound_line_deadline();
     let mut line = Vec::new();
-    let Some((count, replication)) = read_roster_header(
-        &mut stream,
-        b'N',
-        b"B\n",
-        deadline,
-        &mut line,
-        "bad T response",
-    )
-    .await?
+    let Some((count, replication)) =
+        read_roster_header(stream, b'N', b"B\n", deadline, &mut line, "bad T response").await?
     else {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -12196,10 +12286,10 @@ async fn fetch_roster_once(
 
     let mut members = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        infra::read_line_bounded(&mut stream, MAX_ROSTER_LINE_LEN, deadline, &mut line).await?;
+        infra::read_line_bounded(stream, MAX_ROSTER_LINE_LEN, deadline, &mut line).await?;
         let [name_length, addr_length, token_length] =
             parse_roster_entry_lengths(&line, MAX_NAME_ADDR_OR_TOKEN_LENGTH).ok_or_else(bad)?;
-        let body = read_roster_entry_body(&mut stream, name_length + addr_length + token_length)
+        let body = read_roster_entry_body(stream, name_length + addr_length + token_length)
             .await?
             .ok_or_else(bad)?;
         members.push((
@@ -16239,9 +16329,7 @@ const REPORT_COMPLETE_RETRY_MAX: Duration = Duration::from_secs(10);
 /// while the joiner is registered — so one lost report used to hold the
 /// join, and every join queued behind it, until discovery's migration
 /// timeout abandoned it. Discovery counts a reporter once (`handle_complete`),
-/// so a repeat after a lost ack is harmless. Bounded by `limit` (this
-/// handoff's `forwarding_grace`, which tracks discovery's migration timeout:
-/// past it the join has been decided anyway) and by shutdown.
+/// so a repeat after a lost ack is harmless.
 async fn report_complete_while_current(
     node_context: &NodeContext,
     joining_name: &str,
@@ -33610,6 +33698,71 @@ mod tests {
                 });
             }
         })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closing_window_stays_open_while_discovery_does_not_answer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let slot = test_active_migration(Some(Instant::now() - Duration::from_secs(50)));
+        let context = test_node_context(
+            "test-node",
+            "tk-test-node",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(Some(slot))),
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let heartbeats = tokio::spawn(send_heartbeats(
+            HeartbeatConfig {
+                discovery_addrs: vec![addr],
+                port: 8356,
+                interval: Duration::from_millis(20),
+                auth_secret: None,
+                tls_connector: None,
+            },
+            context.clone(),
+            mpsc::channel::<RereplicationTask>(4).1,
+            shutdown_rx,
+            mpsc::channel(1).0,
+        ));
+        sleep(Duration::from_millis(200)).await;
+        shutdown_tx.send_replace(true);
+        heartbeats.await.unwrap();
+
+        let slot = context.active_migration.lock().unwrap();
+        assert!(slot.as_ref().unwrap().window_left().unwrap() > Duration::from_secs(10));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_closing_window_is_renewed_only_for_the_joiner_discovery_still_lists() {
+        for (joining_token, renewed) in [("tok-joiner", true), ("tok-earlier-attempt", false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let discovery = spawn_pending_joiner_discovery(listener, false);
+            let context = roster_fetch_context(&addr, true);
+            let mut slot = test_active_migration(Some(Instant::now() - Duration::from_secs(50)));
+            slot.joining_name = "joiner".to_string();
+            slot.joining_token = joining_token.to_string();
+            let identity = Arc::clone(&slot.forward_revoked);
+            *context.active_migration.lock().unwrap() = Some(slot);
+
+            let mut stream = tokio::io::BufReader::new(TcpStream::connect(&addr).await.unwrap());
+            keep_window_open_for_listed_joiner(&context, &mut stream, "joiner", &identity)
+                .await
+                .unwrap();
+
+            let left = context
+                .active_migration
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .window_left()
+                .unwrap();
+            assert_eq!(left > Duration::from_secs(10), renewed, "{joining_token}");
+            discovery.abort();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -365,7 +365,8 @@ replica could drift it from the primary (an eviction, or a replica leg
 that missed an earlier write, leaves it starting from a different base),
 so every replica always ends up with the exact bytes the primary
 computed. One exposure remains: for at least a minute after a node joins
-(60 s from the end of its handoff, plus 5 ms for each entry it sent),
+(60 s from the end of its handoff, plus 5 ms for each entry it sent, and
+longer while the join is still pending),
 an old owner forwards every write it receives to the joiner, the
 replicated result of an increment included, and that unconditional
 forward can land after a later increment and rewind the counter &mdash;
