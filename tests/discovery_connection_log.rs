@@ -475,50 +475,26 @@ fn a_flood_of_connections_over_the_per_ip_limit_that_reset_is_logged_in_a_bounde
 }
 
 #[test]
-fn a_flood_of_joins_that_leave_at_once_is_logged_in_a_bounded_number_of_lines() {
+fn a_flood_of_retried_joins_is_logged_in_a_bounded_number_of_lines() {
     let _serial = serial();
     let port = free_port();
     let discovery = start_discovery(port);
     wait_until_listening(port);
-    thread::sleep(Duration::from_millis(1_200));
 
-    // Connect, `J` under a name nobody holds, leave: each registers a
-    // `Waiting` entry, which the disconnect removes before the next one.
-    let join_and_leave = |index: usize| {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("a connection was refused");
-        stream
-            .write_all(format!("J 6 9 1\nj{index:05}k").as_bytes())
-            .unwrap();
-        thread::sleep(Duration::from_millis(2));
-    };
-    for index in 0..UNAUTHENTICATED {
-        join_and_leave(index);
+    let retry_of_an_unknown_name = b"J 1 9 1 G\nxk";
+    for _ in 0..UNAUTHENTICATED {
+        assert_eq!(request_and_read(port, retry_of_an_unknown_name), b"G\n");
     }
     thread::sleep(Duration::from_millis(1_200));
-    join_and_leave(UNAUTHENTICATED);
+    assert_eq!(request_and_read(port, retry_of_an_unknown_name), b"G\n");
     thread::sleep(Duration::from_millis(500));
 
     let log = discovery.stdout.lock().unwrap().clone();
-    let registered = log
-        .lines()
-        .filter(|line| line.starts_with("INFO node registered: "))
-        .count();
-    let counted: usize = log
-        .lines()
-        .filter_map(|line| {
-            line.strip_prefix("INFO ")?
-                .strip_suffix(" more node registrations (not logged individually)")?
-                .parse::<usize>()
-                .ok()
-        })
-        .sum();
-    assert!(
-        registered + counted > 2 * BUDGET + 1,
-        "the flood did not exceed the budget: {registered} lines, {counted} counted; log:\n{log}"
-    );
-    assert!(
-        registered <= 2 * BUDGET + 1,
-        "{registered} registrations logged individually; log:\n{log}"
+    assert_bounded(
+        &log,
+        "INFO x asked to join again ",
+        "node registrations",
+        UNAUTHENTICATED + 1,
     );
 }
 

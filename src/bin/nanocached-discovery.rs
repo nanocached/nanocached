@@ -472,7 +472,7 @@ const MAX_PROXY_ENTRIES: usize = 1024;
 /// than left to time out. See `migrate_message_len`.
 const NODE_MAX_REQUEST_SIZE: usize = 1024 * 1024;
 /// Refill interval of the per-source token bucket that paces *new*
-/// registry insertions via `P`: one more insertion is allowed per source
+/// registry insertions via `P`, `J` and `Y`: one more insertion is allowed per source
 /// (an IPv6 source is its /64, see `per_ip_key`) every this often, on top
 /// of the `ANNOUNCE_INSERT_BURST` it may spend at once
 /// (issue: `MAX_REGISTRY_SIZE`'s own doc comment above — a bare `P` holds
@@ -1593,7 +1593,7 @@ struct ConnectionConfig {
     /// When set, this process's own outbound connections to a node
     /// (sending `M`/`X`) upgrade to TLS; see `connect_client_stream`.
     tls_connector: Option<TlsConnector>,
-    /// Guards new (not refreshing) registry insertions via `P` and `Y` — see
+    /// Guards new (not refreshing) registry insertions via `P`, `J` and `Y` — see
     /// `AnnounceLimiter`.
     announce_limiter: AnnounceLimiter,
 }
@@ -1638,7 +1638,8 @@ struct AnnounceBucket {
     last_seen: Instant,
 }
 
-/// Which registry a new registration goes into. Issue #1798: node (`P`)
+/// Which command a new name arrives by: `P` (`Node`), `J` (`Join`) or `Y`
+/// (`Proxy`). Issue #1798: node (`P`)
 /// and proxy (`Y`) registrations from one source used to spend one shared
 /// bucket, so on a host (or NAT address, or IPv6 /64) that runs both, the
 /// proxies re-registering after a discovery restart could use up the burst
@@ -1647,11 +1648,12 @@ struct AnnounceBucket {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum AnnounceKind {
     Node,
+    Join,
     Proxy,
 }
 
 /// Per-source, per-kind token buckets guarding new registry insertions via
-/// `P` and `Y` (see `ANNOUNCE_INSERT_BURST` and `ANNOUNCE_INSERT_COOLDOWN`,
+/// `P`, `J` and `Y` (see `ANNOUNCE_INSERT_BURST` and `ANNOUNCE_INSERT_COOLDOWN`,
 /// and `AnnounceKind`). Bounded itself
 /// (`MAX_ANNOUNCE_LIMITER_ENTRIES`, least recently seen entry evicted to
 /// make room) so an attacker cycling through source addresses can't grow
@@ -1664,7 +1666,7 @@ type AnnounceLimiter = Arc<Mutex<FxHashMap<(std::net::IpAddr, AnnounceKind), Ann
 /// /64, see `per_ip_key`) starts with `ANNOUNCE_INSERT_BURST` tokens and
 /// earns one back per `ANNOUNCE_INSERT_COOLDOWN`; with none left it is
 /// refused until the next refill. Only meant to be called for a genuinely
-/// new name (see the `P` handler) — a refresh of an existing entry must not
+/// new name (see the `P` handler and `start_join`) — a refresh of an existing entry must not
 /// consume or be gated by this limiter at all.
 fn announce_insert_allowed(
     limiter: &AnnounceLimiter,
@@ -1736,8 +1738,8 @@ fn announce_insert_allowed(
 /// read-modify-write against this one entry, so the caller must hold
 /// `registry`'s lock across the call (see the `Announce` handler's own
 /// comment for why this is split out: admitting a genuinely new name also
-/// needs `announce_insert_allowed`'s rate-limit decision, which must run
-/// with the registry lock *not* held).
+/// needs `announce_insert_allowed`'s rate-limit decision, which `P`
+/// takes with the registry lock *not* held).
 /// `Ok(true)` means the entry's address changed (the caller must bump the
 /// roster generation, issue #95); `Ok(false)` a same-address refresh.
 fn apply_announce_to_existing(
@@ -3679,7 +3681,9 @@ enum JoinRejection {
     /// just reject it outright, stalling the join until discovery's own
     /// migration timeout reaps it. Rejected here instead, immediately
     /// and with a clear reason, rather than left to time out.
-    MigrateMessageTooLarge { message_len: usize },
+    MigrateMessageTooLarge {
+        message_len: usize,
+    },
     /// A `J` for a name already registered (`Waiting`/`Joining`) under a
     /// different token (issue #34): not the same node re-sending its
     /// join, so it must not share that entry's `Notify` (or anything
@@ -3693,6 +3697,7 @@ enum JoinRejection {
     /// outstanding cluster-wide (issue: join-queue starvation — see
     /// `MAX_WAITING_TOTAL`).
     TooManyWaitingTotal,
+    TooManyNewFromSource,
 }
 
 /// The address discovery records for a node or proxy registering from
@@ -3745,6 +3750,7 @@ async fn start_join(
     address: String,
     token: String,
     connection_id: u64,
+    may_register: impl FnOnce() -> bool,
 ) -> Result<Arc<Notify>, JoinRejection> {
     let promoted = {
         let mut guard = lock(registry);
@@ -3804,6 +3810,10 @@ async fn start_join(
                 .count();
             if waiting_from_source >= MAX_WAITING_PER_SOURCE_IP {
                 return Err(JoinRejection::TooManyWaitingFromSource);
+            }
+
+            if !may_register() {
+                return Err(JoinRejection::TooManyNewFromSource);
             }
         }
 
@@ -6754,6 +6764,13 @@ async fn handle_connection(
                     addr,
                     token,
                     connection_id,
+                    || {
+                        announce_insert_allowed(
+                            &config.announce_limiter,
+                            peer_ip,
+                            AnnounceKind::Join,
+                        )
+                    },
                 )
                 .await;
 
@@ -6805,6 +6822,19 @@ async fn handle_connection(
                             io::ErrorKind::InvalidData,
                             "registry too large to admit a new node: the resulting M message \
                              would exceed the node-side request cap",
+                        ));
+                    }
+                    Err(JoinRejection::TooManyNewFromSource) => {
+                        log_rejection(format_args!(
+                            "WARN rejected join for {name} from {peer_ip}: more than \
+                             {ANNOUNCE_INSERT_BURST} new joins from this source at once; \
+                             one more is allowed every {}s (see ANNOUNCE_INSERT_BURST / \
+                             ANNOUNCE_INSERT_COOLDOWN)",
+                            ANNOUNCE_INSERT_COOLDOWN.as_secs()
+                        ));
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "too many new joins from this source",
                         ));
                     }
                     Err(JoinRejection::TooManyWaitingTotal) => {
@@ -6871,7 +6901,9 @@ async fn handle_connection(
                 // lock would block every other connection's registry
                 // access (heartbeats, `L`, other joins) for no reason,
                 // since the limiter's own state needs no protection from
-                // the registry lock. So: an existing-name outcome (token
+                // the registry lock (`start_join` does call it under that
+                // lock: its caps, the limiter and the insert are one atomic
+                // step, and it scans the registry there anyway). So: an existing-name outcome (token
                 // check / mid-join rejection / refresh) is a read-modify-
                 // write on that one entry and stays atomic under a single
                 // lock acquisition; only a genuinely new name drops the
@@ -8751,6 +8783,7 @@ mod tests {
             "127.0.0.1:9001".to_string(),
             "tk-waiter".to_string(),
             1,
+            || true,
         )
         .await
         .expect("the registration must be admitted");
@@ -8789,6 +8822,7 @@ mod tests {
             "127.0.0.1:9001".to_string(),
             "tk-waiter".to_string(),
             1,
+            || true,
         )
         .await
         .expect("the registration must be admitted");
@@ -8804,6 +8838,7 @@ mod tests {
             "127.0.0.1:9001".to_string(),
             "tk-waiter".to_string(),
             3,
+            || true,
         )
         .await
         .expect("a duplicate J must be admitted");
@@ -8823,6 +8858,7 @@ mod tests {
             "127.0.0.1:9002".to_string(),
             "tk-waiter".to_string(),
             4,
+            || true,
         )
         .await
         .expect("a duplicate J must be admitted");
@@ -10391,6 +10427,7 @@ mod tests {
             "127.0.0.1:9999".to_string(),
             "tk-joining-node".to_string(),
             1,
+            || true,
         )
         .await;
 
@@ -10440,6 +10477,7 @@ mod tests {
             address.clone(),
             "tk-new".to_string(),
             1,
+            || true,
         )
         .await
         .unwrap_or_else(|_| panic!("the restarted node is accepted"));
@@ -10515,6 +10553,7 @@ mod tests {
             "127.0.0.1:1".to_string(),
             "tk-new".to_string(),
             2,
+            || true,
         )
         .await
         .unwrap_or_else(|_| panic!("the restarted node is accepted"));
@@ -10619,6 +10658,7 @@ mod tests {
                 address.to_string(),
                 format!("tk-{name}"),
                 connection_id,
+                || true,
             )
             .await
             .unwrap_or_else(|_| panic!("{name} is accepted"));
@@ -11006,6 +11046,7 @@ mod tests {
             "127.0.0.1:3333".to_string(),
             "tk-new".to_string(),
             2,
+            || true,
         )
         .await
         .unwrap_or_else(|_| panic!("the new name is accepted"));
@@ -11102,6 +11143,7 @@ mod tests {
                     "127.0.0.1:1".to_string(),
                     format!("tk-{name}"),
                     connection_id,
+                    || true,
                 )
                 .await
                 .unwrap_or_else(|_| panic!("{name} is accepted"));
@@ -11162,6 +11204,7 @@ mod tests {
             "127.0.0.1:9999".to_string(),
             "tk-joining-node".to_string(),
             1,
+            || true,
         )
         .await;
         assert!(first.is_ok());
@@ -11200,6 +11243,7 @@ mod tests {
             "127.0.0.1:9999".to_string(),
             "tk-joining-node".to_string(),
             2,
+            || true,
         )
         .await;
         assert!(
@@ -11248,6 +11292,7 @@ mod tests {
                 "10.0.0.1:9000".to_string(),
                 format!("tk-attacker-{i}"),
                 (i + 1) as u64,
+                || true,
             )
             .await;
             assert!(result.is_ok(), "registration {i} should have been admitted");
@@ -11264,6 +11309,7 @@ mod tests {
             "10.0.0.1:9000".to_string(),
             "tk-attacker-overflow".to_string(),
             100,
+            || true,
         )
         .await;
         let Err(JoinRejection::TooManyWaitingFromSource) = rejected else {
@@ -11283,6 +11329,7 @@ mod tests {
             "10.0.0.2:9000".to_string(),
             "tk-legit-node".to_string(),
             101,
+            || true,
         )
         .await;
         assert!(other_source.is_ok());
@@ -11305,6 +11352,7 @@ mod tests {
             "10.0.0.1:9000".to_string(),
             "tk-attacker-0".to_string(),
             102,
+            || true,
         )
         .await;
         assert!(retry.is_ok());
@@ -11348,6 +11396,7 @@ mod tests {
                 format!("2001:db8:0:1::{:x}:9000", i + 1),
                 format!("tk-v6-{i}"),
                 (i + 1) as u64,
+                || true,
             )
             .await;
             assert!(result.is_ok(), "registration {i} should have been admitted");
@@ -11365,6 +11414,7 @@ mod tests {
             "2001:db8:0:1:ffff:ffff:ffff:ffff:9000".to_string(),
             "tk-v6-overflow".to_string(),
             100,
+            || true,
         )
         .await;
         let Err(JoinRejection::TooManyWaitingFromSource) = rejected else {
@@ -11383,6 +11433,7 @@ mod tests {
             "2001:db8:0:2::1:9000".to_string(),
             "tk-v6-other".to_string(),
             101,
+            || true,
         )
         .await;
         assert!(other.is_ok());
@@ -11451,6 +11502,7 @@ mod tests {
                     format!("10.0.{source}.1:9000"),
                     format!("tk-node-{source}-{slot}"),
                     connection_id,
+                    || true,
                 )
                 .await;
                 assert!(
@@ -11476,6 +11528,7 @@ mod tests {
             "10.99.0.1:9000".to_string(),
             "tk-overflow-node".to_string(),
             connection_id,
+            || true,
         )
         .await;
         let Err(JoinRejection::TooManyWaitingTotal) = rejected else {
@@ -11498,6 +11551,7 @@ mod tests {
             "10.0.0.1:9000".to_string(),
             "tk-node-0-0".to_string(),
             connection_id,
+            || true,
         )
         .await;
         assert!(retry.is_ok());
@@ -12091,6 +12145,96 @@ mod tests {
         let proxies = registry.proxies.lock().unwrap();
         assert_eq!(proxies.len(), ANNOUNCE_INSERT_BURST as usize);
         assert!(!proxies.contains_key("fake-over"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn joins_under_new_names_from_one_source_are_paced_apart_from_its_announces() {
+        let registry: Registry = Arc::new(RegistryState::default());
+        let current_join: CurrentJoin = Arc::new(Mutex::new(None));
+        let limiter = AnnounceLimiter::default();
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let connect = async |source: [u8; 4]| {
+            let (client, server) = tcp_pair().await;
+            tokio::spawn(handle_connection(
+                MaybeTls::Plain(server),
+                IpAddr::from(source),
+                Arc::clone(&registry),
+                Arc::clone(&current_join),
+                ConnectionConfig {
+                    idle_timeout: IDLE_TIMEOUT,
+                    list_ready_at: Instant::now(),
+                    replication: 2,
+                    auth_secret: None,
+                    tls_acceptor: None,
+                    tls_connector: None,
+                    announce_limiter: Arc::clone(&limiter),
+                },
+                shutdown_rx.clone(),
+                Arc::new(std::sync::Mutex::new(None)),
+            ));
+            client
+        };
+        async fn accepted(client: &mut TcpStream, frame: String) -> bool {
+            client.write_all(frame.as_bytes()).await.unwrap();
+            let mut reply = [0u8; 2];
+            client.read_exact(&mut reply).await.is_ok() && &reply == b"R\n"
+        }
+        fn join(name: &str) -> String {
+            format!("J {} 8356 2\n{name}tk", name.len())
+        }
+
+        let mut client = connect([10, 0, 0, 1]).await;
+        for index in 0..ANNOUNCE_INSERT_BURST {
+            let name = format!("n{index}");
+            assert!(accepted(&mut client, join(&name)).await, "{name}");
+            let leave = format!("V {} 2\n{name}tk", name.len());
+            assert!(accepted(&mut client, leave).await, "{name}");
+        }
+        assert!(!accepted(&mut client, join("over")).await);
+        assert!(!lock(&registry).contains_key("over"));
+
+        let mut other_source = connect([10, 0, 0, 2]).await;
+        assert!(accepted(&mut other_source, join("elsewhere")).await);
+        let mut same_source = connect([10, 0, 0, 1]).await;
+        assert!(accepted(&mut same_source, "P 4 8356 2\nbacktk".to_string()).await);
+    }
+
+    #[tokio::test]
+    async fn a_join_refused_by_the_waiting_cap_or_sent_again_spends_no_new_name_allowance() {
+        let registry: Registry = Arc::new(RegistryState::default());
+        let current_join: CurrentJoin = Arc::new(Mutex::new(None));
+        let limiter = AnnounceLimiter::default();
+        let source = IpAddr::from([10, 0, 0, 1]);
+        let grace_end = Instant::now() + Duration::from_secs(3600);
+        let join = async |name: String| {
+            start_join(
+                &registry,
+                &current_join,
+                &None,
+                &None,
+                2,
+                grace_end,
+                &name,
+                "10.0.0.1:8356".to_string(),
+                "tk".to_string(),
+                1,
+                || announce_insert_allowed(&limiter, source, AnnounceKind::Join),
+            )
+            .await
+        };
+
+        for index in 0..MAX_WAITING_PER_SOURCE_IP {
+            assert!(join(format!("n{index}")).await.is_ok());
+        }
+        for index in 0..2 * ANNOUNCE_INSERT_BURST {
+            assert!(matches!(
+                join(format!("over{index}")).await,
+                Err(JoinRejection::TooManyWaitingFromSource)
+            ));
+            assert!(join("n0".to_string()).await.is_ok());
+        }
+        lock(&registry).clear();
+        assert!(join("next".to_string()).await.is_ok());
     }
 
     #[tokio::test(flavor = "current_thread")]

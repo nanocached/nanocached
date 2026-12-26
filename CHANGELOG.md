@@ -305,6 +305,15 @@ with its language's adapters.
   `X`, `K`, `U`, `u`, `f`). On discovery: the lines about a join's progress,
   its failures and a node leaving. (#2534)
 
+- `nanocached-discovery`: new names joining through `J` are now paced per
+  source, as `P` and `Y` already were: 64 at once and one more every 2 s, with
+  an allowance of their own. A peer that joined and left in a loop under new
+  names made discovery start and abandon a join each time, sent every member
+  an `M` and an `X` for it, and could push real evictions out of the record of
+  departed nodes, after which an evicted node came back with its old cache.
+  More than 64 nodes started together behind one address now join at one per
+  2 s beyond the 64. (#2534)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
