@@ -95,6 +95,14 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-discovery`: nodes waiting to join could stay waiting, for hours
+  if nothing else joined, when the node first in the queue went away. It took
+  a node that registered at the address of a member heard from less than 9 s
+  before, as a quickly restarted one does, and that disconnected or left
+  within the same second: the queue is held while discovery decides whether
+  the member is gone, and only a sweep that had seen the hold started it
+  again. The next sweep now starts the queue whenever a held node has gone.
+
 - `nanocached-node`: one slow connection could keep the node busy and delay
   every other client. Lengths may carry leading zeros, so a frame's header can
   be up to 1 MiB long, and the node parsed it again on every read until the
