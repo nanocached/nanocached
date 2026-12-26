@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::cas::{content_digest, CasToken};
-use crate::compression::resolve_compression;
+use crate::compression::{resolve_compression, Compressor, Decompressor};
 use crate::connection::{
     may_have_been_applied, Admit, CasCondition, Connection, MultiEntry, REQUEST_TIMEOUT_MS,
 };
@@ -3472,11 +3472,13 @@ impl NanocachedClient {
         // every other value it consumed (and the `Partial*` result).
         let consumed = ttl_seconds == Some(0);
         let budget = AtomicU64::new(0);
+        let mut decompressor = Decompressor::default();
         let mut values: HashMap<String, Vec<u8>> = HashMap::with_capacity(distinct.len());
         for (key, answer) in distinct.iter().zip(outcome.answers) {
             if let Some(MultiEntry::Hit(value)) = answer {
                 match Self::decompress_for_batch(
                     self.inner.compress,
+                    &mut decompressor,
                     value,
                     &budget,
                     MAX_MULTIGET_DECOMPRESSED_BYTES,
@@ -4404,12 +4406,13 @@ impl NanocachedClient {
     /// matters most when it is the last hit in the response.
     fn decompress_for_batch(
         compress: bool,
+        decompressor: &mut Decompressor,
         value: Vec<u8>,
         budget: &AtomicU64,
         cap: u64,
     ) -> Result<Vec<u8>> {
         let value = if compress {
-            crate::compression::decompress_value(&value)?
+            decompressor.decompress(&value)?
         } else {
             value
         };
@@ -4437,6 +4440,7 @@ impl NanocachedClient {
         budget: &AtomicU64,
     ) -> Result<bool> {
         let mut wrong_node = false;
+        let mut decompressor = Decompressor::default();
         for (i, entry) in entries.into_iter().enumerate() {
             match entry {
                 MultiEntry::Hit(value) => {
@@ -4444,6 +4448,7 @@ impl NanocachedClient {
                         key_strings[i].to_string(),
                         Self::decompress_for_batch(
                             self.inner.compress,
+                            &mut decompressor,
                             value,
                             budget,
                             MAX_MULTIGET_DECOMPRESSED_BYTES,
@@ -4630,6 +4635,7 @@ impl NanocachedClient {
             moved: Vec::new(),
             error,
         };
+        let mut decompressor = Decompressor::default();
         for (&idx, entry) in group_indices.iter().zip(entries) {
             match entry {
                 MultiEntry::WrongNode => leg.wrong_node.push(idx),
@@ -4638,6 +4644,7 @@ impl NanocachedClient {
                         key_strings[idx].to_string(),
                         Self::decompress_for_batch(
                             self.inner.compress,
+                            &mut decompressor,
                             value,
                             budget,
                             MAX_MULTIGET_DECOMPRESSED_BYTES,
@@ -4722,16 +4729,18 @@ impl NanocachedClient {
         }
         let mut key_bytes: Vec<Vec<u8>> = Vec::with_capacity(values.len());
         let mut value_bytes: Vec<Vec<u8>> = Vec::with_capacity(values.len());
+        let mut compressor = Compressor::default();
         for (key, original) in values {
             let key_owned = key.as_bytes().to_vec();
             validate_key_and_value(namespace, &key_owned, original)?;
             key_bytes.push(key_owned);
             value_bytes.push(if self.inner.compress {
-                crate::compression::compress_value(original, self.inner.compression_threshold)
+                compressor.compress(original, self.inner.compression_threshold)
             } else {
                 original.clone()
             });
         }
+        drop(compressor);
         self.before_operation().await?;
 
         let single = matches!(self.inner.state.lock().await.target, Target::Single { .. });
@@ -8253,19 +8262,28 @@ mod tests {
         value
     }
 
+    fn decompress_for_batch(
+        compress: bool,
+        value: Vec<u8>,
+        budget: &AtomicU64,
+        cap: u64,
+    ) -> Result<Vec<u8>> {
+        let mut decompressor = Decompressor::default();
+        NanocachedClient::decompress_for_batch(compress, &mut decompressor, value, budget, cap)
+    }
+
     #[cfg(feature = "compression")]
     #[test]
     fn a_batch_over_the_cumulative_decompression_budget_is_rejected() {
         let budget = AtomicU64::new(0);
         // First value fits and charges the budget…
-        let first =
-            NanocachedClient::decompress_for_batch(true, raw_marked(8), &budget, 12).unwrap();
+        let first = decompress_for_batch(true, raw_marked(8), &budget, 12).unwrap();
         assert_eq!(first.len(), 8);
         // …after which a second value that pushes the cumulative total
         // past the cap is rejected — charged (issue #410a) before the
         // check, so it is the crossing entry itself that is caught, not
         // some later one.
-        let error = NanocachedClient::decompress_for_batch(true, raw_marked(8), &budget, 12)
+        let error = decompress_for_batch(true, raw_marked(8), &budget, 12)
             .expect_err("second value must trip the cumulative budget");
         match error {
             Error::Decompression(message) => {
@@ -8280,7 +8298,7 @@ mod tests {
     fn a_batch_exactly_at_the_cumulative_decompression_budget_passes() {
         let budget = AtomicU64::new(0);
         for _ in 0..2 {
-            NanocachedClient::decompress_for_batch(true, raw_marked(4), &budget, 8).unwrap();
+            decompress_for_batch(true, raw_marked(4), &budget, 8).unwrap();
         }
         // budget == cap is not over it: charge-then-check still admits a
         // cumulative total sitting exactly at the cap (the bound is a
@@ -8298,9 +8316,9 @@ mod tests {
         // reject this crossing entry.
         let budget = AtomicU64::new(0);
         for _ in 0..2 {
-            NanocachedClient::decompress_for_batch(true, raw_marked(4), &budget, 8).unwrap();
+            decompress_for_batch(true, raw_marked(4), &budget, 8).unwrap();
         }
-        let error = NanocachedClient::decompress_for_batch(true, raw_marked(1), &budget, 8)
+        let error = decompress_for_batch(true, raw_marked(1), &budget, 8)
             .expect_err("a value pushing an at-cap budget over it must be rejected");
         match error {
             Error::Decompression(message) => {
@@ -8320,7 +8338,7 @@ mod tests {
         // response, the guard never fired at all. Charge-then-check must
         // still catch a lone crossing entry.
         let budget = AtomicU64::new(0);
-        let error = NanocachedClient::decompress_for_batch(true, raw_marked(8), &budget, 4)
+        let error = decompress_for_batch(true, raw_marked(8), &budget, 4)
             .expect_err("the sole, crossing entry must be caught");
         match error {
             Error::Decompression(message) => {
@@ -8339,10 +8357,10 @@ mod tests {
         // is a no-op and plain (unmarked) bytes pass straight through,
         // unbounded by a cap far smaller than either value.
         let budget = AtomicU64::new(0);
-        let value = NanocachedClient::decompress_for_batch(false, vec![b'x'; 8], &budget, 4)
+        let value = decompress_for_batch(false, vec![b'x'; 8], &budget, 4)
             .expect("compress=false must never charge or enforce the cumulative budget");
         assert_eq!(value.len(), 8);
-        let value = NanocachedClient::decompress_for_batch(false, vec![b'y'; 8], &budget, 4)
+        let value = decompress_for_batch(false, vec![b'y'; 8], &budget, 4)
             .expect("a second large value must still pass with compress disabled");
         assert_eq!(value.len(), 8);
     }

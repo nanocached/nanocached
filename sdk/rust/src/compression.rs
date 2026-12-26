@@ -32,10 +32,8 @@ pub(crate) fn resolve_compression(enabled: bool) -> Result<bool> {
 #[cfg(feature = "compression")]
 mod deflate {
     use super::*;
-    use flate2::read::DeflateEncoder;
     use flate2::Compression as Flate2Compression;
-    use flate2::{Decompress, FlushDecompress, Status};
-    use std::io::Read;
+    use flate2::{Compress, Decompress, FlushCompress, FlushDecompress, Status};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     const MARKER_RAW: u8 = 0x00;
@@ -52,7 +50,7 @@ mod deflate {
     /// Charges one decompressed multi-get entry of `decompressed_len`
     /// bytes against the batch's running `budget` and fails once the total
     /// passes `cap` — the cumulative bound across a whole `get_many`
-    /// response, which [`decompress_value`]'s per-value bound cannot give
+    /// response, which [`super::decompress_value`]'s per-value bound cannot give
     /// (issue #410). The entry is charged before the cap is checked, so
     /// the entry that crosses it is the one reported. Lives here, next to
     /// the only error variant it can return (`Error::Decompression`
@@ -75,50 +73,70 @@ mod deflate {
         Ok(())
     }
 
-    /// Below `threshold`, or when compressing doesn't actually shrink the
-    /// value (incompressible data), the marker byte alone is added and
-    /// the value is stored unchanged. Always returns a value with the
-    /// marker byte prefixed.
-    pub(crate) fn compress_value(value: &[u8], threshold: usize) -> Vec<u8> {
-        if value.len() < threshold {
-            return prefixed(MARKER_RAW, value);
+    #[derive(Default)]
+    pub(crate) struct Compressor {
+        state: Option<Compress>,
+    }
+
+    impl Compressor {
+        fn clean_state(&mut self) -> &mut Compress {
+            if let Some(used) = &mut self.state {
+                used.reset();
+            }
+            self.state
+                .get_or_insert_with(|| Compress::new(Flate2Compression::default(), false))
         }
 
-        let mut encoder = DeflateEncoder::new(value, Flate2Compression::default());
-        let mut compressed = Vec::new();
-        // In-memory slice-backed encoder — an I/O error here would mean a
-        // std::io bug, not a real failure; the `tls`/`compression` split
-        // already keeps this crate's own errors distinct from that.
-        encoder
-            .read_to_end(&mut compressed)
-            .expect("compressing an in-memory slice cannot fail");
+        pub(crate) fn compress(&mut self, value: &[u8], threshold: usize) -> Vec<u8> {
+            if value.len() < threshold {
+                return prefixed(MARKER_RAW, value);
+            }
 
-        if compressed.len() < value.len() {
-            prefixed(MARKER_DEFLATE, &compressed)
-        } else {
-            prefixed(MARKER_RAW, value)
+            let mut compressed = Vec::with_capacity(value.len());
+            let status = self
+                .clean_state()
+                .compress_vec(value, &mut compressed, FlushCompress::Finish)
+                .expect("compressing an in-memory slice cannot fail");
+
+            let shrank = status == Status::StreamEnd && compressed.len() < value.len();
+            if shrank {
+                prefixed(MARKER_DEFLATE, &compressed)
+            } else {
+                prefixed(MARKER_RAW, value)
+            }
         }
     }
 
-    /// The `get`/`get_bytes` counterpart to `compress_value`. Only ever
-    /// called when `compress` is enabled on this client — see
-    /// Value compression.
-    pub(crate) fn decompress_value(value: &[u8]) -> Result<Vec<u8>> {
-        let Some((&marker, body)) = value.split_first() else {
-            return Err(Error::Decompression(
-                "nanocached: compress is enabled but this value has no marker byte (it's \
-                 empty) — was it written by a client with compress disabled?"
-                    .to_string(),
-            ));
-        };
+    #[derive(Default)]
+    pub(crate) struct Decompressor {
+        state: Option<Decompress>,
+    }
 
-        match marker {
-            MARKER_RAW => Ok(body.to_vec()),
-            MARKER_DEFLATE => inflate_bounded(body),
-            other => Err(Error::Decompression(format!(
-                "nanocached: unrecognized compression marker byte {other} — was this value \
-                 written by a client with compress disabled (value compression)?"
-            ))),
+    impl Decompressor {
+        fn clean_state(&mut self) -> &mut Decompress {
+            if let Some(used) = &mut self.state {
+                used.reset(false);
+            }
+            self.state.get_or_insert_with(|| Decompress::new(false))
+        }
+
+        pub(crate) fn decompress(&mut self, value: &[u8]) -> Result<Vec<u8>> {
+            let Some((&marker, body)) = value.split_first() else {
+                return Err(Error::Decompression(
+                    "nanocached: compress is enabled but this value has no marker byte (it's \
+                     empty) — was it written by a client with compress disabled?"
+                        .to_string(),
+                ));
+            };
+
+            match marker {
+                MARKER_RAW => Ok(body.to_vec()),
+                MARKER_DEFLATE => inflate_bounded(self.clean_state(), body),
+                other => Err(Error::Decompression(format!(
+                    "nanocached: unrecognized compression marker byte {other} — was this value \
+                     written by a client with compress disabled (value compression)?"
+                ))),
+            }
         }
     }
 
@@ -128,8 +146,7 @@ mod deflate {
     /// checking that the stream reached its final block, so a truncated
     /// body would decode to a silent prefix. Anything short of
     /// `Status::StreamEnd` — including an empty body — is an error.
-    fn inflate_bounded(body: &[u8]) -> Result<Vec<u8>> {
-        let mut decompress = Decompress::new(false);
+    fn inflate_bounded(decompress: &mut Decompress, body: &[u8]) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         let mut chunk = [0u8; 32 * 1024];
         loop {
@@ -180,7 +197,7 @@ mod deflate {
 }
 
 #[cfg(feature = "compression")]
-pub(crate) use deflate::{charge_batch_budget, compress_value, decompress_value};
+pub(crate) use deflate::{charge_batch_budget, Compressor, Decompressor};
 
 // Unreachable at runtime without the `compression` feature:
 // `resolve_compression` rejects `compress(true)` at `connect()` time, so
@@ -189,13 +206,25 @@ pub(crate) use deflate::{charge_batch_budget, compress_value, decompress_value};
 // stubs exist purely so client.rs's call sites don't need their own cfg
 // gating (mirrors identify::resolve_tls's shape).
 #[cfg(not(feature = "compression"))]
-pub(crate) fn compress_value(_value: &[u8], _threshold: usize) -> Vec<u8> {
-    unreachable!("compress_value called without the `compression` feature")
+#[derive(Default)]
+pub(crate) struct Compressor;
+
+#[cfg(not(feature = "compression"))]
+impl Compressor {
+    pub(crate) fn compress(&mut self, _value: &[u8], _threshold: usize) -> Vec<u8> {
+        unreachable!("Compressor::compress called without the `compression` feature")
+    }
 }
 
 #[cfg(not(feature = "compression"))]
-pub(crate) fn decompress_value(_value: &[u8]) -> Result<Vec<u8>> {
-    unreachable!("decompress_value called without the `compression` feature")
+#[derive(Default)]
+pub(crate) struct Decompressor;
+
+#[cfg(not(feature = "compression"))]
+impl Decompressor {
+    pub(crate) fn decompress(&mut self, _value: &[u8]) -> Result<Vec<u8>> {
+        unreachable!("Decompressor::decompress called without the `compression` feature")
+    }
 }
 
 #[cfg(not(feature = "compression"))]
@@ -205,6 +234,14 @@ pub(crate) fn charge_batch_budget(
     _decompressed_len: usize,
 ) -> Result<()> {
     unreachable!("charge_batch_budget called without the `compression` feature")
+}
+
+pub(crate) fn compress_value(value: &[u8], threshold: usize) -> Vec<u8> {
+    Compressor::default().compress(value, threshold)
+}
+
+pub(crate) fn decompress_value(value: &[u8]) -> Result<Vec<u8>> {
+    Decompressor::default().decompress(value)
 }
 
 #[cfg(test)]
@@ -334,5 +371,49 @@ mod tests {
         let stored = compress_value(&value, 256);
         assert_eq!(stored[0], 0x01);
         assert!(decompress_value(&stored).is_err());
+    }
+
+    fn compressible_value(seed: usize, len: usize) -> Vec<u8> {
+        (seed..)
+            .flat_map(|i| format!("{{\"user\":{},\"role\":\"admin\"}},", i * 7919).into_bytes())
+            .take(len)
+            .collect()
+    }
+
+    #[test]
+    fn a_value_compresses_to_the_same_bytes_whatever_was_compressed_before() {
+        let value = compressible_value(1, 4096);
+        let expected = compress_value(&value, 256);
+        assert_eq!(expected[0], 0x01);
+
+        let mut compressor = Compressor::default();
+        for previous in [
+            compressible_value(1, 300),
+            compressible_value(2, 100_000),
+            vec![b'x'; 1000],
+            vec![b'x'; 10],
+        ] {
+            compressor.compress(&previous, 256);
+            assert_eq!(
+                compressor.compress(&value, 256),
+                expected,
+                "after a {}-byte value",
+                previous.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_decompresses_after_a_corrupt_or_truncated_one() {
+        let value = compressible_value(1, 100_000);
+        let stored = compress_value(&value, 256);
+        let mut decompressor = Decompressor::default();
+        for broken in [&[0x01, 0xFF, 0xFF, 0xFF, 0xFF], &stored[..stored.len() / 2]] {
+            assert!(matches!(
+                decompressor.decompress(broken),
+                Err(Error::Decompression(_))
+            ));
+            assert_eq!(decompressor.decompress(&stored).unwrap(), value);
+        }
     }
 }
