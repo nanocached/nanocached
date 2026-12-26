@@ -274,6 +274,11 @@ with its language's adapters.
   million entries (200,000 keys: about 8 s and 53 million). Each later
   request now visits those touches once and records only the keys they
   carry; the same case takes milliseconds and records nothing. (#2376)
+- `nanocached-node`: the maps holding the marks of a join's handed-off keys,
+  the digests kept for compare-and-set, and the records of handed-off deletes
+  give their memory back when the last item goes. They kept their peak
+  allocation, outside `--max-memory`: about 43 MB after a join that marked
+  470,000 keys. (#2536)
 - `tests/e2e`: the oracle scripts kept the first `--max-examples` examples of
   any kind, so a frequent accepted kind could fill the list before a rare
   failing one, and a failed check named no key. They now keep the first
