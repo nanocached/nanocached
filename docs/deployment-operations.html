@@ -182,6 +182,13 @@ source may register up to 64 new names at once and one more every
 counted. The source is the peer address, with an IPv6 source counting per
 /64 prefix, so a fleet behind one NAT address or in one IPv6 subnet shares
 the allowance.</p>
+<p>A node joining for the first time, or again after an abandoned join
+(<code>J</code>), is paced the same way with an allowance of its own: 64
+new names at once and one more every 2&nbsp;seconds per source. When more
+than 64 nodes behind one address are started together, those beyond the
+64 get in at one per 2&nbsp;seconds at best. Discovery refuses the others,
+closes the connection and logs <code>WARN rejected join for &hellip;</code>;
+each node asks again every 5&nbsp;seconds, so no restart is needed.</p>
 <p>After a discovery restart the nodes re-register within the startup
 grace (<code>--liveness-timeout</code>, 15&nbsp;seconds by default), which
 admits 64 plus one per 2&nbsp;seconds of grace from one source: 71 nodes
