@@ -271,7 +271,9 @@ nothing, so it counts neither a hit nor a miss.
 `getAll` is one batched read per owning node. The values in one batch
 reply total at most 16 MiB, and a hit past that budget is answered as a
 miss, so `getAll` over many large keys can omit a key that exists —
-`get` it on its own rather than taking it for evicted.
+`get` it on its own rather than taking it for evicted. `putAll` reads the
+existing values the same way to tell an update from a creation, and reads
+again the keys a full reply may have left out.
 
 `getExpiryForAccess()` (used by `AccessedExpiryPolicy`/
 `TouchedExpiryPolicy`) makes `get()` read and refresh the TTL in one wire

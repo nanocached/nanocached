@@ -19,6 +19,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
 import javax.cache.Cache;
 import javax.cache.CacheException;
 import javax.cache.CacheManager;
@@ -200,6 +201,14 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
     }
 
     private static final long NO_EXPIRY = 0L;
+
+    /** See <a href="https://nanocached.org/protocol.html#multi">m / o in the wire protocol</a>. */
+    private static final long MAX_BATCH_REPLY_VALUE_BYTES = 16 * 1024 * 1024;
+
+    private static final long MAX_VALUE_BYTES = 1024 * 1024;
+    private static final int COMPRESSION_MARKER_BYTES = 1;
+
+    private static final byte[] PRESENT_WITHOUT_VALUE = new byte[0];
 
     private final NanocachedCacheManager manager;
     private final String name;
@@ -716,7 +725,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
             n++;
         }
 
-        byte[][] existing = getManyBytesResolvingWrongNode(namespace::getManyBytes, wireKeys, false);
+        byte[][] existing = readExistingValues(wireKeys);
 
         // Resolved TTL → the positions that share it. Insertion order is
         // kept so the groups' writes (and their listener events) follow
@@ -757,6 +766,32 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
                     fireCreated(keys.get(i), values.get(i));
                 }
             }
+        }
+    }
+
+    private byte[][] readExistingValues(byte[][] wireKeys) {
+        boolean keepValues = !listeners.isEmpty();
+        byte[][] existing = new byte[wireKeys.length][];
+        int[] positions = identityPositions(wireKeys.length);
+        byte[][] pending = wireKeys;
+        while (true) {
+            byte[][] read = getManyBytesResolvingWrongNode(namespace::getManyBytes, pending, false);
+            long maxWireBytes = 0;
+            for (int i = 0; i < read.length; i++) {
+                if (read[i] != null) {
+                    existing[positions[i]] = keepValues ? read[i] : PRESENT_WITHOUT_VALUE;
+                    maxWireBytes += read[i].length + COMPRESSION_MARKER_BYTES;
+                }
+            }
+            boolean replyMayHaveOmittedHits = maxWireBytes > MAX_BATCH_REPLY_VALUE_BYTES - MAX_VALUE_BYTES;
+            int[] missing =
+                    IntStream.range(0, read.length).filter(i -> read[i] == null).toArray();
+            if (missing.length == 0 || !replyMayHaveOmittedHits) {
+                return existing;
+            }
+            Remainder remainder = Remainder.of(positions, pending, missing);
+            positions = remainder.positions;
+            pending = remainder.pending;
         }
     }
 
