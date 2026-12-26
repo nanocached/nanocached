@@ -146,7 +146,8 @@ connection survive the request cycle.
   shared one, so closing it never disturbs other threads.
 - `backend.shutdown()` always tears down (loop thread stopped, client
   closed) for every instance sharing it; each reconnects lazily on its
-  next operation. Shared loops are also closed at interpreter exit.
+  next operation. An operation another thread is running at that moment
+  fails with a `ConnectionError` or the SDK's `AlreadyClosedError`. Shared loops are also closed at interpreter exit.
 
 ### Preforking servers (Gunicorn `preload_app`, uWSGI)
 

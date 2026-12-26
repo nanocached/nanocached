@@ -16,6 +16,7 @@ from typing import cast
 from support import PREFIX_NODE, ROUNDTRIP_NODE
 
 from django.core.cache import caches
+from nanocached import ConnectFailedError
 
 from nanocached_django import NanocachedCache
 
@@ -261,6 +262,60 @@ class RoundTripTests(unittest.TestCase):
             "delete_many should fan its deletes out concurrently, not run them one at a time",
         )
         self.assertEqual(self.cache.get_many(keys), {})
+
+    def test_delete_many_runs_at_most_400_deletes_at_a_time_and_sends_all_despite_a_failure(
+        self,
+    ) -> None:
+        """Issue #2526."""
+        keys = [f"dm-bound-{i}" for i in range(801)]
+        self.cache.set_many(dict.fromkeys(keys, "v"))
+        handle = self.cache._namespace_handle
+        original_delete = handle.delete
+        failing_key = self.cache.make_key(keys[0], version=self.cache.version)
+        in_flight = 0
+        peak = 0
+
+        async def counting_delete(cache_key):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            try:
+                await asyncio.sleep(0)
+                if cache_key == failing_key:
+                    raise RuntimeError("simulated delete failure")
+                return await original_delete(cache_key)
+            finally:
+                in_flight -= 1
+
+        handle.delete = counting_delete
+        try:
+            with self.assertRaises(RuntimeError):
+                self.cache.delete_many(keys)
+        finally:
+            handle.delete = original_delete
+
+        self.assertEqual(peak, 400)
+        self.assertEqual(self.cache.get_many(keys), {keys[0]: "v"})
+
+    def test_delete_many_stops_once_a_whole_chunk_fails_to_connect(self) -> None:
+        """Issue #2526."""
+        self.cache.set("connects", "v")
+        handle = self.cache._namespace_handle
+        original_delete = handle.delete
+        attempted = []
+
+        async def unreachable_delete(cache_key):
+            attempted.append(cache_key)
+            raise ConnectFailedError("simulated dead node")
+
+        handle.delete = unreachable_delete
+        try:
+            with self.assertRaises(ConnectFailedError):
+                self.cache.delete_many([f"dm-dead-{i}" for i in range(801)])
+        finally:
+            handle.delete = original_delete
+
+        self.assertEqual(len(attempted), 400)
 
     def test_get_many_skips_a_corrupt_entry_instead_of_failing_the_batch(self) -> None:
         # Regression for issue #332: _decode_value's pickle.loads raising on

@@ -11,13 +11,14 @@ from reclaiming the connections, until the node connection limit was hit.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import unittest
 from unittest import mock
 
 import support  # noqa: F401 - configures settings.CACHES / django.setup()
 
-from nanocached import NanocachedClient
+from nanocached import ConnectFailedError, NanocachedClient
 
 from mock_node import MockNode
 from nanocached_django import NanocachedCache
@@ -74,6 +75,62 @@ class SharedBridgeTests(unittest.TestCase):
         self.assertEqual(len(connect_calls), 1)
         self.assertEqual(len(self._new_loop_threads()), 1)
         self.assertEqual(self.node.connection_count, 1)
+
+    def test_threads_waiting_on_one_connect_share_its_failure_and_the_next_call_retries(
+        self,
+    ) -> None:
+        """Issue #2526."""
+        real_connect = NanocachedClient.connect
+        connect_calls = []
+
+        async def first_connect_fails(*args, **kwargs):
+            connect_calls.append(args)
+            if len(connect_calls) == 1:
+                await asyncio.sleep(0.5)
+                raise ConnectFailedError("simulated connect timeout")
+            return await real_connect(*args, **kwargs)
+
+        backend = self._new_backend()
+        self.addCleanup(backend.shutdown)
+        errors = []
+
+        def worker() -> None:
+            try:
+                backend.get("k")
+            except Exception as error:
+                errors.append(error)
+
+        with mock.patch.object(NanocachedClient, "connect", first_connect_fails):
+            threads = [threading.Thread(target=worker, daemon=True) for _ in range(6)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertEqual([type(error) for error in errors], [ConnectFailedError] * 6)
+            self.assertEqual(len(connect_calls), 1)
+
+            backend.set("k", "v")
+            self.assertEqual(backend.get("k"), "v")
+            self.assertEqual(len(connect_calls), 2)
+
+    def test_a_connect_interrupted_just_as_it_completes_is_retried_by_the_next_call(self) -> None:
+        """Issue #2526."""
+        real_submit = asyncio.run_coroutine_threadsafe
+
+        def interrupted_submit(coro, loop):
+            real_submit(coro, loop).result(timeout=5)
+            raise KeyboardInterrupt
+
+        backend = self._new_backend()
+        self.addCleanup(backend.shutdown)
+        with (
+            mock.patch.object(asyncio, "run_coroutine_threadsafe", interrupted_submit),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            backend.get("k")
+
+        backend.set("k", "v")
+        self.assertEqual(backend.get("k"), "v")
 
     def test_instances_in_fresh_async_contexts_share_one_loop_and_client(self) -> None:
         # CacheHandler's Local is per asgiref context, so each ASGI request

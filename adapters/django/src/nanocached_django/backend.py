@@ -118,6 +118,8 @@ _KNOWN_OPTION_KEYS: frozenset[str] = frozenset(
 # keeps shutting the backend down between every attempt.
 _RUN_RECONNECT_ATTEMPTS = 3
 
+_MAX_CONCURRENT_DELETES = 400
+
 
 # get_backend_timeout()'s sentinel for "don't cache this": Django's
 # timeout=0 (or a negative timeout) means "expire immediately", but
@@ -195,12 +197,13 @@ def _decode_value(raw: bytes) -> object:
 
 
 async def _delete_all(handle: Namespace, cache_keys: list[str]) -> None:
-    """``delete_many``'s fan-out (issue #233): every key's ``delete()``
-    dispatched concurrently on ``handle``'s own event loop, in the one
-    coroutine ``_run`` awaits — a plain generator expression passed
-    straight to ``asyncio.gather`` isn't itself a coroutine (``_run``'s
-    ``make_coro`` must return one, for ``run_coroutine_threadsafe``), so
-    this exists to be that coroutine.
+    """``delete_many``'s fan-out (issue #233): the keys' ``delete()``
+    calls dispatched concurrently on ``handle``'s own event loop, at most
+    ``_MAX_CONCURRENT_DELETES`` at a time, in the one coroutine ``_run``
+    awaits. The loop is shared by every thread's cache calls, so one task
+    per key of a large batch would hold all of them up (issue #2526).
+    When every delete of a chunk fails with a connection error, the rest
+    are not sent: each further chunk could wait out another timeout.
 
     Issue #332: ``return_exceptions=True`` so one leg raising doesn't stop
     ``gather`` from waiting on the rest — plain ``gather`` re-raises the
@@ -214,12 +217,18 @@ async def _delete_all(handle: Namespace, cache_keys: list[str]) -> None:
     partial failure isn't collected per-key (``BaseCache.delete_many`` has
     no per-key return value to collect it into, unlike ``set_many``), it
     raises — just only after every leg has actually finished."""
-    results = await asyncio.gather(
-        *(handle.delete(cache_key) for cache_key in cache_keys), return_exceptions=True
-    )
-    for result in results:
-        if isinstance(result, BaseException):
-            raise result
+    first_failure: BaseException | None = None
+    for start in range(0, len(cache_keys), _MAX_CONCURRENT_DELETES):
+        chunk = cache_keys[start : start + _MAX_CONCURRENT_DELETES]
+        results = await asyncio.gather(
+            *(handle.delete(cache_key) for cache_key in chunk), return_exceptions=True
+        )
+        if first_failure is None:
+            first_failure = next((r for r in results if isinstance(r, BaseException)), None)
+        if all(isinstance(result, ConnectionError) for result in results):
+            break
+    if first_failure is not None:
+        raise first_failure
 
 
 async def _get_many_bytes_resolved(
@@ -383,10 +392,41 @@ class _Bridge:
         # same bridge — the loop and client themselves are otherwise only
         # ever touched from the loop's single background thread.
         self.lock = threading.Lock()
+        self.unfinished: set[concurrent.futures.Future[Any]] = set()
+        self.start_attempt: concurrent.futures.Future[None] | None = None
+        self.start_attempt_lock = threading.Lock()
 
     def ensure_started(self) -> None:
-        if self.loop is not None and self.pid == os.getpid():
+        """Returns once the bridge is connected, or raises the connect
+        failure. Callers that arrive while another thread is connecting
+        wait for that attempt and share its outcome; the first caller
+        after a failure tries again (issue #2526)."""
+        if self.client is not None and self.pid == os.getpid():
             return
+        own_attempt: concurrent.futures.Future[None] = concurrent.futures.Future()
+        failure: Exception | None = None
+        try:
+            with self.start_attempt_lock:
+                running_attempt = self.start_attempt
+                if running_attempt is None:
+                    self.start_attempt = own_attempt
+            if running_attempt is None:
+                self.start()
+            else:
+                running_attempt.result()
+        except Exception as error:
+            failure = error
+            raise
+        finally:
+            with self.start_attempt_lock:
+                if self.start_attempt is own_attempt:
+                    self.start_attempt = None
+            if failure is None:
+                own_attempt.set_result(None)
+            else:
+                own_attempt.set_exception(failure)
+
+    def start(self) -> None:
         with self.lock:
             if self.loop is not None:
                 if self.pid == os.getpid():
@@ -427,6 +467,7 @@ class _Bridge:
             self.loop = loop
             self.thread = thread
             self.pid = os.getpid()
+            self.unfinished = set()
             try:
                 asyncio.run_coroutine_threadsafe(self.connect(), loop).result()
             except BaseException:
@@ -437,6 +478,8 @@ class _Bridge:
                 loop.close()
                 self.loop = None
                 self.thread = None
+                self.client = None
+                self.handles = {}
                 raise
 
     async def connect(self) -> None:
@@ -486,9 +529,17 @@ class _Bridge:
             handle = self.handles.get(namespace)
             if handle is None:
                 handle = self.handles[namespace] = client.namespace(namespace)
-            return asyncio.run_coroutine_threadsafe(make_coro(handle), loop)
+            future = asyncio.run_coroutine_threadsafe(make_coro(handle), loop)
+            self.unfinished.add(future)
+            future.add_done_callback(self.unfinished.discard)
+            return future
 
     def shutdown(self) -> None:
+        """Closes the client, waits for every submitted operation to
+        finish, then stops the loop. The wait is short: on a closed client
+        an operation fails as soon as it resumes, and stopping the loop
+        before it does (while it sleeps between retries, say) would leave
+        its caller blocked forever (issue #2526)."""
         with self.lock:
             if self.loop is not None and self.pid != os.getpid():
                 # issue #1482: a fork() child that inherited a started
@@ -507,6 +558,7 @@ class _Bridge:
                 self.handles = {}
                 return
             loop, thread, client = self.loop, self.thread, self.client
+            unfinished = self.unfinished
             self.loop = None
             self.thread = None
             self.client = None
@@ -517,6 +569,7 @@ class _Bridge:
             if client is not None:
                 asyncio.run_coroutine_threadsafe(client.close(), loop).result()
         finally:
+            concurrent.futures.wait(unfinished)
             loop.call_soon_threadsafe(loop.stop)
             assert thread is not None  # set and cleared together with loop
             thread.join()
@@ -581,10 +634,10 @@ _fork_hook_registered = False
 def _reset_lifecycle_locks_in_child() -> None:
     global _bridges_lock
     _bridges_lock = threading.Lock()
-    for bridge in list(_bridges.values()):
+    for bridge in [*_bridges.values(), *_private_bridges]:
         bridge.lock = threading.Lock()
-    for bridge in list(_private_bridges):
-        bridge.lock = threading.Lock()
+        bridge.start_attempt_lock = threading.Lock()
+        bridge.start_attempt = None
 
 
 def _shutdown_bridges_at_exit() -> None:

@@ -11,6 +11,12 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `shutdown()` (or `close()` with `OPTIONS["CLOSE_ON_REQUEST"]`) could block other threads forever: it stopped the loop without waiting for the operations still running on it, so one that was sleeping before a retry (the node had answered with a retryable error) was never resumed. `shutdown()` now waits for the operations in flight, which fail with a `ConnectionError` or the SDK's `AlreadyClosedError` as soon as they resume on the closed client. (#2526)
+- When the first connect failed, every thread waiting for it ran its own connect attempt, one after another: with a server that accepts connections and does not answer, six threads failed after 5, 10, 15, 20, 25 and 30 seconds. The threads that wait for a connect now share it, and its failure; the next operation after a failure connects again. (#2526)
+- `delete_many()` (and `set_many()` with a zero or negative timeout) started one task per key on the loop every thread shares, so a large batch held up all other cache operations of the process and took memory in proportion to its size. It now runs at most 400 deletes at a time; a failed delete still does not stop the rest, unless all 400 fail with a connection error: the remaining keys are then not sent, so that a dead node costs one timeout and not one per 400 keys. (#2526)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
