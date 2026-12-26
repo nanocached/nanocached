@@ -555,13 +555,25 @@ const MIN_MAX_IN_FLIGHT_BYTES: usize = MAX_REQUEST_SIZE;
 /// value is not a reason to crash at startup.
 const MAX_SEMAPHORE_PERMITS: usize = tokio::sync::Semaphore::MAX_PERMITS;
 
-/// What one key of an `m`/`o` frame costs the proxy beyond its wire
-/// bytes while the frame is in flight: the key handle, its slot in the
-/// per-owner grouping, the position map and its entry in the reassembled
-/// reply. Measured at about 77 bytes per key while a frame waits and
-/// about 140 once the reply has landed (a 1 MiB frame of 349,500
-/// one-byte keys cost 27 MB waiting, 50 MB answered); rounded up.
+/// What one key of an `m`/`o`/`y` frame costs the proxy beyond its wire
+/// bytes while the frame is in flight, whatever the replication factor: the
+/// key handle, the position map and its entry in the reassembled reply. An
+/// `m` frame peaked at 130 to 166 bytes per key (allocated bytes, frames of
+/// 131,073 to 349,000 one-byte keys, replication 1 to 5); up to
+/// `MULTI_REPLY_HEADER_BYTES_PER_KEY` of that is charged on its own.
 const MULTI_KEY_OVERHEAD_BYTES: usize = 160;
+
+/// What one key of an `o` frame costs on top of `MULTI_KEY_OVERHEAD_BYTES`
+/// for each owner it is written to: its slot in that owner's group and in
+/// the follow-up's record of what was sent. With it a key is charged 192,
+/// 224, 256 and 320 bytes at replication 1, 2, 3 and 5; the same runs peaked
+/// at 179, 210, 245 and 315.
+const MULTI_SET_LEG_OVERHEAD_BYTES: usize = 32;
+
+/// `MULTI_SET_LEG_OVERHEAD_BYTES` for a `y` frame, whose owners' replies
+/// hold a full entry per key: charged 240, 320, 400 and 560 bytes, peaked at
+/// 177, 268, 377 and 520.
+const MULTI_TOUCH_LEG_OVERHEAD_BYTES: usize = 80;
 
 /// A client connection's read buffer grows to fit whatever request it
 /// is mid-receiving, up to `MAX_REQUEST_SIZE`, and `BytesMut` never
@@ -3884,15 +3896,15 @@ async fn read_reply<S: AsyncRead + Unpin>(
             return Err(invalid("Y roster length does not match its own count"));
         }
 
-        let entries = roster
-            .iter()
-            .map(|token| match *token {
-                "S" => Ok(ProxyMultiEntry::Value(Bytes::new())),
-                "N" => Ok(ProxyMultiEntry::Miss),
-                "W" => Ok(ProxyMultiEntry::WrongNode),
-                _ => Err(invalid("malformed Y roster token")),
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let mut entries = Vec::with_capacity(count);
+        for token in roster {
+            entries.push(match *token {
+                "S" => ProxyMultiEntry::Value(Bytes::new()),
+                "N" => ProxyMultiEntry::Miss,
+                "W" => ProxyMultiEntry::WrongNode,
+                _ => return Err(invalid("malformed Y roster token")),
+            });
+        }
 
         let reply = NodeReply::MultiTouch(entries);
         if !matches!(expect, Expect::MultiTouch) {
@@ -4086,6 +4098,13 @@ fn push_leg(legs: &mut Vec<(usize, bool)>, position: usize, is_primary: bool) {
         return;
     }
     legs.push((position, is_primary));
+}
+
+/// `push_leg` for a group that lists positions alone.
+fn push_position(positions: &mut Vec<usize>, position: usize) {
+    if positions.last() != Some(&position) {
+        positions.push(position);
+    }
 }
 
 /// One address's share of an `o` batch: the address and its legs.
@@ -5966,40 +5985,51 @@ fn log_refused_replica_legs(what: &str, addr: Option<&str>, status: &str, legs: 
     ));
 }
 
+/// Node addresses numbered in first-use order, so what a batch records per
+/// key names a node in four bytes instead of a copy of its address.
+#[derive(Default)]
+struct AddrIds(HashMap<String, u32>);
+
+impl AddrIds {
+    fn id(&mut self, addr: &str) -> u32 {
+        if let Some(&id) = self.0.get(addr) {
+            return id;
+        }
+        let id = self.0.len() as u32;
+        self.0.insert(addr.to_string(), id);
+        id
+    }
+
+    fn get(&self, addr: &str) -> Option<u32> {
+        self.0.get(addr).copied()
+    }
+}
+
 /// Issue #2308: what a batched write's follow-up to its refused replica
-/// legs needs. `sent` holds, per position, every owner address the request
-/// has sent the key to; `refused` the positions a replica answered `W` for.
-/// Once the passes are over, `follow_up_refused_batch` sends each refused
-/// key to the owners a refreshed ring adds, claiming them in `sent`.
+/// legs needs. `sent` holds a `(position, address)` pair for every owner
+/// address the request has sent a key to; `refused` the positions a replica
+/// answered `W` for. Once the passes are over, `follow_up_refused_batch`
+/// sends each refused key to the owners a refreshed ring adds.
+#[derive(Default)]
 struct BatchFollowUp {
-    sent: Vec<Vec<String>>,
+    addrs: AddrIds,
+    sent: Vec<(u32, u32)>,
     refused: std::collections::BTreeSet<usize>,
 }
 
 impl BatchFollowUp {
-    fn new(positions: usize) -> Self {
-        Self {
-            sent: vec![Vec::new(); positions],
-            refused: std::collections::BTreeSet::new(),
-        }
-    }
-
-    /// Records that `addr` was sent the key at `position`; `false` if it
-    /// already had been.
-    fn claim(&mut self, position: usize, addr: &str) -> bool {
-        let sent = &mut self.sent[position];
-        if sent.iter().any(|seen| seen == addr) {
-            return false;
-        }
-        sent.push(addr.to_string());
-        true
+    /// Records that `addr` was sent the keys at `positions`; returns the
+    /// address's id.
+    fn sent_to(&mut self, addr: &str, positions: impl Iterator<Item = usize>) -> u32 {
+        let id = self.addrs.id(addr);
+        self.sent
+            .extend(positions.map(|position| (position as u32, id)));
+        id
     }
 
     /// Records that `addr` was sent the keys of `legs`.
-    fn sent_group(&mut self, addr: &str, legs: &[(usize, bool)]) {
-        for &(position, _) in legs {
-            self.claim(position, addr);
-        }
+    fn sent_group(&mut self, addr: &str, legs: &[(usize, bool)]) -> u32 {
+        self.sent_to(addr, legs.iter().map(|&(position, _)| position))
     }
 }
 
@@ -6016,20 +6046,23 @@ impl BatchFollowUp {
 async fn follow_up_refused_batch(
     context: &ProxyContext,
     (namespace, keys): (&[u8], &[Bytes]),
-    follow_up: &mut BatchFollowUp,
+    follow_up: BatchFollowUp,
     (frame, expect, what): (impl Fn(&[usize]) -> Bytes, Expect, &str),
     gate: Option<&FollowUpGate>,
 ) {
-    if follow_up.refused.is_empty() {
+    let BatchFollowUp {
+        addrs,
+        mut sent,
+        mut refused,
+    } = follow_up;
+    if refused.is_empty() {
         return;
     }
     let _turn = match gate {
         Some(gate) => {
             let (signal, superseded) = gate.begin();
-            follow_up
-                .refused
-                .retain(|&position| !superseded.covers(&keys[position]));
-            if follow_up.refused.is_empty() {
+            refused.retain(|&position| !superseded.covers(&keys[position]));
+            if refused.is_empty() {
                 return;
             }
             Some(signal)
@@ -6043,12 +6076,15 @@ async fn follow_up_refused_batch(
     let mut added: AddrGroups<Vec<usize>> = AddrGroups::new(&ring);
     let namespace_hash = NamespaceHash::of(namespace);
     let mut top = Vec::new();
-    let refused: Vec<usize> = follow_up.refused.iter().copied().collect();
+    sent.sort_unstable();
     for position in refused {
         ring.rank_owners(namespace_hash, &keys[position], ring.replication, &mut top);
         for &(_, owner) in &top {
-            if follow_up.claim(position, &ring.nodes[owner].1) {
-                added.group_for(owner).push(position);
+            let already_sent = addrs
+                .get(&ring.nodes[owner].1)
+                .is_some_and(|id| sent.binary_search(&(position as u32, id)).is_ok());
+            if !already_sent {
+                push_position(added.group_for(owner), position);
             }
         }
     }
@@ -6149,7 +6185,7 @@ async fn finish_multi_set(
     // Issue #1162: the replica legs are tallied and logged once per
     // request, not once per key.
     let mut replica_legs = ReplicaLegTally::default();
-    let mut follow_up = BatchFollowUp::new(keys.len());
+    let mut follow_up = BatchFollowUp::default();
     for ((addr, legs), reply) in groups.into_iter().zip(pending) {
         follow_up.sent_group(&addr, &legs);
         match reply.await {
@@ -6203,7 +6239,7 @@ async fn finish_multi_set(
     follow_up_refused_batch(
         context,
         (namespace, keys),
-        &mut follow_up,
+        follow_up,
         (
             |positions: &[usize]| {
                 let group_keys: Vec<Bytes> = positions.iter().map(|&p| keys[p].clone()).collect();
@@ -6425,7 +6461,7 @@ fn settle_multi_touch_group(
     expiring: bool,
 ) -> bool {
     let legs = &group.legs;
-    follow_up.sent_group(&group.addr, legs);
+    let addr = follow_up.sent_group(&group.addr, legs);
     let may_have_applied = expiring
         && match &reply {
             Err(error) => !request_not_sent(error),
@@ -6437,7 +6473,7 @@ fn settle_multi_touch_group(
     if may_have_applied && legs.iter().any(|&(_, is_primary)| is_primary) {
         for &(position, is_primary) in legs {
             if is_primary {
-                settled_by[position] = Some(SettledOn::Reached(group.addr.clone()));
+                settled_by[position] = Some(SettledOn::Reached(addr));
             }
         }
         return true;
@@ -6456,7 +6492,7 @@ fn settle_multi_touch_group(
                     retry_positions.push(position);
                 } else {
                     entries[position] = Some(result);
-                    settled_by[position] = Some(SettledOn::Reached(group.addr.clone()));
+                    settled_by[position] = Some(SettledOn::Reached(addr));
                 }
             }
         }
@@ -6469,7 +6505,7 @@ fn settle_multi_touch_group(
                 if is_primary {
                     retry_positions.push(position);
                     if not_sent {
-                        settled_by[position] = Some(SettledOn::NotSent(group.addr.clone()));
+                        settled_by[position] = Some(SettledOn::NotSent(addr));
                     }
                 } else {
                     replicas += 1;
@@ -6482,14 +6518,14 @@ fn settle_multi_touch_group(
 }
 
 /// How an expiring batch's primary leg settled a key, and on which node
-/// (see `settle_multi_touch_group`).
-#[derive(Clone)]
+/// (see `settle_multi_touch_group`), by its id in the batch's `AddrIds`.
+#[derive(Clone, Copy)]
 enum SettledOn {
     /// The node answered the key, or the frame may have reached it and
     /// expired the key there.
-    Reached(String),
+    Reached(u32),
     /// The frame provably never left for the node: nothing was expired.
-    NotSent(String),
+    NotSent(u32),
 }
 
 /// Issue #871: awaits every sub-reply of a `y` batch and splices the
@@ -6517,7 +6553,7 @@ async fn finish_multi_touch(
     let expiring = batch.ttl == Some(0);
     let mut unknown = false;
     let mut replica_legs = ReplicaLegTally::default();
-    let mut follow_up = BatchFollowUp::new(batch.keys.len());
+    let mut follow_up = BatchFollowUp::default();
     let gate = follow_up_gate(signal.as_ref());
     for (group, reply) in groups.into_iter().zip(pending) {
         unknown |= settle_multi_touch_group(
@@ -6555,7 +6591,7 @@ async fn finish_multi_touch(
         // (issue #2074), so the client's resend still finds their copies.
         // Only once the whole frame is `E`, which promises no safe resend,
         // do they get theirs too.
-        let settled_by: Vec<Option<String>> = settled_by
+        let settled_by: Vec<Option<u32>> = settled_by
             .into_iter()
             .map(|settled| match settled {
                 Some(SettledOn::Reached(addr)) => Some(addr),
@@ -6571,7 +6607,7 @@ async fn finish_multi_touch(
     follow_up_refused_batch(
         context,
         (batch.namespace, batch.keys),
-        &mut follow_up,
+        follow_up,
         (
             |positions: &[usize]| {
                 let group_keys: Vec<Bytes> =
@@ -6609,15 +6645,17 @@ async fn finish_multi_touch(
 fn plan_expire_on_other_owners(
     ring: &RingView,
     batch: &MultiTouchBatch<'_>,
-    settled_by: &[Option<String>],
+    settled_by: &[Option<u32>],
+    addrs: &AddrIds,
 ) -> Vec<(String, Vec<usize>)> {
     let mut others: AddrGroups<Vec<usize>> = AddrGroups::new(ring);
     let namespace_hash = NamespaceHash::of(batch.namespace);
     let mut top = Vec::new();
+    let owner_ids: Vec<Option<u32>> = ring.nodes.iter().map(|(_, addr)| addrs.get(addr)).collect();
     for (position, settled) in settled_by.iter().enumerate() {
-        let Some(answered) = settled.as_deref() else {
+        if settled.is_none() {
             continue;
-        };
+        }
         ring.rank_owners(
             namespace_hash,
             &batch.keys[position],
@@ -6625,13 +6663,8 @@ fn plan_expire_on_other_owners(
             &mut top,
         );
         for &(_, owner) in &top {
-            if ring.nodes[owner].1 != answered {
-                // A key's owners are filed together, so a repeat is the
-                // group's last position.
-                let positions = others.group_for(owner);
-                if positions.last() != Some(&position) {
-                    positions.push(position);
-                }
+            if owner_ids[owner] != *settled {
+                push_position(others.group_for(owner), position);
             }
         }
     }
@@ -6658,14 +6691,14 @@ fn plan_expire_on_other_owners(
 async fn expire_batch_on_other_owners(
     context: &ProxyContext,
     batch: &MultiTouchBatch<'_>,
-    settled_by: &[Option<String>],
+    settled_by: &[Option<u32>],
     signal: Option<OrderSignal>,
     follow_up: &mut BatchFollowUp,
 ) {
     let Some(ring) = current_ring(context) else {
         return;
     };
-    let others = plan_expire_on_other_owners(&ring, batch, settled_by);
+    let others = plan_expire_on_other_owners(&ring, batch, settled_by, &follow_up.addrs);
     if others.is_empty() {
         return;
     }
@@ -6676,9 +6709,7 @@ async fn expire_batch_on_other_owners(
                 .iter()
                 .map(|&position| batch.keys[position].clone())
                 .collect();
-            for &position in positions {
-                follow_up.claim(position, addr);
-            }
+            follow_up.sent_to(addr, positions.iter().copied());
             (
                 addr.clone(),
                 frame_multi_touch(batch.namespace, &keys, Some(0), false),
@@ -8187,8 +8218,9 @@ struct ClientBudgets {
 ///   can spread over (an upper bound, so the keys need not be hashed a
 ///   second time before dispatch hashes them);
 /// - a write is re-framed once per owner leg on top of its pinned slice;
-/// - an `m`/`o` key costs `MULTI_KEY_OVERHEAD_BYTES` of bookkeeping
-///   beyond its bytes, and a key of a read that is answered with an `M`
+/// - an `m`/`o`/`y` key costs `MULTI_KEY_OVERHEAD_BYTES` of bookkeeping
+///   beyond its bytes, an `o` or `y` one `MULTI_SET_LEG_OVERHEAD_BYTES` or
+///   `MULTI_TOUCH_LEG_OVERHEAD_BYTES` more per owner, and a key of a read that is answered with an `M`
 ///   `MULTI_REPLY_HEADER_BYTES_PER_KEY` more for its header line.
 fn request_cost(
     request: &Request,
@@ -8246,7 +8278,8 @@ fn multi_request_cost(
     replication: usize,
     primaries: usize,
 ) -> usize {
-    let legs = replication.max(1) + 1;
+    let owners = replication.max(1);
+    let legs = owners + 1;
     // What a batched read can be answered with: one value per key, and at
     // most one `MAX_MULTI_REPLY_VALUE_BYTES` reply per primary it reaches
     // (each node caps its own group's reply; nothing caps the replies of
@@ -8257,16 +8290,22 @@ fn multi_request_cost(
         .saturating_mul(MAX_REQUEST_SIZE)
         .min(primaries.saturating_mul(MAX_MULTI_REPLY_VALUE_BYTES))
         .saturating_add(keys.saturating_mul(MULTI_REPLY_HEADER_BYTES_PER_KEY));
-    let overhead = keys.saturating_mul(MULTI_KEY_OVERHEAD_BYTES);
+    let overhead = |per_leg: usize| {
+        keys.saturating_mul(MULTI_KEY_OVERHEAD_BYTES.saturating_add(owners.saturating_mul(per_leg)))
+    };
     match kind {
         MultiKind::Get => frame_bytes
-            .saturating_add(overhead)
+            .saturating_add(overhead(0))
             .saturating_add(batch_reply),
-        MultiKind::Set => frame_bytes.saturating_mul(legs).saturating_add(overhead),
+        MultiKind::Set => frame_bytes
+            .saturating_mul(legs)
+            .saturating_add(overhead(MULTI_SET_LEG_OVERHEAD_BYTES)),
         // Re-framed once per owner leg like a write; with `G` also answered
         // with up to what an `m` is.
         MultiKind::Touch { get } => {
-            let framed = frame_bytes.saturating_mul(legs).saturating_add(overhead);
+            let framed = frame_bytes
+                .saturating_mul(legs)
+                .saturating_add(overhead(MULTI_TOUCH_LEG_OVERHEAD_BYTES));
             if get {
                 framed.saturating_add(batch_reply)
             } else {
@@ -11240,10 +11279,25 @@ mod tests {
             values: vec![Bytes::from_static(b"v"); 4],
             ttl: None,
         };
-        assert_eq!(
-            request_cost(&multi_set, 100, 2, 3),
-            300 + 4 * MULTI_KEY_OVERHEAD_BYTES
-        );
+        // A batched write's bookkeeping grows with the owners it goes to.
+        let multi_touch = Request::MultiTouch {
+            namespace: Bytes::new(),
+            keys: keys(4),
+            ttl: Some(1),
+            get: false,
+        };
+        for owners in [1, 2, 3] {
+            assert_eq!(
+                request_cost(&multi_set, 100, owners, 3),
+                100 * (owners + 1)
+                    + 4 * (MULTI_KEY_OVERHEAD_BYTES + owners * MULTI_SET_LEG_OVERHEAD_BYTES)
+            );
+            assert_eq!(
+                request_cost(&multi_touch, 100, owners, 3),
+                100 * (owners + 1)
+                    + 4 * (MULTI_KEY_OVERHEAD_BYTES + owners * MULTI_TOUCH_LEG_OVERHEAD_BYTES)
+            );
+        }
     }
 
     fn ring_of(nodes: usize) -> RingView {
@@ -11306,7 +11360,7 @@ mod tests {
         assert_eq!(
             request_cost(&touch(100), 100, 2, primaries),
             100 * 3
-                + 100 * MULTI_KEY_OVERHEAD_BYTES
+                + 100 * (MULTI_KEY_OVERHEAD_BYTES + 2 * MULTI_TOUCH_LEG_OVERHEAD_BYTES)
                 + primaries * MAX_MULTI_REPLY_VALUE_BYTES
                 + 100 * MULTI_REPLY_HEADER_BYTES_PER_KEY
         );
@@ -15979,9 +16033,10 @@ mod tests {
             ttl: Some(0),
             get: false,
         };
-        let settled_by = vec![Some("addr-1".to_string()); keys.len()];
+        let mut addrs = AddrIds::default();
+        let settled_by = vec![Some(addrs.id("addr-1")); keys.len()];
 
-        let plan = plan_expire_on_other_owners(&ring, &batch, &settled_by);
+        let plan = plan_expire_on_other_owners(&ring, &batch, &settled_by, &addrs);
         assert_eq!(plan.len(), 1, "only the address that did not answer");
         let (addr, positions) = &plan[0];
         assert_eq!(addr, "addr-2");
@@ -16640,6 +16695,61 @@ mod tests {
                 );
             }
             assert_eq!(node.multi_set_sizes(), vec![20], "one frame");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_batch_follow_up_sends_a_key_once_to_an_address_two_added_names_share() {
+        let cluster = FollowUpCluster::start_with(3, 3).await;
+        cluster
+            .replica
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+        let added = cluster.swap_in_added().await;
+        cluster
+            .discovery
+            .roster
+            .lock()
+            .unwrap()
+            .push(("node-added-2".to_string(), added.addr.clone()));
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+
+        stream
+            .write_all(&follow_up_set_request(&cluster.keys))
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "O 3 S S S");
+        assert_eq!(added.multi_set_sizes(), vec![3], "each key once");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refused_expiring_batched_touch_is_not_sent_again_when_the_ring_is_unchanged() {
+        let cluster = FollowUpCluster::start(3).await;
+        let (mut stream, mut buf) = connect_and_auth(&cluster.proxy).await;
+        stream
+            .write_all(&follow_up_set_request(&cluster.keys))
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "O 3 S S S");
+        cluster
+            .replica
+            .wrong_frame_once
+            .store(true, Ordering::SeqCst);
+
+        stream
+            .write_all(&follow_up_touch_request(&cluster.keys, 0))
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "Y 3 S S S");
+        // The mock refuses one frame only: a second one would have expired
+        // the copies.
+        for key in &cluster.keys {
+            assert_eq!(cluster.primary.entry(b"", key.as_bytes()), None);
+            assert_eq!(
+                cluster.replica.entry(b"", key.as_bytes()),
+                Some(b"v".to_vec()),
+                "{key} was sent to the replica again"
+            );
         }
     }
 
