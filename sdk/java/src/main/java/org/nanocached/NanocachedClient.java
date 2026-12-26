@@ -3042,7 +3042,8 @@ public final class NanocachedClient implements AutoCloseable {
         WriteOp<Boolean> op = (connection, admit) -> connection.touch(ownedNamespace, ownedKey, wireTtl, admit);
         return tracked(beginTouch(namespace, wireTtl, key), call -> {
             try {
-                return withTouchRetry(expiring, () -> write(call, namespace, key, op, null, null, !expiring, expiring));
+                return withWrongNodeRetry(
+                        () -> write(call, namespace, key, op, null, null, !expiring, expiring), !expiring);
             } catch (NanocachedException.ServerRejected rejected) {
                 throw new NanocachedException.ServerTooOld(rejected);
             } catch (NanocachedException.ConnectionLost primaryFailure) {
@@ -3105,8 +3106,7 @@ public final class NanocachedClient implements AutoCloseable {
         boolean expiring = expiresAtOnce(wireTtl);
         byte[] raw = tracked(beginTouch(namespace, wireTtl, key), call -> {
             try {
-                return withTouchRetry(
-                        expiring,
+                return withWrongNodeRetry(
                         () -> write(
                                 call,
                                 namespace,
@@ -3118,7 +3118,8 @@ public final class NanocachedClient implements AutoCloseable {
                                 // the wire for nothing.
                                 (connection, admit) -> connection.touch(ownedNamespace, ownedKey, wireTtl, admit),
                                 !expiring,
-                                expiring));
+                                expiring),
+                        !expiring);
             } catch (NanocachedException.ServerRejected rejected) {
                 throw new NanocachedException.ServerTooOld(rejected);
             } catch (NanocachedException.ConnectionLost primaryFailure) {
@@ -5632,30 +5633,6 @@ public final class NanocachedClient implements AutoCloseable {
             // Without retryConnectionFailure only a request that provably
             // never reached the wire (notSent) may be resent.
             if (ring == null || (!retryConnectionFailure && !error.notSent())) throw error;
-            maybeRefresh(true);
-            return operation.get();
-        }
-    }
-
-    /**
-     * {@link #withWrongNodeRetry} for a touch: with {@code expiring} (issue #901, {@code ttl == 0})
-     * a connection failure is retried after a refresh only if the request provably never reached
-     * the wire; the node may already have applied anything else and expired the entry. {@code W} is
-     * always retried, as for every command; an {@code En} (a node that predates the command) never
-     * is (issue #902).
-     */
-    private <T> T withTouchRetry(boolean expiring, java.util.function.Supplier<T> operation) {
-        try {
-            return operation.get();
-        } catch (NanocachedException.WrongNode error) {
-            if (ring == null) throw error;
-            maybeRefresh(true);
-            return operation.get();
-        } catch (NanocachedException.ConnectionLost error) {
-            // An `En` is final (issue #902): a node that predates the
-            // command would answer it again after the refresh.
-            if (error instanceof NanocachedException.ServerRejected) throw error;
-            if (ring == null || (expiring && !error.notSent())) throw error;
             maybeRefresh(true);
             return operation.get();
         }
