@@ -1519,7 +1519,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         catch (PartialConnectionLostException<Dictionary<string, byte[]>> partial)
         {
             throw new PartialConnectionLostException<Dictionary<string, string>>(
-                DecodePartial(partial.PartialValues), partial.InnerException!);
+                DecodePartial(partial.PartialValues), partial.InnerException!, partial.Message);
         }
     }
 
