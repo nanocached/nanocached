@@ -328,8 +328,8 @@ evict healthy nodes and cost them their caches.</p>
 <h2>Proxy: drain</h2>
 <p>On SIGTERM a proxy deregisters from discovery's proxy roster
 immediately (new clients stop being handed its address), finishes
-in-flight requests within <code>--drain-timeout</code> (default 25),
-and exits 0. Clients connected to it reconnect to a surviving proxy
+in-flight requests within <code>--drain-timeout</code> (default 25, at
+most 604800, 7 days), and exits 0. Clients connected to it reconnect to a surviving proxy
 transparently — at most one reconnect per connection. Where the
 proxy tier runs and how many to run is <a
 href="deployment-proxy.html">its own page</a>.</p>

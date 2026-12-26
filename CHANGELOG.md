@@ -253,6 +253,11 @@ with its language's adapters.
   took more than 1 ms. A write now stops counting as in progress once it is
   applied and its forwards are queued, or once it is refused, without
   waiting for any write to the client's socket. (#2380)
+- `nanocached-proxy`: `--drain-timeout` is capped at 604800 seconds (7 days),
+  like the node's; a larger value is refused at startup. A huge one was
+  accepted and made the proxy panic at SIGTERM, cutting the replies in flight.
+  (#2537)
+
 - `nanocached-proxy`: a client connection that pipelined expiring batch
   touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
   the proxy record every key of each later request in the same namespace

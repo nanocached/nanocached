@@ -550,6 +550,11 @@ const IP_IN_FLIGHT_SHARE_DIVISOR: usize = 4;
 /// a bound worth configuring.
 const MIN_MAX_IN_FLIGHT_BYTES: usize = MAX_REQUEST_SIZE;
 
+/// Largest `--drain-timeout` accepted, in seconds (7 days, the node's own
+/// cap). The value is added to `Instant::now()` when the drain starts, and
+/// an unbounded `u64` there panics on overflow.
+const MAX_DRAIN_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// The most `--max-connections` or `--max-in-flight-bytes` may ask for:
 /// `tokio::sync::Semaphore::new` panics above `MAX_PERMITS`, and a flag
 /// value is not a reason to crash at startup.
@@ -951,7 +956,7 @@ fn usage() -> String {
      [--host <host>] [--port <port>] [--max-connections <n>] \
      [--max-connections-per-ip <n>] [--max-in-flight-bytes <bytes>] \
      [--tls-cert <pem> --tls-key <pem>] [--tls-ca <pem>] [--metrics-port <port>]\n\
-     [--drain-timeout <secs>]\n\
+     [--drain-timeout <secs, at most 604800>]\n\
      A source IP may hold 1/4 of --max-in-flight-bytes; that share decides how many large batched \
      reads (m, or y with G) one address runs at once.\n\
      The shared auth secret is read from NANOCACHED_AUTH_SECRET."
@@ -1035,6 +1040,12 @@ fn parse_args_from(mut raw: impl Iterator<Item = String>) -> Result<Args, ArgsEr
                 let secs: u64 = value()?
                     .parse()
                     .map_err(|_| "--drain-timeout must be a number of seconds".to_string())?;
+                if secs > MAX_DRAIN_TIMEOUT_SECS {
+                    return Err(format!(
+                        "--drain-timeout must be at most {MAX_DRAIN_TIMEOUT_SECS} seconds (7 days)"
+                    )
+                    .into());
+                }
                 args.drain_timeout = Duration::from_secs(secs);
             }
             "-h" | "--help" => return Err(ArgsError::Help(usage())),
@@ -11184,6 +11195,29 @@ mod tests {
                     Err(ArgsError::Invalid(_))
                 ),
                 "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn drain_timeout_is_bounded_so_a_sigterm_cannot_overflow_an_instant() {
+        let parse = |value: &str| {
+            parse_args_from(
+                ["--discovery", "127.0.0.1:1", "--drain-timeout", value]
+                    .iter()
+                    .map(|arg| arg.to_string()),
+            )
+        };
+        for (value, secs) in [("0", 0), ("25", 25), ("604800", 604_800)] {
+            assert_eq!(
+                parse(value).ok().map(|args| args.drain_timeout),
+                Some(Duration::from_secs(secs))
+            );
+        }
+        for too_large in ["604801", "18446744073709551615"] {
+            assert!(
+                matches!(parse(too_large), Err(ArgsError::Invalid(_))),
+                "--drain-timeout {too_large} must be rejected"
             );
         }
     }
