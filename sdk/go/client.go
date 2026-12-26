@@ -2235,7 +2235,7 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 			return stored, ErrWrongNode
 		}
 	}
-	cause := acknowledged.cause()
+	cause := acknowledged.primaryFailure()
 	if cause == nil {
 		cause = connectionLost("no owner is reachable for these keys", nil)
 	}
@@ -2244,14 +2244,13 @@ func (c *Client) setManyNS(namespace []byte, values map[string][]byte, ttlSecond
 
 // ackTracker records, per key index, the owner names whose `o` leg
 // acknowledged the key — see setManyNS — plus which primaries' latest
-// outcome was a connection failure rather than a `W` (unreachable) and
-// the most recent leg-level connection failure (lastErr), which decide
-// what setManyNS returns once the retry pass is exhausted.
+// outcome was a connection failure rather than a `W` (unreachable), which
+// decide what setManyNS returns once the retry pass is exhausted.
 type ackTracker struct {
-	mu          sync.Mutex
-	owners      map[int]map[string]bool
-	unreachable map[int]bool
-	lastErr     error
+	mu             sync.Mutex
+	owners         map[int]map[string]bool
+	unreachable    map[int]bool
+	lastPrimaryErr error
 	// primaryStored holds the keys a primary stored, in either pass: only
 	// those are followed up when a replica refused them. A key whose
 	// primary failed both passes was not written, and the caller may retry
@@ -2306,14 +2305,15 @@ func (a *ackTracker) followedUp(refused []int) []int {
 	return out
 }
 
-func (a *ackTracker) markPrimary(idx int, unreachable bool) {
+func (a *ackTracker) markPrimary(idx int, wrongNode bool, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if unreachable {
-		a.unreachable[idx] = true
-	} else {
+	if wrongNode {
 		delete(a.unreachable, idx)
+		return
 	}
+	a.unreachable[idx] = true
+	a.lastPrimaryErr = err
 }
 
 func (a *ackTracker) isUnreachable(idx int) bool {
@@ -2322,16 +2322,10 @@ func (a *ackTracker) isUnreachable(idx int) bool {
 	return a.unreachable[idx]
 }
 
-func (a *ackTracker) fail(err error) {
+func (a *ackTracker) primaryFailure() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.lastErr = err
-}
-
-func (a *ackTracker) cause() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.lastErr
+	return a.lastPrimaryErr
 }
 
 func (a *ackTracker) add(idx int, name string) {
@@ -2598,9 +2592,6 @@ func (c *Client) runMultiSetLeg(
 		groupValues[i] = valueBytes[idx]
 	}
 	entries, err := c.multiSetChunked(name, namespace, groupKeys, groupValues, ttlSeconds, call.batchLegTo(name, namespace))
-	if err != nil && acknowledged != nil {
-		acknowledged.fail(err)
-	}
 	// Issue #2332: a leg failed by the refresh that dropped this owner
 	// counts its unanswered replica keys (those of chunks never sent
 	// included) as refused.
@@ -2640,7 +2631,7 @@ func (c *Client) runMultiSetLeg(
 		// failed before this chunk was answered) is unreachable; one that
 		// answered `W` is not — see ackTracker.
 		if acknowledged != nil {
-			acknowledged.markPrimary(idx, !entries[i].wrongNode)
+			acknowledged.markPrimary(idx, entries[i].wrongNode, err)
 			if entries[i].lost {
 				acknowledged.markLost(idx)
 			}

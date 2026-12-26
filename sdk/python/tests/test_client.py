@@ -9726,6 +9726,35 @@ class MultiClusterTests(unittest.IsolatedAsyncioTestCase):
             for node in nodes.values():
                 await node.close()
 
+    async def test_set_many_reports_why_the_primary_was_lost_not_a_replica(self):
+        async def hang_up_late(_reader, writer):
+            await asyncio.sleep(0.1)
+            writer.close()
+
+        primary = await MockNode().start()
+        replica = await asyncio.start_server(hang_up_late, "127.0.0.1", 0)
+        replica_address = f"127.0.0.1:{replica.sockets[0].getsockname()[1]}"
+        discovery = await MockDiscovery(
+            [(NAMES[0], primary.address), (NAMES[1], replica_address)], replication=2
+        ).start()
+        try:
+            client = await NanocachedClient.connect(
+                [("127.0.0.1", discovery.port)], disable_reconnect_cooldown=True
+            )
+            try:
+                primary.fail_all_multi_sets = True
+                key = next(k for k in map(str, range(1000)) if self.owners_of(k)[0] == NAMES[0])
+                with self.assertRaises(PartialSetConnectionLostError) as raised:
+                    await client.set_many({key: "v"})
+                self.assertIn("could not reach the primary of 1 of 1 keys", str(raised.exception))
+                self.assertIsInstance(raised.exception.__cause__, ConnectionLostError)
+            finally:
+                await client.close()
+        finally:
+            await discovery.close()
+            replica.close()
+            await primary.close()
+
     async def test_set_many_retries_only_the_legs_that_failed(self):
         # One owner closes the connection on every `o`. The keys whose
         # primary it is are retried after a refresh — but only to it:

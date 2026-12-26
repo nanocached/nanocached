@@ -17,6 +17,7 @@ them, an SDK always together with its language's adapters (there is no
 
 ### Fixed
 
+- `set_many`, when it could not reach a key's primary, could give a replica's failure as the reason in the message and `__cause__` (a `ConnectFailedError`, which means nothing was sent, for keys the primary had received). It now gives the primary's. (#2532)
 - A `close()` cancelled while it waited for background work (`asyncio.wait_for(client.close(), t)`) left every connection open, and a second `close()` returned at once without closing them. It could also swallow the cancellation and return normally only once the work had ended. It now closes the connections and raises the cancellation at once; the writes still in flight fail and count in `replica_write_failures`. (#2517)
 - Cancelling a write after its primary had answered also cancelled its replica legs, and nothing was counted, so the replica kept the old or deleted value. The legs of a single-key write now finish in the background. A cancelled `set_many`, `touch_many` or `get_many_and_touch` counts each key its primary answered and a replica had not in `replica_write_failures`. (#2517)
 - Over TLS, the socket of a closed connection to a node that had stopped responding stayed open for up to 30 seconds, after `close()`, a request timeout or a failed connect. It is now closed at once. TLS connections therefore end without a close_notify, which the server logs as `closed without TLS close_notify` at INFO. (#2517)

@@ -129,14 +129,13 @@ class _MultiSetTracker:
     holds the indices whose primary leg's latest outcome was a
     connection failure rather than a `W`; ``primary_acknowledged`` the
     indices whose primary stored them; ``primary_lost`` those whose
-    primary may have stored them although no answer said so;
-    ``last_cause`` the most recent leg-level connection failure.
+    primary may have stored them although no answer said so.
     Single-threaded (asyncio), so no locking."""
 
     __slots__ = (
         "acknowledged",
         "cancelled",
-        "last_cause",
+        "last_primary_failure",
         "passes_done",
         "primary_acknowledged",
         "primary_lost",
@@ -150,7 +149,7 @@ class _MultiSetTracker:
         self.primary_unreachable: set[int] = set()
         self.primary_acknowledged: set[int] = set()
         self.primary_lost: set[int] = set()
-        self.last_cause: BaseException | None = None
+        self.last_primary_failure: BaseException | None = None
         # Issue #2308: every owner each key was sent to (detached legs
         # included), and the keys an awaited replica leg answered `W`,
         # followed up once both passes are over. A detached leg's follow-up
@@ -2517,7 +2516,7 @@ class NanocachedClient:
         # told the node answered.
         if any(idx not in tracker.primary_unreachable for idx in retry):
             raise WrongNodeError()
-        cause = tracker.last_cause
+        cause = tracker.last_primary_failure
         if cause is None:
             cause = ConnectionError("nanocached: no owner is reachable for these keys")
         stored = {originals[idx] for idx in tracker.primary_acknowledged}
@@ -2682,8 +2681,6 @@ class NanocachedClient:
                     for idx, primary in zip(leg_indices, is_primary, strict=True)
                 )
                 raise
-            if error is not None:
-                tracker.last_cause = error
             leg_retry: list[int] = []
             refused: list[int] = []
             lost = error is not None and _may_have_written(error)
@@ -2712,6 +2709,7 @@ class NanocachedClient:
                         tracker.primary_unreachable.discard(idx)
                     else:
                         tracker.primary_unreachable.add(idx)
+                        tracker.last_primary_failure = error
                         if lost and pos < sent_end:
                             tracker.primary_lost.add(idx)
                     leg_retry.append(idx)

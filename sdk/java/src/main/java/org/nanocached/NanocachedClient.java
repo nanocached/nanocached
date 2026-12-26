@@ -4381,7 +4381,7 @@ public final class NanocachedClient implements AutoCloseable {
         for (int idx : retry) {
             if (!tracker.primaryUnreachable.contains(idx)) throw new NanocachedException.WrongNode();
         }
-        NanocachedException cause = tracker.lastCause.get();
+        NanocachedException cause = tracker.lastPrimaryFailure.get();
         if (cause == null) {
             cause = new NanocachedException.ConnectionLost("nanocached: no owner is reachable for these keys", null);
         }
@@ -4399,8 +4399,7 @@ public final class NanocachedClient implements AutoCloseable {
      * duplicate traffic and a chance to re-apply an older value over a newer concurrent write.
      * {@code primaryUnreachable} holds the positions whose primary leg's latest outcome was a
      * connection failure rather than a {@code W}; {@code primaryAcknowledged} the positions whose
-     * primary stored them; {@code lastCause} the most recent leg-level connection failure. Legs run
-     * concurrently, so every member is thread-safe.
+     * primary stored them. Legs run concurrently, so every member is thread-safe.
      */
     private static final class MultiSetTracker extends BatchFollowUp {
         MultiSetTracker(WriteOrder.Call call) {
@@ -4411,7 +4410,7 @@ public final class NanocachedClient implements AutoCloseable {
         final Set<Integer> primaryUnreachable = ConcurrentHashMap.newKeySet();
         final Set<Integer> primaryAcknowledged = ConcurrentHashMap.newKeySet();
         final Set<Integer> primaryLost = ConcurrentHashMap.newKeySet();
-        final AtomicReference<NanocachedException> lastCause = new AtomicReference<>();
+        final AtomicReference<NanocachedException> lastPrimaryFailure = new AtomicReference<>();
 
         boolean isAcknowledged(int idx, String owner) {
             Set<String> owners = acknowledged.get(idx);
@@ -4834,10 +4833,8 @@ public final class NanocachedClient implements AutoCloseable {
                         }
                     });
         } catch (ChunkedConnectionFailure partial) {
-            if (tracker != null) tracker.lastCause.set(partial.cause);
             return applyLegOutcome(name, batch, partial.partialEntries, partial.cause, retry, tracker);
         } catch (NanocachedException connectionFailure) {
-            if (tracker != null) tracker.lastCause.set(connectionFailure);
             return applyLegOutcome(
                     name, batch, Collections.nCopies(batch.indices.size(), null), connectionFailure, retry, tracker);
         }
@@ -4886,6 +4883,7 @@ public final class NanocachedClient implements AutoCloseable {
                 if (tracker != null) {
                     if (entry == null) {
                         tracker.primaryUnreachable.add(idx);
+                        tracker.lastPrimaryFailure.set(failure);
                     } else {
                         tracker.primaryUnreachable.remove(idx);
                     }
