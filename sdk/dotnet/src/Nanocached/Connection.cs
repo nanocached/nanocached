@@ -289,9 +289,17 @@ internal sealed class Connection
         _onClosed?.Invoke();
         while (_pending.TryDequeue(out var pending))
         {
-            pending.Tcs.TrySetException(reason);
+            FailWaiter(pending.Tcs, reason);
         }
     }
+
+    private static void FailWaiter<T>(TaskCompletionSource<T> waiter, Exception error)
+    {
+        waiter.TrySetException(error);
+        MarkExceptionObserved(waiter.Task);
+    }
+
+    private static void MarkExceptionObserved(Task task) => _ = task.Exception;
 
     // issue #105 — first-class namespaces. Never sent on the wire as an
     // explicit zero-length namespace: IsNamespaced treats this the same as
@@ -1183,7 +1191,7 @@ internal sealed class Connection
                     // connection. The hook lets a test observe the state at
                     // exactly this point instead of racing the hand-off.
                     BeforeFailingWaiterForTest?.Invoke(this);
-                    failed.Tcs.TrySetException(cause is ConnectionLostException
+                    FailWaiter(failed.Tcs, cause is ConnectionLostException
                         ? cause
                         : new ConnectionLostException($"nanocached: connection failed: {cause.Message}", cause));
                 }
@@ -1232,7 +1240,7 @@ internal sealed class Connection
                 var busyDesync = new ConnectionLostException(
                     "nanocached: unexpected busy response while a request was pending (connection desynced)");
                 CloseWithReason(busyDesync);
-                pending.Tcs.TrySetException(busyDesync);
+                FailWaiter(pending.Tcs, busyDesync);
                 return;
             }
 
@@ -1259,7 +1267,7 @@ internal sealed class Connection
                 // queue with the same desynced reason, then reject this
                 // one directly.
                 CloseWithReason(error);
-                pending.Tcs.TrySetException(error);
+                FailWaiter(pending.Tcs, error);
                 return;
             }
 
