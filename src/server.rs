@@ -36117,7 +36117,9 @@ mod tests {
         );
         tokio::time::pause();
         assert!(!own_join_finished(&node_context).await);
-        tokio::time::advance(JOIN_WINDOWS_CLOSE_LIMIT - JOIN_FENCE_HOLD * 3).await;
+        // The two `own_join_finished` waits and the start take `JOIN_FENCE_HOLD`
+        // each; one more keeps the second wait from ending on the limit itself.
+        tokio::time::advance(JOIN_WINDOWS_CLOSE_LIMIT - JOIN_FENCE_HOLD * 4).await;
         assert!(
             !own_join_finished(&node_context).await,
             "handed its copies on before the limit"
