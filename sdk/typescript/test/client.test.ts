@@ -9572,15 +9572,70 @@ describe("NanocachedClient SDK proxy mode (issue #122, viaProxy)", () => {
     }
   });
 
-  const bulkOps: Array<[string, (client: NanocachedClient) => Promise<unknown>]> = [
-    ["getMany", (client) => client.getMany(["k"])],
-    ["setMany", (client) => client.setMany({ k: "v" })],
-    ["touchMany", (client) => client.touchMany(["k"], 60)],
-    ["getManyAndTouch", (client) => client.getManyAndTouch(["k"], 60)],
-    ["clear", (client) => client.namespace("ns").clear()],
-    ["clearAll", (client) => client.clearAll()],
+  const bulkOps: Array<{
+    name: string;
+    run: (client: NanocachedClient) => Promise<unknown>;
+    expected: unknown;
+    drop: (proxy: MockNode) => void;
+    frames: (proxy: MockNode) => number;
+  }> = [
+    {
+      name: "getMany",
+      run: (client) => client.getMany(["k", "missing"]),
+      expected: new Map([["k", "v"]]),
+      drop: (proxy) => proxy.dropMultiGetOnce(),
+      frames: (proxy) => proxy.multiGetCount(),
+    },
+    {
+      name: "setMany",
+      run: async (client) => {
+        await client.setMany({ k: "new" });
+        return client.get("k");
+      },
+      expected: "new",
+      drop: (proxy) => proxy.dropMultiSetOnce(),
+      frames: (proxy) => proxy.multiSetCount(),
+    },
+    {
+      name: "touchMany",
+      run: (client) => client.touchMany(["k", "missing"], 60),
+      expected: new Map([
+        ["k", true],
+        ["missing", false],
+      ]),
+      drop: (proxy) => proxy.failMultiTouchAfter(0),
+      frames: (proxy) => proxy.multiTouchFrames().length,
+    },
+    {
+      name: "getManyAndTouch",
+      run: (client) => client.getManyAndTouch(["k", "missing"], 60),
+      expected: new Map([["k", "v"]]),
+      drop: (proxy) => proxy.failMultiTouchAfter(0),
+      frames: (proxy) => proxy.multiTouchFrames().length,
+    },
+    {
+      name: "clear",
+      run: async (client) => {
+        await client.namespace("ns").clear();
+        return client.namespace("ns").get("k");
+      },
+      expected: null,
+      drop: (proxy) => proxy.failClearOnce(),
+      frames: (proxy) => proxy.clearCount(),
+    },
+    {
+      name: "clearAll",
+      run: async (client) => {
+        await client.clearAll();
+        return client.get("k");
+      },
+      expected: null,
+      drop: (proxy) => proxy.failClearOnce(),
+      frames: (proxy) => proxy.clearCount(),
+    },
   ];
-  for (const [name, op] of bulkOps) {
+
+  for (const { name, run } of bulkOps) {
     it(`${name} fails over to the surviving proxy once the pinned one is gone (issue #2170)`, async () => {
       // Regression: only the single-key operations' retry wrapper reached
       // refreshProxyTarget, so a client using only these kept redialing
@@ -9606,7 +9661,7 @@ describe("NanocachedClient SDK proxy mode (issue #122, viaProxy)", () => {
           await byAddress.get(landedAddress)!.close();
           await waitFor(() => singleConnectionClosed(client), "the client to notice the dead proxy");
 
-          await op(client);
+          await run(client);
           assert.equal(proxyAddressOf(client), survivorAddress);
           assert.ok(byAddress.get(survivorAddress)!.connectionCount() > 0);
         } finally {
@@ -9616,6 +9671,145 @@ describe("NanocachedClient SDK proxy mode (issue #122, viaProxy)", () => {
         await Promise.all([discovery.close(), proxyA.close().catch(() => {}), proxyB.close().catch(() => {})]);
       }
     });
+  }
+
+  async function withProxyClient(
+    run: (client: NanocachedClient, proxy: MockNode) => Promise<void>,
+    options: Parameters<typeof startMockNode>[0] = {},
+  ): Promise<void> {
+    const proxy = await startMockNode(options);
+    const discovery = await startMockDiscovery([]);
+    discovery.setProxies([{ name: "proxy-1", address: proxy.address }]);
+    try {
+      const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: discovery.port }], viaProxy: true });
+      try {
+        await run(client, proxy);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await Promise.all([discovery.close(), proxy.close().catch(() => {})]);
+    }
+  }
+
+  for (const { name, run, expected, drop, frames } of bulkOps) {
+    it(`${name} is resent once when its connection is lost in flight (issue #2529)`, () =>
+      withProxyClient(async (client, proxy) => {
+        await client.set("k", "v");
+        await client.namespace("ns").set("k", "v");
+        drop(proxy);
+        assert.deepEqual(await run(client), expected);
+        assert.equal(frames(proxy), 2);
+        assert.equal(proxy.connectionCount(), 2);
+      }));
+
+    it(`${name} is not resent to a single node (issue #2529)`, async () => {
+      const node = await startMockNode();
+      const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: node.port }] });
+      try {
+        drop(node);
+        await assert.rejects(run(client), ConnectionLostError);
+        assert.equal(frames(node), 1);
+      } finally {
+        await client.close();
+        await node.close();
+      }
+    });
+
+    it(`${name} is not resent after a request timeout (issue #2529)`, async () => {
+      const timeoutMs = REQUEST_TIMEOUT_TUNING.timeoutMs;
+      try {
+        REQUEST_TIMEOUT_TUNING.timeoutMs = 200;
+        await withProxyClient(async (client, proxy) => {
+          proxy.goSilentAfterHandshake();
+          await assert.rejects(run(client), /request timed out/);
+          assert.equal(proxy.silentHeld(), 1);
+          assert.equal(proxy.connectionCount(), 1);
+        });
+      } finally {
+        REQUEST_TIMEOUT_TUNING.timeoutMs = timeoutMs;
+      }
+    });
+  }
+
+  it("a batch whose resend is lost too rejects without a third attempt (issue #2529)", () =>
+    withProxyClient(async (client, proxy) => {
+      proxy.dropMultiGetOnce();
+      proxy.dropMultiGetOnce(1);
+      await assert.rejects(client.getMany(["k"]), ConnectionLostError);
+      assert.equal(proxy.multiGetCount(), 2);
+    }));
+
+  for (const { name, run } of bulkOps) {
+    it(`${name} reports a frame the lost proxy may have applied as sent when the redial fails (issue #2529)`, () =>
+      withProxyClient(async (client, proxy) => {
+        proxy.goSilentAfterHandshake();
+        const rejected = assert.rejects(
+          run(client),
+          (error: unknown) => error instanceof ConnectionLostError && error.requestWasSent,
+        );
+        await waitFor(() => proxy.silentHeld() === 1, "the frame to reach the proxy");
+        await proxy.close();
+        await rejected;
+      }));
+  }
+
+  it("a split setMany cut off by close() still names the keys it stored (issue #2529)", () =>
+    withProxyClient(async (client, proxy) => {
+      const keys = Array.from({ length: 401 }, (_, i) => `k${i}`);
+      proxy.delayMultiSets(100);
+      const rejected = assert.rejects(client.setMany(Object.fromEntries(keys.map((key) => [key, "v"]))), (error: unknown) => {
+        assert.ok(error instanceof PartialConnectionLostError);
+        assert.deepEqual(error.partialValues, keys.slice(0, 400));
+        return true;
+      });
+      await waitFor(() => proxy.multiSetCount() === 2, "the second frame to reach the proxy");
+      await client.close();
+      await rejected;
+    }));
+
+  it("only the lost sub-frame of a split batch is resent (issue #2529)", () =>
+    withProxyClient(async (client, proxy) => {
+      const values = Object.fromEntries(Array.from({ length: 401 }, (_, i) => [`k${i}`, `v${i}`]));
+      proxy.dropMultiSetOnce(1);
+      await client.setMany(values);
+      assert.deepEqual(proxy.multiSetKeyCounts(), [400, 1, 1]);
+      proxy.dropMultiGetOnce(1);
+      assert.deepEqual(Object.fromEntries(await client.getMany(Object.keys(values))), values);
+      assert.equal(proxy.multiGetCount(), 3);
+      proxy.failMultiTouchAfter(1);
+      await client.touchMany(Object.keys(values), 60);
+      assert.deepEqual(
+        proxy.multiTouchFrames().map(({ keys }) => keys.length),
+        [400, 1, 1],
+      );
+    }));
+
+  for (const op of ["touchMany", "getManyAndTouch"] as const) {
+    it(`an expiring ${op} whose connection is lost in flight is not resent (issue #2529)`, () =>
+      withProxyClient(async (client, proxy) => {
+        await client.set("k", "v");
+        proxy.failMultiTouchAfter(0);
+        await assert.rejects(
+          client[op](["k"], 0),
+          (error: unknown) => error instanceof ConnectionLostError && error.requestWasSent,
+        );
+        assert.equal(proxy.multiTouchFrames().length, 1);
+      }));
+
+    it(`an expiring ${op} that never reached the proxy is resent (issue #2529)`, () =>
+      withProxyClient(
+        async (client, proxy) => {
+          await client.set("k", "v");
+          const refused = assert.rejects(client.get("k"));
+          const touched = await client[op](["k"], 0);
+          await refused;
+          assert.deepEqual(touched, new Map<string, boolean | string>([["k", op === "touchMany" ? true : "v"]]));
+          assert.equal(proxy.multiTouchFrames().length, 1);
+          assert.equal(proxy.store.has("k"), false);
+        },
+        { rejectGets: true },
+      ));
   }
 
   it("prunes the departed proxy's reconnect cooldown once refreshProxyTarget swaps to a new one (issue #296)", async () => {

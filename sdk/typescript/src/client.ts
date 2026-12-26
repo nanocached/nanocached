@@ -192,6 +192,8 @@ function mayHaveBeenApplied(error: unknown): boolean {
   return isConnectionError(error) && !wasNeverSent(error) && !wasRejectedByServer(error);
 }
 
+type Exchange = <T>(request: (connection: Connection) => Promise<T>) => Promise<T>;
+
 /** Whether a read that failed with `error` is resent once to the same owner
  * on a fresh connection (see `readOnOwner`): its connection was lost (a
  * peer FIN or RST, a desynced reply, a request pipelined behind another's
@@ -2515,9 +2517,8 @@ export class NanocachedClient {
     };
 
     if (this.target.kind !== "cluster") {
-      // Single/proxy mode: no retry layer, as in getManyBytesInNamespace.
       const { entries, resolved, error } = await this.multiTouchChunked(
-        () => this.connectionForSingleTarget(),
+        this.singleTargetExchange({ nonIdempotent: ttlSeconds === 0 }),
         namespace,
         keyBytes,
         ttlSeconds,
@@ -2662,9 +2663,7 @@ export class NanocachedClient {
     throw new ConnectionLostError(message);
   }
 
-  /** multiGetChunked's twin for `y`: one or more sub-frames against
-   * whatever `connectionFor` resolves to — already grouped to one owner (or
-   * the single/proxy target) by the caller — chunked like `m` (MAX_BATCH_KEYS,
+  /** multiGetChunked's twin for `y`, chunked like `m` (MAX_BATCH_KEYS,
    * MAX_REQUEST_BYTES; `nextChunkEnd`). `get` selects the `G` form. Unlike
    * multiGetChunked it does not throw on a failure: it returns the answers
    * of the chunks that completed (`entries`, `resolved` of them — the index
@@ -2676,7 +2675,7 @@ export class NanocachedClient {
    * connection, and the ones from `sentEnd` on were never sent. An error
    * that is a programming bug (see isSwallowable) is still thrown. */
   private async multiTouchChunked(
-    connectionFor: () => Promise<Connection>,
+    exchange: Exchange,
     namespace: Uint8Array,
     keyBytes: readonly Buffer[],
     ttlSeconds: number | null,
@@ -2694,16 +2693,14 @@ export class NanocachedClient {
       );
       let connected = false;
       try {
-        const connection = await connectionFor();
-        connected = true;
         const chunk = keyBytes.slice(start, end);
-        if (get) {
-          for (const entry of await connection.multiGetAndTouch(chunk, ttlSeconds, namespace)) {
-            entries.push(entry.kind === "miss" ? { kind: "missing" } : entry);
-          }
-        } else {
-          entries.push(...(await connection.multiTouch(chunk, ttlSeconds, namespace, admit)));
-        }
+        const answers = await exchange<Array<TouchAnswer | MultiEntry>>((connection) => {
+          connected = true;
+          return get
+            ? connection.multiGetAndTouch(chunk, ttlSeconds, namespace)
+            : connection.multiTouch(chunk, ttlSeconds, namespace, admit);
+        });
+        for (const entry of answers) entries.push(entry.kind === "miss" ? { kind: "missing" } : entry);
       } catch (error) {
         if (!isSwallowable(error)) throw error;
         return { entries, resolved: start, sentEnd: connected ? end : start, error };
@@ -2783,12 +2780,12 @@ export class NanocachedClient {
         // A touch that expires the keys is resent only if never sent (issue
         // #901): a frame none of whose keys has this node as primary decides
         // nothing and keeps the plain path.
-        const connectionFor =
+        const exchange: Exchange =
           ttlSeconds === 0 && holdsPrimary
-            ? () => this.dialForWrite(() => this.memberConnection(leg.name))
-            : () => this.memberConnection(leg.name);
+            ? (request) => this.dialForWrite(() => this.memberConnection(leg.name)).then(request)
+            : this.memberExchange(leg.name);
         const { entries, resolved, sentEnd, error } = await this.multiTouchChunked(
-          connectionFor,
+          exchange,
           namespace,
           leg.indices.map((index) => keyBytes[index]),
           ttlSeconds,
@@ -2921,7 +2918,7 @@ export class NanocachedClient {
       // Returns the keys this owner refused (issue #2308).
       const runLeg = async (): Promise<number[]> => {
         const { entries, resolved, error } = await this.multiTouchChunked(
-          () => this.memberConnection(name),
+          this.memberExchange(name),
           namespace,
           indices.map((index) => keyBytes[index]),
           0,
@@ -3106,13 +3103,9 @@ export class NanocachedClient {
     const budget = { decompressed: 0 };
 
     if (this.target.kind !== "cluster") {
-      // Single/proxy mode: no retry layer at all, matching
-      // getRawInNamespace's own non-cluster branch (withWrongNodeRetry
-      // excludes "single", and a proxy connection has no ring to
-      // refresh against either way).
       let entries: MultiEntry[];
       try {
-        entries = await this.multiGetChunked(() => this.connectionForSingleTarget(), namespace, keyBytes);
+        entries = await this.multiGetChunked(this.singleTargetExchange(), namespace, keyBytes);
       } catch (error) {
         // issue #411: a chunked batch's earlier sub-frames already
         // resolved before the connection died on a later one — apply them
@@ -3254,7 +3247,7 @@ export class NanocachedClient {
     ): Promise<{ owner: string; groupIndices: number[]; entries: MultiEntry[]; error: unknown; resolved: number }> => {
       const groupKeyBytes = groupIndices.map((index) => keyBytes[index]);
       try {
-        const entries = await this.multiGetChunked(() => this.memberConnection(owner), namespace, groupKeyBytes, true);
+        const entries = await this.multiGetChunked((request) => this.readOnOwner(owner, request), namespace, groupKeyBytes);
         return { owner, groupIndices, entries, error: undefined, resolved: groupIndices.length };
       } catch (error) {
         // issue #411: this owner's group already got chunked into more
@@ -3319,42 +3312,22 @@ export class NanocachedClient {
     return { wrongNode, unreachable, lastError };
   }
 
-  /** Issues one or more `m` sub-frames against whatever `connectionFor`
-   * resolves to — already grouped to one owner (or the single/proxy
-   * target) by the caller — splitting into chunks bounded by both
+  /** Splits into chunks bounded by both
    * MAX_BATCH_KEYS and MAX_REQUEST_BYTES (batch chunking, issue #222,
    * see `nextChunkEnd`) so no reply header risks exceeding protocol.ts's
    * MAX_MULTI_HEADER_LENGTH, and no request frame risks exceeding the
-   * server's own per-request cap. `connectionFor` is called fresh for
-   * every chunk (not resolved once up front), so a mid-batch reconnect
-   * is handled exactly the way a single-key get/set handles one today.
-   * With `resendOnLoss` (a cluster owner's group), a chunk whose
-   * connection was lost in flight is resent once on a fresh connection
-   * from `connectionFor`, as `readOnOwner` does for a single-key read. */
-  private async multiGetChunked(
-    connectionFor: () => Promise<Connection>,
-    namespace: Uint8Array,
-    keyBytes: readonly Buffer[],
-    resendOnLoss = false,
-  ): Promise<MultiEntry[]> {
+   * server's own per-request cap. */
+  private async multiGetChunked(exchange: Exchange, namespace: Uint8Array, keyBytes: readonly Buffer[]): Promise<MultiEntry[]> {
     const entries: MultiEntry[] = new Array(keyBytes.length);
     for (let start = 0; start < keyBytes.length;) {
       const end = nextChunkEnd(namespace, keyBytes.length, start, (i) => multiGetEntryCost(keyBytes[i]));
       try {
         const chunk = keyBytes.slice(start, end);
-        const connection = await connectionFor();
-        let chunkEntries: MultiEntry[];
-        try {
-          chunkEntries = await connection.multiGet(chunk, namespace);
-        } catch (error) {
-          if (!resendOnLoss || !isReadResendable(error)) throw error;
-          chunkEntries = await (await connectionFor()).multiGet(chunk, namespace);
-        }
+        const chunkEntries = await exchange((connection) => connection.multiGet(chunk, namespace));
         for (let i = start; i < end; i++) entries[i] = chunkEntries[i - start];
       } catch (error) {
         // issue #411: chunk `start`/`end` covers keyBytes[start..end); a
-        // connection-shaped failure here (this connectionFor() redial, or
-        // this chunk's own request/reply) after at least one earlier chunk
+        // connection-shaped failure here after at least one earlier chunk
         // already landed (start > 0) must not silently drop entries
         // [0..start) — only a chunk-1 failure has nothing worth
         // preserving, so it falls through to the plain rethrow below.
@@ -3459,7 +3432,7 @@ export class NanocachedClient {
     if (this.target.kind !== "cluster") {
       let entries: MultiAckEntry[];
       try {
-        entries = await this.multiSetChunked(() => this.connectionForSingleTarget(), namespace, keyBytes, valueBytes, ttlSeconds);
+        entries = await this.multiSetChunked(this.singleTargetExchange(), namespace, keyBytes, valueBytes, ttlSeconds);
       } catch (error) {
         // issue #411: an earlier sub-frame already stored its keys before
         // the connection died on a later one — report which keys are
@@ -3575,14 +3548,13 @@ export class NanocachedClient {
     );
   }
 
-  /** multiGetChunked's write-side twin: one or more `o` sub-frames
-   * against whatever `connectionFor` resolves to, chunked by both
+  /** multiGetChunked's write-side twin: one or more `o` sub-frames, chunked by both
    * MAX_BATCH_KEYS and MAX_REQUEST_BYTES the same way (issue #222,
    * `nextChunkEnd`) — a chunk's namespace + every key's and every
    * value's bytes together must fit MAX_REQUEST_BYTES, mirroring
    * encodeMultiSet's own bound. */
   private async multiSetChunked(
-    connectionFor: () => Promise<Connection>,
+    exchange: Exchange,
     namespace: Uint8Array,
     keyBytes: readonly Buffer[],
     valueBytes: readonly Buffer[],
@@ -3600,15 +3572,10 @@ export class NanocachedClient {
       );
       let connected = false;
       try {
-        const connection = await connectionFor();
-        connected = true;
-        const chunkEntries = await connection.multiSet(
-          keyBytes.slice(start, end),
-          valueBytes.slice(start, end),
-          ttlSeconds,
-          namespace,
-          admit,
-        );
+        const chunkEntries = await exchange((connection) => {
+          connected = true;
+          return connection.multiSet(keyBytes.slice(start, end), valueBytes.slice(start, end), ttlSeconds, namespace, admit);
+        });
         for (let i = start; i < end; i++) entries[i] = chunkEntries[i - start];
       } catch (error) {
         if (connected && mayHaveBeenApplied(error)) for (let i = start; i < end; i++) onLost?.(i);
@@ -3717,18 +3684,11 @@ export class NanocachedClient {
         try {
           const groupKeyBytes = group.indices.map((index) => keyBytes[index]);
           const groupValueBytes = group.indices.map((index) => valueBytes[index]);
-          entries = await this.multiSetChunked(
-            () => this.memberConnection(name),
-            namespace,
-            groupKeyBytes,
-            groupValueBytes,
-            ttlSeconds,
-            {
-              onLost: (i) => {
-                if (group.isPrimary[i]) tracker.primaryLost.add(group.indices[i]);
-              },
+          entries = await this.multiSetChunked(this.memberExchange(name), namespace, groupKeyBytes, groupValueBytes, ttlSeconds, {
+            onLost: (i) => {
+              if (group.isPrimary[i]) tracker.primaryLost.add(group.indices[i]);
             },
-          );
+          });
         } catch (error) {
           // issue #411: this leg already got chunked into more than one
           // `o` sub-frame, and an earlier one succeeded before the
@@ -4110,9 +4070,7 @@ export class NanocachedClient {
    * whose miss (it may simply lack the copy) was then returned as the
    * answer. A failed dial, a request timeout and the node's `En` are not
    * retried, as in those SDKs, so an owner gets at most one redial and
-   * one resend per read. Used by the sequential
-   * owner walk, every hedge leg, and read repair's probes and rechecks;
-   * `multiGetChunked` does the same per chunk. */
+   * one resend per read. */
   private async readOnOwner<T>(name: string, op: (connection: Connection) => Promise<T>): Promise<T> {
     const connection = await this.memberConnection(name);
     try {
@@ -4739,7 +4697,7 @@ export class NanocachedClient {
               let notAdmitted: number[] = [];
               try {
                 entries = await this.multiSetChunked(
-                  () => this.memberConnection(name),
+                  this.memberExchange(name),
                   namespace,
                   positions.map((position) => keyBytes[group[position]]),
                   positions.map((position) => valueBytes[group[position]]),
@@ -4793,7 +4751,7 @@ export class NanocachedClient {
             group.map((index) => keyBytes[index]),
             async (positions, admit) => {
               const { entries, resolved, error } = await this.multiTouchChunked(
-                () => this.memberConnection(name),
+                this.memberExchange(name),
                 namespace,
                 positions.map((position) => keyBytes[group[position]]),
                 ttlSeconds,
@@ -5170,8 +5128,7 @@ export class NanocachedClient {
    * (issue #106). Unlike get/set/delete, a clear isn't key-addressed —
    * a namespace's keys are spread across every node by HRW, so there's
    * no single owner (or owner set) to route to the way `ownerNames`
-   * finds for a key. `send` is issued against every node in single
-   * mode, just the one connection.
+   * finds for a key.
    *
    * In cluster mode: `send` goes out to every current member
    * concurrently (clearFanoutAttempt). Success requires every member to
@@ -5192,14 +5149,7 @@ export class NanocachedClient {
     if (this.closed) throw new AlreadyClosedError();
     await this.maybeRefreshNodeList();
 
-    // Single connection either way (plain node, or one proxy — issue
-    // #122): no fan-out, no retry-through-refresh — same as get/set/
-    // delete's own non-cluster branch above.
-    if (this.target.kind !== "cluster") {
-      const connection = await this.connectionForSingleTarget();
-      await send(connection);
-      return;
-    }
+    if (this.target.kind !== "cluster") return this.singleTargetExchange()(send);
 
     const call = this.fireAndForgetReplicas ? this.writeOrder.beginClear(namespace) : new WriteCall();
     try {
@@ -5834,11 +5784,7 @@ export class NanocachedClient {
    * When that redial fails (or the address is still in its reconnect
    * cooldown), this fails over to another proxy right here, through a
    * forced refresh (`refreshProxyTarget`), and returns the connection it
-   * installs (issue #2170). Every operation acquires its connection
-   * here, so the bulk operations, the batched touches and clear, which
-   * have no `withWrongNodeRetry` around them, fail over too, as in the
-   * other SDKs. When no other proxy is reachable, the redial's own error
-   * is thrown. */
+   * installs (issue #2170). */
   private async proxyConnection(): Promise<Connection> {
     if (this.target.kind !== "proxy") {
       throw new NanocachedError("nanocached: internal error — proxyConnection on a non-proxy target");
@@ -5874,6 +5820,31 @@ export class NanocachedClient {
    * site. Never called in cluster mode. */
   private connectionForSingleTarget(): Promise<Connection> {
     return this.target.kind === "proxy" ? this.proxyConnection() : this.singleConnection();
+  }
+
+  private memberExchange(name: string): Exchange {
+    return (request) => this.memberConnection(name).then(request);
+  }
+
+  private singleTargetExchange(options?: { nonIdempotent?: boolean }): Exchange {
+    return async (request) => {
+      let firstFailure: unknown;
+      const attempt = async () => {
+        try {
+          return await request(await this.connectionForSingleTarget());
+        } catch (error) {
+          firstFailure ??= error;
+          throw error;
+        }
+      };
+      try {
+        return await this.withWrongNodeRetry(attempt, options);
+      } catch (error) {
+        const isFinalAnswer = wasRejectedByServer(error) || !isSwallowable(error);
+        if (mayHaveBeenApplied(firstFailure) && !mayHaveBeenApplied(error) && !isFinalAnswer) throw firstFailure;
+        throw error;
+      }
+    };
   }
 
   /** The cluster-mode "ensure connected" path: the named member's
