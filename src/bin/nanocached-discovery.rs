@@ -1105,6 +1105,19 @@ struct RegistryState {
     abandoning: Mutex<FxHashMap<String, usize>>,
     /// Woken whenever an entry of `abandoning` goes away.
     abandon_finished: Notify,
+    held_entry_removed: AtomicBool,
+}
+
+impl RegistryState {
+    fn note_if_held_entry_removed(&self, info: &NodeInfo) {
+        if info.address_hold.is_some() {
+            self.held_entry_removed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn take_held_entry_removed(&self) -> bool {
+        self.held_entry_removed.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// How long a departure stays answerable — comfortably past the longest
@@ -1218,6 +1231,7 @@ impl Default for RegistryState {
             departed: Mutex::new(Departed::default()),
             abandoning: Mutex::new(FxHashMap::default()),
             abandon_finished: Notify::new(),
+            held_entry_removed: AtomicBool::new(false),
             #[cfg(test)]
             observer: Observer::default(),
         }
@@ -4012,8 +4026,6 @@ struct HoldOutcome {
     replaced: Vec<String>,
     /// At least one hold ended (any way): the queue may be able to move.
     decided: bool,
-    /// Some `Waiting` entry is still held.
-    holds_remain: bool,
 }
 
 /// Decides the address collisions `start_join` left undecided (issue
@@ -4082,14 +4094,11 @@ fn settle_address_holds(registry: &Registry, now: Instant) -> HoldOutcome {
         outcome.replaced.extend(to_replace);
         if undecided.is_empty() {
             outcome.decided = true;
-        } else {
-            outcome.holds_remain = true;
-            if let Some(info) = guard.get_mut(&name) {
-                info.address_hold = Some(AddressHold {
-                    since: hold.since,
-                    old_names: undecided,
-                });
-            }
+        } else if let Some(info) = guard.get_mut(&name) {
+            info.address_hold = Some(AddressHold {
+                since: hold.since,
+                old_names: undecided,
+            });
         }
     }
     outcome
@@ -4428,6 +4437,7 @@ async fn on_node_connection_ended(
     };
 
     if let Some(info) = removed {
+        registry.note_if_held_entry_removed(&info);
         // Issue #9: a duplicate `J` under the same name (sharing this
         // `NodeInfo`'s `Notify`, see `start_join`) may have a second
         // connection still parked in `wait_for_promotion` on this same
@@ -5757,9 +5767,6 @@ async fn sweep_expired(
     let mut ticker = interval(sweep_interval);
     let mut grace_joins_kicked = false;
     let mut last_tick = Instant::now();
-    // Issue #1663: whether a `Waiting` entry was held at the previous tick,
-    // and whether a hold ended since the queue was last started.
-    let mut had_holds = false;
     let mut begin_after_hold = false;
 
     // The join fan-outs (`abandon_current_join`'s `X`s, `try_begin_next_join`'s
@@ -5862,6 +5869,7 @@ async fn sweep_expired(
                             match info.state {
                                 NodeState::Joined => heartbeat_evicted.push(name.clone()),
                                 NodeState::Waiting => {
+                                    registry.note_if_held_entry_removed(info);
                                     waiting_evicted
                                         .push((name.clone(), Arc::clone(&info.promoted)));
                                 }
@@ -5940,11 +5948,7 @@ async fn sweep_expired(
                 // left open. After the stall guard above, so that a pause
                 // of discovery is not read as the old name's silence.
                 let holds = settle_address_holds(&registry, now);
-                // A hold that ended, or whose held entry went away (its
-                // connection died, the waiting timeout), may have been all
-                // that kept the queue from starting.
-                begin_after_hold |= holds.decided || (had_holds && !holds.holds_remain);
-                had_holds = holds.holds_remain;
+                begin_after_hold |= holds.decided || registry.take_held_entry_removed();
 
                 for (name, promoted) in waiting_evicted {
                     record_departed(&registry, &name);
@@ -6455,6 +6459,7 @@ async fn handle_connection(
                     match reg.get(&name) {
                         Some(info) if constant_time_eq(info.token.as_bytes(), token.as_bytes()) => {
                             let removed = reg.remove(&name).expect("just matched above");
+                            registry.note_if_held_entry_removed(&removed);
                             removed.promoted.notify_waiters();
                             removed.promoted.notify_one();
                             // Issue #279: bumped here, still under `reg`,
@@ -10667,6 +10672,56 @@ mod tests {
             .unwrap_or_else(|_| panic!("{name} is accepted"));
         }
 
+        async fn disconnect(&self, name: &str, connection_id: u64) {
+            on_node_connection_ended(
+                &self.registry,
+                &self.current_join,
+                &None,
+                &None,
+                2,
+                Instant::now(),
+                name,
+                connection_id,
+            )
+            .await;
+        }
+
+        async fn leave(&self, name: &str) {
+            let left_at = Instant::now();
+            let clock_kept_still = tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
+            let (mut node, server) = tcp_pair().await;
+            tokio::spawn(handle_connection(
+                MaybeTls::Plain(server),
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                Arc::clone(&self.registry),
+                Arc::clone(&self.current_join),
+                ConnectionConfig {
+                    idle_timeout: IDLE_TIMEOUT,
+                    list_ready_at: Instant::now(),
+                    replication: 2,
+                    auth_secret: None,
+                    tls_acceptor: None,
+                    tls_connector: None,
+                    announce_limiter: Arc::new(Mutex::new(FxHashMap::default())),
+                },
+                self.shutdown_tx.subscribe(),
+                Arc::new(std::sync::Mutex::new(None)),
+            ));
+            let token = format!("tk-{name}");
+            node.write_all(format!("V {} {}\n{name}{token}", name.len(), token.len()).as_bytes())
+                .await
+                .unwrap();
+            let mut ack = [0u8; 2];
+            node.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"R\n");
+            clock_kept_still.abort();
+            assert_eq!(Instant::now(), left_at, "a sweep may have run meanwhile");
+        }
+
         fn state_of(&self, name: &str) -> Option<NodeState> {
             lock(&self.registry).get(name).map(|info| info.state)
         }
@@ -10903,23 +10958,94 @@ mod tests {
         advance_in_steps(Duration::from_secs(1), Duration::from_millis(100)).await;
         assert!(fx.joining_name().is_none());
 
-        on_node_connection_ended(
-            &fx.registry,
-            &fx.current_join,
-            &None,
-            &None,
-            2,
-            Instant::now(),
-            "node-new",
-            2,
-        )
-        .await;
+        fx.disconnect("node-new", 2).await;
         advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
         wait_until("node-z's join", Duration::from_secs(5), || {
             fx.joining_name().as_deref() == Some("node-z")
         })
         .await;
         assert!(fx.state_of("node-old").is_some());
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_queue_starts_when_a_held_name_disconnects_between_two_sweeps() {
+        let fx = HoldFixture::new().await;
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        fx.join("node-new", &fx.old_address, 2).await;
+        fx.join("node-z", "127.0.0.1:5555", 3).await;
+        assert!(fx.joining_name().is_none());
+
+        fx.disconnect("node-new", 2).await;
+        advance_in_steps(Duration::from_secs(5), Duration::from_millis(100)).await;
+
+        assert_eq!(fx.joining_name().as_deref(), Some("node-z"));
+        assert!(fx.state_of("node-old").is_some());
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_queue_starts_when_a_held_name_leaves_between_two_sweeps() {
+        let fx = HoldFixture::new().await;
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        fx.join("node-new", &fx.old_address, 2).await;
+        fx.join("node-z", "127.0.0.1:5555", 3).await;
+        assert!(fx.joining_name().is_none());
+
+        fx.leave("node-new").await;
+        advance_in_steps(Duration::from_secs(5), Duration::from_millis(100)).await;
+
+        assert_eq!(fx.joining_name().as_deref(), Some("node-z"));
+        assert!(fx.state_of("node-old").is_some());
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_queue_starts_when_a_held_name_is_reaped_by_its_waiting_timeout() {
+        let fx = HoldFixture::new().await;
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        fx.join("node-new", &fx.old_address, 2).await;
+        fx.join("node-z", "127.0.0.1:5555", 3).await;
+        assert!(waiting_timeout_for(1) < waiting_timeout_for(2));
+
+        tokio::time::advance(waiting_timeout_for(1)).await;
+        advance_in_steps(Duration::from_secs(5), Duration::from_millis(100)).await;
+
+        assert!(fx.state_of("node-new").is_none());
+        assert_eq!(fx.joining_name().as_deref(), Some("node-z"));
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn no_join_starts_when_a_held_name_disconnects_during_shutdown() {
+        let fx = HoldFixture::new().await;
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        fx.join("node-new", &fx.old_address, 2).await;
+        fx.join("node-z", "127.0.0.1:5555", 3).await;
+
+        fx.shutdown_tx.send_replace(true);
+        fx.disconnect("node-new", 2).await;
+        advance_in_steps(Duration::from_secs(5), Duration::from_millis(100)).await;
+
+        assert!(fx.joining_name().is_none());
+        assert_eq!(fx.state_of("node-z"), Some(NodeState::Waiting));
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn the_queue_stays_held_when_the_next_name_is_held_too() {
+        let fx = HoldFixture::new().await;
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        fx.join("node-new", &fx.old_address, 2).await;
+        fx.join("node-newer", &fx.old_address, 3).await;
+        fx.join("node-z", "127.0.0.1:5555", 4).await;
+
+        fx.disconnect("node-new", 2).await;
+        advance_in_steps(Duration::from_secs(5), Duration::from_millis(100)).await;
+
+        assert!(fx.joining_name().is_none());
+        assert_eq!(fx.state_of("node-newer"), Some(NodeState::Waiting));
+        assert_eq!(fx.state_of("node-z"), Some(NodeState::Waiting));
         fx.finish().await;
     }
 
@@ -10962,7 +11088,6 @@ mod tests {
         let outcome = settle_address_holds(&registry, since + CONTACT_BREAK);
         assert_eq!(outcome.replaced, ["node-old"]);
         assert!(outcome.decided);
-        assert!(!outcome.holds_remain);
         assert!(!lock(&registry).contains_key("node-old"));
         assert!(lock(&registry)["node-new"].address_hold.is_none());
         let after = cached_node_roster(&registry, 2);
@@ -10998,7 +11123,7 @@ mod tests {
         let outcome = settle_address_holds(&registry, since + CONTACT_BREAK * 2);
         assert!(outcome.replaced.is_empty());
         assert!(outcome.decided);
-        assert!(!outcome.holds_remain);
+        assert!(lock(&registry)["node-new"].address_hold.is_none());
         assert!(lock(&registry).contains_key("node-old"));
         assert!(
             registry
