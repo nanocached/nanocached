@@ -195,7 +195,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use nanocached::infra::{
-    ACCEPT_ERROR_BACKOFF, LogLimiter, METRICS_MAX_CONNECTIONS, PerIpConnections,
+    ACCEPT_ERROR_BACKOFF, LogLimiter, METRICS_MAX_CONNECTIONS, PerIpConnections, log_limited,
     read_http_request_path, reject_over_limit, should_backoff_after_accept_error, shutdown_signal,
     try_acquire_per_ip, write_http_response,
 };
@@ -10390,13 +10390,7 @@ static CONNECTION_LOG: LogLimiter =
 /// budget allows, with the count of the lines dropped since the last one
 /// ahead of it; otherwise only counted.
 fn log_connection(line: std::fmt::Arguments<'_>) {
-    let Some(suppressed) = CONNECTION_LOG.admit() else {
-        return;
-    };
-    if suppressed > 0 {
-        eprintln!("WARN {suppressed} more connection log lines (not logged individually)");
-    }
-    eprintln!("{line}");
+    log_limited(&CONNECTION_LOG, "connection log lines", line);
 }
 
 /// The node's own `reject_over_limit` on an over-limit connection, off the

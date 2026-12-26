@@ -5,7 +5,7 @@
 //! real binary, since the limit lives in the accept path, not in a function
 //! a unit test can call.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ const BURST: usize = 300;
 struct Node {
     child: Child,
     stdout: Arc<Mutex<String>>,
+    stderr: Arc<Mutex<String>>,
 }
 
 impl Drop for Node {
@@ -37,17 +38,31 @@ fn free_port() -> u16 {
 }
 
 fn start_node(port: u16) -> Node {
+    start_node_with(port, &[])
+}
+
+fn start_node_with(port: u16, extra: &[&str]) -> Node {
     let mut child = Command::new(env!("CARGO_BIN_EXE_nanocached-node"))
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(extra)
         .env_remove("NANOCACHED_AUTH_SECRET")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("the node binary starts");
-    let stdout = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&stdout);
-    let pipe = child.stdout.take().expect("stdout is piped");
+    let stdout = collect(child.stdout.take().expect("stdout is piped"));
+    let stderr = collect(child.stderr.take().expect("stderr is piped"));
+    Node {
+        child,
+        stdout,
+        stderr,
+    }
+}
+
+fn collect(pipe: impl Read + Send + 'static) -> Arc<Mutex<String>> {
+    let text = Arc::new(Mutex::new(String::new()));
+    let sink = Arc::clone(&text);
     thread::spawn(move || {
         for line in BufReader::new(pipe).lines().map_while(Result::ok) {
             let mut sink = sink.lock().unwrap();
@@ -55,7 +70,18 @@ fn start_node(port: u16) -> Node {
             sink.push('\n');
         }
     });
-    Node { child, stdout }
+    text
+}
+
+fn connect_until_listening(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !connect_once(port) {
+        assert!(
+            Instant::now() < deadline,
+            "the node did not start listening"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Connects and closes at once; the node logs the accept and reads EOF.
@@ -69,14 +95,7 @@ fn a_burst_of_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_
     let node = start_node(port);
 
     // The first accepted connection doubles as the readiness check.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !connect_once(port) {
-        assert!(
-            Instant::now() < deadline,
-            "the node did not start listening"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    connect_until_listening(port);
     for _ in 1..BURST {
         assert!(connect_once(port), "a connection in the burst was refused");
     }
@@ -112,5 +131,66 @@ fn a_burst_of_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_
         individually + summarised,
         BURST + 1,
         "every accepted connection is either logged or counted; log:\n{log}"
+    );
+}
+
+fn reply_until_closed(port: u16, frame: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("a connection was refused");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(frame).unwrap();
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    reply
+}
+
+#[test]
+fn a_flood_of_wrong_membership_tokens_is_logged_in_a_bounded_number_of_lines_that_still_add_up() {
+    let port = free_port();
+    let unreachable_discovery = format!("127.0.0.1:{}", free_port());
+    let node = start_node_with(port, &["--discovery", &unreachable_discovery]);
+    connect_until_listening(port);
+
+    let frames = [
+        ("M", &b"M 1 1 1 0 2 1\ntnaj"[..]),
+        ("X", &b"X 1 1\ntn"[..]),
+        ("U", &b"U 0 1 1 1\ntkv"[..]),
+        ("u", &b"u 0 1 1\ntk"[..]),
+        ("f", &b"f 0 1 A\nt"[..]),
+    ];
+    let started = Instant::now();
+    for (command, frame) in frames {
+        for _ in 0..BURST {
+            assert_eq!(reply_until_closed(port, frame), b"R\n", "{command}");
+        }
+    }
+    let windows = started.elapsed().as_secs() as usize + 1;
+    thread::sleep(Duration::from_millis(1_200));
+    assert_eq!(reply_until_closed(port, frames[0].1), b"R\n");
+    thread::sleep(Duration::from_millis(500));
+
+    let log = node.stderr.lock().unwrap().clone();
+    let individually = log
+        .lines()
+        .filter(|line| line.starts_with("WARN rejected "))
+        .count();
+    let summarised: usize = log
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("WARN ")?
+                .strip_suffix(" more rejections (not logged individually)")?
+                .parse::<usize>()
+                .ok()
+        })
+        .sum();
+    assert!(
+        individually <= windows * 50 + 1,
+        "{individually} rejections logged individually in {windows} windows; log:\n{log}"
+    );
+    assert_eq!(
+        individually + summarised,
+        frames.len() * BURST + 1,
+        "every rejection is either logged or counted; log:\n{log}"
     );
 }

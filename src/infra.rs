@@ -774,6 +774,29 @@ impl LogLimiter {
     }
 }
 
+/// Writes `line` to standard error if `limiter` admits it, after a summary
+/// of the `what` dropped since the last one; otherwise only counts it.
+pub fn log_limited(limiter: &LogLimiter, what: &str, line: std::fmt::Arguments<'_>) {
+    let Some(suppressed) = limiter.admit() else {
+        return;
+    };
+    if suppressed > 0 {
+        eprintln!("WARN {suppressed} more {what} (not logged individually)");
+    }
+    eprintln!("{line}");
+}
+
+/// The standard-output counterpart of `log_limited`.
+pub fn log_info_limited(limiter: &LogLimiter, what: &str, line: std::fmt::Arguments<'_>) {
+    let Some(suppressed) = limiter.admit() else {
+        return;
+    };
+    if suppressed > 0 {
+        println!("INFO {suppressed} more {what} (not logged individually)");
+    }
+    println!("{line}");
+}
+
 // ─── constant-time comparison ───────────────────────────────────────────
 
 /// Compares two byte strings without leaking, via timing, how many leading
