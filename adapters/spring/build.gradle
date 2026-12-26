@@ -90,12 +90,22 @@ dependencies {
     api 'org.nanocached:nanocached:0.7.0'
     // Spring's cache SPI. `api` for the same reason: the whole point of
     // this module is implementing org.springframework.cache types.
-    api 'org.springframework:spring-context:7.1.1'
+    // The oldest supported line, at its newest patch: a Gradle consumer
+    // resolves to the highest version requested, so a newer one here would
+    // move an application on Spring Boot 4.0 off its own Spring Framework.
+    api 'org.springframework:spring-context:7.0.12'
 
     // The Boot-interaction tests (BootAutoConfigurationInteractionTest)
     // prove the setup story against real Spring Boot autoconfiguration,
     // with Redis on the classpath as the competing cache backend.
-    testImplementation platform('org.springframework.boot:spring-boot-dependencies:4.2.1')
+    // The Spring Boot line the tests run on: the newest by default, another
+    // supported one with -PspringBootTestVersion=<version> (CI runs each).
+    // The default stays a literal so that Dependabot sees it.
+    if (providers.gradleProperty('springBootTestVersion').present) {
+        testImplementation platform("org.springframework.boot:spring-boot-dependencies:${providers.gradleProperty('springBootTestVersion').get()}")
+    } else {
+        testImplementation platform('org.springframework.boot:spring-boot-dependencies:4.2.1')
+    }
     testImplementation 'org.springframework.boot:spring-boot-starter-cache'
     testImplementation 'org.springframework.boot:spring-boot-starter-data-redis'
 

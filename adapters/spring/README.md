@@ -271,9 +271,13 @@ anything is sent, which the error handler sees as a put error.
 
 ## Requirements
 
-Java 17+, Spring Framework 7.x, nanocached server 0.4.0 or later (the
+Java 17+, Spring Framework 7.0 or later 7.x, nanocached server 0.4.0 or later (the
 first release with namespaces, `CLEAR` and compare-and-set, which
 `putIfAbsent` uses).
+
+The adapter is tested on Spring Framework 7.0 and 7.1. The version your build
+manages applies, from 7.0.12 on; a Gradle build that manages versions with
+`platform(...)` raises an older 7.0.x to 7.0.12.
 
 Version 0.5.1 is the last release that supports Spring Framework 6.2;
 open-source support for that line ended on 2026-06-30.

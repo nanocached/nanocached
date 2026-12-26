@@ -95,17 +95,27 @@ dependencies {
     // the only nanocached-related dependency a Boot app needs, so both the
     // adapter and Boot's own autoconfigure/base starter are `api`.
     api 'org.nanocached:nanocached-spring:0.7.0'
-    api platform('org.springframework.boot:spring-boot-dependencies:4.2.1')
-    api 'org.springframework.boot:spring-boot-starter'
-    implementation 'org.springframework.boot:spring-boot-autoconfigure'
+    // The oldest supported line, at its newest patch, and no published
+    // spring-boot-dependencies platform: a Gradle consumer resolves to the
+    // highest version requested, so either a newer version or a platform here
+    // would move an application off the Spring Boot version it chose.
+    api 'org.springframework.boot:spring-boot-starter:4.0.11'
+    implementation 'org.springframework.boot:spring-boot-autoconfigure:4.0.11'
 
-    annotationProcessor platform('org.springframework.boot:spring-boot-dependencies:4.2.1')
-    annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
+    annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor:4.0.11'
 
     // The Boot-interaction tests boot a real ApplicationContext (yaml-only
     // and Java-config back-off cases) plus a Redis starter as the
     // competing autoconfigured backend, same as nanocached-spring's own
     // BootAutoConfigurationInteractionTest.
+    // The Spring Boot line the tests run on: the newest by default, another
+    // supported one with -PspringBootTestVersion=<version> (CI runs each).
+    // The default stays a literal so that Dependabot sees it.
+    if (providers.gradleProperty('springBootTestVersion').present) {
+        testImplementation platform("org.springframework.boot:spring-boot-dependencies:${providers.gradleProperty('springBootTestVersion').get()}")
+    } else {
+        testImplementation platform('org.springframework.boot:spring-boot-dependencies:4.2.1')
+    }
     testImplementation 'org.springframework.boot:spring-boot-starter-cache'
     testImplementation 'org.springframework.boot:spring-boot-starter-data-redis'
 

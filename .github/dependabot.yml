@@ -81,10 +81,26 @@ updates:
     directory: /adapters/spring
     schedule:
       interval: weekly
+    ignore:
+      # The published minimum: the oldest supported line, raised on purpose.
+      # Patch updates are still proposed; the line the tests run on is
+      # spring-boot-dependencies, which is not ignored.
+      - dependency-name: "org.springframework:spring-context"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: gradle
     directory: /adapters/spring-boot-starter
     schedule:
       interval: weekly
+    ignore:
+      # The published minimum: the oldest supported line, raised on purpose.
+      # Patch updates are still proposed; the line the tests run on is
+      # spring-boot-dependencies, which is not ignored.
+      - dependency-name: "org.springframework.boot:spring-boot-starter"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "org.springframework.boot:spring-boot-autoconfigure"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "org.springframework.boot:spring-boot-configuration-processor"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: gradle
     directory: /adapters/jcache
     schedule:

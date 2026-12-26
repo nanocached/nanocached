@@ -132,8 +132,14 @@ beyond the two beans; it does not change adapter behavior.
 
 ## Requirements
 
-Java 17+, Spring Boot 4.x, nanocached server 0.4.0 or later (the first
-release with namespaces, `CLEAR` and compare-and-set).
+Java 17+, Spring Boot 4.0 or later 4.x, nanocached server 0.4.0 or later
+(the first release with namespaces, `CLEAR` and compare-and-set).
+
+The starter is tested on Spring Boot 4.0, 4.1 and 4.2. It does not choose
+your Spring Boot version: the version your build manages applies, from
+4.0.11 on. In a Gradle build that manages versions with `platform(...)`, an
+older 4.0.x is raised to 4.0.11 for the modules the starter depends on but
+not for the others, so use 4.0.11 or later there.
 
 Version 0.5.1 is the last release that supports Spring Boot 3.5;
 open-source support for that line ended on 2026-06-30.
