@@ -9,6 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.Serializable;
 import java.lang.management.ManagementFactory;
 import java.net.URI;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.Properties;
 import java.util.Set;
 import javax.cache.CacheException;
@@ -18,7 +20,6 @@ import javax.cache.configuration.MutableConfiguration;
 import javax.cache.integration.CacheLoader;
 import javax.cache.integration.CacheLoaderException;
 import javax.cache.spi.CachingProvider;
-import javax.management.MBeanServer;
 import javax.management.ObjectName;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -119,12 +120,7 @@ class NanocachedCacheManagerTest {
 
         // The winner's own MBean must still be registered exactly once, and
         // the winner's cache must remain fully usable.
-        MBeanServer mbs = ManagementFactory.getPlatformMBeanServer();
-        ObjectName objectName = new ObjectName("javax.cache:type=CacheStatistics,CacheManager="
-                + ObjectName.quote(manager.getURI().toString())
-                + ",Cache="
-                + ObjectName.quote("dup-stats"));
-        assertTrue(mbs.isRegistered(objectName), "the winner's statistics MBean must be registered");
+        assertTrue(statisticsRegistered(manager, "dup-stats"), "the winner's statistics MBean must be registered");
 
         winner.put("a", new User("a", 1));
         assertEquals(new User("a", 1), winner.get("a"));
@@ -178,6 +174,65 @@ class NanocachedCacheManagerTest {
         assertEquals(1, node.clearCount.get(), "destroyCache must clear a cache whose handle was closed first");
         javax.cache.Cache<String, String> recreated = manager.createCache("c", config);
         assertNull(recreated.get("k"), "a re-created cache must not see the destroyed cache's data");
+    }
+
+    @Test
+    void destroyCacheClosesTheCacheAndFreesItsNameEvenWhenTheNodeIsUnreachable() throws Exception {
+        MutableConfiguration<String, String> config = new MutableConfiguration<>();
+        config.setTypes(String.class, String.class);
+        config.setStatisticsEnabled(true);
+        javax.cache.Cache<String, String> cache = manager.createCache("unreachable", config);
+        node.close();
+
+        assertThrows(CacheException.class, () -> manager.destroyCache("unreachable"));
+
+        assertTrue(cache.isClosed());
+        assertFalse(statisticsRegistered(manager, "unreachable"));
+        javax.cache.Cache<String, String> recreated = manager.createCache("unreachable", config);
+        assertTrue((Object) manager.getCache("unreachable") == recreated);
+        assertTrue(statisticsRegistered(manager, "unreachable"));
+    }
+
+    @Test
+    void aCreateCacheThatCannotRegisterItsStatisticsLeavesTheNameFree() throws Exception {
+        Properties properties = new Properties();
+        properties.setProperty("nanocached.addresses", node.address());
+        CacheManager other = provider.getCacheManager(manager.getURI(), new URLClassLoader(new URL[0]), properties);
+        MutableConfiguration<String, String> config = new MutableConfiguration<>();
+        config.setTypes(String.class, String.class);
+        config.setStatisticsEnabled(true);
+        other.createCache("shared-name", config);
+
+        assertThrows(CacheException.class, () -> manager.createCache("shared-name", config));
+
+        assertNull(manager.getCache("shared-name"));
+        assertTrue(statisticsRegistered(other, "shared-name"), "the other manager's MBean must stay registered");
+        other.destroyCache("shared-name");
+        manager.createCache("shared-name", config);
+        assertTrue(statisticsRegistered(manager, "shared-name"));
+    }
+
+    @Test
+    void enablingStatisticsOnACacheDestroyedMeanwhileRegistersNothing() throws Exception {
+        MutableConfiguration<String, String> config = new MutableConfiguration<>();
+        config.setTypes(String.class, String.class);
+        NanocachedCache<?, ?> destroyed = (NanocachedCache<?, ?>) (Object) manager.createCache("raced", config);
+        manager.destroyCache("raced");
+
+        destroyed.setStatisticsEnabled(true);
+
+        assertFalse(statisticsRegistered(manager, "raced"));
+        config.setStatisticsEnabled(true);
+        manager.createCache("raced", config);
+        assertTrue(statisticsRegistered(manager, "raced"));
+    }
+
+    private static boolean statisticsRegistered(CacheManager manager, String cacheName) throws Exception {
+        return ManagementFactory.getPlatformMBeanServer()
+                .isRegistered(new ObjectName("javax.cache:type=CacheStatistics,CacheManager="
+                        + ObjectName.quote(manager.getURI().toString())
+                        + ",Cache="
+                        + ObjectName.quote(cacheName)));
     }
 
     @Test

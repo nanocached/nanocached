@@ -120,7 +120,12 @@ public final class NanocachedCacheManager implements CacheManager {
         // JMX MBean before failing with the CacheException above, an
         // unrelated side effect on the losing race.
         if (complete.isStatisticsEnabled()) {
-            cache.setStatisticsEnabled(true);
+            try {
+                cache.setStatisticsEnabled(true);
+            } catch (RuntimeException error) {
+                cache.close();
+                throw error;
+            }
         }
         return cache;
     }
@@ -210,18 +215,12 @@ public final class NanocachedCacheManager implements CacheManager {
         }
         NanocachedCache<?, ?> cache = caches.remove(cacheName);
         if (cache != null) {
-            cache.clear();
             cache.markClosed();
-        } else {
-            // The name is not registered, but its data may still be on the
-            // server: Cache.close() deregisters a cache without touching
-            // its data (issue #1678), so destroyCache after a close must
-            // still clear the namespace, through the manager's own client.
-            try {
-                client.namespace(cacheName).clear();
-            } catch (NanocachedException | IllegalArgumentException error) {
-                throw new CacheException("nanocached-jcache: " + error.getMessage(), error);
-            }
+        }
+        try {
+            client.namespace(cacheName).clear();
+        } catch (NanocachedException | IllegalArgumentException error) {
+            throw new CacheException("nanocached-jcache: " + error.getMessage(), error);
         }
     }
 

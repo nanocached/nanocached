@@ -226,7 +226,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
     private final CopyOnWriteArrayList<RegisteredListener<K, V>> listeners = new CopyOnWriteArrayList<>();
     private final NanocachedCacheStatistics statistics = new NanocachedCacheStatistics();
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private volatile ObjectName statisticsObjectName;
+    private ObjectName statisticsObjectName;
 
     NanocachedCache(
             NanocachedCacheManager manager,
@@ -1239,8 +1239,8 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         }
     }
 
-    private void registerStatisticsMBean() {
-        if (statisticsObjectName != null) {
+    private synchronized void registerStatisticsMBean() {
+        if (statisticsObjectName != null || closed.get()) {
             return;
         }
         try {
@@ -1255,7 +1255,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         }
     }
 
-    private void unregisterStatisticsMBean() {
+    private synchronized void unregisterStatisticsMBean() {
         ObjectName objectName = statisticsObjectName;
         if (objectName == null) {
             return;

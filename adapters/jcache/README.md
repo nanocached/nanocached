@@ -120,7 +120,9 @@ and owns the client.
 
 Closing a `Cache` handle deregisters it but leaves its data on the
 servers; `CacheManager.destroyCache(name)` is what deletes the data, and
-it does so whether or not the handle was closed first.
+it does so whether or not the handle was closed first. If the servers
+cannot be reached, `destroyCache` throws and the data stays, but the handle
+is closed and the name is free; call it again to delete the data.
 
 ## Usage
 
