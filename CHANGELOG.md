@@ -95,6 +95,14 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-node`: one slow connection could keep the node busy and delay
+  every other client. Lengths may carry leading zeros, so a frame's header can
+  be up to 1 MiB long, and the node parsed it again on every read until the
+  body was complete, for every command but `m`, `o` and `y`: a client sending
+  the body in small pieces behind such a header used a whole core. The header
+  is now parsed once. With an auth secret set, only an authenticated client
+  could do it. (#2523)
+
 - `nanocached-node`: a client write acknowledged while two nodes join one
   right after the other is no longer lost on either of them. Between the two
   joins, the older members could go on accepting writes for the keys the first

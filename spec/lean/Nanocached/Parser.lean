@@ -28,15 +28,18 @@ inductive Outcome where
   | error
   deriving DecidableEq
 
-structure Progress where
-  headerEnd : Nat := 0
-  joinedCount : Nat := 0
+structure RosterScan where
+  fieldsLen : Nat
+  count : Nat
   cursor : Nat := 0
   entriesDone : Nat := 0
+
+structure Progress where
   lineEnd : Option Nat := none
   lineScannedTo : Nat := 0
   frameEnd : Option Nat := none
-  frameKeys : Nat := 0
+  multiKey : Option Nat := none
+  roster : Option RosterScan := none
 
 variable (header : List UInt8 → Header) (entry : List UInt8 → Nat → Entry)
 
@@ -77,52 +80,60 @@ def findHeaderLineEnd (p : Progress) (buf : List UInt8) : Option Nat × Progress
   | some e => if e < buf.length then (some e, p) else scanHeaderLine p buf
   | none => scanHeaderLine p buf
 
-def scanRoster (buf : List UInt8) (count : Nat) (p : Progress) : Nat → Outcome × Progress
-  | 0 => (.parsed p.cursor, p)
+def scanRoster (buf : List UInt8) (r : RosterScan) : Nat → Outcome × RosterScan
+  | 0 => (.parsed r.cursor, r)
   | fuel + 1 =>
-    if p.entriesDone < count then
-      match entry buf p.cursor with
+    if r.entriesDone < r.count then
+      match entry buf r.cursor with
       | .ends next =>
-        scanRoster buf count { p with cursor := next, entriesDone := p.entriesDone + 1 } fuel
-      | .incomplete => (.incomplete, p)
-      | .invalid => (.error, p)
-    else (.parsed p.cursor, p)
+        scanRoster buf { r with cursor := next, entriesDone := r.entriesDone + 1 } fuel
+      | .incomplete => (.incomplete, r)
+      | .invalid => (.error, r)
+    else (.parsed r.cursor, r)
+
+def parseRoster (h : Nat) (r : RosterScan) (buf : List UInt8) : Outcome × RosterScan :=
+  let start := h + 1 + r.fieldsLen
+  if buf.length < start then (.incomplete, r)
+  else
+    let r := { r with cursor := if r.entriesDone = 0 then start else r.cursor }
+    scanRoster entry buf r (r.count - r.entriesDone)
+
+def frameGate (p : Progress) (buf : List UInt8) (charged : Bool) : Option Outcome :=
+  match p.frameEnd with
+  | none => none
+  | some frameEnd =>
+    if buf.length < frameEnd then some .incomplete
+    else
+      match p.multiKey with
+      | some keys => if charged then none else some (.chargeRequired keys frameEnd)
+      | none => none
+
+def parseHeader (h : Nat) (p : Progress) (buf : List UInt8) (charged : Bool) :
+    Outcome × Progress :=
+  match header (buf.take h) with
+  | .invalid => (.error, p)
+  | .fixed n =>
+    if buf.length < h + 1 + n then (.incomplete, { p with frameEnd := some (h + 1 + n) })
+    else (.parsed (h + 1 + n), p)
+  | .multi k n =>
+    let p := { p with frameEnd := some (h + 1 + n), multiKey := some k }
+    ((frameGate p buf charged).getD (.parsed (h + 1 + n)), p)
+  | .roster f c =>
+    let (outcome, r) := parseRoster entry h { fieldsLen := f, count := c } buf
+    (outcome, { p with roster := some r })
 
 def parseWithMode (p : Progress) (buf : List UInt8) (charged : Bool) : Outcome × Progress :=
   match findHeaderLineEnd p buf with
   | (none, p) => (.incomplete, p)
   | (some h, p) =>
-    match header (buf.take h) with
-    | .invalid => (.error, p)
-    | .fixed n => (if buf.length < h + 1 + n then .incomplete else .parsed (h + 1 + n), p)
-    | .multi k n =>
-      let gate (frameEnd keys : Nat) : Option Outcome :=
-        if buf.length < frameEnd then some .incomplete
-        else if charged then none else some (.chargeRequired keys frameEnd)
-      let fresh : Outcome × Progress :=
-        let p := { p with frameEnd := some (h + 1 + n), frameKeys := k }
-        match gate (h + 1 + n) k with
-        | some outcome => (outcome, p)
-        | none => (.parsed (h + 1 + n), p)
-      match p.frameEnd with
-      | some frameEnd =>
-        match gate frameEnd p.frameKeys with
-        | some outcome => (outcome, p)
-        | none => fresh
-      | none => fresh
-    | .roster f c =>
-      let start := h + 1 + f
-      if buf.length < start then (.incomplete, p)
-      else
-        let resumable := p.headerEnd = h ∧ p.joinedCount = c ∧ start ≤ p.cursor ∧
-          p.entriesDone ≤ c ∧ p.cursor ≤ buf.length
-        let p : Progress :=
-          { headerEnd := h, joinedCount := c,
-            cursor := if resumable then p.cursor else start,
-            entriesDone := if resumable then p.entriesDone else 0,
-            lineEnd := some h, lineScannedTo := p.lineScannedTo,
-            frameEnd := none, frameKeys := 0 }
-        scanRoster entry buf c p (c - p.entriesDone)
+    match frameGate p buf charged with
+    | some outcome => (outcome, p)
+    | none =>
+      match p.roster with
+      | some r =>
+        let (outcome, r) := parseRoster entry h r buf
+        (outcome, { p with roster := some r })
+      | none => parseHeader header entry h p buf charged
 
 def parseResumable (p : Progress) (buf : List UInt8) (charged : Bool) : Outcome × Progress :=
   let (outcome, p) := parseWithMode header entry p buf charged
@@ -190,94 +201,95 @@ theorem scanEntries_add {buf : List UInt8} :
     | incomplete => simp [hentry] at h
     | invalid => simp [hentry] at h
 
+structure RosterState (buf : List UInt8) (start : Nat) (r : RosterScan) : Prop where
+  done : r.entriesDone ≤ r.count
+  scanned : r.entriesDone ≠ 0 → scanEntries entry buf start r.entriesDone = .ends r.cursor
+
 structure Inv (p : Progress) (buf : List UInt8) : Prop where
   lineEnd : ∀ e, p.lineEnd = some e → firstLf buf = some e
   scannedLe : p.lineScannedTo ≤ buf.length
   scannedNoLf : firstLf (buf.take p.lineScannedTo) = none
-  frame : ∀ fe, p.frameEnd = some fe →
-    ∃ h n, p.lineEnd = some h ∧ header (buf.take h) = .multi p.frameKeys n ∧ fe = h + 1 + n
-  rosterLine : p.headerEnd + 1 ≤ p.cursor → p.lineEnd = some p.headerEnd
-  roster : ∀ f, header (buf.take p.headerEnd) = .roster f p.joinedCount →
-    p.headerEnd + 1 + f ≤ p.cursor → p.entriesDone ≤ p.joinedCount →
-    scanEntries entry buf (p.headerEnd + 1 + f) p.entriesDone = .ends p.cursor
+  frame : ∀ fe, p.frameEnd = some fe → ∃ h n, p.lineEnd = some h ∧ fe = h + 1 + n ∧
+    (header (buf.take h) = .fixed n ∨ ∃ k, header (buf.take h) = .multi k n ∧ p.multiKey = some k)
+  multiKey : ∀ k, p.multiKey = some k →
+    ∃ h n, p.lineEnd = some h ∧ header (buf.take h) = .multi k n
+  roster : ∀ r, p.roster = some r → ∃ h, p.lineEnd = some h ∧
+    header (buf.take h) = .roster r.fieldsLen r.count ∧
+    RosterState entry buf (h + 1 + r.fieldsLen) r
 
 theorem inv_default (buf : List UInt8) : Inv header entry {} buf where
   lineEnd := by intro e h; cases h
   scannedLe := Nat.zero_le _
   scannedNoLf := by simp [firstLf]
   frame := by intro fe h; cases h
-  rosterLine := by intro h; simp at h
-  roster := by intro f _ h; simp at h
+  multiKey := by intro k h; cases h
+  roster := by intro r h; cases h
 
 theorem Inv.append (hstable : EntryStable entry) {p : Progress} {buf : List UInt8}
-    (hinv : Inv header entry p buf) (more : List UInt8) : Inv header entry p (buf ++ more) where
-  lineEnd e he := firstLf_append (hinv.lineEnd e he)
-  scannedLe := by simp only [List.length_append]; have := hinv.scannedLe; omega
-  scannedNoLf := by rw [take_append_of_le hinv.scannedLe]; exact hinv.scannedNoLf
-  frame fe hfe := by
-    obtain ⟨h, n, hline, hheader, hfe⟩ := hinv.frame fe hfe
-    have hlt := firstLf_lt (hinv.lineEnd h hline)
-    refine ⟨h, n, hline, ?_, hfe⟩
-    rw [take_append_of_le (Nat.le_of_lt hlt)]; exact hheader
-  rosterLine := hinv.rosterLine
-  roster f hheader hcursor hdone := by
-    have hline := hinv.rosterLine (by omega)
-    have hlt := firstLf_lt (hinv.lineEnd _ hline)
-    rw [take_append_of_le (Nat.le_of_lt hlt)] at hheader
-    exact scanEntries_append entry hstable (hinv.roster f hheader hcursor hdone)
+    (hinv : Inv header entry p buf) (more : List UInt8) : Inv header entry p (buf ++ more) := by
+  have hheader : ∀ {h}, p.lineEnd = some h → (buf ++ more).take h = buf.take h := fun hline =>
+    take_append_of_le (Nat.le_of_lt (firstLf_lt (hinv.lineEnd _ hline)))
+  exact {
+    lineEnd := fun e he => firstLf_append (hinv.lineEnd e he)
+    scannedLe := by simp only [List.length_append]; have := hinv.scannedLe; omega
+    scannedNoLf := by rw [take_append_of_le hinv.scannedLe]; exact hinv.scannedNoLf
+    frame := fun fe hfe => by
+      obtain ⟨h, n, hline, hrest⟩ := hinv.frame fe hfe
+      exact ⟨h, n, hline, by rw [hheader hline]; exact hrest⟩
+    multiKey := fun k hk => by
+      obtain ⟨h, n, hline, hrest⟩ := hinv.multiKey k hk
+      exact ⟨h, n, hline, by rw [hheader hline]; exact hrest⟩
+    roster := fun r hr => by
+      obtain ⟨h, hline, hh, hstate⟩ := hinv.roster r hr
+      exact ⟨h, hline, by rw [hheader hline]; exact hh, hstate.done,
+        fun hne => scanEntries_append entry hstable (hstate.scanned hne)⟩ }
 
-structure LineFound (p q : Progress) (buf : List UInt8) (result : Option Nat) : Prop where
+structure LineFound (q : Progress) (buf : List UInt8) (result : Option Nat) : Prop where
   found : result = firstLf buf
   lineEnd : ∀ h, result = some h → q.lineEnd = some h
-  headerEnd : q.headerEnd = p.headerEnd
-  joinedCount : q.joinedCount = p.joinedCount
-  cursor : q.cursor = p.cursor
-  entriesDone : q.entriesDone = p.entriesDone
-  frameEnd : q.frameEnd = p.frameEnd
-  frameKeys : q.frameKeys = p.frameKeys
 
 theorem scanHeaderLine_spec {p : Progress} {buf : List UInt8} (hinv : Inv header entry p buf)
     (hnone : p.lineEnd = none) :
-    LineFound p (scanHeaderLine p buf).2 buf (scanHeaderLine p buf).1 ∧
+    LineFound (scanHeaderLine p buf).2 buf (scanHeaderLine p buf).1 ∧
       Inv header entry (scanHeaderLine p buf).2 buf := by
   have hsplit := firstLf_split hinv.scannedLe hinv.scannedNoLf
-  have hframe : p.frameEnd = none := by
-    cases hfe : p.frameEnd with
-    | none => rfl
-    | some fe =>
-      obtain ⟨h, _, hline, _⟩ := hinv.frame fe hfe
-      rw [hnone] at hline; cases hline
-  have hroster : ¬ p.headerEnd + 1 ≤ p.cursor := fun hle => by
-    have := hinv.rosterLine hle; rw [hnone] at this; cases this
+  have hframe : ∀ fe, p.frameEnd ≠ some fe := fun fe hfe => by
+    obtain ⟨h, _, hline, _⟩ := hinv.frame fe hfe
+    rw [hnone] at hline; cases hline
+  have hmulti : ∀ k, p.multiKey ≠ some k := fun k hk => by
+    obtain ⟨h, _, hline, _⟩ := hinv.multiKey k hk
+    rw [hnone] at hline; cases hline
+  have hroster : ∀ r, p.roster ≠ some r := fun r hr => by
+    obtain ⟨h, hline, _⟩ := hinv.roster r hr
+    rw [hnone] at hline; cases hline
   unfold scanHeaderLine
   simp only [Nat.min_eq_left hinv.scannedLe]
   cases hd : firstLf (buf.drop p.lineScannedTo) with
   | some r =>
     rw [hd] at hsplit
     simp only [Option.map_some] at hsplit
-    refine ⟨⟨by rw [hsplit, Nat.add_comm], fun h hh => by simp at hh ⊢; exact hh,
-      rfl, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
+    refine ⟨⟨by rw [hsplit, Nat.add_comm], fun h hh => by simp at hh ⊢; exact hh⟩, ?_⟩
     exact {
       lineEnd := fun e he => by simp at he; rw [hsplit, ← he, Nat.add_comm]
       scannedLe := hinv.scannedLe
       scannedNoLf := hinv.scannedNoLf
-      frame := fun fe hfe => by simp [hframe] at hfe
-      rosterLine := fun hle => absurd hle hroster
-      roster := hinv.roster }
+      frame := fun fe hfe => absurd hfe (hframe fe)
+      multiKey := fun k hk => absurd hk (hmulti k)
+      roster := fun r hr => absurd hr (hroster r) }
   | none =>
     rw [hd] at hsplit
     simp only [Option.map_none] at hsplit
-    refine ⟨⟨hsplit.symm, fun h hh => by simp at hh, rfl, rfl, rfl, rfl, rfl, rfl⟩, ?_⟩
+    refine ⟨⟨hsplit.symm, fun h hh => by simp at hh⟩, ?_⟩
     exact {
       lineEnd := fun e he => by simp [hnone] at he
       scannedLe := Nat.le_refl _
       scannedNoLf := by simp only [List.take_length]; exact hsplit
-      frame := fun fe hfe => by simp [hframe] at hfe
-      rosterLine := fun hle => absurd hle hroster
-      roster := hinv.roster }
+      frame := fun fe hfe => absurd hfe (hframe fe)
+      multiKey := fun k hk => absurd hk (hmulti k)
+      roster := fun r hr => absurd hr (hroster r) }
 
 theorem findHeaderLineEnd_spec {p : Progress} {buf : List UInt8} (hinv : Inv header entry p buf) :
-    LineFound p (findHeaderLineEnd p buf).2 buf (findHeaderLineEnd p buf).1 ∧
+    LineFound (findHeaderLineEnd p buf).2 buf (findHeaderLineEnd p buf).1 ∧
       Inv header entry (findHeaderLineEnd p buf).2 buf := by
   unfold findHeaderLineEnd
   cases hline : p.lineEnd with
@@ -286,8 +298,7 @@ theorem findHeaderLineEnd_spec {p : Progress} {buf : List UInt8} (hinv : Inv hea
     have hfirst := hinv.lineEnd e hline
     have hlt := firstLf_lt hfirst
     simp only [hlt, ↓reduceIte]
-    exact ⟨⟨hfirst.symm, fun h hh => by simp at hh; rw [hline, hh], rfl, rfl, rfl, rfl, rfl, rfl⟩,
-      hinv⟩
+    exact ⟨⟨hfirst.symm, fun h hh => by simp at hh; rw [hline, hh]⟩, hinv⟩
 
 def rosterOutcome (buf : List UInt8) (start count : Nat) : Outcome :=
   match scanEntries entry buf start count with
@@ -295,129 +306,174 @@ def rosterOutcome (buf : List UInt8) (start count : Nat) : Outcome :=
   | .incomplete => .incomplete
   | .invalid => .error
 
-structure RosterState (buf : List UInt8) (start count : Nat) (q : Progress) : Prop where
-  done : q.entriesDone ≤ count
-  scanned : scanEntries entry buf start q.entriesDone = .ends q.cursor
-
-theorem scanRoster_spec {buf : List UInt8} {start count : Nat} :
-    ∀ (fuel : Nat) (q : Progress), RosterState entry buf start count q →
-      fuel = count - q.entriesDone →
-      (scanRoster entry buf count q fuel).1 = rosterOutcome entry buf start count ∧
-        RosterState entry buf start count (scanRoster entry buf count q fuel).2 ∧
-        (scanRoster entry buf count q fuel).2.headerEnd = q.headerEnd ∧
-        (scanRoster entry buf count q fuel).2.joinedCount = q.joinedCount ∧
-        (scanRoster entry buf count q fuel).2.lineEnd = q.lineEnd ∧
-        (scanRoster entry buf count q fuel).2.lineScannedTo = q.lineScannedTo ∧
-        (scanRoster entry buf count q fuel).2.frameEnd = q.frameEnd
-  | 0, q, hq, hfuel => by
-    have hdone : q.entriesDone = count := by have := hq.done; omega
-    refine ⟨?_, hq, rfl, rfl, rfl, rfl, rfl⟩
-    simp only [scanRoster, rosterOutcome, ← hdone, hq.scanned]
-  | fuel + 1, q, hq, hfuel => by
-    have hlt : q.entriesDone < count := by omega
-    have hall := scanEntries_add entry (count - q.entriesDone) hq.scanned
-    rw [show q.entriesDone + (count - q.entriesDone) = count by omega, ← hfuel] at hall
-    have hone := scanEntries_add entry 1 hq.scanned
+theorem scanRoster_spec {buf : List UInt8} {start : Nat} :
+    ∀ (fuel : Nat) (r : RosterScan), r.entriesDone ≤ r.count →
+      scanEntries entry buf start r.entriesDone = .ends r.cursor →
+      fuel = r.count - r.entriesDone →
+      (scanRoster entry buf r fuel).1 = rosterOutcome entry buf start r.count ∧
+        RosterState entry buf start (scanRoster entry buf r fuel).2 ∧
+        (scanRoster entry buf r fuel).2.fieldsLen = r.fieldsLen ∧
+        (scanRoster entry buf r fuel).2.count = r.count
+  | 0, r, hle, hscanned, hfuel => by
+    have hdone : r.entriesDone = r.count := by omega
+    refine ⟨?_, ⟨hle, fun _ => hscanned⟩, rfl, rfl⟩
+    simp only [scanRoster, rosterOutcome, ← hdone, hscanned]
+  | fuel + 1, r, hle, hscanned, hfuel => by
+    have hlt : r.entriesDone < r.count := by omega
+    have hall := scanEntries_add entry (r.count - r.entriesDone) hscanned
+    rw [show r.entriesDone + (r.count - r.entriesDone) = r.count by omega, ← hfuel] at hall
+    have hone := scanEntries_add entry 1 hscanned
     unfold scanRoster
     simp only [hlt, ↓reduceIte]
     split
     · rename_i next hentry
-      have e1 : scanEntries entry buf q.cursor 1 = .ends next := by simp [scanEntries, hentry]
-      have hq2 : RosterState entry buf start count
-          { q with cursor := next, entriesDone := q.entriesDone + 1 } :=
-        ⟨by simp; omega, by simpa [e1] using hone⟩
-      exact scanRoster_spec fuel _ hq2 (by simp; omega)
+      have e1 : scanEntries entry buf r.cursor 1 = .ends next := by simp [scanEntries, hentry]
+      exact scanRoster_spec fuel { r with cursor := next, entriesDone := r.entriesDone + 1 }
+        (by simp; omega) (by simpa [e1] using hone) (by simp; omega)
     · rename_i hentry
-      have e2 : scanEntries entry buf q.cursor (fuel + 1) = .incomplete := by
+      have e2 : scanEntries entry buf r.cursor (fuel + 1) = .incomplete := by
         simp [scanEntries, hentry]
-      exact ⟨by simp only [rosterOutcome, hall, e2], hq, rfl, rfl, rfl, rfl, rfl⟩
+      exact ⟨by simp only [rosterOutcome, hall, e2], ⟨hle, fun _ => hscanned⟩, rfl, rfl⟩
     · rename_i hentry
-      have e2 : scanEntries entry buf q.cursor (fuel + 1) = .invalid := by
+      have e2 : scanEntries entry buf r.cursor (fuel + 1) = .invalid := by
         simp [scanEntries, hentry]
-      exact ⟨by simp only [rosterOutcome, hall, e2], hq, rfl, rfl, rfl, rfl, rfl⟩
+      exact ⟨by simp only [rosterOutcome, hall, e2], ⟨hle, fun _ => hscanned⟩, rfl, rfl⟩
+
+def headerOutcome (buf : List UInt8) (h : Nat) (charged : Bool) : Header → Outcome
+  | .invalid => .error
+  | .fixed n => if buf.length < h + 1 + n then .incomplete else .parsed (h + 1 + n)
+  | .multi k n =>
+    if buf.length < h + 1 + n then .incomplete
+    else if charged then .parsed (h + 1 + n) else .chargeRequired k (h + 1 + n)
+  | .roster f c =>
+    if buf.length < h + 1 + f then .incomplete else rosterOutcome entry buf (h + 1 + f) c
+
+theorem oneShot_eq_headerOutcome {buf : List UInt8} {h : Nat} (hh : firstLf buf = some h)
+    (charged : Bool) :
+    oneShot header entry buf charged = headerOutcome entry buf h charged (header (buf.take h)) := by
+  unfold oneShot headerOutcome rosterOutcome
+  rw [hh]
+
+theorem parseRoster_spec {buf : List UInt8} {h : Nat} {r : RosterScan} (charged : Bool)
+    (hstate : RosterState entry buf (h + 1 + r.fieldsLen) r) :
+    (parseRoster entry h r buf).1 =
+        headerOutcome entry buf h charged (.roster r.fieldsLen r.count) ∧
+      RosterState entry buf (h + 1 + r.fieldsLen) (parseRoster entry h r buf).2 ∧
+      (parseRoster entry h r buf).2.fieldsLen = r.fieldsLen ∧
+      (parseRoster entry h r buf).2.count = r.count := by
+  unfold parseRoster headerOutcome
+  by_cases hlen : buf.length < h + 1 + r.fieldsLen
+  · simp [hlen, hstate]
+  · simp only [hlen, ↓reduceIte]
+    refine scanRoster_spec entry _ _ hstate.done ?_ rfl
+    by_cases hzero : r.entriesDone = 0
+    · simp [hzero, scanEntries]
+    · simpa [hzero] using hstate.scanned hzero
+
+theorem Inv.withRoster {p : Progress} {buf : List UInt8} {h : Nat} {r : RosterScan}
+    (hinv : Inv header entry p buf) (hline : p.lineEnd = some h)
+    (hh : header (buf.take h) = .roster r.fieldsLen r.count)
+    (hstate : RosterState entry buf (h + 1 + r.fieldsLen) r) :
+    Inv header entry { p with roster := some r } buf :=
+  { lineEnd := hinv.lineEnd
+    scannedLe := hinv.scannedLe
+    scannedNoLf := hinv.scannedNoLf
+    frame := hinv.frame
+    multiKey := hinv.multiKey
+    roster := fun r' hr => by cases hr; exact ⟨h, hline, hh, hstate⟩ }
+
+theorem parseHeader_spec {p : Progress} {buf : List UInt8} {h : Nat} (charged : Bool)
+    (hinv : Inv header entry p buf) (hline : p.lineEnd = some h) :
+    (parseHeader header entry h p buf charged).1 =
+        headerOutcome entry buf h charged (header (buf.take h)) ∧
+      Inv header entry (parseHeader header entry h p buf charged).2 buf := by
+  unfold parseHeader
+  cases hh : header (buf.take h) with
+  | invalid => exact ⟨rfl, hinv⟩
+  | fixed n =>
+    have hframe : Inv header entry { p with frameEnd := some (h + 1 + n) } buf :=
+      { lineEnd := hinv.lineEnd
+        scannedLe := hinv.scannedLe
+        scannedNoLf := hinv.scannedNoLf
+        frame := fun fe hfe => by cases hfe; exact ⟨h, n, hline, rfl, Or.inl hh⟩
+        multiKey := hinv.multiKey
+        roster := hinv.roster }
+    by_cases hlen : buf.length < h + 1 + n
+    · simp [headerOutcome, hlen, hframe]
+    · simp [headerOutcome, hlen, hinv]
+  | multi k n =>
+    refine ⟨?_, ?_⟩
+    · by_cases hlen : buf.length < h + 1 + n
+      · simp [headerOutcome, frameGate, hlen]
+      · cases charged <;> simp [headerOutcome, frameGate, hlen]
+    · exact {
+        lineEnd := hinv.lineEnd
+        scannedLe := hinv.scannedLe
+        scannedNoLf := hinv.scannedNoLf
+        frame := fun fe hfe => by cases hfe; exact ⟨h, n, hline, rfl, Or.inr ⟨k, hh, rfl⟩⟩
+        multiKey := fun k' hk => by cases hk; exact ⟨h, n, hline, hh⟩
+        roster := hinv.roster }
+  | roster f c =>
+    obtain ⟨hout, hstate, hf, hc⟩ := parseRoster_spec entry (buf := buf) (h := h)
+      (r := { fieldsLen := f, count := c }) charged ⟨Nat.zero_le _, fun hne => absurd rfl hne⟩
+    exact ⟨hout, hinv.withRoster header entry hline (by rw [hf, hc]; exact hh)
+      (by rw [hf]; exact hstate)⟩
+
+theorem frameGate_spec {p : Progress} {buf : List UInt8} {h : Nat} {charged : Bool}
+    {outcome : Outcome} (hinv : Inv header entry p buf) (hline : p.lineEnd = some h)
+    (hgate : frameGate p buf charged = some outcome) :
+    outcome = headerOutcome entry buf h charged (header (buf.take h)) := by
+  unfold frameGate at hgate
+  cases hfe : p.frameEnd with
+  | none => simp [hfe] at hgate
+  | some fe =>
+    obtain ⟨h', n, hline', rfl, hheader⟩ := hinv.frame fe hfe
+    rw [hline] at hline'
+    cases hline'
+    by_cases hlen : buf.length < h + 1 + n
+    · rcases hheader with hh | ⟨k, hh, _⟩ <;>
+        simpa [hfe, hlen, hh, headerOutcome] using hgate.symm
+    · cases hk : p.multiKey with
+      | none => simp [hfe, hlen, hk] at hgate
+      | some k =>
+        obtain ⟨h', n', hline', hh'⟩ := hinv.multiKey k hk
+        rw [hline] at hline'
+        cases hline'
+        rcases hheader with hh | ⟨k', hh, _⟩
+        · rw [hh] at hh'; cases hh'
+        · rw [hh] at hh'
+          cases hh'
+          cases charged <;> simp [hfe, hlen, hk] at hgate
+          simp [hh, headerOutcome, hlen, hgate]
 
 theorem parseWithMode_spec {p : Progress} {buf : List UInt8} (hinv : Inv header entry p buf)
     (charged : Bool) :
     (parseWithMode header entry p buf charged).1 = oneShot header entry buf charged ∧
       Inv header entry (parseWithMode header entry p buf charged).2 buf := by
   obtain ⟨hfound, hinv1⟩ := findHeaderLineEnd_spec header entry hinv
-  unfold parseWithMode oneShot
+  unfold parseWithMode
   generalize findHeaderLineEnd p buf = r at hfound hinv1
   obtain ⟨found, p1⟩ := r
   simp only at hfound hinv1
-  rw [← hfound.found]
   cases found with
-  | none => exact ⟨rfl, hinv1⟩
+  | none => exact ⟨by unfold oneShot; rw [← hfound.found], hinv1⟩
   | some h =>
-    have hline1 : p1.lineEnd = some h := hfound.lineEnd h rfl
-    have hfirst : firstLf buf = some h := hinv1.lineEnd h hline1
+    have hline : p1.lineEnd = some h := hfound.lineEnd h rfl
+    rw [oneShot_eq_headerOutcome header entry hfound.found.symm]
     simp only
-    cases hh : header (buf.take h) with
-    | invalid => exact ⟨rfl, hinv1⟩
-    | fixed n => exact ⟨rfl, hinv1⟩
-    | multi k n =>
-      have hfresh : Inv header entry { p1 with frameEnd := some (h + 1 + n), frameKeys := k } buf :=
-        { lineEnd := hinv1.lineEnd
-          scannedLe := hinv1.scannedLe
-          scannedNoLf := hinv1.scannedNoLf
-          frame := fun fe hfe => by simp at hfe; exact ⟨h, n, hline1, hh, hfe.symm⟩
-          rosterLine := hinv1.rosterLine
-          roster := hinv1.roster }
-      cases hfe : p1.frameEnd with
-      | none =>
-        simp only
-        by_cases hlen : buf.length < h + 1 + n
-        · simp [hlen, hfresh]
-        · cases charged <;> simp [hlen, hfresh]
-      | some fe =>
-        obtain ⟨h', n', hline', hh', hfe'⟩ := hinv1.frame fe hfe
-        rw [hline1] at hline'
+    cases hgate : frameGate p1 buf charged with
+    | some outcome => exact ⟨frameGate_spec header entry hinv1 hline hgate, hinv1⟩
+    | none =>
+      cases hr : p1.roster with
+      | none => exact parseHeader_spec header entry charged hinv1 hline
+      | some r =>
+        obtain ⟨h', hline', hh, hstate⟩ := hinv1.roster r hr
+        rw [hline] at hline'
         cases hline'
-        rw [hh] at hh'
-        cases hh'
-        subst hfe'
-        simp only
-        by_cases hlen : buf.length < h + 1 + n
-        · simp [hlen, hinv1]
-        · cases charged <;> simp [hlen, hinv1, hfresh]
-    | roster f c =>
-      simp only
-      by_cases hlen : buf.length < h + 1 + f
-      · refine ⟨by simp [hlen], by simpa [hlen] using hinv1⟩
-      · simp only [hlen, ↓reduceIte]
-        set resumable := p1.headerEnd = h ∧ p1.joinedCount = c ∧ h + 1 + f ≤ p1.cursor ∧
-          p1.entriesDone ≤ c ∧ p1.cursor ≤ buf.length
-        set p0 : Progress :=
-          { headerEnd := h, joinedCount := c,
-            cursor := if resumable then p1.cursor else h + 1 + f,
-            entriesDone := if resumable then p1.entriesDone else 0,
-            lineEnd := some h, lineScannedTo := p1.lineScannedTo,
-            frameEnd := none, frameKeys := 0 } with hp0
-        have hstate : RosterState entry buf (h + 1 + f) c p0 := by
-          by_cases hres : resumable
-          · obtain ⟨hhe, hjc, hcur, hdone, _⟩ := id hres
-            refine ⟨by simp [p0, hres, hdone], ?_⟩
-            simp only [p0, hres]
-            have := hinv1.roster f (by rw [hhe, hjc]; exact hh) (by rw [hhe]; exact hcur)
-              (by rw [hjc]; exact hdone)
-            rw [hhe] at this
-            exact this
-          · exact ⟨by simp [p0, hres], by simp [p0, hres, scanEntries]⟩
-        obtain ⟨hout, hstate', hhe, hjc, hle, hst, hfr⟩ :=
-          scanRoster_spec entry (c - p0.entriesDone) p0 hstate rfl
-        refine ⟨by rw [hout]; rfl, ?_⟩
-        exact {
-          lineEnd := fun e he => by rw [hle] at he; simp [p0] at he; rw [← he]; exact hfirst
-          scannedLe := by rw [hst]; exact hinv1.scannedLe
-          scannedNoLf := by rw [hst]; exact hinv1.scannedNoLf
-          frame := fun fe hfe => by rw [hfr] at hfe; simp [p0] at hfe
-          rosterLine := fun _ => by rw [hle, hhe]
-          roster := fun f' hh' _ _ => by
-            rw [hhe, hjc] at hh'
-            rw [hh] at hh'
-            cases hh'
-            rw [hhe]
-            exact hstate'.scanned }
+        obtain ⟨hout, hstate', hf, hc⟩ := parseRoster_spec entry charged hstate
+        rw [hh]
+        exact ⟨hout, hinv1.withRoster header entry hline (by rw [hf, hc]; exact hh)
+          (by rw [hf]; exact hstate')⟩
 
 theorem parseResumable_spec (hstable : EntryStable entry) {p : Progress} {buf : List UInt8}
     (hinv : Inv header entry p buf) (charged : Bool) :

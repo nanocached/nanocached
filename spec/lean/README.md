@@ -54,10 +54,13 @@ tie between scores, a namespace of 256 bytes or more, or bytes outside ASCII.
 (`src/command.rs`) resumes a frame that arrives in pieces. It mirrors the four
 things that carry progress between calls:
 - the header line's `\n` scan (`line_end`, `line_scanned_to`);
-- the end of an `m`/`o`/`y` frame once its header is parsed (`frame_end`),
-  with the gate checked before the header is read again;
-- the scan of an `M` frame's roster (`cursor`, `entries_done`, with the same
-  checks before resuming);
+- the end of any frame but `M` once its header is parsed (`frame_end`), with
+  the key count of an `m`/`o`/`y` frame (`multi_key`): a buffer that stops
+  short of the end is incomplete, and an `m`/`o`/`y` frame not yet charged asks
+  for its charge, without the header being read again;
+- the scan of an `M` frame's roster (`roster`): the parsed header, used in
+  place of reading it again, and how far the entries got (`cursor`,
+  `entries_done`);
 - the reset after anything but `Incomplete` or `ChargeRequired`.
 
 What a header line means and where a roster entry ends are parameters: a
