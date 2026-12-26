@@ -266,6 +266,13 @@ with its language's adapters.
   failing one, and a failed check named no key. They now keep the first
   `--max-examples` of each kind. (#2323)
 
+- `nanocached-proxy`: a write pipelined behind an increment, a
+  compare-and-set or a delete on the same key is no longer applied after its
+  client has disconnected. When the earlier request was still waiting for its
+  primary, the write could reach the replica before the earlier result, which
+  then replaced it: the replica kept the older value until the key's next
+  write or its expiry. (#2522)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
