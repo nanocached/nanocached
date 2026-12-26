@@ -327,6 +327,16 @@ with its language's adapters.
   More than 64 nodes started together behind one address now join at one per
   2 s beyond the 64. (#2534)
 
+- `nanocached-discovery`: a join abandoned while a member's last `M` attempt
+  was in flight is now cancelled on that member with an `X`, as it already was
+  during the earlier attempts. If the abandon's own `X` overtook that `M` and
+  its ack was lost, the member started a handoff to a joiner that was gone and
+  refused the next join's `M` until that handoff ended, which delayed the
+  next join. The same now holds for a send that ends because the member kept
+  refusing the `M` after an attempt whose ack was lost. A node that joins again
+  after a failed attempt is held until that `X` is acknowledged, as it already
+  was for the abandon's own. (#2535)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

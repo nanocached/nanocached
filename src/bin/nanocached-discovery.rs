@@ -1094,8 +1094,9 @@ struct RegistryState {
     /// (`MAX_DEPARTED`).
     departed: Mutex<Departed>,
     /// Joiner names whose abandoned join is still telling its sources to
-    /// roll back (`abandon_current_join`'s `X` fan-out), with how many such
-    /// abandons are running. A source streams that join's copies to the
+    /// roll back (`abandon_current_join`'s `X` fan-out, and the `X` that
+    /// `send_migrate_with_retry` sends of its own), with how many such
+    /// cancels are running. A source streams that join's copies to the
     /// joiner until its `X` is acknowledged, so a retried `J` for one of
     /// these names is answered `G` only once the fan-out has finished: a
     /// joiner that cleared earlier could take a late copy from the
@@ -2991,6 +2992,7 @@ async fn try_begin_next_join(
 
         sends.spawn(async move {
             let result = send_migrate_with_retry(
+                &registry,
                 &ready_token,
                 &ready_name,
                 &ready_addr,
@@ -3116,6 +3118,7 @@ fn credit_migrate_send_result(
 /// attempt went out (issue #1870).
 #[allow(clippy::too_many_arguments)]
 async fn send_migrate_with_retry(
+    registry: &Registry,
     token: &str,
     ready_name: &str,
     address: &str,
@@ -3134,24 +3137,6 @@ async fn send_migrate_with_retry(
 ) -> io::Result<Option<usize>> {
     let io_timeout = timing.io_timeout;
     let deadline = started + timing.send_window;
-    // An `X` of this send's own, for an `M` that may have landed or did.
-    let cancel = || async move {
-        if let Err(error) = send_cancel(
-            token,
-            address,
-            auth_secret,
-            tls_connector,
-            joining_name,
-            io_timeout,
-        )
-        .await
-        {
-            log_join_warning(format_args!(
-                "WARN failed to send X (cancel) to {ready_name} for the abandoned join of \
-                 {joining_name}: {error}"
-            ));
-        }
-    };
     // Failed attempts so far (refusals with `R` are not counted).
     let mut failures = 0;
     // Whether a failed attempt may have reached the node with only its ack
@@ -3159,17 +3144,15 @@ async fn send_migrate_with_retry(
     let mut may_have_landed = false;
     // Whether the node has refused this `M` with `R` yet (issue #2045).
     let mut refused = false;
+    let mut permit = None;
 
-    loop {
+    let outcome = loop {
         let attempt = failures + 1;
         // Issue #2102: one permit per attempt, held over this iteration
         // only (the pause after an `R` drops it first), and waited for
         // within the send's window like everything else.
-        let Ok(permit) = timeout_at(deadline, fanout_limit.acquire()).await else {
-            if may_have_landed && status() == JoinStatus::Ended {
-                cancel().await;
-            }
-            return Err(io::Error::new(
+        let Ok(acquired) = timeout_at(deadline, fanout_limit.acquire()).await else {
+            break Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
                     "the {:?} send window ran out waiting to dial for attempt \
@@ -3178,7 +3161,7 @@ async fn send_migrate_with_retry(
                 ),
             ));
         };
-        let permit = permit.expect("fanout_limit semaphore is never closed");
+        permit = Some(acquired.expect("fanout_limit semaphore is never closed"));
         // Issue #1030: an abandon (`abandon_current_join`, which sends `X`
         // to every ready member) can land between two attempts. A retry
         // after it would reach the node after its `X` — a no-op there,
@@ -3196,22 +3179,19 @@ async fn send_migrate_with_retry(
         // as a member, so the send just stops.
         let join_status = status();
         if join_status == JoinStatus::Promoted {
-            return Ok(None);
+            break Ok(None);
         }
         // Issue #1994: superseded by a newer generation of the same name,
         // an `X` would reach that generation's handoff instead (see
         // `JoinStatus::Superseded`), so the send stops without one.
         if join_status == JoinStatus::Superseded {
-            return Err(io::Error::other(format!(
+            break Err(io::Error::other(format!(
                 "join of {joining_name} (generation {generation}) superseded by a newer \
                  generation before attempt {attempt}/{MIGRATE_SEND_ATTEMPTS}"
             )));
         }
         if join_status == JoinStatus::Ended {
-            if may_have_landed {
-                cancel().await;
-            }
-            return Err(io::Error::other(format!(
+            break Err(io::Error::other(format!(
                 "join of {joining_name} (generation {generation}) abandoned before attempt \
                  {attempt}/{MIGRATE_SEND_ATTEMPTS}"
             )));
@@ -3238,20 +3218,18 @@ async fn send_migrate_with_retry(
             // flight. It may have landed, as when its ack is lost, so the
             // join's state decides as it does after an ack: a pending join
             // is left to the reaper, whose abandon sends the `X`.
-            return match status() {
+            may_have_landed = true;
+            break match status() {
                 JoinStatus::Promoted => Ok(None),
                 JoinStatus::Superseded => Err(io::Error::other(format!(
                     "join of {joining_name} (generation {generation}) superseded by a newer \
                      generation while attempt {attempt}/{MIGRATE_SEND_ATTEMPTS} was in flight"
                 ))),
-                JoinStatus::Ended => {
-                    cancel().await;
-                    Err(io::Error::other(format!(
-                        "join of {joining_name} (generation {generation}) abandoned while \
-                         attempt {attempt}/{MIGRATE_SEND_ATTEMPTS} was in flight; cancelled \
-                         with X"
-                    )))
-                }
+                JoinStatus::Ended => Err(io::Error::other(format!(
+                    "join of {joining_name} (generation {generation}) abandoned while \
+                     attempt {attempt}/{MIGRATE_SEND_ATTEMPTS} was in flight; cancelled \
+                     with X"
+                ))),
                 JoinStatus::Current if refused => Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -3273,6 +3251,7 @@ async fn send_migrate_with_retry(
         };
         match sent {
             Ok(entries) => {
+                may_have_landed = true;
                 // The abandon can also land while this attempt is in flight.
                 // Its `X` goes out on a connection of its own, and if that
                 // one reaches the node while this `M` is still connecting or
@@ -3286,21 +3265,20 @@ async fn send_migrate_with_retry(
                 // sends no `X` (issue #1994, `JoinStatus::Superseded`).
                 let after_ack = status();
                 if after_ack == JoinStatus::Superseded {
-                    return Err(io::Error::other(format!(
+                    break Err(io::Error::other(format!(
                         "join of {joining_name} (generation {generation}) superseded by a \
                          newer generation while attempt {attempt}/{MIGRATE_SEND_ATTEMPTS} was \
                          in flight"
                     )));
                 }
                 if after_ack == JoinStatus::Ended {
-                    cancel().await;
-                    return Err(io::Error::other(format!(
+                    break Err(io::Error::other(format!(
                         "join of {joining_name} (generation {generation}) abandoned while \
                          attempt {attempt}/{MIGRATE_SEND_ATTEMPTS} was in flight; cancelled \
                          with X"
                     )));
                 }
-                return Ok(Some(entries));
+                break Ok(Some(entries));
             }
             // Issue #2045: the node did not take this `M` — most often its
             // migration slot is still held by a handoff being unwound (see
@@ -3309,7 +3287,7 @@ async fn send_migrate_with_retry(
             Err(error) if is_migrate_rejected(&error) => {
                 let resend_at = Instant::now() + timing.rejected_retry_interval;
                 if resend_at >= deadline {
-                    return Err(io::Error::other(format!(
+                    break Err(io::Error::other(format!(
                         "{ready_name} kept refusing M for {joining_name} (generation \
                          {generation}) with R until its {:?} send window ran out",
                         timing.send_window
@@ -3326,7 +3304,7 @@ async fn send_migrate_with_retry(
                 }
                 // Issue #2102: the pause holds no connection, so it holds
                 // no dial permit either.
-                drop(permit);
+                permit = None;
                 tokio::time::sleep_until(resend_at).await;
             }
             Err(error) => {
@@ -3337,16 +3315,39 @@ async fn send_migrate_with_retry(
                 may_have_landed = true;
                 failures += 1;
                 if failures >= MIGRATE_SEND_ATTEMPTS {
-                    return Err(io::Error::new(
+                    break Err(io::Error::new(
                         error.kind(),
                         format!(
                             "all {MIGRATE_SEND_ATTEMPTS} attempts failed, the last with: {error}"
                         ),
                     ));
                 }
+                permit = None;
             }
         }
+    };
+
+    if may_have_landed {
+        let _rejoins_held = AbandonInFlight::begin(registry, joining_name);
+        if status() == JoinStatus::Ended
+            && let Err(error) = send_cancel(
+                token,
+                address,
+                auth_secret,
+                tls_connector,
+                joining_name,
+                io_timeout,
+            )
+            .await
+        {
+            log_join_warning(format_args!(
+                "WARN failed to send X (cancel) to {ready_name} for the abandoned join of \
+                 {joining_name}: {error}"
+            ));
+        }
     }
+    drop(permit);
+    outcome
 }
 
 /// Builds the exact bytes `send_migrate` puts on the wire for `M`:
@@ -4172,6 +4173,7 @@ fn hand_off_from_late_member(
     let started = Instant::now();
     pending.late.sends.spawn(async move {
         let result = send_migrate_with_retry(
+            &registry,
             &token,
             &name,
             &addr,
@@ -4625,8 +4627,9 @@ async fn abandon_current_join(
     .await;
 }
 
-/// One running `abandon_current_join` for a joiner name, counted in
-/// `RegistryState::abandoning` for as long as it lives.
+/// One running `abandon_current_join` for a joiner name, or one `X` of
+/// `send_migrate_with_retry`'s own, counted in `RegistryState::abandoning`
+/// for as long as it lives.
 struct AbandonInFlight<'a> {
     registry: &'a Registry,
     name: String,
@@ -16422,6 +16425,7 @@ mod tests {
         });
 
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16468,6 +16472,7 @@ mod tests {
         });
 
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16552,6 +16557,7 @@ mod tests {
 
         let started = Instant::now();
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16601,6 +16607,7 @@ mod tests {
 
         let started = Instant::now();
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16669,6 +16676,7 @@ mod tests {
         let window = Duration::from_millis(1500);
         let started = Instant::now();
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16714,6 +16722,7 @@ mod tests {
         let window = Duration::from_millis(300);
         let started = Instant::now();
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16764,6 +16773,7 @@ mod tests {
             let limit = Arc::clone(&limit);
             tokio::spawn(async move {
                 send_migrate_with_retry(
+                    &Arc::new(RegistryState::default()),
                     "ready-token",
                     "ready-node",
                     &address,
@@ -16821,6 +16831,7 @@ mod tests {
 
         let checks = std::sync::atomic::AtomicU32::new(0);
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16893,6 +16904,7 @@ mod tests {
         // Current for the first attempt, abandoned by the time of the retry.
         let checks = std::sync::atomic::AtomicU32::new(0);
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -16974,6 +16986,7 @@ mod tests {
         let promoted = AtomicBool::new(false);
         let checks = std::sync::atomic::AtomicU32::new(0);
         let result = send_migrate_with_retry(
+            &registry,
             "ready-token",
             "ready-node",
             &address,
@@ -17053,6 +17066,7 @@ mod tests {
         let promoted = AtomicBool::new(false);
         let checks = std::sync::atomic::AtomicU32::new(0);
         let result = send_migrate_with_retry(
+            &registry,
             "ready-token",
             "ready-node",
             &address,
@@ -17127,6 +17141,7 @@ mod tests {
 
         let checks = std::sync::atomic::AtomicU32::new(0);
         let result = send_migrate_with_retry(
+            &Arc::new(RegistryState::default()),
             "ready-token",
             "ready-node",
             &address,
@@ -17172,6 +17187,20 @@ mod tests {
     /// migration slot and refuses the next join's `M`.
     #[tokio::test(flavor = "current_thread")]
     async fn send_migrate_with_retry_cancels_an_m_acked_after_the_join_was_abandoned() {
+        let commands = commands_received_when_an_abandon_overtakes_an_m(0, b"A 7\n").await;
+        assert_eq!(commands, "XMX");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_join_abandoned_during_the_last_m_attempt_is_cancelled_after_that_m() {
+        let commands = commands_received_when_an_abandon_overtakes_an_m(2, b"").await;
+        assert_eq!(commands, "MMXMX");
+    }
+
+    async fn commands_received_when_an_abandon_overtakes_an_m(
+        lost_acks: usize,
+        overtaken_m_ack: &'static [u8],
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let registry: Registry = Arc::new(RegistryState::default());
@@ -17196,24 +17225,28 @@ mod tests {
         let node_task = tokio::spawn(async move {
             let mut buffer = [0u8; 4096];
             let mut frames = Vec::new();
-            // Attempt 1's `M`: its auth is read but not answered yet.
+            for _ in 0..lost_acks {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut buffer).await.unwrap();
+                stream.write_all(b"On\n").await.unwrap();
+                let bytes_read = stream.read(&mut buffer).await.unwrap();
+                frames.push(buffer[..bytes_read].to_vec());
+            }
             let (mut m_stream, _) = listener.accept().await.unwrap();
             let _ = m_stream.read(&mut buffer).await.unwrap();
             authenticating_tx.send(()).unwrap();
-            // The abandon's `X`, on a connection of its own.
             let (mut x_stream, _) = listener.accept().await.unwrap();
             let _ = x_stream.read(&mut buffer).await.unwrap();
             x_stream.write_all(b"On\n").await.unwrap();
             let bytes_read = x_stream.read(&mut buffer).await.unwrap();
             frames.push(buffer[..bytes_read].to_vec());
             x_stream.write_all(b"A\n").await.unwrap();
-            // Only after it is the `M` let through, and acked.
             abandoned_rx.await.unwrap();
             m_stream.write_all(b"On\n").await.unwrap();
             let bytes_read = m_stream.read(&mut buffer).await.unwrap();
             frames.push(buffer[..bytes_read].to_vec());
-            m_stream.write_all(b"A 7\n").await.unwrap();
-            // Record anything discovery sends after the ack.
+            m_stream.write_all(overtaken_m_ack).await.unwrap();
+            drop(m_stream);
             while let Ok(Ok((mut stream, _))) =
                 timeout(Duration::from_millis(500), listener.accept()).await
             {
@@ -17254,25 +17287,262 @@ mod tests {
         abandoned_tx.send(()).unwrap();
         begin.await.unwrap();
 
-        let frames: Vec<String> = node_task
+        node_task
             .await
             .unwrap()
             .iter()
-            .map(|frame| String::from_utf8_lossy(frame).into_owned())
-            .collect();
-        assert_eq!(
-            frames.len(),
-            3,
-            "expected the abandon's X, the M, then a cancel: {frames:?}"
-        );
+            .map(|frame| char::from(frame[0]))
+            .collect()
+    }
+
+    async fn send_an_m(
+        registry: &Registry,
+        address: &str,
+        timing: MigrateSendTiming,
+        fanout_limit: &Semaphore,
+        status: impl Fn() -> JoinStatus,
+    ) -> io::Result<Option<usize>> {
+        send_migrate_with_retry(
+            registry,
+            "ready-token",
+            "ready-node",
+            address,
+            &None,
+            &None,
+            "joining-node",
+            "127.0.0.1:9",
+            "joiner-token",
+            &[],
+            2,
+            9,
+            timing,
+            fanout_limit,
+            Instant::now(),
+            status,
+        )
+        .await
+    }
+
+    async fn next_command(listener: &TcpListener) -> Option<(char, TcpStream)> {
+        let (mut stream, _) = timeout(Duration::from_millis(800), listener.accept())
+            .await
+            .ok()?
+            .unwrap();
+        let mut buffer = [0u8; 256];
+        assert!(stream.read(&mut buffer).await.unwrap() > 0);
+        if buffer[0] == b'X' {
+            stream.write_all(b"A\n").await.unwrap();
+        }
+        Some((char::from(buffer[0]), stream))
+    }
+
+    async fn commands_received_when_acks_are_lost_then_m_is_refused(
+        lost_acks: usize,
+        status_from_last_m: JoinStatus,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let send_window = Duration::from_secs(10);
+        let pause_past_the_window = send_window;
+        let last_m_number = MIGRATE_SEND_ATTEMPTS.min(lost_acks as u32 + 1) as usize;
+        let join_over = Arc::new(AtomicBool::new(false));
+        let node_join_over = Arc::clone(&join_over);
+        let limit = Arc::new(Semaphore::new(1));
+        let node_limit = Arc::clone(&limit);
+        let node_task = tokio::spawn(async move {
+            let mut commands = String::new();
+            while let Ok(Ok((mut stream, _))) =
+                timeout(Duration::from_millis(500), listener.accept()).await
+            {
+                let mut buffer = [0u8; 256];
+                let bytes_read = stream.read(&mut buffer).await.unwrap();
+                assert!(bytes_read > 0);
+                commands.push(char::from(buffer[0]));
+                if commands.len() == last_m_number {
+                    node_join_over.store(true, Ordering::Release);
+                }
+                let ack_is_lost = commands.len() <= lost_acks;
+                if buffer[0] == b'X' {
+                    assert_eq!(node_limit.available_permits(), 0);
+                    stream.write_all(b"A\n").await.unwrap();
+                } else if !ack_is_lost {
+                    stream.write_all(b"R\n").await.unwrap();
+                }
+            }
+            commands
+        });
+
+        send_an_m(
+            &Arc::new(RegistryState::default()),
+            &address,
+            MigrateSendTiming {
+                rejected_retry_interval: pause_past_the_window,
+                send_window,
+                ..MIGRATE_SEND_TIMING
+            },
+            &limit,
+            || {
+                if join_over.load(Ordering::Acquire) {
+                    status_from_last_m
+                } else {
+                    JoinStatus::Current
+                }
+            },
+        )
+        .await
+        .expect_err("the node never acknowledged an M");
+        node_task.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retried_join_waits_for_the_x_of_a_send_out_of_attempts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let registry: Registry = Arc::new(RegistryState::default());
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let send = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            async move {
+                let checks = std::sync::atomic::AtomicU32::new(0);
+                send_an_m(
+                    &registry,
+                    &address,
+                    MIGRATE_SEND_TIMING,
+                    &Semaphore::new(1),
+                    || match checks.fetch_add(1, Ordering::Relaxed) {
+                        check if check < MIGRATE_SEND_ATTEMPTS => JoinStatus::Current,
+                        _ => JoinStatus::Ended,
+                    },
+                )
+                .await
+            }
+        });
+        let mut buffer = [0u8; 256];
+        for _ in 0..MIGRATE_SEND_ATTEMPTS {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            assert_eq!(buffer[0], b'M');
+        }
+        let (mut x_stream, _) = timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the abandoned M is cancelled")
+            .unwrap();
+        assert!(x_stream.read(&mut buffer).await.unwrap() > 0);
+        assert_eq!(buffer[0], b'X');
+
         assert!(
-            frames[0].starts_with("X ") && frames[1].starts_with("M "),
-            "{frames:?}"
+            timeout(
+                Duration::from_millis(300),
+                wait_for_abandon_to_finish(&registry, "joining-node", &mut shutdown_rx)
+            )
+            .await
+            .is_err(),
+            "a retried join went ahead of the X"
         );
+        x_stream.write_all(b"A\n").await.unwrap();
         assert!(
-            frames[2].starts_with("X "),
-            "the M acked after the abandon must be cancelled, got {frames:?}"
+            timeout(
+                Duration::from_secs(5),
+                wait_for_abandon_to_finish(&registry, "joining-node", &mut shutdown_rx)
+            )
+            .await
+            .expect("released once the X is acknowledged")
         );
+        send.await.unwrap().expect_err("every attempt failed");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_send_out_of_attempts_cancels_only_an_abandoned_join() {
+        for (status, expected) in [
+            (JoinStatus::Ended, "MMMX"),
+            (JoinStatus::Current, "MMM"),
+            (JoinStatus::Promoted, "MMM"),
+            (JoinStatus::Superseded, "MMM"),
+        ] {
+            let commands = commands_received_when_acks_are_lost_then_m_is_refused(3, status).await;
+            assert_eq!(commands, expected, "{status:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_send_refused_until_its_window_ends_cancels_only_an_abandoned_m_that_may_have_landed()
+    {
+        for (lost_acks, status, expected) in [
+            (1, JoinStatus::Ended, "MMX"),
+            (0, JoinStatus::Ended, "M"),
+            (1, JoinStatus::Current, "MM"),
+            (1, JoinStatus::Promoted, "MM"),
+            (1, JoinStatus::Superseded, "MM"),
+        ] {
+            let commands =
+                commands_received_when_acks_are_lost_then_m_is_refused(lost_acks, status).await;
+            assert_eq!(commands, expected, "{lost_acks} lost acks, {status:?}");
+        }
+    }
+
+    async fn result_and_follow_up_when_time_runs_out_after_an_m(
+        status_from_m: JoinStatus,
+        permit_goes_to_another_send: bool,
+    ) -> (io::Result<Option<usize>>, Option<char>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let registry: Registry = Arc::new(RegistryState::default());
+        let limit = Semaphore::new(1);
+        let m_received = AtomicBool::new(false);
+        let timing = MigrateSendTiming {
+            send_window: Duration::from_millis(300),
+            ..MIGRATE_SEND_TIMING
+        };
+        let send = send_an_m(&registry, &address, timing, &limit, || {
+            if m_received.load(Ordering::Acquire) {
+                status_from_m
+            } else {
+                JoinStatus::Current
+            }
+        });
+        let node = async {
+            let (command, unanswered) = next_command(&listener).await.unwrap();
+            assert_eq!(command, 'M');
+            m_received.store(true, Ordering::Release);
+            let _held = if permit_goes_to_another_send {
+                let (permit, ()) = tokio::join!(limit.acquire(), async { drop(unanswered) });
+                (Some(permit), None)
+            } else {
+                (None, Some(unanswered))
+            };
+            next_command(&listener).await.map(|(command, _)| command)
+        };
+        tokio::join!(send, node)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_send_cut_off_by_its_window_mid_attempt_cancels_only_an_abandoned_join() {
+        for (status, expected) in [
+            (JoinStatus::Ended, Some('X')),
+            (JoinStatus::Current, None),
+            (JoinStatus::Promoted, None),
+            (JoinStatus::Superseded, None),
+        ] {
+            let (result, follow_up) =
+                result_and_follow_up_when_time_runs_out_after_an_m(status, false).await;
+            assert_eq!(follow_up, expected, "{status:?}");
+            assert_eq!(result.is_ok(), status == JoinStatus::Promoted, "{status:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_send_out_of_time_waiting_to_dial_again_cancels_only_an_abandoned_join() {
+        for (status, expected) in [
+            (JoinStatus::Ended, Some('X')),
+            (JoinStatus::Current, None),
+            (JoinStatus::Promoted, None),
+            (JoinStatus::Superseded, None),
+        ] {
+            let (result, follow_up) =
+                result_and_follow_up_when_time_runs_out_after_an_m(status, true).await;
+            assert_eq!(follow_up, expected, "{status:?}");
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
     }
 
     /// Issue #1870: attempt 1's `M` lands but its ack never comes back;
@@ -17349,6 +17619,7 @@ mod tests {
         });
 
         let result = send_migrate_with_retry(
+            &registry,
             "tk-node-a",
             "node-a",
             &address,
