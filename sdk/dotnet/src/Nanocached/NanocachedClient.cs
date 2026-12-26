@@ -874,15 +874,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// member is in after dying mid-life, so requests for its keys fail
     /// over per request instead of the whole <see cref="ConnectAsync"/>
     /// failing. Only a cluster with <em>no</em> reachable node fails,
-    /// with the last such dial error. A listed address that answers but no
-    /// longer identifies as a cache node counts as such an unreachable
-    /// node; one that fails for any other reason that isn't a
-    /// connection-level failure remains a hard error: every dial outcome is gathered first (so any
-    /// connections opened for other, reachable nodes are still recorded in
-    /// <see cref="_members"/> and get torn down by
-    /// <see cref="ConnectAsync"/>'s catch-and-<see cref="Teardown"/>,
-    /// rather than leaking), and only then is that non-connection-level
-    /// error re-thrown.</summary>
+    /// with the last such dial error.</summary>
     private async Task OpenClusterAsync(Identify.ClusterTarget cluster)
     {
         List<DiscoveredNode> nodes = DedupeDiscoveredNodes(cluster.Nodes);
@@ -907,7 +899,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             // member like a refused dial, as in the other SDKs: the
             // redial path treats the same answer as a lost connection
             // that was never sent.
-            if (error is ConnectionLostException)
+            if (error is ConnectionLostException or AuthenticationFailedException)
             {
                 Exception dead = error is NotACacheNodeException { IsUnexpectedReply: false }
                     ? NotACacheNodeException.NeverIdentified(node.Address)
@@ -6406,6 +6398,10 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             throw new ConnectionLostException(
                 $"nanocached: could not connect to {address}: {error.Message}", error, requestNotSent: true);
         }
+        catch (Exception error) when (IsFailedDiscoveryReply(error))
+        {
+            throw new NotACacheNodeException(address);
+        }
 
         if (identified is not Identify.NodeTarget node)
         {
@@ -6423,6 +6419,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
         return NewConnection(node.Stream, node.Tagged);
     }
+
+    private static bool IsFailedDiscoveryReply(Exception error) =>
+        error is NanocachedException and not (ConnectionLostException or AuthenticationFailedException);
 
     // ── ノードリスト更新 ──────────────────────────────────────────
 
