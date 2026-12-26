@@ -266,6 +266,11 @@ with its language's adapters.
   failing one, and a failed check named no key. They now keep the first
   `--max-examples` of each kind. (#2323)
 
+- `nanocached-proxy`: a write in flight when a drain starts is routed again if
+  its node answers `W`. The proxy stopped refreshing its node list as soon as
+  the drain began, so it sent the write to the same nodes once more and then
+  failed it, with most of the drain budget left. (#2537)
+
 - `nanocached-proxy`: a write pipelined behind an increment, a
   compare-and-set or a delete on the same key is no longer applied after its
   client has disconnected. When the earlier request was still waiting for its
