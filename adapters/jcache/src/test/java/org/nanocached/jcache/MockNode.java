@@ -50,6 +50,9 @@ final class MockNode implements AutoCloseable {
     final AtomicInteger casSetCount = new AtomicInteger();
     final AtomicInteger casDeleteCount = new AtomicInteger();
     final AtomicInteger multiGetCount = new AtomicInteger();
+
+    private static final int MAX_MULTI_REPLY_VALUE_BYTES = 16 * 1024 * 1024;
+
     final AtomicInteger multiSetCount = new AtomicInteger();
 
     /**
@@ -521,6 +524,7 @@ final class MockNode implements AutoCloseable {
         }
         byte[][] values = new byte[n][];
         boolean[] wrongNode = new boolean[n];
+        int valueBytes = 0;
         for (int i = 0; i < n; i++) {
             byte[] key = in.readNBytes(keyLengths[i]);
             if (forceWrongNode(forceWrongNodeCountsForGet, key)) {
@@ -528,7 +532,10 @@ final class MockNode implements AutoCloseable {
                 continue;
             }
             Entry entry = entry(namespace, key);
-            values[i] = entry == null ? null : entry.value();
+            if (entry != null && valueBytes + entry.value().length <= MAX_MULTI_REPLY_VALUE_BYTES) {
+                values[i] = entry.value();
+                valueBytes += entry.value().length;
+            }
         }
         StringBuilder header = new StringBuilder("M ").append(n);
         for (int i = 0; i < n; i++) {

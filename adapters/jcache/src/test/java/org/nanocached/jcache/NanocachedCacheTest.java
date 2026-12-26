@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.cache.Cache;
@@ -556,6 +557,67 @@ class NanocachedCacheTest {
         // Issue #278: an update resolving to Duration.ZERO must fire
         // Removed, exactly like every other removal path in this class.
         assertEquals(List.of("REMOVED:a:old=old"), events);
+    }
+
+    @Test
+    void putAllFiresUpdatedForEveryExistingKeyWhenTheirValuesNeedSeveralFullReplies() {
+        Map<String, String> old = largeEntries(40, 'o');
+        Map<String, String> written = new HashMap<>(largeEntries(40, 'n'));
+        written.put("new", "1");
+        old.forEach(cache::put);
+        List<String> created = new CopyOnWriteArrayList<>();
+        Map<String, String> updatedFrom = new ConcurrentHashMap<>();
+        CacheEntryCreatedListener<String, String> onCreated =
+                events -> events.forEach(event -> created.add(event.getKey()));
+        CacheEntryUpdatedListener<String, String> onUpdated =
+                events -> events.forEach(event -> updatedFrom.put(event.getKey(), event.getOldValue()));
+        cache.registerCacheEntryListener(
+                new MutableCacheEntryListenerConfiguration<>(() -> onCreated, null, true, true));
+        cache.registerCacheEntryListener(
+                new MutableCacheEntryListenerConfiguration<>(() -> onUpdated, null, true, true));
+
+        cache.putAll(written);
+
+        assertEquals(List.of("new"), created);
+        assertTrue(old.equals(updatedFrom), "every existing key must be updated from its old value");
+    }
+
+    @Test
+    void putAllWithAZeroUpdateExpiryRemovesExistingKeysPastOneFullReply() {
+        Cache<String, String> zeroOnUpdate = cacheOf("zero-on-update", new ZeroOnUpdateExpiryPolicy(), Map.of());
+        Map<String, String> entries = new HashMap<>(largeEntries(25, 'o'));
+        entries.forEach(zeroOnUpdate::putIfAbsent);
+        entries.put("new", "1");
+
+        zeroOnUpdate.putAll(entries);
+
+        assertEquals(1, node.store("zero-on-update").size(), "only the key that did not exist may be stored");
+        assertEquals("1", zeroOnUpdate.get("new"));
+    }
+
+    private static Map<String, String> largeEntries(int count, char fill) {
+        Map<String, String> entries = new HashMap<>();
+        for (int i = 0; i < count; i++) {
+            entries.put("large" + i, i + String.valueOf(fill).repeat(900_000));
+        }
+        return entries;
+    }
+
+    private static final class ZeroOnUpdateExpiryPolicy implements ExpiryPolicy, java.io.Serializable {
+        @Override
+        public Duration getExpiryForCreation() {
+            return Duration.ETERNAL;
+        }
+
+        @Override
+        public Duration getExpiryForAccess() {
+            return null;
+        }
+
+        @Override
+        public Duration getExpiryForUpdate() {
+            return Duration.ZERO;
+        }
     }
 
     @Test
