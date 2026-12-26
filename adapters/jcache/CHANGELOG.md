@@ -11,6 +11,12 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `destroyCache` on an unreachable node removed the cache from the manager but left it open, with its statistics MBean registered even after the manager was closed, so with statistics enabled the next `createCache` of that name failed with `InstanceAlreadyExistsException`. The cache is now closed before its data is cleared: `destroyCache` still throws, the name can be used again, and calling `destroyCache` again retries the clear. (#2538)
+- A `createCache` that could not register its statistics MBean (another manager with the same URI and a different class loader has a cache of that name) threw but left the cache in the manager, so every later attempt failed with "already exists". The cache is now removed again. (#2538)
+- A `destroyCache` or `close` that ran while `createCache` or `enableStatistics` was still turning statistics on could leave the closed cache's statistics MBean registered for good. Statistics are no longer registered for a closed cache. (#2538)
+
 ## [0.7.0] - 2026-12-01
 
 Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
