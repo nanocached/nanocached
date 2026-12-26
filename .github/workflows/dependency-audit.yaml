@@ -181,6 +181,7 @@ jobs:
       # the job fails on the line the command prints for a hit.
       - name: Audit
         run: |
+          set -o pipefail
           dotnet list "${{ matrix.project }}" package --vulnerable --include-transitive | tee audit.txt
           if grep -q "has the following vulnerable packages" audit.txt; then
             echo "::error::vulnerable packages found in ${{ matrix.project }}"
