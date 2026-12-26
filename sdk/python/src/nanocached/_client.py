@@ -4030,9 +4030,8 @@ class NanocachedClient:
         node-list refresh: the usual cause is a node death that discovery
         has since noticed, so the refresh re-ranks the key onto
         survivors. The retry window for a dead primary is therefore
-        bounded by discovery's liveness timeout. A second failure after a
-        fresh refresh propagates, and single-node/proxy mode (no ring to
-        refresh from) never retries at all.
+        bounded by discovery's liveness timeout. Single-node/proxy mode (no
+        ring to refresh from) never retries at all.
 
         ``replay_safe`` (issue #225): True (the default — get/set/delete/
         clear/get_many/set_many all use it) means ``operation`` may be
@@ -4068,7 +4067,14 @@ class NanocachedClient:
             if call is not None and _may_have_written(error):
                 call.may_have_written = True
             await self._maybe_refresh(force=True)
-            return await operation()
+            try:
+                return await operation()
+            except (ConnectionError, OSError) as resend_error:
+                if not isinstance(error, ConnectionLostError) or isinstance(
+                    resend_error, ConnectionLostError
+                ):
+                    raise
+            raise error
 
     def _owner_names(self, namespace: bytes, key: bytes) -> list[str]:
         """HRW routing over (namespace, key) (issue #105) — an empty

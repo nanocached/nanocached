@@ -143,19 +143,19 @@ class FollowUpRequestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_call_that_ends_unexpectedly_or_may_have_been_applied_counts_as_written(self):
         lost, unsent = ConnectionLostError("lost"), ConnectFailedError("unsent")
-        for name, errors, after in [
-            ("never sent", [unsent, unsent], SENT),
-            ("wrong node", [WrongNodeError(), WrongNodeError()], SENT),
-            ("reply lost", [lost, lost], DROPPED),
-            ("reply lost, then never sent", [lost, unsent], DROPPED),
-            ("reply lost, then wrong node", [lost, WrongNodeError()], DROPPED),
-            ("cancelled", [asyncio.CancelledError()], DROPPED),
-            ("programming error", [TypeError()], DROPPED),
+        for name, errors, raised, after in [
+            ("never sent", [unsent, unsent], ConnectFailedError, SENT),
+            ("wrong node", [WrongNodeError(), WrongNodeError()], WrongNodeError, SENT),
+            ("reply lost", [lost, lost], ConnectionLostError, DROPPED),
+            ("reply lost, then never sent", [lost, unsent], ConnectionLostError, DROPPED),
+            ("reply lost, then wrong node", [lost, WrongNodeError()], WrongNodeError, DROPPED),
+            ("cancelled", [asyncio.CancelledError()], asyncio.CancelledError, DROPPED),
+            ("programming error", [TypeError()], TypeError, DROPPED),
         ]:
             with self.subTest(name), self.client._write_call(b"", [b"k"]) as earlier:
                 earlier.settle(True)
                 with (
-                    self.assertRaises(type(errors[-1])),
+                    self.assertRaises(raised),
                     mock.patch.object(self.client, "_ring", object()),
                     mock.patch.object(self.client, "_maybe_refresh", mock.AsyncMock()),
                     self.client._write_call(b"", [b"k"]) as call,
