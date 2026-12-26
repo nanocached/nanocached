@@ -298,6 +298,13 @@ with its language's adapters.
   batch, and each key is charged 32 (`o`) or 80 (`y`) bytes more per owner, so
   fewer very large batches run at once. (#2537)
 
+- `nanocached-node`, `nanocached-discovery`: more lines that a peer can cause
+  at will are now limited to 50 a second per kind, with the rest counted in a
+  summary line, so that a flood of them cannot stall the process behind a slow
+  log sink. On the node: the warnings about a wrong membership token (`M`,
+  `X`, `K`, `U`, `u`, `f`). On discovery: the lines about a join's progress,
+  its failures and a node leaving. (#2534)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

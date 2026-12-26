@@ -9,8 +9,8 @@ use bytes::{Bytes, BytesMut};
 use nanocached::infra;
 use nanocached::infra::{
     ACCEPT_ERROR_BACKOFF, LogLimiter, METRICS_MAX_CONNECTIONS, PerIpConnections, constant_time_eq,
-    read_http_request_path, reject_over_limit, should_backoff_after_accept_error, shutdown_signal,
-    try_acquire_per_ip, write_http_response,
+    log_info_limited, log_limited, read_http_request_path, reject_over_limit,
+    should_backoff_after_accept_error, shutdown_signal, try_acquire_per_ip, write_http_response,
 };
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
@@ -1071,16 +1071,19 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Issue #1028: the per-connection log lines (`INFO accepted connection
 /// from …`, `WARN connection error from …`, the TLS handshake failures)
-/// are each written at most this many times a second; the rest are counted
+/// and the refusals of a wrong membership token are each written at most this many times a second; the rest are counted
 /// and reported in one summary line. Without the bound a connection flood
 /// within the connection caps produced log volume proportional to the
 /// flood, and since `println!` blocks the runtime thread, a log pipe that
-/// pushed back stalled every request behind it. Accepts and errors have
-/// separate budgets so a flood of one never hides the other.
+/// pushed back stalled every request behind it. Accepts, errors
+/// and refusals have separate budgets so a flood of one never hides the
+/// others.
 const CONNECTION_LOG_LINES_PER_SECOND: u32 = 50;
 static ACCEPT_LOG: LogLimiter =
     LogLimiter::new(CONNECTION_LOG_LINES_PER_SECOND, Duration::from_secs(1));
 static CONNECTION_ERROR_LOG: LogLimiter =
+    LogLimiter::new(CONNECTION_LOG_LINES_PER_SECOND, Duration::from_secs(1));
+static REJECTION_LOG: LogLimiter =
     LogLimiter::new(CONNECTION_LOG_LINES_PER_SECOND, Duration::from_secs(1));
 /// Bounds each individual outbound dial, write, and ack read this node
 /// makes toward another node — the migration handoff (`run_migration`) and
@@ -3623,12 +3626,11 @@ fn dispatch_connection(
             None => ServerStream::Plain(stream),
         };
 
-        if let Some(suppressed) = ACCEPT_LOG.admit() {
-            if suppressed > 0 {
-                println!("INFO {suppressed} more connections accepted (not logged individually)");
-            }
-            println!("INFO accepted connection from {address}");
-        }
+        log_info_limited(
+            &ACCEPT_LOG,
+            "connections accepted",
+            format_args!("INFO accepted connection from {address}"),
+        );
 
         let _connection_permit = permit;
         let _per_ip_permit = per_ip_permit;
@@ -3682,13 +3684,11 @@ fn log_connection_error(address: &SocketAddr, error: &io::Error) {
 /// (issue #1028): written when the budget allows, counted otherwise, with
 /// the count reported ahead of the next line written.
 fn log_connection_warning(line: std::fmt::Arguments<'_>) {
-    let Some(suppressed) = CONNECTION_ERROR_LOG.admit() else {
-        return;
-    };
-    if suppressed > 0 {
-        eprintln!("WARN {suppressed} more connection errors (not logged individually)");
-    }
-    eprintln!("{line}");
+    log_limited(&CONNECTION_ERROR_LOG, "connection errors", line);
+}
+
+fn log_rejection(line: std::fmt::Arguments<'_>) {
+    log_limited(&REJECTION_LOG, "rejections", line);
 }
 
 /// Bounds every response write in `handle_connection` (issue #4): the read
@@ -4958,10 +4958,10 @@ async fn serve_connection(
                 // client does, and it's never sent back out — per-node membership tokens), so
                 // a mismatch means the sender isn't discovery. Reject loudly.
                 if !node_context.token.matches(&token) {
-                    eprintln!(
+                    log_rejection(format_args!(
                         "WARN rejected M from {address}: membership token mismatch \
                          (sender is not this node's discovery server)"
-                    );
+                    ));
                     write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -5157,10 +5157,10 @@ async fn serve_connection(
                 // check any client holding the shared secret could abort a
                 // legitimate in-flight handoff just by sending `X`.
                 if !node_context.token.matches(&token) {
-                    eprintln!(
+                    log_rejection(format_args!(
                         "WARN rejected X from {address}: membership token mismatch \
                          (sender is not this node's discovery server)"
-                    );
+                    ));
                     // Send an explicit rejection frame before closing, the
                     // same shape `M`/`U` use on a token mismatch, so the
                     // caller reads a rejection rather than only observing a
@@ -5236,10 +5236,10 @@ async fn serve_connection(
                     }
                     JoinWindowClose::NotYet => write_response(&mut *stream, b"N\n").await?,
                     JoinWindowClose::WrongToken => {
-                        eprintln!(
+                        log_rejection(format_args!(
                             "WARN rejected K from {address}: not the membership token of \
                              joiner {joining_name}"
-                        );
+                        ));
                         write_response(&mut *stream, &Response::MigrationRejected.encode()).await?;
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
@@ -5682,10 +5682,10 @@ async fn serve_connection(
                 // see `MembershipToken`.
                 let admitted = node_context.token.admit(&token).await;
                 if admitted.is_none() {
-                    eprintln!(
+                    log_rejection(format_args!(
                         "WARN rejected U from {address}: membership token mismatch \
                          (sender is not a legitimate handoff source for this node)"
-                    );
+                    ));
                     drop(relay.take());
                     write_response(
                         &mut *stream,
@@ -5864,10 +5864,10 @@ async fn serve_connection(
                 // see `MembershipToken`.
                 let admitted = node_context.token.admit(&token).await;
                 if admitted.is_none() {
-                    eprintln!(
+                    log_rejection(format_args!(
                         "WARN rejected u from {address}: membership token mismatch \
                          (sender is not a legitimate handoff source for this node)"
-                    );
+                    ));
                     drop(relay.take());
                     write_response(
                         &mut *stream,
@@ -6394,10 +6394,10 @@ async fn serve_connection(
                 // see `MembershipToken`.
                 let admitted = node_context.token.admit(&token).await;
                 if admitted.is_none() {
-                    eprintln!(
+                    log_rejection(format_args!(
                         "WARN rejected f from {address}: membership token mismatch \
                          (sender is not a legitimate handoff source for this node)"
-                    );
+                    ));
                     write_response(
                         &mut *stream,
                         &encode_response(&Response::MigrationRejected, tag),

@@ -351,9 +351,9 @@ use bytes::{Bytes, BytesMut};
 use nanocached::infra;
 use nanocached::infra::{
     ACCEPT_ERROR_BACKOFF, LogLimiter, METRICS_MAX_CONNECTIONS, MaybeTls, PerIpConnections,
-    constant_time_eq, load_tls_acceptor, load_tls_connector, per_ip_key, read_http_request_path,
-    reject_over_limit, should_backoff_after_accept_error, shutdown_signal, try_acquire_per_ip,
-    write_http_response,
+    constant_time_eq, load_tls_acceptor, load_tls_connector, log_info_limited, log_limited,
+    per_ip_key, read_http_request_path, reject_over_limit, should_backoff_after_accept_error,
+    shutdown_signal, try_acquire_per_ip, write_http_response,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
@@ -2948,10 +2948,10 @@ async fn try_begin_next_join(
     registry.observer.record(Observed::JoinStarted {
         joiner: name.clone(),
     });
-    println!(
+    log_join_step(format_args!(
         "INFO join started: {name} (handoff from {} members)",
         joined.len()
-    );
+    ));
 
     let mut sends = JoinSet::new();
     // Issue #299: bounds how many of these `M` sends are dialing out at
@@ -3030,7 +3030,9 @@ async fn try_begin_next_join(
                 // doesn't define recovery beyond the first two (issue #20's
                 // second gap) — the join stalls until discovery's own
                 // size-derived migration timeout reaps it.
-                eprintln!("WARN stopped sending M to {ready_name}: {error}");
+                log_join_warning(format_args!(
+                    "WARN stopped sending M to {ready_name}: {error}"
+                ));
             }
             Ok((_, Ok(Some(entries)))) => {
                 let mut join_guard = lock_current_join(current_join);
@@ -3142,10 +3144,10 @@ async fn send_migrate_with_retry(
         )
         .await
         {
-            eprintln!(
+            log_join_warning(format_args!(
                 "WARN failed to send X (cancel) to {ready_name} for the abandoned join of \
                  {joining_name}: {error}"
-            );
+            ));
         }
     };
     // Failed attempts so far (refusals with `R` are not counted).
@@ -3313,12 +3315,12 @@ async fn send_migrate_with_retry(
                 }
                 if !refused {
                     refused = true;
-                    eprintln!(
+                    log_join_warning(format_args!(
                         "WARN {ready_name} refused M for {joining_name} (generation \
                          {generation}) with R; resending every {:?} for up to {:?}",
                         timing.rejected_retry_interval,
                         deadline.saturating_duration_since(Instant::now())
-                    );
+                    ));
                 }
                 // Issue #2102: the pause holds no connection, so it holds
                 // no dial permit either.
@@ -3326,10 +3328,10 @@ async fn send_migrate_with_retry(
                 tokio::time::sleep_until(resend_at).await;
             }
             Err(error) => {
-                eprintln!(
+                log_join_warning(format_args!(
                     "WARN failed to send M to {ready_name} (attempt \
                      {attempt}/{MIGRATE_SEND_ATTEMPTS}): {error}"
-                );
+                ));
                 may_have_landed = true;
                 failures += 1;
                 if failures >= MIGRATE_SEND_ATTEMPTS {
@@ -3619,7 +3621,9 @@ fn promote_to_joined(registry: &Registry, name: &str) {
 
     if let Some(promoted) = promoted {
         registry.joins_total.fetch_add(1, Ordering::Relaxed);
-        println!("INFO join promoted: {name} (members now {members})");
+        log_join_step(format_args!(
+            "INFO join promoted: {name} (members now {members})"
+        ));
         // Wake every currently-parked `J` connection (a duplicate `J`
         // under the same name shares this Notify — issue #7) AND store a
         // permit for a waiter that hasn't parked yet (the bootstrap case,
@@ -3911,18 +3915,18 @@ async fn start_join(
         for old in &replaced {
             guard.remove(old);
             record_departed(registry, old);
-            eprintln!(
+            log_join_warning(format_args!(
                 "WARN node replaced: {old} (the new node {name} registered at its address \
                  {address})"
-            );
+            ));
         }
         if !held.is_empty() {
-            eprintln!(
+            log_join_warning(format_args!(
                 "WARN {name} registered at the address of {}, which was heard from within the \
                  last {}s: its join waits for that to be decided",
                 held.join(", "),
                 CONTACT_BREAK.as_secs()
-            );
+            ));
         }
         if newly_registered {
             log_registration(format_args!(
@@ -4039,10 +4043,10 @@ fn settle_address_holds(registry: &Registry, now: Instant) -> HoldOutcome {
             match guard.get(&old) {
                 Some(old_info) if old_info.state == NodeState::Joined => {
                     if old_info.last_contact > hold.since {
-                        println!(
+                        log_join_step(format_args!(
                             "INFO {old} was heard from after {name} registered at its address: \
                              it is alive, not replaced"
-                        );
+                        ));
                     } else if now.duration_since(old_info.last_heartbeat) >= CONTACT_BREAK {
                         to_replace.push(old);
                     } else {
@@ -4055,11 +4059,11 @@ fn settle_address_holds(registry: &Registry, now: Instant) -> HoldOutcome {
         for old in &to_replace {
             guard.remove(old);
             record_departed(registry, old);
-            eprintln!(
+            log_join_warning(format_args!(
                 "WARN node replaced: {old} (the new node {name} registered at its address and \
                  {old} was then silent for {}s)",
                 CONTACT_BREAK.as_secs()
-            );
+            ));
         }
         if !to_replace.is_empty() {
             bump_roster(registry, &guard, "readdressed");
@@ -4122,11 +4126,11 @@ fn hand_off_from_late_member(
         return;
     }
     if pending.late.sends.len() >= MAX_LATE_MEMBERS_PER_JOIN {
-        eprintln!(
+        log_join_warning(format_args!(
             "WARN {name} admitted by P while the join of {} is pending, but \
              {MAX_LATE_MEMBERS_PER_JOIN} late members were already handed off: not sending it M",
             pending.joining_name
-        );
+        ));
         return;
     }
     // Registry lock under the join lock: the order `try_begin_next_join`
@@ -4143,10 +4147,10 @@ fn hand_off_from_late_member(
     let roster = Arc::clone(&pending.roster);
     let fanout_limit = Arc::clone(&pending.late.fanout_limit);
     let promoted = Arc::clone(&pending.late.promoted);
-    println!(
+    log_join_step(format_args!(
         "INFO join in progress: {joining_name} — sending M to {name}, admitted by P after the \
          join started"
-    );
+    ));
 
     let registry = Arc::clone(registry);
     let current_join = Arc::clone(current_join);
@@ -4190,9 +4194,9 @@ fn hand_off_from_late_member(
             }
             // Issue #1870: the join completed before a retry went out.
             Ok(None) => {}
-            Err(error) => {
-                eprintln!("WARN stopped sending M to {name} (admitted by P mid-join): {error}")
-            }
+            Err(error) => log_join_warning(format_args!(
+                "WARN stopped sending M to {name} (admitted by P mid-join): {error}"
+            )),
         }
         // Keep the registry alive for the duration like the other fan-outs.
         drop(registry);
@@ -4325,11 +4329,11 @@ async fn handle_complete(
         }
 
         pending.completed.insert(reporting_name.to_string());
-        println!(
+        log_join_step(format_args!(
             "INFO handoff completed: {reporting_name} -> {for_joining_name} ({}/{})",
             pending.completed.len(),
             pending.expected.len()
-        );
+        ));
 
         if pending.completed.len() < pending.expected.len() || lost_a_member(registry, pending) {
             return false;
@@ -4486,11 +4490,11 @@ async fn abandon_current_join(
         }
     };
     let Some(mut pending) = pending else {
-        println!(
+        log_join_step(format_args!(
             "INFO abandon of {} (generation {}) skipped: no longer the pending join \
              (reason={reason})",
             join.joining_name, join.generation
-        );
+        ));
         return;
     };
     // Before the entry goes, so a retried `J` that finds the name
@@ -4508,10 +4512,10 @@ async fn abandon_current_join(
     registry.observer.record(Observed::JoinAbandoned {
         joiner: pending.joining_name.clone(),
     });
-    eprintln!(
+    log_join_warning(format_args!(
         "WARN join abandoned: {} (reason={reason})",
         pending.joining_name
-    );
+    ));
 
     // Issue #4: the joining node's connection is parked in
     // `wait_for_promotion` with the idle timeout deliberately disabled —
@@ -4584,7 +4588,9 @@ async fn abandon_current_join(
     while let Some(outcome) = sends.join_next().await {
         match outcome {
             Ok((ready_name, Err(error))) => {
-                eprintln!("WARN failed to send X (cancel) to {ready_name}: {error}");
+                log_join_warning(format_args!(
+                    "WARN failed to send X (cancel) to {ready_name}: {error}"
+                ));
             }
             #[cfg(test)]
             Ok((source, Ok(()))) => registry.observer.record(Observed::CancelAcknowledged {
@@ -4675,11 +4681,11 @@ async fn wait_for_abandon_to_finish(
             _ = &mut finished => {}
             _ = shutdown_rx.changed() => return false,
             _ = tokio::time::sleep_until(deadline) => {
-                eprintln!(
+                log_join_warning(format_args!(
                     "WARN the abandon of {name}'s earlier join is still cancelling its \
                      handoff after {}s; telling the node to start over anyway",
                     ABANDON_WAIT_LIMIT.as_secs()
-                );
+                ));
                 return true;
             }
         }
@@ -5045,7 +5051,8 @@ where
 
 /// Issue #1285: the log lines a peer can cause at will (a connection that
 /// ends in an error, a TLS handshake that fails, a rejected `T`, join,
-/// announce, leave or deregister) are each written at most this many times
+/// announce, leave or deregister, the progress and failures of a join, a
+/// node leaving) are each written at most this many times
 /// a second, as the node does for its own connection lines. One short
 /// connection costs one such line, so without the bound a flood within the
 /// per-IP caps wrote about 5,000 lines a second; and `eprintln!` is a
@@ -5104,25 +5111,22 @@ fn log_proxy_deregistered(line: std::fmt::Arguments<'_>) {
     log_info_limited(&PROXY_DEREGISTER_LOG, "proxy deregistrations", line);
 }
 
-/// The standard-output counterpart of `log_limited`.
-fn log_info_limited(limiter: &LogLimiter, what: &str, line: std::fmt::Arguments<'_>) {
-    let Some(suppressed) = limiter.admit() else {
-        return;
-    };
-    if suppressed > 0 {
-        println!("INFO {suppressed} more {what} (not logged individually)");
-    }
-    println!("{line}");
+static JOIN_STEP_LOG: LogLimiter =
+    LogLimiter::new(PEER_LOG_LINES_PER_SECOND, Duration::from_secs(1));
+static JOIN_WARNING_LOG: LogLimiter =
+    LogLimiter::new(PEER_LOG_LINES_PER_SECOND, Duration::from_secs(1));
+static LEAVE_LOG: LogLimiter = LogLimiter::new(PEER_LOG_LINES_PER_SECOND, Duration::from_secs(1));
+
+fn log_join_step(line: std::fmt::Arguments<'_>) {
+    log_info_limited(&JOIN_STEP_LOG, "join steps", line);
 }
 
-fn log_limited(limiter: &LogLimiter, what: &str, line: std::fmt::Arguments<'_>) {
-    let Some(suppressed) = limiter.admit() else {
-        return;
-    };
-    if suppressed > 0 {
-        eprintln!("WARN {suppressed} more {what} (not logged individually)");
-    }
-    eprintln!("{line}");
+fn log_join_warning(line: std::fmt::Arguments<'_>) {
+    log_limited(&JOIN_WARNING_LOG, "join warnings", line);
+}
+
+fn log_leave(line: std::fmt::Arguments<'_>) {
+    log_info_limited(&LEAVE_LOG, "node leaves", line);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6454,7 +6458,7 @@ async fn handle_connection(
                 match outcome {
                     Ok(removed_state) => {
                         if removed_state.is_some() {
-                            println!("INFO node left the cluster: {name}");
+                            log_leave(format_args!("INFO node left the cluster: {name}"));
                         }
 
                         // Issue #297: mirrors `sweep_expired`'s

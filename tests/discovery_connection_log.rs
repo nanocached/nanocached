@@ -112,7 +112,7 @@ fn send_and_close(port: u16, request: &[u8]) {
 }
 
 /// Lines of `log` that start with `individual`, and the count the summary
-/// lines (`WARN <n> more <what> (not logged individually)`) report.
+/// lines (`<level> <n> more <what> (not logged individually)`) report.
 fn lines_and_summarised(log: &str, individual: &str, what: &str) -> (usize, usize) {
     let individually = log
         .lines()
@@ -121,7 +121,8 @@ fn lines_and_summarised(log: &str, individual: &str, what: &str) -> (usize, usiz
     let summarised = log
         .lines()
         .filter_map(|line| {
-            line.strip_prefix("WARN ")?
+            line.strip_prefix("WARN ")
+                .or_else(|| line.strip_prefix("INFO "))?
                 .strip_suffix(&format!(" more {what} (not logged individually)"))?
                 .parse::<usize>()
                 .ok()
@@ -588,5 +589,170 @@ fn a_flood_of_announces_from_an_evicted_node_is_logged_in_a_bounded_number_of_li
         individually + counted,
         UNAUTHENTICATED + 1,
         "every announce is either logged or counted; log:\n{log}"
+    );
+}
+
+const JOINS_OVER_BUDGET: usize = BUDGET + 10;
+
+fn join_frame(index: usize) -> String {
+    format!("J 6 9 1\nj{index:05}k")
+}
+
+fn leave(port: u16, index: usize) {
+    let frame = format!("V 6 1\nj{index:05}k");
+    assert_eq!(request_and_read(port, frame.as_bytes()), b"R\n");
+}
+
+fn join_and_leave(port: u16, index: usize) {
+    let mut joiner = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    joiner.write_all(join_frame(index).as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(2));
+    leave(port, index);
+}
+
+fn discovery_past_grace_with_an_unreachable_member() -> (Discovery, u16, TcpStream) {
+    let port = free_port();
+    let discovery = start_discovery_with(port, &["--liveness-timeout", "15"]);
+    wait_until_listening(port);
+    register_node_a(port, free_port());
+    let mut member = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    drain_in_background(member.try_clone().unwrap());
+    for _ in 0..16 {
+        thread::sleep(Duration::from_secs(1));
+        member.write_all(b"H 1 2 1\nab").unwrap();
+    }
+    (discovery, port, member)
+}
+
+#[test]
+fn a_flood_of_joins_and_leaves_is_logged_in_a_bounded_number_of_lines_that_still_add_up() {
+    let _serial = serial();
+    let port = free_port();
+    let discovery = start_discovery_with(port, &["--liveness-timeout", "15"]);
+    wait_until_listening(port);
+    thread::sleep(Duration::from_millis(15_500));
+
+    let join_and_be_promoted =
+        |index| assert_eq!(request_and_read(port, join_frame(index).as_bytes()), b"R\n");
+    for index in 0..JOINS_OVER_BUDGET {
+        join_and_be_promoted(index);
+        leave(port, index);
+    }
+    thread::sleep(Duration::from_millis(1_200));
+    join_and_be_promoted(JOINS_OVER_BUDGET);
+    leave(port, JOINS_OVER_BUDGET);
+    thread::sleep(Duration::from_millis(500));
+
+    let log = discovery.stdout.lock().unwrap().clone();
+    for (line, what) in [
+        ("INFO join promoted: ", "join steps"),
+        ("INFO node left the cluster: ", "node leaves"),
+    ] {
+        let (individually, summarised) = lines_and_summarised(&log, line, what);
+        assert!(
+            summarised > 0 && individually <= BUDGET + 1,
+            "{line}{individually} lines, {summarised} summarised; log:\n{log}"
+        );
+        assert_eq!(
+            individually + summarised,
+            JOINS_OVER_BUDGET + 1,
+            "every \"{line}\" is either logged or counted; log:\n{log}"
+        );
+    }
+}
+
+#[test]
+fn a_flood_of_abandoned_joins_is_logged_in_a_bounded_number_of_lines() {
+    let _serial = serial();
+    let (discovery, port, _member) = discovery_past_grace_with_an_unreachable_member();
+    let started = Instant::now();
+    for index in 0..JOINS_OVER_BUDGET {
+        join_and_leave(port, index);
+    }
+    thread::sleep(Duration::from_millis(500));
+    let windows = started.elapsed().as_secs() as usize + 1;
+
+    let stdout = discovery.stdout.lock().unwrap().clone();
+    let steps = stdout
+        .lines()
+        .filter(|line| line.starts_with("INFO join started: "))
+        .count();
+    assert!(
+        (1..=windows * BUDGET).contains(&steps),
+        "{steps} joins logged as started in {windows} windows; log:\n{stdout}"
+    );
+
+    let stderr = discovery.stderr.lock().unwrap().clone();
+    let warnings = stderr
+        .lines()
+        .filter(|line| {
+            [
+                "WARN join abandoned: ",
+                "WARN failed to send M to ",
+                "WARN stopped sending M to ",
+                "WARN failed to send X ",
+            ]
+            .iter()
+            .any(|kind| line.starts_with(kind))
+        })
+        .count();
+    assert!(
+        stderr.contains("WARN join abandoned: "),
+        "no join was abandoned; log:\n{stderr}"
+    );
+    assert!(
+        warnings <= windows * BUDGET,
+        "{warnings} join warnings in {windows} windows; log:\n{stderr}"
+    );
+}
+
+#[test]
+fn a_member_repeating_its_handoff_report_is_logged_in_a_bounded_number_of_lines() {
+    let _serial = serial();
+    let (discovery, port, mut member) = discovery_past_grace_with_an_unreachable_member();
+    let member_that_never_reports = b"P 1 10 1\ncb";
+    assert_eq!(request_and_read(port, member_that_never_reports), b"R\n");
+    let mut joiner = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    joiner.write_all(b"J 1 9 1\nxy").unwrap();
+    thread::sleep(Duration::from_millis(300));
+
+    let mut reports = Vec::new();
+    for _ in 0..UNAUTHENTICATED {
+        reports.extend_from_slice(b"C 1 1 1\naxb");
+    }
+    member.write_all(&reports).unwrap();
+    thread::sleep(Duration::from_millis(700));
+
+    let log = discovery.stdout.lock().unwrap().clone();
+    let individually = log
+        .lines()
+        .filter(|line| line.starts_with("INFO handoff completed: a -> x"))
+        .count();
+    assert!(
+        (1..=2 * BUDGET).contains(&individually),
+        "{individually} reports logged individually; log:\n{log}"
+    );
+}
+
+#[test]
+fn a_flood_of_joins_at_a_members_address_is_logged_in_a_bounded_number_of_lines() {
+    let _serial = serial();
+    let port = free_port();
+    let discovery = start_discovery(port);
+    wait_until_listening(port);
+    register_node_a(port, 9);
+    for index in 0..JOINS_OVER_BUDGET {
+        join_and_leave(port, index);
+    }
+    thread::sleep(Duration::from_millis(300));
+
+    let log = discovery.stderr.lock().unwrap().clone();
+    let individually = log
+        .lines()
+        .filter(|line| line.contains(" registered at the address of a, "))
+        .count();
+    assert!(
+        (1..=BUDGET).contains(&individually),
+        "{individually} address collisions logged individually; log:\n{log}"
     );
 }
