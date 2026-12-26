@@ -944,16 +944,12 @@ pub fn parse_resumable(
     parsed
 }
 
-/// How far `parse_migrate`'s read-only roster scan got before running out
-/// of buffered bytes — see `parse_resumable`. It records a position and a
-/// count, never per-entry data: a span per entry (32 bytes, 5 MB for a
-/// 1 MiB frame of the smallest entries) would be memory the connection
-/// holds outside the in-flight budget for as long as the frame is
-/// unfinished. Only meaningful while the
-/// same `M` frame is still the front of the buffer, which `header_end`
-/// and `joined_count` guard against (a different frame at the front is
-/// vanishingly unlikely to match both, and `input.len() >= cursor` is
-/// re-checked before any recorded span is trusted).
+/// How far the frame at the front of the buffer got before running out of
+/// buffered bytes — see `parse_resumable`. For an `M` roster it records a
+/// position and a count, never per-entry data: a span per entry (32 bytes,
+/// 5 MB for a 1 MiB frame of the smallest entries) would be memory the
+/// connection holds outside the in-flight budget for as long as the frame
+/// is unfinished.
 ///
 /// Also carries the top-level header line's own `\n` scan progress
 /// (`line_end`/`line_scanned_to`) — same idea, one level up: without it,
@@ -965,24 +961,25 @@ pub fn parse_resumable(
 /// until `parse_resumable` resets this on any non-`Incomplete` result.
 #[derive(Debug, Default)]
 pub struct MigrateProgress {
-    header_end: usize,
-    joined_count: usize,
+    line_end: Option<usize>,
+    line_scanned_to: usize,
+    frame_end: Option<usize>,
+    multi_key: Option<MultiKeyFrame>,
+    roster: Option<RosterScan>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MultiKeyFrame {
+    keys: usize,
+    values: bool,
+}
+
+#[derive(Debug)]
+struct RosterScan {
+    header: MigrateHeader,
     cursor: usize,
     /// How many entries lie before `cursor`.
     entries_done: usize,
-    line_end: Option<usize>,
-    line_scanned_to: usize,
-    /// Where an `m`/`o` frame ends, once its header has been parsed in
-    /// full. The header of those commands is O(keys) tokens to validate,
-    /// so a body trickling in one small read at a time must not repeat
-    /// that on every read (pre-auth, on the single-threaded runtime): until
-    /// the buffer reaches this length the answer is `Incomplete` without
-    /// looking at the header again.
-    frame_end: Option<usize>,
-    /// The key count of the frame `frame_end` belongs to, so the charge a
-    /// buffered multi-key frame needs is known without walking its header
-    /// again.
-    frame_keys: usize,
 }
 
 /// Finds the top-level header line's terminating `\n`, resuming
@@ -1018,6 +1015,12 @@ fn parse_with_mode(
     frame_charged: bool,
 ) -> Result<(Command, Option<u32>), ParseError> {
     let header_end = find_header_line_end(&input[..], progress).ok_or(ParseError::Incomplete)?;
+
+    frame_gate(input.len(), progress, frame_charged)?;
+    if let Some(roster) = &mut progress.roster {
+        return parse_migrate(input, header_end, roster).map(|command| (command, None));
+    }
+
     let header = &input[..header_end];
 
     let mut parts = header.split(|byte| *byte == b' ');
@@ -1063,7 +1066,7 @@ fn parse_with_mode(
 
             let secret_start = header_end + 1;
             let [secret_end] = field_ends(secret_start, [secret_length])?;
-            let frame = take_frame(input, secret_end)?;
+            let frame = take_frame(input, secret_end, progress)?;
             let secret = frame.slice(secret_start..secret_end);
 
             Ok((
@@ -1105,7 +1108,7 @@ fn parse_with_mode(
 
             let is_get = command == b"G" || command == b"g";
 
-            let frame = take_frame(input, key_end)?;
+            let frame = take_frame(input, key_end, progress)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
                 frame.slice(key_start..key_end),
@@ -1152,7 +1155,7 @@ fn parse_with_mode(
             let token_start = header_end + 1;
             let [namespace_start, key_start, key_end] =
                 field_ends(token_start, [token_length, namespace_length, key_length])?;
-            let frame = take_frame(input, key_end)?;
+            let frame = take_frame(input, key_end, progress)?;
             let token = decode_field(&frame, token_start, token_length)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
@@ -1171,9 +1174,6 @@ fn parse_with_mode(
         // — `key_lengths` only ever grows to as many fields as are
         // genuinely present in the (already length-bounded) header.
         b"m" => {
-            if progress.frame_end.is_some() {
-                multi_frame_gate(input.len(), progress, frame_charged, false)?;
-            }
             let namespace_length = parse_length(parts.next().ok_or(ParseError::InvalidLength)?)?;
             let count = parse_length(parts.next().ok_or(ParseError::InvalidLength)?)?;
 
@@ -1210,10 +1210,11 @@ fn parse_with_mode(
                 key_spans.push((start, cursor));
             }
 
-            progress.frame_end = Some(cursor);
-            progress.frame_keys = count;
-            multi_frame_gate(input.len(), progress, frame_charged, false)?;
-            let frame = take_frame(input, cursor)?;
+            let multi_key = MultiKeyFrame {
+                keys: count,
+                values: false,
+            };
+            let frame = take_multi_key_frame(input, cursor, multi_key, progress, frame_charged)?;
             let namespace = frame.slice(namespace_start..namespace_start + namespace_length);
             let keys = key_spans
                 .into_iter()
@@ -1228,9 +1229,6 @@ fn parse_with_mode(
         // with `t`'s `[ttl] [G]` tail, and the same "claimed `n` can't outrun
         // the header" defense.
         b"y" => {
-            if progress.frame_end.is_some() {
-                multi_frame_gate(input.len(), progress, frame_charged, false)?;
-            }
             let namespace_length = parse_length(parts.next().ok_or(ParseError::InvalidLength)?)?;
             let count = parse_length(parts.next().ok_or(ParseError::InvalidLength)?)?;
 
@@ -1281,10 +1279,11 @@ fn parse_with_mode(
                 key_spans.push((start, cursor));
             }
 
-            progress.frame_end = Some(cursor);
-            progress.frame_keys = count;
-            multi_frame_gate(input.len(), progress, frame_charged, false)?;
-            let frame = take_frame(input, cursor)?;
+            let multi_key = MultiKeyFrame {
+                keys: count,
+                values: false,
+            };
+            let frame = take_multi_key_frame(input, cursor, multi_key, progress, frame_charged)?;
             let namespace = frame.slice(namespace_start..namespace_start + namespace_length);
             let keys = key_spans
                 .into_iter()
@@ -1307,9 +1306,6 @@ fn parse_with_mode(
         // <key-n><value-n>` — see `Command::MultiSet`'s doc comment. Same
         // "claimed `n` can't outrun the header" defense as `m`'s loop.
         b"o" => {
-            if progress.frame_end.is_some() {
-                multi_frame_gate(input.len(), progress, frame_charged, true)?;
-            }
             let namespace_length = parse_length(parts.next().ok_or(ParseError::InvalidLength)?)?;
             let count = parse_length(parts.next().ok_or(ParseError::InvalidLength)?)?;
 
@@ -1346,10 +1342,11 @@ fn parse_with_mode(
                 spans.push((key_start, value_start, value_end));
             }
 
-            progress.frame_end = Some(cursor);
-            progress.frame_keys = count;
-            multi_frame_gate(input.len(), progress, frame_charged, true)?;
-            let frame = take_frame(input, cursor)?;
+            let multi_key = MultiKeyFrame {
+                keys: count,
+                values: true,
+            };
+            let frame = take_multi_key_frame(input, cursor, multi_key, progress, frame_charged)?;
             let namespace = frame.slice(namespace_start..namespace_start + namespace_length);
             let mut keys = Vec::with_capacity(spans.len());
             let mut values = Vec::with_capacity(spans.len());
@@ -1404,7 +1401,7 @@ fn parse_with_mode(
 
             let namespace_start = header_end + 1;
             let [key_start, key_end] = field_ends(namespace_start, [namespace_length, key_length])?;
-            let frame = take_frame(input, key_end)?;
+            let frame = take_frame(input, key_end, progress)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
                 frame.slice(key_start..key_end),
@@ -1441,7 +1438,7 @@ fn parse_with_mode(
                 namespace_start,
                 [namespace_length, key_length, value_length],
             )?;
-            let frame = take_frame(input, value_end)?;
+            let frame = take_frame(input, value_end, progress)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
                 frame.slice(key_start..key_end),
@@ -1487,7 +1484,7 @@ fn parse_with_mode(
 
             let namespace_start = header_end + 1;
             let [key_start, key_end] = field_ends(namespace_start, [namespace_length, key_length])?;
-            let frame = take_frame(input, key_end)?;
+            let frame = take_frame(input, key_end, progress)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
                 frame.slice(key_start..key_end),
@@ -1535,7 +1532,7 @@ fn parse_with_mode(
 
             let namespace_start = header_end + 1;
             let [key_start, key_end] = field_ends(namespace_start, [namespace_length, key_length])?;
-            let frame = take_frame(input, key_end)?;
+            let frame = take_frame(input, key_end, progress)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
                 frame.slice(key_start..key_end),
@@ -1556,7 +1553,7 @@ fn parse_with_mode(
 
             let namespace_start = header_end + 1;
             let [namespace_end] = field_ends(namespace_start, [namespace_length])?;
-            let frame = take_frame(input, namespace_end)?;
+            let frame = take_frame(input, namespace_end, progress)?;
             let namespace = frame.slice(namespace_start..namespace_end);
 
             Ok((Command::Clear { namespace }, tag))
@@ -1611,7 +1608,7 @@ fn parse_with_mode(
             let token_start = header_end + 1;
             let [namespace_start, namespace_end] =
                 field_ends(token_start, [token_length, namespace_length])?;
-            let frame = take_frame(input, namespace_end)?;
+            let frame = take_frame(input, namespace_end, progress)?;
             let token = decode_field(&frame, token_start, token_length)?;
             let namespace = frame.slice(namespace_start..namespace_end);
 
@@ -1651,7 +1648,7 @@ fn parse_with_mode(
                 namespace_start,
                 [namespace_length, key_length, value_length],
             )?;
-            let frame = take_frame(input, value_end)?;
+            let frame = take_frame(input, value_end, progress)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
                 frame.slice(key_start..key_end),
@@ -1727,7 +1724,7 @@ fn parse_with_mode(
                 token_start,
                 [token_length, namespace_length, key_length, value_length],
             )?;
-            let frame = take_frame(input, value_end)?;
+            let frame = take_frame(input, value_end, progress)?;
             let token = decode_field(&frame, token_start, token_length)?;
             let key = Key::new(
                 frame.slice(namespace_start..key_start),
@@ -1771,7 +1768,7 @@ fn parse_with_mode(
             let token_start = header_end + 1;
             let [joining_name_start, joining_name_end] =
                 field_ends(token_start, [token_length, joining_name_length])?;
-            let frame = take_frame(input, joining_name_end)?;
+            let frame = take_frame(input, joining_name_end, progress)?;
             let token = decode_field(&frame, token_start, token_length)?;
             let joining_name = decode_field(&frame, joining_name_start, joining_name_length)?;
 
@@ -1803,7 +1800,7 @@ fn parse_with_mode(
             let token_start = header_end + 1;
             let [joining_name_start, joining_name_end] =
                 field_ends(token_start, [token_length, joining_name_length])?;
-            let frame = take_frame(input, joining_name_end)?;
+            let frame = take_frame(input, joining_name_end, progress)?;
             let token = decode_field(&frame, token_start, token_length)?;
             let joining_name = decode_field(&frame, joining_name_start, joining_name_length)?;
 
@@ -1862,21 +1859,21 @@ fn parse_with_mode(
                 return Err(ParseError::InvalidLength);
             }
 
-            parse_migrate(
-                input,
-                header_end,
-                MigrateHeader {
-                    token_length,
-                    joining_name_length,
-                    joining_addr_length,
-                    joining_token_length,
-                    joined_count,
-                    replication,
-                    generation,
-                },
-                progress,
-            )
-            .map(|command| (command, None))
+            let header = MigrateHeader {
+                token_length,
+                joining_name_length,
+                joining_addr_length,
+                joining_token_length,
+                joined_count,
+                replication,
+                generation,
+            };
+            let roster = progress.roster.insert(RosterScan {
+                header,
+                cursor: 0,
+                entries_done: 0,
+            });
+            parse_migrate(input, header_end, roster).map(|command| (command, None))
         }
 
         _ => Err(ParseError::InvalidCommand),
@@ -1884,6 +1881,7 @@ fn parse_with_mode(
 }
 
 /// `M`'s already-parsed header fields, as `parse_migrate` needs them.
+#[derive(Clone, Copy, Debug)]
 struct MigrateHeader {
     token_length: usize,
     joining_name_length: usize,
@@ -1912,8 +1910,7 @@ struct MigrateHeader {
 fn parse_migrate(
     input: &mut BytesMut,
     header_end: usize,
-    header: MigrateHeader,
-    progress: &mut MigrateProgress,
+    roster: &mut RosterScan,
 ) -> Result<Command, ParseError> {
     let MigrateHeader {
         token_length,
@@ -1923,7 +1920,7 @@ fn parse_migrate(
         joined_count,
         replication,
         generation,
-    } = header;
+    } = roster.header;
 
     if token_length == 0
         || joining_name_length == 0
@@ -1945,7 +1942,7 @@ fn parse_migrate(
         joining_name_start,
         joining_addr_start,
         joining_token_start,
-        mut cursor,
+        entries_start,
     ] = field_ends(
         token_start,
         [
@@ -1956,14 +1953,14 @@ fn parse_migrate(
         ],
     )?;
 
-    if input.len() < cursor {
+    if input.len() < entries_start {
         return Err(ParseError::Incomplete);
     }
 
     // Read-only pass: advance over each fully buffered entry without
     // mutating `input`, so a still-arriving trailing entry leaves `input`
     // untouched. Only the position reached and the number of entries
-    // passed are remembered (see `MigrateProgress`); the entries
+    // passed are remembered (see `RosterScan`); the entries
     // themselves are read again once the whole roster is buffered.
     //
     // `joined_count` is attacker-controlled (a header number, not tied to
@@ -1971,48 +1968,21 @@ fn parse_migrate(
     // this parse runs before the connection authenticates, so it must not
     // size an allocation: a tiny `M 3 3 <huge>\n...` would otherwise make
     // `Vec::with_capacity` request terabytes and abort the process.
-    //
-    // Resume from wherever the previous attempt's scan stopped when it is
-    // still describing this very frame (see `MigrateProgress`); otherwise
-    // start over from the first entry.
-    let entries_start = cursor;
-    let resumable = progress.header_end == header_end
-        && progress.joined_count == joined_count
-        && progress.cursor >= cursor
-        && progress.entries_done <= joined_count
-        && input.len() >= progress.cursor;
-    let entries_done = if resumable {
-        cursor = progress.cursor;
-        progress.entries_done
-    } else {
-        0
-    };
-    *progress = MigrateProgress {
-        header_end,
-        joined_count,
-        cursor,
-        entries_done,
-        // The top-level header line is this same `header_end` — keep it
-        // cached so a still-trickling roster doesn't also re-trigger the
-        // header-line scan on the next attempt.
-        line_end: Some(header_end),
-        line_scanned_to: progress.line_scanned_to,
-        frame_end: None,
-        frame_keys: 0,
-    };
+    if roster.entries_done == 0 {
+        roster.cursor = entries_start;
+    }
 
     // Whatever got confirmed stays confirmed (`Incomplete` included): the
     // next attempt resumes after the last complete entry.
-    while progress.entries_done < joined_count {
-        let entry = next_joined_entry(input, progress.cursor)?;
-        progress.cursor = entry.end;
-        progress.entries_done += 1;
+    while roster.entries_done < joined_count {
+        let entry = next_joined_entry(input, roster.cursor)?;
+        roster.cursor = entry.end;
+        roster.entries_done += 1;
     }
-    cursor = progress.cursor;
 
     // Everything needed is present: consume the whole frame in one go and
     // decode each field from the now-owned `frame`.
-    let frame = input.split_to(cursor);
+    let frame = input.split_to(roster.cursor);
 
     let token = decode_field(&frame, token_start, token_length)?;
     let joining_name = decode_field(&frame, joining_name_start, joining_name_length)?;
@@ -2118,14 +2088,10 @@ fn field_ends<const N: usize>(start: usize, lengths: [usize; N]) -> Result<[usiz
     Ok(ends)
 }
 
-/// The answer for a multi-key frame whose end `progress` knows: still
-/// `Incomplete` while it is not all buffered, and — once it is — the
-/// request to charge it (`ChargeRequired`) unless the caller already has.
-fn multi_frame_gate(
+fn frame_gate(
     buffered: usize,
     progress: &MigrateProgress,
     frame_charged: bool,
-    values: bool,
 ) -> Result<(), ParseError> {
     let Some(frame_len) = progress.frame_end else {
         return Ok(());
@@ -2135,21 +2101,38 @@ fn multi_frame_gate(
         return Err(ParseError::Incomplete);
     }
 
-    if frame_charged {
-        return Ok(());
+    match progress.multi_key {
+        Some(MultiKeyFrame { keys, values }) if !frame_charged => Err(ParseError::ChargeRequired {
+            keys,
+            values,
+            frame_len,
+        }),
+        _ => Ok(()),
     }
+}
 
-    Err(ParseError::ChargeRequired {
-        keys: progress.frame_keys,
-        values,
-        frame_len,
-    })
+fn take_multi_key_frame(
+    input: &mut BytesMut,
+    end: usize,
+    multi_key: MultiKeyFrame,
+    progress: &mut MigrateProgress,
+    frame_charged: bool,
+) -> Result<Bytes, ParseError> {
+    progress.frame_end = Some(end);
+    progress.multi_key = Some(multi_key);
+    frame_gate(input.len(), progress, frame_charged)?;
+    take_frame(input, end, progress)
 }
 
 /// Splits the frame ending at `end` off the front of `input`, or returns
 /// `Incomplete` — leaving `input` untouched — while it isn't all buffered.
-fn take_frame(input: &mut BytesMut, end: usize) -> Result<Bytes, ParseError> {
+fn take_frame(
+    input: &mut BytesMut,
+    end: usize,
+    progress: &mut MigrateProgress,
+) -> Result<Bytes, ParseError> {
     if input.len() < end {
+        progress.frame_end = Some(end);
         return Err(ParseError::Incomplete);
     }
     Ok(input.split_to(end).freeze())
@@ -2267,7 +2250,25 @@ fn lf_scan_bytes() -> usize {
     LF_SCAN_BYTES.with(|scanned| scanned.get())
 }
 
+#[cfg(test)]
+thread_local! {
+    static LENGTH_DIGITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_length_digits_counter() {
+    LENGTH_DIGITS.with(|digits| digits.set(0));
+}
+
+#[cfg(test)]
+fn length_digits_parsed() -> usize {
+    LENGTH_DIGITS.with(|digits| digits.get())
+}
+
 fn parse_length(input: &[u8]) -> Result<usize, ParseError> {
+    #[cfg(test)]
+    LENGTH_DIGITS.with(|digits| digits.set(digits.get() + input.len()));
+
     if input.is_empty() {
         return Err(ParseError::InvalidLength);
     }
@@ -3196,66 +3197,30 @@ mod tests {
     }
 
     #[test]
-    fn parse_resumable_picks_a_migrate_roster_scan_up_where_it_left_off() {
-        // Feed a frame one byte at a time and check (a) the result equals
-        // the one-shot parse, (b) each retry only re-scans from the last
-        // fully-buffered entry, never from entry #1.
-        let frame =
-            b"M 6 14 5 3 2 5\ntok-bnode-b127.0.0.1:8357tok-j6 14\nnode-a127.0.0.1:83566 14\n\
-                      node-c127.0.0.1:83586 14\nnode-d127.0.0.1:8359G 1\nx";
-        let mut expected = BytesMut::from(&frame[..]);
-        let expected = parse(&mut expected).unwrap();
-
+    fn migrate_frames_trickled_in_back_to_back_match_their_one_shot_parses() {
+        let frames = [
+            &b"M 6 14 5 3 2 5\ntok-bnode-b127.0.0.1:8357tok-j6 14\nnode-a127.0.0.1:83566 14\n\
+               node-c127.0.0.1:83586 14\nnode-d127.0.0.1:8359"[..],
+            &b"M 6 14 5 1 2 5\ntok-bnode-e127.0.0.1:8360tok-j6 14\nnode-a127.0.0.1:8356"[..],
+            &b"M 6 14 5 0 2 5 7\ntok-bnode-f127.0.0.1:8361tok-j"[..],
+        ];
         let mut input = BytesMut::new();
         let mut progress = MigrateProgress::default();
-        let mut entries_seen = 0;
-        let mut parsed = None;
 
-        for (index, byte) in frame.iter().enumerate() {
-            input.extend_from_slice(&[*byte]);
+        for frame in frames {
+            let expected = parse(&mut BytesMut::from(frame)).unwrap();
 
-            match parse_resumable(&mut input, false, &mut progress, true) {
-                Err(ParseError::Incomplete) => {
-                    // Never regresses: the entries passed only grow.
-                    assert!(progress.entries_done >= entries_seen, "at byte {index}");
-                    entries_seen = progress.entries_done;
+            for (index, byte) in frame.iter().enumerate() {
+                input.extend_from_slice(&[*byte]);
+                let parsed = parse_resumable(&mut input, false, &mut progress, true);
+                if index + 1 < frame.len() {
+                    assert_eq!(parsed, Err(ParseError::Incomplete), "at byte {index}");
+                } else {
+                    assert_eq!(parsed.map(|(command, _)| command).as_ref(), Ok(&expected));
                 }
-                Ok((command, None)) => {
-                    parsed = Some(command);
-                    break;
-                }
-                other => panic!("unexpected {other:?} at byte {index}"),
             }
+            assert!(input.is_empty());
         }
-
-        assert_eq!(parsed.unwrap(), expected);
-        assert_eq!(
-            entries_seen, 2,
-            "the last entry completes together with the frame"
-        );
-        // Consumed the frame (the trailing `G` hasn't been fed yet) and
-        // reset for whatever comes next.
-        assert!(input.is_empty());
-        assert_eq!(progress.entries_done, 0);
-        assert_eq!(progress.cursor, 0);
-    }
-
-    #[test]
-    fn parse_resumable_ignores_progress_recorded_for_a_different_frame() {
-        let mut progress = MigrateProgress {
-            header_end: 12,
-            joined_count: 2,
-            cursor: 1_000_000,
-            entries_done: 1,
-            ..MigrateProgress::default()
-        };
-        let mut input = buf(
-            b"M 6 14 5 2 2 5\ntok-bnode-b127.0.0.1:8357tok-j6 14\nnode-a127.0.0.1:83566 14\nnode-c127.0.0.1:8358",
-        );
-
-        let (command, _) = parse_resumable(&mut input, false, &mut progress, true).unwrap();
-
-        assert!(matches!(command, Command::Migrate { joined, .. } if joined.len() == 2));
     }
 
     #[test]
@@ -3395,29 +3360,70 @@ mod tests {
         );
     }
 
-    // The header of an `m`/`o` frame is O(keys) tokens; once it has been
-    // validated and the frame length is known, a body trickling in must
-    // not trigger another walk of it. White-box: with the frame end
-    // cached, a buffer still short of it answers `Incomplete` even when the
-    // (already-validated) header bytes in front of it are made unparseable,
-    // which only holds if the header isn't looked at again.
     #[test]
-    fn parse_resumable_does_not_reparse_a_multi_header_while_the_body_is_short() {
-        for header in ["m 2 3 1 1 1\n", "o 2 2 1 2 1 3\n"] {
-            let mut input = BytesMut::from(header);
-            input.extend_from_slice(b"ns");
-            let mut progress = MigrateProgress::default();
-            assert_eq!(
-                parse_resumable(&mut input, false, &mut progress, true),
-                Err(ParseError::Incomplete)
-            );
-            assert!(progress.frame_end.is_some_and(|end| end > input.len()));
+    fn a_body_arriving_in_small_reads_does_not_have_its_header_parsed_again() {
+        const DIGEST: &str = "0123456789abcdef0123456789abcdef";
+        let padding = "0".repeat(10_000);
+        let reads = 1_000;
+        let one_field = |command: &str| format!("{command} {padding}{reads}\n");
+        let two_fields = |command: &str| format!("{command} {padding}{reads} 1\n");
 
-            // The namespace-length field: `x` is not a length.
-            input[2] = b'x';
-            assert_eq!(
-                parse_resumable(&mut input, false, &mut progress, true),
-                Err(ParseError::Incomplete)
+        for (header, body) in [
+            (one_field("A"), "b".repeat(reads)),
+            (one_field("G"), "b".repeat(reads)),
+            (one_field("D"), "b".repeat(reads)),
+            (one_field("c"), "b".repeat(reads)),
+            (two_fields("g"), "b".repeat(reads + 1)),
+            (two_fields("d"), "b".repeat(reads + 1)),
+            (two_fields("t"), "b".repeat(reads + 1)),
+            (two_fields("S"), "b".repeat(reads + 1)),
+            (two_fields("f"), "b".repeat(reads + 1)),
+            (two_fields("X"), "b".repeat(reads + 1)),
+            (two_fields("K"), "b".repeat(reads + 1)),
+            (format!("s {padding}{reads} 1 1\n"), "b".repeat(reads + 2)),
+            (format!("i {padding}{reads} 1 1\n"), "b".repeat(reads + 1)),
+            (format!("u {padding}{reads} 1 1\n"), "b".repeat(reads + 2)),
+            (
+                format!("x {padding}{reads} 1 {DIGEST}\n"),
+                "b".repeat(reads + 1),
+            ),
+            (format!("k {padding}{reads} 1 1 A\n"), "b".repeat(reads + 2)),
+            (format!("U {padding}{reads} 1 1 1\n"), "b".repeat(reads + 3)),
+            (format!("m {padding}{reads} 1 1\n"), "b".repeat(reads + 1)),
+            (format!("y {padding}{reads} 1 1\n"), "b".repeat(reads + 1)),
+            (format!("o {padding}{reads} 1 1 1\n"), "b".repeat(reads + 2)),
+            (
+                format!("M {padding}{reads} 1 1 0 1 1\n"),
+                "b".repeat(reads + 3),
+            ),
+            (
+                format!("M {padding}1 1 1 200 1 1\n"),
+                format!("bbbb{}", "1 1\nbb".repeat(200)),
+            ),
+        ] {
+            let command = &header[..1];
+            let mut input = BytesMut::from(header.as_bytes());
+            let mut progress = MigrateProgress::default();
+            reset_length_digits_counter();
+
+            for (index, byte) in body.bytes().enumerate() {
+                assert_eq!(
+                    parse_resumable(&mut input, false, &mut progress, true),
+                    Err(ParseError::Incomplete),
+                    "{command} at body byte {index}"
+                );
+                input.extend_from_slice(&[byte]);
+            }
+            assert!(
+                parse_resumable(&mut input, false, &mut progress, true).is_ok(),
+                "{command}"
+            );
+            assert!(input.is_empty(), "{command}");
+            assert!(
+                length_digits_parsed() <= 3 * header.len(),
+                "{command}: {} digits parsed for a header of {} bytes",
+                length_digits_parsed(),
+                header.len()
             );
         }
     }
