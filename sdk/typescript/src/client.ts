@@ -5215,7 +5215,10 @@ export class NanocachedClient {
    * connection error propagates as-is instead of being retried.
    * `WrongNodeError` stays retryable regardless: a `W` response means the
    * node explicitly declined to apply the op, so nothing was written. */
-  private async withWrongNodeRetry<T>(operation: () => Promise<T>, options?: { nonIdempotent?: boolean }): Promise<T> {
+  private async withWrongNodeRetry<T>(
+    operation: () => Promise<T>,
+    options?: { nonIdempotent?: boolean; prefersFirstLoss?: boolean },
+  ): Promise<T> {
     try {
       return await operation();
     } catch (error) {
@@ -5231,7 +5234,7 @@ export class NanocachedClient {
       // cause is a node death that discovery has since noticed, so a
       // forced refresh re-ranks the key onto survivors. The retry window
       // for a dead primary is therefore bounded by discovery's liveness
-      // timeout. A second failure after a fresh refresh propagates.
+      // timeout.
       const retryable =
         error instanceof WrongNodeError || (options?.nonIdempotent ? wasNeverSent(error) : isConnectionError(error));
       if (!retryable || this.target.kind === "single") throw error;
@@ -5242,8 +5245,14 @@ export class NanocachedClient {
       // refreshes and re-resolves the owners, and a hung node may have
       // been dropped from discovery by then.
       if (this.target.kind === "proxy" && error instanceof ConnectionLostError && error.requestTimedOut) throw error;
-      await this.maybeRefreshNodeList({ force: true });
-      return await operation();
+      try {
+        await this.maybeRefreshNodeList({ force: true });
+        return await operation();
+      } catch (retryError) {
+        const isRequestOutcome = mayHaveBeenApplied(retryError) || wasRejectedByServer(retryError) || !isSwallowable(retryError);
+        const yieldsToFirstLoss = wasNeverSent(retryError) || (options?.prefersFirstLoss === true && !isRequestOutcome);
+        throw mayHaveBeenApplied(error) && yieldsToFirstLoss ? error : retryError;
+      }
     }
   }
 
@@ -5834,24 +5843,8 @@ export class NanocachedClient {
   }
 
   private singleTargetExchange(options?: { nonIdempotent?: boolean }): Exchange {
-    return async (request) => {
-      let firstFailure: unknown;
-      const attempt = async () => {
-        try {
-          return await request(await this.connectionForSingleTarget());
-        } catch (error) {
-          firstFailure ??= error;
-          throw error;
-        }
-      };
-      try {
-        return await this.withWrongNodeRetry(attempt, options);
-      } catch (error) {
-        const isFinalAnswer = wasRejectedByServer(error) || !isSwallowable(error);
-        if (mayHaveBeenApplied(firstFailure) && !mayHaveBeenApplied(error) && !isFinalAnswer) throw firstFailure;
-        throw error;
-      }
-    };
+    return (request) =>
+      this.withWrongNodeRetry(() => this.connectionForSingleTarget().then(request), { ...options, prefersFirstLoss: true });
   }
 
   /** The cluster-mode "ensure connected" path: the named member's
