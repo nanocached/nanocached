@@ -93,6 +93,15 @@ func (b *inflateBudget) release(n int64) {
 // test can observe how many decompressions run at once.
 var inflateTestHook func(phase string)
 
+var deflateWriters = sync.Pool{New: func() any {
+	writer, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
+	return writer
+}}
+
+var inflateReaders = sync.Pool{New: func() any {
+	return flate.NewReader(bytes.NewReader(nil))
+}}
+
 // compressValue: below threshold, or when compressing doesn't actually
 // shrink the value (incompressible data), the marker byte alone is added
 // and the value is stored unchanged. Always returns a value with the
@@ -103,9 +112,9 @@ func compressValue(value []byte, threshold int) []byte {
 	}
 
 	var buf bytes.Buffer
-	// DefaultCompression is always a valid level and buf is an in-memory
-	// bytes.Buffer, so neither the writer nor its writes can fail.
-	writer, _ := flate.NewWriter(&buf, flate.DefaultCompression)
+	writer := deflateWriters.Get().(*flate.Writer)
+	defer deflateWriters.Put(writer)
+	writer.Reset(&buf)
 	_, _ = writer.Write(value)
 	_ = writer.Close()
 
@@ -140,8 +149,11 @@ func decompressValue(value []byte, budget *inflateBudget) ([]byte, error) {
 			inflateTestHook("start")
 			defer inflateTestHook("end")
 		}
-		reader := flate.NewReader(bytes.NewReader(body))
-		defer reader.Close()
+		source := bytes.NewReader(body)
+		reader := inflateReaders.Get().(io.Reader)
+		defer inflateReaders.Put(reader)
+		defer source.Reset(nil)
+		_ = reader.(flate.Resetter).Reset(source, nil)
 		// +1 so an output of exactly the cap still reads, letting a value
 		// that exceeds it be detected rather than silently truncated.
 		out, err := io.ReadAll(io.LimitReader(reader, maxDecompressedLength+1))
