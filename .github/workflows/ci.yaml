@@ -295,6 +295,39 @@ jobs:
         working-directory: adapters/spring-boot-starter
         run: ./gradlew check
 
+  # The two jobs above test on the newest Spring Boot line, the one in
+  # build.gradle; this one covers the older lines the READMEs promise.
+  # Dependabot does not see these versions: bump the patches by hand, and add
+  # a line here when the default moves to the next one.
+  spring-boot-older-lines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: [spring, spring-boot-starter]
+        spring-boot: ["4.0.11", "4.1.4"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Java
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: "21"
+          # The newest release of the line, not the runner's cached JDK (#1960).
+          check-latest: true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+      - name: Test on Spring Boot ${{ matrix.spring-boot }}
+        working-directory: adapters/${{ matrix.adapter }}
+        run: ./gradlew test -PspringBootTestVersion=${{ matrix.spring-boot }}
+
   jcache-adapter:
     runs-on: ubuntu-latest
     timeout-minutes: 15

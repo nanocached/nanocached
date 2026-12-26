@@ -11,6 +11,10 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The starter no longer decides the application's Spring Boot version. It published `spring-boot-dependencies` as a platform, so a Gradle build that manages versions with `platform(...)` was moved, without a message, to the Spring Boot version the starter was built with (from 4.0.9 to 4.1.2, for example). The platform is no longer published, and the Spring Boot dependencies now ask for 4.0.11, the oldest supported line, as a minimum. An application that relied on the starter for its Spring Boot version has to choose one itself. CI now tests Spring Boot 4.0, 4.1 and 4.2. (#1924)
+
 ## [0.7.0] - 2026-12-01
 
 Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.

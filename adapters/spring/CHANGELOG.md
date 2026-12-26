@@ -11,6 +11,10 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `spring-context` is now requested at 7.0.12, the oldest supported line, instead of 7.1. A Gradle build resolves to the highest version requested, so an application on Spring Boot 4.0 or 4.1 was moved to Spring Framework 7.1. CI now tests Spring Framework 7.0 and 7.1, through Spring Boot 4.0, 4.1 and 4.2. (#1924)
+
 ## [0.7.0] - 2026-12-01
 
 Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
