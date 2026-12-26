@@ -1929,7 +1929,8 @@ impl Cache {
 
     /// `content_digest` of the value stored under `key`, if there is one.
     /// For a large value the digest is kept (and charged) after the first
-    /// call and reused until the value changes — see `Namespace::digests`.
+    /// call, if its charge fits the memory limits, and reused until the
+    /// value changes — see `Namespace::digests`.
     fn digest_of(&mut self, key: &Key) -> Option<[u8; 16]> {
         let id = self.find_namespace(&key.namespace)?;
         let namespace = self.slots.get_mut(&id)?;
@@ -1941,13 +1942,19 @@ impl Cache {
             return Some(*digest);
         }
         let digest = content_digest(value);
-        // Copied: the key's name is usually a slice of the request frame.
-        namespace
-            .digests
-            .insert(Bytes::copy_from_slice(&key.name), digest);
         let charge = digest_charge(&key.name);
-        namespace.used_bytes += charge;
-        self.used_bytes += charge;
+        let fits_the_cache = self.used_bytes + charge <= self.max_memory_bytes;
+        let fits_the_budget = namespace
+            .budget
+            .is_none_or(|budget| namespace.used_bytes + charge <= budget);
+        if fits_the_cache && fits_the_budget {
+            // Copied: the key's name is usually a slice of the request frame.
+            namespace
+                .digests
+                .insert(Bytes::copy_from_slice(&key.name), digest);
+            namespace.used_bytes += charge;
+            self.used_bytes += charge;
+        }
         Some(digest)
     }
 
@@ -3394,6 +3401,53 @@ mod tests {
         assert!(cache.used_bytes > entry(1));
         assert_eq!(cache.clear(b"ns"), 1);
         assert_eq!(cache.used_bytes, 0);
+    }
+
+    #[test]
+    fn a_mismatching_digest_check_on_a_full_cache_changes_nothing() {
+        let value = Bytes::from(vec![b'v'; DIGEST_CACHE_MIN_VALUE_BYTES]);
+        let name = |i: u8| key(&[i; 50_000]);
+        let entry = 50_000 + DIGEST_CACHE_MIN_VALUE_BYTES + ENTRY_OVERHEAD_BYTES;
+        let mut cache = Cache::new(10 * entry);
+        for i in 0..10 {
+            cache.set(name(i), value.clone());
+        }
+
+        for i in 0..10 {
+            let condition = CasCondition::Digest([0; 16]);
+            assert_eq!(
+                cache.cas_set(&name(i), condition, Bytes::from_static(b"new"), None),
+                CasResult::Mismatch
+            );
+            assert!(!cache.cas_delete(&name(i), [0; 16]));
+        }
+
+        assert_eq!(cache.used_bytes, 10 * entry);
+        for i in 0..10 {
+            assert_eq!(cache.get(&name(i)), Some(value.clone()));
+        }
+    }
+
+    #[test]
+    fn a_digest_is_kept_only_when_it_fits_the_memory_limit_and_the_budget() {
+        let value = Bytes::from(vec![b'v'; DIGEST_CACHE_MIN_VALUE_BYTES]);
+        let k = namespaced(b"ns", b"k");
+        let in_namespace =
+            1 + DIGEST_CACHE_MIN_VALUE_BYTES + ENTRY_OVERHEAD_BYTES + digest_charge(b"k");
+        let in_cache = in_namespace + name_charge(b"ns");
+        let hashes_for_two_checks = |max_memory: usize, budget: usize| {
+            let budgets = vec![(Bytes::from_static(b"ns"), budget)];
+            let mut cache = Cache::with_budgets(max_memory, budgets);
+            cache.set(k.clone(), value.clone());
+            let before = DIGESTS_COMPUTED.get();
+            assert!(!cache.cas_delete(&k, [0; 16]));
+            assert!(!cache.cas_delete(&k, [0; 16]));
+            DIGESTS_COMPUTED.get() - before
+        };
+
+        assert_eq!(hashes_for_two_checks(in_cache, in_namespace), 1);
+        assert_eq!(hashes_for_two_checks(in_cache - 1, in_namespace), 2);
+        assert_eq!(hashes_for_two_checks(in_cache, in_namespace - 1), 2);
     }
 
     #[test]

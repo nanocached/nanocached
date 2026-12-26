@@ -266,6 +266,14 @@ with its language's adapters.
   accepted and made the proxy panic at SIGTERM, cutting the replies in flight.
   (#2537)
 
+- `nanocached-node`: a compare-and-set or compare-and-delete that did not match
+  could leave the node above `--max-memory` (or a namespace above its
+  `--namespace-budget`) until the next write, because the digest kept for a
+  value of 4 KiB or more was charged without checking the limits. A digest
+  that does not fit is no longer kept; the next check of that value computes
+  it again. With very long key names the excess could reach nearly the whole
+  limit. (#2536)
+
 - `nanocached-proxy`: a client connection that pipelined expiring batch
   touches (`y` with a TTL of 0) of more than 64 keys in one namespace made
   the proxy record every key of each later request in the same namespace
