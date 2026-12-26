@@ -283,6 +283,13 @@ with its language's adapters.
   then replaced it: the replica kept the older value until the key's next
   write or its expiry. (#2522)
 
+- `nanocached-proxy`: a batched write (`o`, `y`) no longer uses more memory
+  than it is charged against `--max-in-flight-bytes`. The proxy kept a copy of
+  every owner's address per key, and the charge of 160 bytes per key did not
+  grow with the replication factor. The addresses are now stored once per
+  batch, and each key is charged 32 (`o`) or 80 (`y`) bytes more per owner, so
+  fewer very large batches run at once. (#2537)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
