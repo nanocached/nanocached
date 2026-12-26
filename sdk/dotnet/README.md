@@ -671,8 +671,13 @@ again on the list that one installs.
 that can't be reached — typically one that just died and hasn't been
 evicted yet (a window of seconds): the node is kept in the ring without a
 connection, requests for its keys fail over per request exactly as they
-would after a mid-life death, and it is redialed after the cooldown. Only
-a cluster with no reachable node at all fails `ConnectAsync`.
+would after a mid-life death, and it is redialed after the cooldown. A
+listed node that rejects the secret, or whose address now belongs to
+something other than a cache node, is treated the same way, so a secret
+that is wrong on only some nodes does not show up at connect time. Only
+a cluster with no reachable node at all fails `ConnectAsync`, with the
+last node's error (`AuthenticationFailedException` for a rejected secret);
+a malformed address in the node list always does.
 
 An address whose redial just failed is treated as still down for
 `ReconnectCooldown` (default 1 second): requests routed to it during that
