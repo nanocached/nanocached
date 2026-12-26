@@ -4215,6 +4215,40 @@ func TestConcurrentDecompressionsAreBoundedByTheClientBudget(t *testing.T) {
 	}
 }
 
+func TestSetManyReportsWhyThePrimaryWasLostNotAReplica(t *testing.T) {
+	primary := startMockNode(t, nil)
+	replica := listenLoopback(t)
+	defer replica.Close()
+	go func() {
+		for {
+			conn, err := replica.Accept()
+			if err != nil {
+				return
+			}
+			time.AfterFunc(100*time.Millisecond, func() { conn.Close() })
+		}
+	}()
+	replicaAddress := replica.Addr().String()
+	discovery := startMockDiscovery(t, []discoveredNode{
+		{Name: testNames[0], Address: primary.address()},
+		{Name: testNames[1], Address: replicaAddress},
+	}, 2)
+	client, err := Connect(Config{Addresses: []Address{addr(discovery.address())}, ReconnectCooldown: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	primary.failAllMultiSets.Store(true)
+
+	_, err = client.SetMany(map[string]string{keyWithPrimary(t, testNames[0]): "v"}, 0)
+	if err == nil || !strings.Contains(err.Error(), "could not reach the primary of 1 of 1 keys") {
+		t.Fatalf("SetMany err = %v, want the unreachable-primary message", err)
+	}
+	if strings.Contains(err.Error(), replicaAddress) {
+		t.Fatalf("SetMany err = %v, which blames the replica %s", err, replicaAddress)
+	}
+}
+
 func TestSetManyRetriesOnlyTheLegsThatFailed(t *testing.T) {
 	// One owner closes the connection on every `o`. The keys whose
 	// primary it is are retried after a refresh — but only to it: the

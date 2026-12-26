@@ -3454,7 +3454,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // that for a dead node, and one that logs the message must not
         // be told the node answered.
         if (retry.Any(idx => !tracker.PrimaryUnreachable.Contains(idx))) throw new WrongNodeException();
-        Exception cause = tracker.LastCause ?? new ConnectionLostException("nanocached: no owner is reachable for these keys");
+        Exception cause = tracker.LastPrimaryFailure ?? new ConnectionLostException("nanocached: no owner is reachable for these keys");
         var acknowledgedKeys = new HashSet<string>(tracker.PrimaryAcknowledged.Select(idx => keys[idx]));
         throw new PartialConnectionLostException<HashSet<string>>(
             acknowledgedKeys, cause,
@@ -3474,8 +3474,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// connection failure rather than a <c>W</c>;
     /// <see cref="PrimaryAcknowledged"/> the positions whose primary
     /// stored them; <see cref="PrimaryLost"/> those it may have stored
-    /// although no answer said so; <see cref="LastCause"/> the most recent leg-level
-    /// connection failure. Legs run concurrently, so every member is
+    /// although no answer said so. Legs run concurrently, so every member is
     /// used under <c>lock (this)</c>.</summary>
     private sealed class MultiSetTracker : BatchFollowUp
     {
@@ -3487,7 +3486,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         public readonly HashSet<int> PrimaryUnreachable = new();
         public readonly HashSet<int> PrimaryAcknowledged = new();
         public readonly HashSet<int> PrimaryLost = new();
-        public Exception? LastCause;
+        public Exception? LastPrimaryFailure;
 
         /// <summary>The primary stored the key.</summary>
         protected override bool PrimaryAnswered(int idx) => PrimaryAcknowledged.Contains(idx);
@@ -3838,10 +3837,6 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         string owner, OwnerBatch batch, Connection.MultiEntry?[] entries, List<int> retry,
         MultiSetTracker? tracker, Exception? cause)
     {
-        if (tracker is not null && cause is not null)
-        {
-            lock (tracker) tracker.LastCause = cause;
-        }
         bool leftTheList = cause is not null && await LeftTheListAsync(owner, cause).ConfigureAwait(false);
         var refused = new List<int>();
         lock (retry)
@@ -3870,8 +3865,15 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     {
                         lock (tracker)
                         {
-                            if (entry is null) tracker.PrimaryUnreachable.Add(idx);
-                            else tracker.PrimaryUnreachable.Remove(idx);
+                            if (entry is null)
+                            {
+                                tracker.PrimaryUnreachable.Add(idx);
+                                tracker.LastPrimaryFailure = cause;
+                            }
+                            else
+                            {
+                                tracker.PrimaryUnreachable.Remove(idx);
+                            }
                         }
                     }
                     retry.Add(idx);

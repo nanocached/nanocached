@@ -13,6 +13,7 @@ follow the `sdk/rust/vX.Y.Z` tags.
 
 ### Fixed
 
+- `set_many`/`set_many_bytes`, when a key's primary could not be reached, could carry a replica's failure as the cause in `Error::PartialConnectionLostKeys`. They now carry the primary's. (#2532)
 - A `close()` whose future was dropped while it waited for background work (`tokio::time::timeout` around it) left every connection open, and a second `close()` returned at once without closing them. The connections are now closed as soon as the future is dropped; the writes still in flight fail and count in `replica_write_failures`. (#2517)
 - A write whose future was dropped after its primary had answered, but before a replica had, could leave the replica with the old or deleted value, and nothing was counted. Each key the primary answered and a replica had not now counts in `stats().replica_write_failures`, for single-key and batched writes. The replica leg itself is still abandoned. (#2517)
 - With `fire_and_forget_replicas`, the background replica legs of two writes to one key could reach the replica in reverse, even when the caller waited for the first write before starting the second. The replica then kept the older value, or no value when a delete was followed by a set, until the key's next write or its TTL, and `stats()` showed nothing. A leg now leaves out every key that a later write, delete, expiring touch or clear has already been sent to that replica for. A call never waits for another's background leg. (#2551)

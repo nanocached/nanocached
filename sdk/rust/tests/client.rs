@@ -11398,6 +11398,53 @@ async fn get_many_reads_a_repeated_key_once() {
 // ── set_many retries only the legs that failed ────────────────────
 
 #[tokio::test]
+async fn set_many_reports_why_the_primary_was_lost_not_a_replica() {
+    let primary = MockNode::start().await;
+    let replica = bind_listener(0).await;
+    let replica_address = replica.local_addr().unwrap().to_string();
+    let rejecting_late = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = replica.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0; 64]).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = stream.write_all(b"En\n").await;
+            });
+        }
+    });
+    let discovery = MockDiscovery::start(
+        vec![
+            (NAMES[0].to_string(), primary.address()),
+            (NAMES[1].to_string(), replica_address),
+        ],
+        2,
+    )
+    .await;
+    let client = NanocachedClient::connect(options(discovery.port).disable_reconnect_cooldown())
+        .await
+        .unwrap();
+    primary
+        .state
+        .fail_every_multi_set
+        .store(true, Ordering::SeqCst);
+    let key = key_with_primary(NAMES[0]);
+
+    let failure = client
+        .set_many(&HashMap::from([(key, "v".to_string())]), 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failure, Error::PartialConnectionLostKeys(_, cause)
+            if matches!(**cause, Error::ConnectionLost(_))),
+        "{failure:?}"
+    );
+
+    client.close().await;
+    discovery.stop();
+    primary.stop();
+    rejecting_late.abort();
+}
+
+#[tokio::test]
 async fn batched_set_retries_only_the_legs_that_failed_and_reports_an_unreachable_primary_as_a_connection_loss(
 ) {
     // With R=2 every key goes to both nodes. Node B closes on every `o`

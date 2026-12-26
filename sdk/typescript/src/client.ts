@@ -192,6 +192,16 @@ function mayHaveBeenApplied(error: unknown): boolean {
   return isConnectionError(error) && !wasNeverSent(error) && !wasRejectedByServer(error);
 }
 
+function firstLoss(indices: readonly number[], losses: ReadonlyMap<number, unknown>): unknown {
+  return indices.map((index) => losses.get(index)).find((loss) => loss !== undefined);
+}
+
+function failureOfKey(index: number, legError: unknown, losses: ReadonlyMap<number, unknown>): unknown {
+  if (losses.has(index) || !mayHaveBeenApplied(legError)) return legError;
+  const message = legError instanceof Error ? legError.message : String(legError);
+  return new ConnectionLostError(message, { requestWasSent: false, cause: legError });
+}
+
 type Exchange = <T>(request: (connection: Connection) => Promise<T>) => Promise<T>;
 
 /** Whether a read that failed with `error` is resent once to the same owner
@@ -232,14 +242,13 @@ async function dialMember(options: IdentifyOptions): Promise<IdentifyResult> {
  * indices whose primary leg's latest outcome was a connection failure
  * rather than a `W`; `primaryAcknowledged` the indices whose primary
  * stored them, `primaryLost` those whose primary may have stored them
- * although no answer said so; `lastCause` the most recent leg-level
- * connection failure. */
+ * although no answer said so. */
 interface MultiSetTracker extends BatchFollowUp {
   acknowledged: Map<number, Set<string>>;
   primaryUnreachable: Set<number>;
   primaryAcknowledged: Set<number>;
-  primaryLost: Set<number>;
-  lastCause: unknown;
+  primaryLost: Map<number, unknown>;
+  lastPrimaryFailure: unknown;
 }
 
 /** What a batched write needs for issue #2308's follow-up: `sent` holds,
@@ -341,14 +350,14 @@ type TouchAnswer =
  * leg was answered `En` (a node that predates `y`). `lost` holds the
  * indices a `ttlSeconds === 0` call must not resend (issue #901): their
  * primary leg failed after the frame was written, so the node may have
- * expired them already; `lostCause` is that failure. */
+ * expired them already. */
 interface MultiTouchState {
   results: Map<number, TouchAnswer>;
   wrongNode: Set<number>;
   lastCause: unknown;
   rejected: boolean;
   lost: Set<number>;
-  lostCause: unknown;
+  lostAnswers: Map<number, unknown>;
   /** Which node answered each key in `results` as its primary (issue #934),
    * so the deferred ttl-0 replica fan-out skips exactly that node. */
   answeredBy: Map<number, string>;
@@ -2571,7 +2580,7 @@ export class NanocachedClient {
       lastCause: undefined,
       rejected: false,
       lost,
-      lostCause: undefined,
+      lostAnswers: new Map(),
       answeredBy: new Map(),
       lostOn: new Map(),
       // A key whose expiring touch lost its reply after the frame was
@@ -2653,7 +2662,7 @@ export class NanocachedClient {
     // connection loss and is reported as one, as getMany does. A lost
     // key's own failure is reported, never a later not-sent one: only it
     // says the request may have been applied (`requestWasSent`).
-    const cause = state.lost.size > 0 ? state.lostCause : state.lastCause;
+    const cause = firstLoss([...state.lost, ...retryIndices], state.lostAnswers) ?? state.lastCause;
     const message =
       `nanocached: ${method} could not reach the primary of ${retryIndices.length + state.lost.size} of ${keyBytes.length} keys: ` +
       (cause instanceof Error ? cause.message : "no owner is reachable for these keys");
@@ -2798,15 +2807,8 @@ export class NanocachedClient {
         // keeps its own handling. Only the chunk whose frame was written
         // may have been applied (issue #1601): the chunks after it were
         // never sent and go to the retry like any other unresolved key.
-        let lostIsFinal = false;
-        if (error !== undefined && holdsPrimary) {
-          state.lastCause = error;
-          if (wasRejectedByServer(error)) state.rejected = true;
-          else if (ttlSeconds === 0 && isConnectionError(error) && !wasNeverSent(error)) {
-            lostIsFinal = true;
-            state.lostCause = error;
-          }
-        }
+        const answerLost = mayHaveBeenApplied(error);
+        if (holdsPrimary && wasRejectedByServer(error)) state.rejected = true;
         const departed = await this.leftTheList(leg.name, error);
         for (let i = 0; i < leg.indices.length; i++) {
           const index = leg.indices[i];
@@ -2823,7 +2825,10 @@ export class NanocachedClient {
             if (i < resolved) state.wrongNode.add(index);
             else {
               state.wrongNode.delete(index);
-              if (lostIsFinal && i < sentEnd) {
+              const keyLost = answerLost && i < sentEnd;
+              if (keyLost) state.lostAnswers.set(index, error);
+              state.lastCause = failureOfKey(index, error, state.lostAnswers);
+              if (keyLost && ttlSeconds === 0) {
                 state.lost.add(index);
                 state.lostOn.set(index, leg.name);
                 continue;
@@ -3474,13 +3479,13 @@ export class NanocachedClient {
     // traffic, and a chance to re-apply an older value over a newer
     // concurrent write. getMany keeps its completed chunks the same way.
     const primaryAcknowledged = new Set<number>();
-    const primaryLost = new Set<number>();
+    const primaryLost = new Map<number, unknown>();
     const tracker: MultiSetTracker = {
       acknowledged: new Map(),
       primaryUnreachable: new Set(),
       primaryAcknowledged,
       primaryLost,
-      lastCause: undefined,
+      lastPrimaryFailure: undefined,
       ...batchFollowUp(call, (index) => primaryAcknowledged.has(index)),
     };
     try {
@@ -3536,7 +3541,7 @@ export class NanocachedClient {
     // dead node, and one that logs the message must not be told the
     // node answered.
     if (retryIndices.some((index) => !tracker.primaryUnreachable.has(index))) throw new WrongNodeError();
-    const cause = tracker.lastCause;
+    const cause = firstLoss(retryIndices, tracker.primaryLost) ?? tracker.lastPrimaryFailure;
     const causeMessage = cause instanceof Error ? cause.message : "nanocached: no owner is reachable for these keys";
     const stored = keys.filter((_, index) => tracker.primaryAcknowledged.has(index));
     throw new PartialConnectionLostError(
@@ -3559,7 +3564,7 @@ export class NanocachedClient {
     keyBytes: readonly Buffer[],
     valueBytes: readonly Buffer[],
     ttlSeconds: number,
-    { admit, onLost }: { admit?: Admission; onLost?: (index: number) => void } = {},
+    { admit, onLost }: { admit?: Admission; onLost?: (index: number, error: unknown) => void } = {},
   ): Promise<MultiAckEntry[]> {
     const entries: MultiAckEntry[] = new Array(keyBytes.length);
     for (let start = 0; start < keyBytes.length;) {
@@ -3578,7 +3583,7 @@ export class NanocachedClient {
         });
         for (let i = start; i < end; i++) entries[i] = chunkEntries[i - start];
       } catch (error) {
-        if (connected && mayHaveBeenApplied(error)) for (let i = start; i < end; i++) onLost?.(i);
+        if (connected && mayHaveBeenApplied(error)) for (let i = start; i < end; i++) onLost?.(i, error);
         // multiGetChunked's write-side twin of the issue #411 fix — see
         // its own comment for why start > 0 is the deciding factor.
         // The failure rides as the cause, so a node's `En` on a later chunk
@@ -3671,9 +3676,13 @@ export class NanocachedClient {
       // A primary position that is unresolved is remembered as either
       // never answered (the leg's connection failed) or answered `W`,
       // which decides what setMany throws once the retry is exhausted.
-      const unresolvedPrimary = (index: number, reachable: boolean): void => {
-        if (reachable) tracker.primaryUnreachable.delete(index);
-        else tracker.primaryUnreachable.add(index);
+      const refusedByPrimary = (index: number): void => {
+        tracker.primaryUnreachable.delete(index);
+        retry.push(index);
+      };
+      const unansweredByPrimary = (index: number, error: unknown): void => {
+        tracker.primaryUnreachable.add(index);
+        tracker.lastPrimaryFailure = failureOfKey(index, error, tracker.primaryLost);
         retry.push(index);
       };
       // The keys this owner refused as a replica (issue #2308), followed up
@@ -3685,8 +3694,8 @@ export class NanocachedClient {
           const groupKeyBytes = group.indices.map((index) => keyBytes[index]);
           const groupValueBytes = group.indices.map((index) => valueBytes[index]);
           entries = await this.multiSetChunked(this.memberExchange(name), namespace, groupKeyBytes, groupValueBytes, ttlSeconds, {
-            onLost: (i) => {
-              if (group.isPrimary[i]) tracker.primaryLost.add(group.indices[i]);
+            onLost: (i, error) => {
+              if (group.isPrimary[i]) tracker.primaryLost.set(group.indices[i], error);
             },
           });
         } catch (error) {
@@ -3701,7 +3710,6 @@ export class NanocachedClient {
           // only what the failing chunk never reached falls through to
           // the whole-leg-failure bookkeeping.
           if (error instanceof PartialConnectionLostError) {
-            tracker.lastCause = error;
             const partial = error.partialValues as MultiAckEntry[];
             const departed = await this.leftTheList(name, error);
             for (let i = 0; i < group.indices.length; i++) {
@@ -3714,9 +3722,9 @@ export class NanocachedClient {
                   }
                   continue;
                 }
-                if (partial[i].kind === "wrongNode") unresolvedPrimary(group.indices[i], true);
+                if (partial[i].kind === "wrongNode") refusedByPrimary(group.indices[i]);
               } else if (group.isPrimary[i]) {
-                unresolvedPrimary(group.indices[i], false);
+                unansweredByPrimary(group.indices[i], error);
               } else {
                 this.replicaWriteFailures++;
                 // Issue #2332: a key the chunk never answered, on a member
@@ -3730,11 +3738,10 @@ export class NanocachedClient {
           // closure — an actual programming bug (isSwallowable) still
           // propagates instead of vanishing into a retry/stat.
           if (!isSwallowable(error)) throw error;
-          tracker.lastCause = error;
           // Issue #2332, as above.
           const leftTheList = await this.leftTheList(name, error);
           for (let i = 0; i < group.indices.length; i++) {
-            if (group.isPrimary[i]) unresolvedPrimary(group.indices[i], false);
+            if (group.isPrimary[i]) unansweredByPrimary(group.indices[i], error);
             else {
               this.replicaWriteFailures++;
               if (leftTheList) refused.push(group.indices[i]);
@@ -3751,7 +3758,7 @@ export class NanocachedClient {
             }
             continue;
           }
-          if (entries[i].kind === "wrongNode") unresolvedPrimary(group.indices[i], true);
+          if (entries[i].kind === "wrongNode") refusedByPrimary(group.indices[i]);
         }
         return refused;
       };

@@ -1155,10 +1155,9 @@ impl<'a> LegProgress<'a> {
 /// concurrent write. `primary_unreachable` holds the positions whose
 /// primary leg's latest outcome was a connection failure rather than a
 /// `W`; `primary_acknowledged` the positions whose primary stored them;
-/// `primary_lost` those it may have stored although no answer said so;
-/// `last_cause` the most recent leg-level connection failure. Legs run
-/// concurrently, so everything sits behind one mutex (never held across
-/// an await).
+/// `primary_lost` those it may have stored although no answer said so.
+/// Legs run concurrently, so everything sits behind one mutex (never held
+/// across an await).
 #[derive(Default)]
 struct MultiSetTracker {
     inner: std::sync::Mutex<MultiSetTrackerInner>,
@@ -1172,7 +1171,7 @@ struct MultiSetTrackerInner {
     primary_unreachable: std::collections::HashSet<usize>,
     primary_acknowledged: std::collections::HashSet<usize>,
     primary_lost: std::collections::HashSet<usize>,
-    last_cause: Option<Error>,
+    last_primary_failure: Option<Error>,
     /// Issue #2308: every owner a pass sent each position to, and the
     /// positions a replica leg refused with `W`, for the follow-up after
     /// the passes.
@@ -4881,7 +4880,7 @@ impl NanocachedClient {
         {
             return Err(Error::WrongNode);
         }
-        let cause = inner.last_cause.clone().unwrap_or_else(|| {
+        let cause = inner.last_primary_failure.clone().unwrap_or_else(|| {
             Error::ConnectionLost("nanocached: no owner is reachable for these keys".to_string())
         });
         let succeeded: std::collections::HashSet<String> = inner
@@ -5302,11 +5301,12 @@ impl NanocachedClient {
             None => false,
         };
         leg.answered();
-        if let (Some(tracker), Some(failure)) = (tracker, failure) {
-            tracker.inner.lock().unwrap().last_cause = Some(failure);
-        }
         if let Some(tracker) = tracker {
-            tracker.inner.lock().unwrap().primary_lost.extend(
+            let mut inner = tracker.inner.lock().unwrap();
+            if batch.is_primary.iter().skip(entries.len()).any(|&p| p) {
+                inner.last_primary_failure = failure;
+            }
+            inner.primary_lost.extend(
                 lost.into_iter()
                     .filter(|&i| batch.is_primary[i])
                     .map(|i| batch.indices[i]),

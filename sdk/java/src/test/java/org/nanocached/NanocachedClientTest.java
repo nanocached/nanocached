@@ -9828,6 +9828,40 @@ class NanocachedClientTest {
     // ── setMany retries only the legs that failed ───────────────────
 
     @Test
+    void batchedSetReportsWhyThePrimaryWasLostNotAReplica() throws Exception {
+        try (MockNode primary = new MockNode();
+                java.net.ServerSocket replica = new java.net.ServerSocket(0, 50, MockServers.LOOPBACK)) {
+            Thread hangingUpLate = new Thread(() -> {
+                while (true) {
+                    try (java.net.Socket accepted = replica.accept()) {
+                        Thread.sleep(100);
+                    } catch (java.io.IOException | InterruptedException stopped) {
+                        return;
+                    }
+                }
+            });
+            hangingUpLate.setDaemon(true);
+            hangingUpLate.start();
+            String replicaAddress = "127.0.0.1:" + replica.getLocalPort();
+            try (MockDiscovery discovery = new MockDiscovery(
+                            List.of(
+                                    new DiscoveredNode(NAMES.get(0), primary.address()),
+                                    new DiscoveredNode(NAMES.get(1), replicaAddress)),
+                            2);
+                    NanocachedClient client = NanocachedClient.connect(
+                            single("127.0.0.1", discovery.port()).disableReconnectCooldown())) {
+                primary.failAllMultiSets();
+
+                NanocachedException.PartialConnectionLostSet failure = assertThrows(
+                        NanocachedException.PartialConnectionLostSet.class,
+                        () -> client.setMany(Map.of(keyOwnedBy(NAMES.get(0)), "v")));
+                assertFalse(failure.getMessage().contains(replicaAddress), failure.getMessage());
+                assertFalse(((NanocachedException.ConnectionLost) failure.getCause()).notSent());
+            }
+        }
+    }
+
+    @Test
     void batchedSetRetriesOnlyTheLegsThatFailedAndReportsAnUnreachablePrimaryAsAConnectionFailure() throws Exception {
         // With R=2 every key goes to both nodes. Node B closes on every
         // `o` frame: the retry pass used to re-send every rank of each
