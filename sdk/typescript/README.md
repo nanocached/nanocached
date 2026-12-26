@@ -882,6 +882,9 @@ the 5 s connect deadline, or a node that answers `B` because it is at
 its connection limit — throws `ConnectionLostError` with
 `requestWasSent` `false` and, where there is one, the Node system error
 as `cause`; so does a socket that dies under an established connection.
+When a write was sent, its connection was lost and the resend cannot
+connect, the call throws the first attempt's error, with `requestWasSent`
+`true`: the server may have applied it.
 Only caller mistakes caught by argument validation stay outside the
 family (e.g. an invalid `ttlSeconds` throws a builtin `RangeError`):
 those indicate a bug in the calling code, not a nanocached failure, a

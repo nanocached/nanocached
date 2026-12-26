@@ -9754,6 +9754,23 @@ describe("NanocachedClient SDK proxy mode (issue #122, viaProxy)", () => {
       }));
   }
 
+  it("a touchMany lost by one proxy and refused by the next reports the refusal", () =>
+    withProxyClient(async (client, proxy) => {
+      const older = await startMockNode({ withoutMultiTouch: true });
+      const discovery = await startMockDiscovery([]);
+      discovery.setProxies([{ name: "proxy-2", address: older.address }]);
+      try {
+        (client as any).addresses = [{ host: "127.0.0.1", port: discovery.port }];
+        proxy.goSilentAfterHandshake();
+        const rejected = assert.rejects(client.touchMany(["k"], 30), ServerTooOldError);
+        await waitFor(() => proxy.silentHeld() === 1, "the frame to reach the first proxy");
+        await proxy.close();
+        await rejected;
+      } finally {
+        await Promise.all([discovery.close(), older.close()]);
+      }
+    }));
+
   it("a split setMany cut off by close() still names the keys it stored (issue #2529)", () =>
     withProxyClient(async (client, proxy) => {
       const keys = Array.from({ length: 401 }, (_, i) => `k${i}`);
