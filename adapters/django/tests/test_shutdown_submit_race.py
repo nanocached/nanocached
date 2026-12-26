@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import threading
+import time
 import unittest
 from collections.abc import Coroutine
 from typing import Any
@@ -147,6 +148,32 @@ class ShutdownSubmitRaceTests(unittest.TestCase):
         finally:
             release_reply.set()
         self.assertIsInstance(outcome.get("error"), ConnectionLostError)
+
+    def test_operations_sleeping_between_retries_when_shutdown_runs_fail_instead_of_hanging(
+        self,
+    ) -> None:
+        """Issue #2526."""
+        backend = self._new_backend()
+        backend.set("k", "v")
+        client = backend._client
+        assert client is not None
+        self.node.answer_gets_with_retryable_error = True
+
+        getters = [self._start_getter(backend) for _ in range(3)]
+        deadline = time.monotonic() + _WAIT
+        while client.stats().transient_retries < len(getters):
+            self.assertLess(time.monotonic(), deadline, "the gets never reached their retry")
+            time.sleep(0.001)
+        shutter = threading.Thread(target=backend.shutdown, daemon=True)
+        shutter.start()
+
+        self._join(shutter, "shutdown()")
+        for getter, outcome in getters:
+            self._join(getter, "get()")
+            self.assertIsInstance(outcome.get("error"), ConnectionError)
+
+        self.node.answer_gets_with_retryable_error = False
+        self.assertEqual(backend.get("k"), "v")
 
 
 if __name__ == "__main__":

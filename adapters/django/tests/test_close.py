@@ -18,6 +18,8 @@ from unittest import mock
 
 import support  # noqa: F401 - configures settings.CACHES / django.setup()
 
+from nanocached import NanocachedClient
+
 from mock_node import MockNode
 from nanocached_django import NanocachedCache
 
@@ -214,6 +216,39 @@ class CloseLifecycleTests(unittest.TestCase):
             _run_in_fork_child(self, child)
         finally:
             backend._lifecycle_lock.release()
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork()")
+    def test_a_child_forked_while_another_thread_connects_connects_by_itself(self) -> None:
+        """Issue #2526."""
+        real_connect = NanocachedClient.connect
+        parent_pid = os.getpid()
+        parent_connecting = threading.Event()
+        release_parent = threading.Event()
+
+        async def connect_held_in_parent(*args, **kwargs):
+            if os.getpid() == parent_pid:
+                parent_connecting.set()
+                await asyncio.to_thread(release_parent.wait, 10)
+            return await real_connect(*args, **kwargs)
+
+        backend = self._new_backend()
+        self.addCleanup(backend.shutdown)
+
+        def child() -> None:
+            backend.set("k", "from-child")
+            assert backend.get("k") == "from-child"
+
+        with mock.patch.object(NanocachedClient, "connect", connect_held_in_parent):
+            warm_up = threading.Thread(target=backend.get, args=("k",), daemon=True)
+            warm_up.start()
+            try:
+                self.assertTrue(parent_connecting.wait(timeout=5))
+                _run_in_fork_child(self, child)
+            finally:
+                release_parent.set()
+                warm_up.join(timeout=5)
+
+        self.assertEqual(backend.get("k"), "from-child")
 
     def test_fork_hook_resets_the_lock_of_a_close_on_request_bridge(self) -> None:
         from nanocached_django.backend import _reset_lifecycle_locks_in_child

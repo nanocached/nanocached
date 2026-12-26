@@ -61,6 +61,7 @@ class MockNode:
         # test land a concurrent write in the gap between a read (or a
         # touch) and whatever the client does next with it.
         self.before_access_applies: Callable[[], None] | None = None
+        self.answer_gets_with_retryable_error = False
 
         self._lock = threading.Lock()
         self._server: socketserver.ThreadingTCPServer | None = None
@@ -174,7 +175,9 @@ class MockNode:
                     # is exactly what a read-then-re-set client loses.
                     if self.before_access_applies is not None:
                         self.before_access_applies()
-                    if value is not None:
+                    if self.answer_gets_with_retryable_error:
+                        wfile.write(b"R\n")
+                    elif value is not None:
                         wfile.write(b"V %d\n%b" % (len(value), value))
                     else:
                         wfile.write(b"N\n")
