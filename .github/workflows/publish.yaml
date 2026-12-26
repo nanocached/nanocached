@@ -10,52 +10,11 @@ permissions:
   contents: read
   packages: write
 
-# One publish at a time. This serialises the pushes; it does not order
-# them — CI runs finish in their own order (and a re-run of an older
-# commit's CI finishes last of all), so the "is this commit still the
-# tip of main?" check in the `tip` job is what keeps `:main` from moving back.
-concurrency:
-  group: publish-image
-  cancel-in-progress: false
-
 jobs:
-  # Asks once whether the tested commit is the tip of main, and hands the
-  # answer to the three image builds. Each matrix job used to ask for itself,
-  # so when main advanced between the first and the last of them `:main`
-  # moved to this commit for some images (node) and not for the others
-  # (discovery, proxy), and stayed that way until the next green CI run.
-  tip:
+  build:
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      is_tip: ${{ steps.tip.outputs.is_tip }}
-    steps:
-      # Asked of the API at this moment rather than read from the event:
-      # CI runs for consecutive commits can finish out of order, and a
-      # re-run of an older commit's flaky CI finishes after the newer
-      # commit was already published — both arrive here as a green `push`
-      # run and would otherwise move `:main` back to the older commit
-      # (#1165).
-      - name: Is the tested commit the tip of main?
-        id: tip
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-        run: |
-          tip=$(gh api "repos/${GITHUB_REPOSITORY}/branches/main" --jq .commit.sha)
-          if [ "$tip" = "$HEAD_SHA" ]; then
-            echo "is_tip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_tip=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::${HEAD_SHA:0:12} is no longer the tip of main (${tip:0:12}); publishing :sha-${HEAD_SHA:0:12} only"
-          fi
-
-  # Skipped together with `tip` when CI did not succeed on a push.
-  build:
-    needs: tip
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 
@@ -116,22 +75,25 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The only job that writes tags, one run at a time, so nothing else can move
+  # `:main` between the question "is this commit older than `:main`?" and the
+  # tagging. CI runs finish in their own order, and a re-run of an older
+  # commit's CI finishes last of all (#1165).
   publish:
-    needs: [tip, build]
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
-    strategy:
-      matrix:
-        component: [node, discovery, proxy]
+    concurrency:
+      group: publish-image
+      cancel-in-progress: false
+      queue: max
 
     steps:
       - name: Download the digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: digest-${{ matrix.component }}-*
+          pattern: digest-*
           path: digests
-          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -143,26 +105,28 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # `:main` is the tip of main as of the last green CI run; `:sha-<id>`
+      # `:main` is the newest commit of main with a green CI run; `:sha-<id>`
       # pins one such build. `:latest` is the last release and is moved
       # only by the release workflow, for all three images at once.
-      #
-      # `:main` goes only on a build of the commit that was the tip of main
-      # when the `tip` job asked, the same answer for all three images. A
-      # build of a commit that is not the tip gets its `:sha-<id>` tag and
-      # nothing else.
-      - name: Tag the multi-platform image
+      - name: Tag the multi-platform images
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          IS_TIP: ${{ needs.tip.outputs.is_tip }}
-          IMAGE: ghcr.io/${{ github.repository }}-${{ matrix.component }}
+          REPO: ghcr.io/${{ github.repository }}
         run: |
-          tags=(-t "${IMAGE}:sha-${HEAD_SHA:0:12}")
-          if [ "$IS_TIP" = "true" ]; then
-            tags+=(-t "${IMAGE}:main")
-          fi
-          sources=()
-          for digest in digests/*; do
-            sources+=("${IMAGE}@sha256:${digest#digests/}")
+          for component in node discovery proxy; do
+            image="$REPO-$component"
+            tags=(-t "$image:sha-${HEAD_SHA:0:12}")
+            current=$(docker buildx imagetools inspect "$image:main" --format '{{ index (index .Image "linux/amd64").Config.Labels "org.opencontainers.image.revision" }}')
+            order=$(gh api "repos/$GITHUB_REPOSITORY/compare/$current...$HEAD_SHA" --jq .status)
+            if [ "$order" = behind ]; then
+              echo "::notice::$component:main is at ${current:0:12}, newer than ${HEAD_SHA:0:12}; publishing :sha-${HEAD_SHA:0:12} only"
+            else
+              tags+=(-t "$image:main")
+            fi
+            sources=()
+            for digest in digests/digest-"$component"-*/*; do
+              sources+=("$image@sha256:${digest##*/}")
+            done
+            docker buildx imagetools create "${tags[@]}" "${sources[@]}"
           done
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"

@@ -337,6 +337,12 @@ with its language's adapters.
   after a failed attempt is held until that `X` is acknowledged, as it already
   was for the abandon's own. (#2535)
 
+- Container images: a build of `main` waiting to be published is no longer
+  dropped when another CI run finishes, and `:main` now goes to the newest
+  commit of `main` with a green CI run, even when a later commit was merged
+  meanwhile. Re-running the failed jobs of an older publish can no longer
+  move `:main` back. (#2539)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed
