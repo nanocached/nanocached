@@ -3524,6 +3524,26 @@ class MultiTouchTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_an_en_on_a_later_chunk_is_not_replaced_by_a_decompression_error(self):
+        from nanocached._client import _MAX_BATCH_KEYS
+
+        client = await self.connect(compress=True, compression_threshold=16)
+        plain = await self.connect()
+        try:
+            values = {f"k{i}": f"v{i}" for i in range(_MAX_BATCH_KEYS + 1)}
+            await client.set_many(values)
+            await plain.set("k1", b"")
+            decodable_first_chunk = {
+                k: values[k] for k in list(values)[:_MAX_BATCH_KEYS] if k != "k1"
+            }
+            self.node.answer_en_to_multi_touch_after(1)
+            with self.assertRaises(PartialServerTooOldError) as raised:
+                await client.get_many_and_touch(list(values), 30)
+            self.assertEqual(raised.exception.partial_values, decodable_first_chunk)
+        finally:
+            await plain.close()
+            await client.close()
+
     async def test_a_per_key_wrong_node_in_single_node_mode_raises_wrong_node_error(self):
         client = await self.connect()
         try:

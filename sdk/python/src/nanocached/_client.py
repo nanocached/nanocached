@@ -2967,7 +2967,9 @@ class NanocachedClient:
         # it consumed, and any partial error being built (issue #1945).
         consumed = ttl_seconds == 0
 
-        def collect(results: dict[int, object]) -> dict[str | bytes, object]:
+        def collect(
+            results: dict[int, object], leave_out_undecodable: bool = consumed
+        ) -> dict[str | bytes, object]:
             out: dict[str | bytes, object] = {}
             for idx in sorted(results):
                 entry = results[idx]
@@ -2977,7 +2979,7 @@ class NanocachedClient:
                     try:
                         value = self._decompress_for_batch(entry, budget)  # type: ignore[arg-type]
                     except DecompressionError:
-                        if not consumed:
+                        if not leave_out_undecodable:
                             raise
                         continue
                 else:
@@ -2992,13 +2994,16 @@ class NanocachedClient:
             )
             resolved = len(key_bytes_list) if error is None else failed_at
 
-            def collect_answered() -> dict[str | bytes, object]:
+            def collect_answered(
+                leave_out_undecodable: bool = consumed,
+            ) -> dict[str | bytes, object]:
                 return collect(
                     {
                         idx: entry
                         for idx, entry in enumerate(entries[:resolved])
                         if entry is not WRONG_NODE
-                    }
+                    },
+                    leave_out_undecodable,
                 )
 
             if error is not None:
@@ -3008,7 +3013,9 @@ class NanocachedClient:
                     # mode never retries a chunk failure, so the hits an
                     # earlier chunk already returned are attached.
                     if rejected:
-                        raise PartialServerTooOldError(collect_answered()) from error
+                        raise PartialServerTooOldError(
+                            collect_answered(leave_out_undecodable=True)
+                        ) from error
                     raise PartialConnectionLostError(
                         collect_answered(),
                         f"nanocached: get_many_and_touch lost its connection after "
