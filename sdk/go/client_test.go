@@ -4215,6 +4215,67 @@ func TestConcurrentDecompressionsAreBoundedByTheClientBudget(t *testing.T) {
 	}
 }
 
+func TestTheDefaultBudgetAdmitsFourConcurrentDecompressions(t *testing.T) {
+	const documented = 4
+	var running, peak atomic.Int32
+	documentedReached := make(chan struct{})
+	var reachedOnce sync.Once
+	inflateTestHook = func(phase string) {
+		if phase != "start" {
+			running.Add(-1)
+			return
+		}
+		now := running.Add(1)
+		for {
+			seen := peak.Load()
+			if now <= seen || peak.CompareAndSwap(seen, now) {
+				break
+			}
+		}
+		if now >= documented {
+			reachedOnce.Do(func() { close(documentedReached) })
+		}
+		select {
+		case <-documentedReached:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	defer func() { inflateTestHook = nil }()
+
+	node := startMockNode(t, nil)
+	client, err := Connect(Config{Addresses: []Address{addr(node.address())}, Compress: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	value := bytes.Repeat([]byte("z"), 64*1024)
+	if err := client.SetBytes("big", value, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	const readers = 8
+	var wg sync.WaitGroup
+	failures := make(chan error, readers)
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, ok, err := client.GetBytes("big")
+			if err != nil || !ok || !bytes.Equal(got, value) {
+				failures <- fmt.Errorf("GetBytes = %d bytes, %v, %v", len(got), ok, err)
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures {
+		t.Fatal(err)
+	}
+	if got := peak.Load(); got != documented {
+		t.Fatalf("peak concurrent decompressions = %d, want %d", got, documented)
+	}
+}
+
 func TestSetManyReportsWhyThePrimaryWasLostNotAReplica(t *testing.T) {
 	primary := startMockNode(t, nil)
 	replica := listenLoopback(t)
