@@ -691,10 +691,16 @@ healthy client, and a request that does find its connection dead (a node
 restart, a network blip) redials and retries once transparently (an
 idempotent request always; `incr`/`decr` and the compare-and-set methods only
 when the SDK can prove nothing was sent). There is nothing to configure. A request
-that timed out (no reply within the request deadline) is never redialed
+that timed out (no reply within the request deadline) is not redialed
 and resent: the node was reachable and simply did not answer, so a
 second attempt would most likely wait out another deadline — a `set`
 whose replica has stopped reading costs one deadline, not two.
+In a cluster, an idempotent call that fails because the key's primary
+timed out (for a read, every owner) is still retried once after a
+node-list refresh, because discovery may have dropped that node by then.
+If it has not, the call waits out the deadline again: a `set` whose
+primary has stopped answering can take two. `incr`/`decr` and the
+compare-and-set methods are not retried after a timeout.
 
 Every dial (connect, redial, refresh) is bounded by a 5-second
 connect deadline covering the TCP connect and handshake, so a node

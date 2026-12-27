@@ -583,7 +583,7 @@ restart, a network blip) redials and retries once transparently — but
 **only when the dead connection had genuinely never sent the request**
 (e.g. it had already gone idle-timed-out before this call began). A
 request that timed out (no reply within the 30-second request deadline)
-is never redialed and resent, for idempotent requests too: the node was
+is not redialed and resent, for idempotent requests too: the node was
 reachable and simply did not answer, so a second attempt would most
 likely wait out another deadline — a `set` whose replica has stopped
 reading costs one deadline, not two. For
@@ -597,6 +597,13 @@ mismatch); it throws `NanocachedException.ConnectionLost` instead,
 leaving the caller unable to tell "definitely not applied" from
 "applied, but the ack was lost" — at-least-once, not exactly-once,
 and not something this SDK smooths over.
+
+In a cluster, an idempotent call that fails because the key's primary
+timed out (for a read, every owner) is still retried once after a
+node-list refresh, because discovery may have dropped that node by then.
+If it has not, the call waits out the deadline again: a `set` whose
+primary has stopped answering can take two. The calls that are not
+idempotent are not retried after a timeout.
 
 **What "never sent" means.** A non-idempotent request is
 replayed after a redial only when this SDK can prove no complete frame

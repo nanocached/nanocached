@@ -613,10 +613,16 @@ get-set calls, which are all idempotent, it always is. `Incr`/`Decr` and
 the compare-and-set calls are not idempotent, so they get a narrower
 guarantee — see "Incr and Decr" and "Compare-and-set" above for the
 at-least-once caveat that applies to them instead. A request that timed
-out (no reply within the request deadline) is never redialed and resent,
+out (no reply within the request deadline) is not redialed and resent,
 for idempotent requests too: the node was reachable and simply did not
 answer, so a second attempt would most likely wait out another deadline
 — a `Set` whose replica has stopped reading costs one deadline, not two.
+In a cluster, a call that fails because the key's primary timed out (for
+a read, every owner) is still retried once after a node-list refresh,
+because discovery may have dropped that node by then. If it has not, the
+call waits out the deadline again: a `Set` whose primary has stopped
+answering can take two. `Incr`/`Decr` and the compare-and-set calls get
+this retry only when the SDK can prove nothing was sent.
 
 An address whose redial just failed is treated as still down for
 `Config.ReconnectCooldown` (default 1 second):

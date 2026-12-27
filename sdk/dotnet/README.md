@@ -637,10 +637,16 @@ restart, a network blip) redials and retries once transparently — for
 `GetAsync`/`SetAsync`/`DeleteAsync`/`ClearAsync`/`ClearAllAsync`, which
 are idempotent, so replaying one after a redial is always safe. A
 request that timed out (no reply within the 30-second request deadline)
-is never redialed and resent, for idempotent requests too: the node was
+is not redialed and resent, for idempotent requests too: the node was
 reachable and simply did not answer, so a second attempt would most
 likely wait out another deadline — a `SetAsync` whose replica has
 stopped reading costs one deadline, not two.
+In a cluster, an idempotent call that fails because the key's primary
+timed out (for a read, every owner) is still retried once after a
+node-list refresh, because discovery may have dropped that node by then.
+If it has not, the call waits out the deadline again: a `SetAsync` whose
+primary has stopped answering can take two. The calls that are not
+idempotent (below) are not retried after a timeout.
 `ConnectionLostException.TimedOut` tells such a failure apart.
 
 **`IncrAsync`/`DecrAsync`, `PutIfAbsentAsync`/`ReplaceIfPresentAsync`/
