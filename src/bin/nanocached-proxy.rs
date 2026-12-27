@@ -202,7 +202,7 @@ use nanocached::infra::{
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io;
+use std::io::{self, Write as _};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::{Arc, Weak};
@@ -10137,8 +10137,10 @@ async fn run(
     // ordinary stop signal is the graceful path.
     tokio::spawn(async move {
         let _ = shutdown_signal().await;
-        println!("INFO drain: stop signal received — deregistering and finishing in-flight work");
         let _ = drain_tx.send(true);
+        print_unless_stdout_is_closed(
+            "INFO drain: stop signal received — deregistering and finishing in-flight work",
+        );
     });
 
     let context = Arc::new(ProxyContext {
@@ -10227,8 +10229,12 @@ async fn run(
     // Give the deregistration its moment so `Z` reliably reaches discovery
     // before the process ends.
     let _ = timeout(UPSTREAM_IO_TIMEOUT, deregistered_rx).await;
-    println!("INFO drain complete");
+    print_unless_stdout_is_closed("INFO drain complete");
     Ok(())
+}
+
+fn print_unless_stdout_is_closed(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
 }
 
 /// Resolves when the drain flag is (or becomes) `true`. A dropped
