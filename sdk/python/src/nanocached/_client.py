@@ -5002,7 +5002,7 @@ class NanocachedClient:
             raise AlreadyClosedError()
         in_flight = self._redials.get(slot)
         if in_flight is not None:
-            return await asyncio.shield(in_flight)
+            return await self._redial_outcome(in_flight)
 
         # Per-address reconnect cooldown: an address whose dial just
         # failed stays "down" for self._reconnect_cooldown seconds, so a
@@ -5042,15 +5042,20 @@ class NanocachedClient:
                 self._redial_cooldowns.pop(address, None)
 
         task.add_done_callback(_on_redial_done)
-        return await asyncio.shield(task)
+        return await self._redial_outcome(task)
 
-    async def _open_and_adopt(self, slot: str, address: str) -> Connection:
+    async def _redial_outcome(self, redial: asyncio.Task[Connection]) -> Connection:
         try:
-            connection = await self._open_node_connection(address)
+            return await asyncio.shield(redial)
         except asyncio.CancelledError:
-            if self._closed:
+            waiter = asyncio.current_task()
+            waiter_was_cancelled = waiter is not None and waiter.cancelling() > 0
+            if redial.cancelled() and self._closed and not waiter_was_cancelled:
                 raise AlreadyClosedError() from None
             raise
+
+    async def _open_and_adopt(self, slot: str, address: str) -> Connection:
+        connection = await self._open_node_connection(address)
 
         if slot == "":
             if self._single is not None and self._single.closed:

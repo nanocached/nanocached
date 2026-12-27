@@ -103,6 +103,34 @@ class CancelledCloseTests(TwoNodes):
         self.assertIsInstance(get.exception(), AlreadyClosedError)
         await self.stop()
 
+    async def test_operations_whose_redial_had_not_started_fail_as_closed(self) -> None:
+        await self.start()
+        await self.redial_slowly(PRIMARY, self.primary, 1.5)
+        gets = [asyncio.ensure_future(self.client.get(KEYS[0])) for _ in range(2)]
+        close = asyncio.ensure_future(self.client.close())
+        await asyncio.sleep(0)
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(close, 0)
+        done, _ = await asyncio.wait(gets, timeout=1)
+        self.assertEqual(done, set(gets), "a get is still waiting")
+        for get in gets:
+            self.assertFalse(get.cancelled(), "the get was cancelled, which nobody asked for")
+            self.assertIsInstance(get.exception(), AlreadyClosedError)
+        await self.stop()
+
+    async def test_a_cancelled_operation_waiting_for_the_redial_stays_cancelled(self) -> None:
+        await self.start()
+        await self.redial_slowly(PRIMARY, self.primary, 1.5)
+        get = asyncio.ensure_future(self.client.get(KEYS[0]))
+        await wait_until(lambda: bool(self.client._redials), "the redial")
+        close = asyncio.ensure_future(self.client.close())
+        await asyncio.sleep(0)
+        close.cancel()
+        get.cancel()
+        await asyncio.wait({get, close}, timeout=1)
+        self.assertTrue(get.cancelled())
+        await self.stop()
+
 
 class CancelledWriteTests(TwoNodes):
     def holds(self, node: MockNode, key: str, value: bytes | None) -> bool:
