@@ -10348,14 +10348,8 @@ async fn run_migration(
         }
 
         if let Some(identity) = slot_identity {
-            report_complete_while_current(
-                &node_context,
-                &joining_name,
-                generation,
-                &identity,
-                forwarding_grace(sent_count),
-            )
-            .await;
+            report_complete_while_current(&node_context, &joining_name, generation, &identity)
+                .await;
         }
     };
     tokio::join!(report, queue_rereplication);
@@ -16381,8 +16375,10 @@ const REPORT_COMPLETE_RETRY_MAX: Duration = Duration::from_secs(10);
 /// auth error, or no ack within `OUTBOUND_IO_TIMEOUT`) for as long as that
 /// handoff is still pending: its slot is still this one (`identity`, see
 /// `unconfirmed_completed_joiner`), not revoked or aborted (an `X`, an
-/// eviction, a later `M` superseding it), and not yet confirmed (the joiner
-/// in a roster means discovery has had every report). Nothing else sends
+/// eviction, a later `M` superseding it), not yet confirmed (the joiner
+/// in a roster means discovery has had every report), and its forwarding
+/// window open (the heartbeat keeps it open while discovery lists the
+/// joiner or does not answer, see `renew_forwarding_window`). Nothing else sends
 /// `C` again — the heartbeat's pending-joiner question is answered `K`
 /// while the joiner is registered — so one lost report used to hold the
 /// join, and every join queued behind it, until discovery's migration
@@ -16393,9 +16389,7 @@ async fn report_complete_while_current(
     joining_name: &str,
     generation: Option<u64>,
     identity: &Arc<AtomicBool>,
-    limit: Duration,
 ) {
-    let deadline = Instant::now() + limit;
     let mut backoff = REPORT_COMPLETE_RETRY_FIRST;
     let mut shutdown_rx = node_context.shutdown_rx.clone();
     let mut attempt = 1u32;
@@ -16413,34 +16407,38 @@ async fn report_complete_while_current(
             }
             Err(error) => error,
         };
-        let still_pending = node_context
+        let pending_window_open = node_context
             .active_migration
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .is_some_and(|active| {
+            .filter(|active| {
                 Arc::ptr_eq(&active.forward_revoked, identity)
                     && !active.forward_revoked.load(Ordering::SeqCst)
                     && !active.abort_requested.load(Ordering::SeqCst)
                     && active.completed_at.is_some()
                     && !active.confirmed
-            });
-        if !still_pending {
-            eprintln!(
-                "WARN reporting the completed handoff to {joining_name} to discovery at {} \
-                 failed: {error}; not retried, the join has been decided since",
-                node_context.discovery_addr
-            );
-            return;
-        }
-        if Instant::now() + backoff >= deadline {
-            eprintln!(
-                "WARN reporting the completed handoff to {joining_name} to discovery at {} \
-                 failed: {error}; giving up after {attempt} attempts, the join's migration \
-                 timeout has run out",
-                node_context.discovery_addr
-            );
-            return;
+            })
+            .map(|active| active.forwarding_open());
+        match pending_window_open {
+            Some(true) => {}
+            Some(false) => {
+                eprintln!(
+                    "WARN reporting the completed handoff to {joining_name} to discovery at {} \
+                     failed: {error}; giving up after {attempt} attempts, this node's forwarding \
+                     window for the joiner has closed",
+                    node_context.discovery_addr
+                );
+                return;
+            }
+            None => {
+                eprintln!(
+                    "WARN reporting the completed handoff to {joining_name} to discovery at {} \
+                     failed: {error}; not retried, the join has been decided since",
+                    node_context.discovery_addr
+                );
+                return;
+            }
         }
         eprintln!(
             "WARN reporting the completed handoff to {joining_name} to discovery at {} failed: \
@@ -17137,17 +17135,39 @@ mod tests {
         node_context.shutdown_rx = shutdown_rx;
         timeout(
             Duration::from_secs(10),
-            report_complete_while_current(
-                &node_context,
-                "joiner",
-                Some(7),
-                &identity,
-                Duration::from_secs(60),
-            ),
+            report_complete_while_current(&node_context, "joiner", Some(7), &identity),
         )
         .await
         .expect("acked on the third attempt");
         assert_eq!(reports.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_completion_report_is_sent_again_past_a_window_the_heartbeat_renewed() {
+        let (discovery_addr, reports) = flaky_discovery(3).await;
+        let slot = Arc::new(Mutex::new(Some(ActiveMigration {
+            forwarding_grace: Duration::from_millis(1200),
+            ..completed_unconfirmed_slot()
+        })));
+        let identity = Arc::clone(&slot.lock().unwrap().as_ref().unwrap().forward_revoked);
+        let mut node_context =
+            test_node_context("reporter", "tk-reporter", Arc::new(Mutex::new(None)), slot);
+        node_context.discovery_addr = discovery_addr;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        node_context.shutdown_rx = shutdown_rx;
+        let renewal = async {
+            sleep(Duration::from_millis(300)).await;
+            renew_forwarding_window(&node_context, &identity);
+        };
+        let (acked, ()) = tokio::join!(
+            timeout(
+                Duration::from_secs(15),
+                report_complete_while_current(&node_context, "joiner", Some(7), &identity),
+            ),
+            renewal
+        );
+        acked.expect("acked on the fourth attempt");
+        assert_eq!(reports.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -17176,13 +17196,7 @@ mod tests {
             node_context.shutdown_rx = shutdown_rx;
             timeout(
                 Duration::from_secs(5),
-                report_complete_while_current(
-                    &node_context,
-                    "joiner",
-                    Some(7),
-                    &identity,
-                    Duration::from_secs(60),
-                ),
+                report_complete_while_current(&node_context, "joiner", Some(7), &identity),
             )
             .await
             .expect("gives up at once");
@@ -17191,9 +17205,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_failed_completion_report_is_not_sent_again_past_the_migration_timeout() {
+    async fn a_failed_completion_report_is_not_sent_again_once_the_forwarding_window_has_closed() {
         let (discovery_addr, reports) = flaky_discovery(usize::MAX).await;
-        let slot = Arc::new(Mutex::new(Some(completed_unconfirmed_slot())));
+        let slot = Arc::new(Mutex::new(Some(ActiveMigration {
+            forwarding_grace: Duration::from_millis(1200),
+            ..completed_unconfirmed_slot()
+        })));
         let identity = Arc::clone(&slot.lock().unwrap().as_ref().unwrap().forward_revoked);
         let mut node_context =
             test_node_context("reporter", "tk-reporter", Arc::new(Mutex::new(None)), slot);
@@ -17202,18 +17219,11 @@ mod tests {
         node_context.shutdown_rx = shutdown_rx;
         timeout(
             Duration::from_secs(10),
-            report_complete_while_current(
-                &node_context,
-                "joiner",
-                Some(7),
-                &identity,
-                Duration::from_millis(1200),
-            ),
+            report_complete_while_current(&node_context, "joiner", Some(7), &identity),
         )
         .await
-        .expect("bounded by the limit");
-        // Attempts at 0 s and 0.5 s; the next wait (1 s) would end past it.
-        assert_eq!(reports.load(Ordering::SeqCst), 2);
+        .expect("bounded by the window");
+        assert_eq!(reports.load(Ordering::SeqCst), 3);
     }
 
     // The whole `C` report shares one OUTBOUND_IO_TIMEOUT: a discovery that
