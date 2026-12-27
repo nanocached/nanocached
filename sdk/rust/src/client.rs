@@ -2684,6 +2684,17 @@ impl NanocachedClient {
             .store(ms, Ordering::SeqCst);
     }
 
+    /// Begins a write of `key` in the default namespace that is answered at
+    /// once, and returns whether a leg of it to the named node would still
+    /// be sent. Public-but-hidden purely as a test hook.
+    #[cfg(feature = "__test_hooks")]
+    #[doc(hidden)]
+    pub fn answered_write_for_test(&self, key: &[u8]) -> impl Fn(&str) -> bool {
+        let call = self.begin_write(DEFAULT_NAMESPACE, &[key]);
+        call.settle(true);
+        move |node| call.sending_to(node)
+    }
+
     /// Runs a forced node-list refresh, as a failed operation does (with
     /// the usual single-flight and minimum interval). Public-but-hidden
     /// purely as a test hook (issue #2332).
@@ -5485,6 +5496,7 @@ impl NanocachedClient {
         else {
             return Ok(None);
         };
+        call.reached(primary);
         call.settle(true);
 
         let value_bytes = value.to_string().into_bytes();
@@ -5699,6 +5711,7 @@ impl NanocachedClient {
         if !stored {
             return Ok(false);
         }
+        call.reached(primary);
         call.settle(true);
 
         let body = WriteBody::Set { value, ttl_seconds };
@@ -5791,6 +5804,7 @@ impl NanocachedClient {
         if !deleted {
             return Ok(false);
         }
+        call.reached(primary);
         call.settle(true);
 
         let refused = self

@@ -206,3 +206,59 @@ func TestAFollowUpOvertakesOlderLegsToItsNode(t *testing.T) {
 		t.Fatal("the older leg must be left out on the follow-up's node only")
 	}
 }
+
+func TestAWriteThatNeverReachedTheNewPrimaryDoesNotStopAnOlderLegToIt(t *testing.T) {
+	client, key, dropped, promoted, _, drop := startThreeNodeDrop(t, Config{FireAndForgetReplicas: true})
+	promoted.store.Store(storeKey{"", key}, []byte("held before"))
+	earlier := client.beginWrite(nil, []byte(key))
+	earlier.settle(true)
+	defer earlier.end()
+	dropped.goSilentAfterHandshake()
+	wait := inBackground(t, func() error { _, err := client.Delete(key); return err })
+	waitFor(t, func() bool { return dropped.silentHeld.Load() >= 1 }, "the delete to reach the old primary")
+	promoted.close()
+	drop()
+	if err := wait(); !errors.Is(err, ErrConnectionLost) {
+		t.Fatalf("err = %v, want ErrConnectionLost", err)
+	}
+	if !promoted.hasKey(key) {
+		t.Fatal("the delete reached the new primary")
+	}
+	if !earlier.legTo(client.ownerNames(nil, []byte(key))[0])() {
+		t.Fatal("the older leg to the new primary was left out behind a delete that never reached it")
+	}
+}
+
+func TestAnOlderLegIsLeftOutOnceTheReplyToALaterCallIsLost(t *testing.T) {
+	const key = "k"
+	for _, later := range []struct {
+		name  string
+		write func(c *Client) error
+	}{
+		{"Incr", func(c *Client) error { _, _, err := c.Incr(key, 1); return err }},
+		{"ReplaceIfPresent", func(c *Client) error { _, err := c.ReplaceIfPresent(key, []byte("2"), 0); return err }},
+		{"DeleteIfMatches", func(c *Client) error {
+			_, err := c.DeleteIfMatches(key, CasToken{digest: ContentDigest([]byte("1"))})
+			return err
+		}},
+	} {
+		t.Run(later.name, func(t *testing.T) {
+			nodes, discovery := startCluster(t, 2)
+			client := connectForFollowUp(t, discovery, true)
+			primary := client.ownerNames(nil, []byte(key))[0]
+			earlier := client.beginWrite(nil, []byte(key))
+			earlier.settle(true)
+			defer earlier.end()
+			nodes[primary].goSilentAfterHandshake()
+			wait := inBackground(t, func() error { return later.write(client) })
+			waitFor(t, func() bool { return nodes[primary].silentHeld.Load() >= 1 }, "the call to reach the primary")
+			nodes[primary].dropConnections()
+			if err := wait(); !errors.Is(err, ErrConnectionLost) {
+				t.Fatalf("err = %v, want ErrConnectionLost", err)
+			}
+			if earlier.legTo(primary)() {
+				t.Fatal("the older leg was sent to a node that may have applied the later call")
+			}
+		})
+	}
+}

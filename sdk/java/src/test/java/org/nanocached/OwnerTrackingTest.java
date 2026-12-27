@@ -435,12 +435,22 @@ class OwnerTrackingTest {
         final List<MockNode> nodes = new ArrayList<>();
 
         Dropping() throws Exception {
+            this(NanocachedClient.builder());
+        }
+
+        Dropping(NanocachedClient.Options options) throws Exception {
             for (String name : new HashRing(List.of("n-one", "n-two", "n-three")).owners(bytes(key), 3)) {
                 MockNode node = startNode();
                 nodes.add(node);
                 ranked.add(new DiscoveredNode(name, node.address()));
             }
-            connect(ranked, NanocachedClient.builder());
+            connect(ranked, options);
+        }
+
+        WriteOrder.Call answeredWrite() {
+            WriteOrder.Call call = ((WriteOrder) field("writes")).begin(new byte[0], true, bytes(key));
+            call.settle(true);
+            return call;
         }
 
         void dropFirst(int count) throws Exception {
@@ -506,5 +516,54 @@ class OwnerTrackingTest {
         drop.dropFirst(2);
         assertConnectionLost(call);
         assertNull(valueOn(drop.nodes.get(2), drop.key), "the remaining owner still holds the deleted value");
+    }
+
+    @Test
+    void aDeleteThatNeverReachedTheNewPrimaryDoesNotStopAnOlderLegToIt() throws Exception {
+        Dropping drop = new Dropping(NanocachedClient.builder().fireAndForgetReplicas(true));
+        MockNode promoted = drop.nodes.get(1);
+        promoted.store.put(drop.key, bytes("held before"));
+        try (WriteOrder.Call earlier = drop.answeredWrite()) {
+            drop.nodes.get(0).goSilentAfterHandshake();
+            CompletableFuture<Boolean> call = inBackground(() -> client.delete(drop.key));
+            waitFor(() -> drop.nodes.get(0).deleteFrames.get() >= 1, "the delete to reach the old primary");
+            promoted.close();
+            drop.dropFirst(1);
+            assertConnectionLost(call);
+            assertEquals("held before", valueOn(promoted, drop.key), "the delete reached the new primary");
+            assertTrue(earlier.legTo(drop.ranked.get(1).name()).getAsBoolean());
+        }
+    }
+
+    static Stream<Round> primaryOnlyWrites() {
+        return Stream.of(
+                new Round("incr", null, (client, key) -> client.incr(key, 1), null, null),
+                new Round("replaceIfPresent", null, (client, key) -> client.replaceIfPresent(key, "2"), null, null),
+                new Round(
+                        "deleteIfMatches",
+                        null,
+                        (client, key) -> client.deleteIfMatches(key, NanocachedClient.contentDigest(bytes("1"))),
+                        null,
+                        null));
+    }
+
+    @ParameterizedTest
+    @MethodSource("primaryOnlyWrites")
+    void anOlderLegIsLeftOutOnceTheReplyToALaterCallIsLost(Round round) throws Exception {
+        Dropping drop = new Dropping(NanocachedClient.builder().fireAndForgetReplicas(true));
+        MockNode primary = drop.nodes.get(0);
+        try (WriteOrder.Call earlier = drop.answeredWrite()) {
+            primary.goSilentAfterHandshake();
+            CompletableFuture<Void> call = inBackground(() -> {
+                round.earlier.apply(client, drop.key);
+                return null;
+            });
+            waitFor(
+                    () -> primary.incrCount.get() + primary.casSetCount.get() + primary.casDeleteCount.get() >= 1,
+                    "the call to reach the primary");
+            primary.dropConnections();
+            assertConnectionLost(call);
+            assertFalse(earlier.legTo(drop.ranked.get(0).name()).getAsBoolean());
+        }
     }
 }

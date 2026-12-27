@@ -141,11 +141,17 @@ final class WriteOrder {
                         entry.undecided.remove(this);
                         if (!wrote.test(id)) continue;
                         entry.written = Math.max(entry.written, began);
-                        if (primary != null) entry.markSent(primary, began);
                     }
                 }
             }
             outcome.complete(null);
+        }
+
+        void reached(String node) {
+            if (order == null || !writes) return;
+            synchronized (order) {
+                for (ScopedKey id : keys) order.keys.get(id).markSent(node, began);
+            }
         }
 
         void retain() {

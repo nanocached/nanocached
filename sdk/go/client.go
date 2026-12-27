@@ -2772,6 +2772,7 @@ func (c *Client) incr(call *writeCall, namespace, key []byte, delta int64) (valu
 		call.primary = names[0]
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && ok {
+			call.reached(names[0])
 			call.settle(true)
 			c.fanReplicas(call, namespace, key, newSentOwners(names), names[1:], func(conn *connection, admit func() bool) error {
 				return conn.setNS(namespace, key, raw, ttlSeconds, admit)
