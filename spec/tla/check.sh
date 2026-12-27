@@ -3,6 +3,9 @@ set -euo pipefail
 
 jar=${1:?usage: $0 /path/to/tla2tools.jar}
 dir=$(cd "$(dirname "$0")" && pwd)
+# TLC's worker threads: every core by default. A count in TLC_WORKERS
+# overrides it.
+workers=${TLC_WORKERS:-auto}
 meta=$(mktemp -d)
 trap 'rm -rf "$meta"' EXIT
 
@@ -28,7 +31,7 @@ for cfg in "$dir"/*.cfg; do
     status=1
     continue
   fi
-  out=$(java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 \
+  out=$(java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers "$workers" \
     -metadir "$meta/$name" -config "$cfg" "$dir/$spec.tla" 2>&1 || true)
   if grep -q 'Model checking completed. No error has been found.' <<<"$out"; then
     got="no violation"

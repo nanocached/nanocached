@@ -13,7 +13,8 @@ code that calls these functions.
 
 With Kani 0.68.0
 (`cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`),
-every harness in parallel (what CI runs on every push):
+every harness in parallel (what CI runs on every push to `main` and on every
+pull request that changes the server):
 
 ```sh
 cargo kani --bin nanocached-node -j --output-format terse

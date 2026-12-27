@@ -2,13 +2,100 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run of the older one. A push to
+# main gets a group of its own: every merge is checked, and the release
+# script and the nightly image publish read that run's result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
+  # A pull request runs only the jobs whose inputs it changes; a push to main
+  # runs all of them. Each pattern below names what its job reads: an
+  # adapter's job also reads the SDK it builds against, and the server's tests
+  # include docs/protocol.html and spec/lean/hrw-vectors.tsv. A job that
+  # starts reading a new path needs that path added here.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      server: ${{ steps.filter.outputs.server }}
+      tla: ${{ steps.filter.outputs.tla }}
+      tla_traces: ${{ steps.filter.outputs.tla_traces }}
+      lean: ${{ steps.filter.outputs.lean }}
+      typescript: ${{ steps.filter.outputs.typescript }}
+      cache_manager: ${{ steps.filter.outputs.cache_manager }}
+      keyv: ${{ steps.filter.outputs.keyv }}
+      python: ${{ steps.filter.outputs.python }}
+      django: ${{ steps.filter.outputs.django }}
+      java: ${{ steps.filter.outputs.java }}
+      spring: ${{ steps.filter.outputs.spring }}
+      spring_boot_starter: ${{ steps.filter.outputs.spring_boot_starter }}
+      jcache: ${{ steps.filter.outputs.jcache }}
+      dotnet: ${{ steps.filter.outputs.dotnet }}
+      dotnet_adapter: ${{ steps.filter.outputs.dotnet_adapter }}
+      go: ${{ steps.filter.outputs.go }}
+      rust_sdk: ${{ steps.filter.outputs.rust_sdk }}
+      e2e_scripts: ${{ steps.filter.outputs.e2e_scripts }}
+
+    steps:
+      # A pull request is checked out as its merge into the base branch, so
+      # the first parent is the base and two commits are enough to diff.
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Decide which jobs run
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          files=
+          if [[ $EVENT == pull_request ]]; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+            echo "Changed files:"
+            echo "$files"
+          fi
+          # Read by every job: this file, and the formatting rules several
+          # of the format checks take from the repository root.
+          every='^(\.github/workflows/ci\.yaml|\.editorconfig)$'
+          job() { # <output> <pattern of the paths the job reads>
+            if [[ $EVENT != pull_request ]] || grep -qE "$every|$2" <<<"$files"; then
+              echo "$1=true"
+            else
+              echo "$1=false"
+            fi | tee -a "$GITHUB_OUTPUT"
+          }
+          server='^(src/|tests/[^/]+\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|clippy\.toml$|\.cargo/|Makefile$|docs/protocol\.html$|spec/lean/hrw-vectors\.tsv$)'
+          job server "$server"
+          job tla '^spec/tla/'
+          job tla_traces "$server|^spec/tla/"
+          job lean '^spec/lean/'
+          job typescript '^sdk/typescript/'
+          job cache_manager '^(sdk/typescript|adapters/cache-manager)/'
+          job keyv '^(sdk/typescript|adapters/keyv)/'
+          job python '^sdk/python/'
+          job django '^(sdk/python|adapters/django)/'
+          job java '^sdk/java/'
+          job spring '^(sdk/java|adapters/spring)/'
+          job spring_boot_starter '^(sdk/java|adapters/spring|adapters/spring-boot-starter)/'
+          job jcache '^(sdk/java|adapters/jcache)/'
+          job dotnet '^(sdk/dotnet/|global\.json$)'
+          job dotnet_adapter '^(sdk/dotnet/|adapters/dotnet/|global\.json$)'
+          job go '^sdk/go/'
+          job rust_sdk '^(sdk/rust/|rust-toolchain\.toml$)'
+          job e2e_scripts '^(tests/e2e|tools/conformance)/'
+
   check-and-test:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -26,6 +113,8 @@ jobs:
         run: make test
 
   tla:
+    needs: changes
+    if: needs.changes.outputs.tla == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -52,6 +141,8 @@ jobs:
         run: spec/tla/check.sh "$RUNNER_TEMP/tla2tools.jar"
 
   tla-traces:
+    needs: changes
+    if: needs.changes.outputs.tla_traces == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -79,6 +170,8 @@ jobs:
           cargo test --bin nanocached-proxy order_trace:: -- --ignored
 
   lean:
+    needs: changes
+    if: needs.changes.outputs.lean == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -111,6 +204,8 @@ jobs:
         run: lake exe proxy-order-states 1 2 | diff proxy-order-states.txt -
 
   kani:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -127,6 +222,8 @@ jobs:
         run: cargo kani --bin nanocached-node -j --output-format terse
 
   typescript-client:
+    needs: changes
+    if: needs.changes.outputs.typescript == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -134,8 +231,9 @@ jobs:
       fail-fast: false
       matrix:
         # The supported floor (22), the current LTS line the package is
-        # developed on (24), and whatever `lts/*` is today.
-        node-version: [22, 24, lts/*]
+        # developed on (24), and whatever `lts/*` is today. A pull request
+        # runs the floor only; a push to main runs all three.
+        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[22]' || '[22, 24, "lts/*"]') }}
 
     steps:
       - name: Check out repository
@@ -180,6 +278,8 @@ jobs:
         run: pnpm test
 
   python-sdk:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -188,8 +288,9 @@ jobs:
       matrix:
         # The floor declared in sdk/python/pyproject.toml (requires-python
         # >=3.11) and the newest CPython release, which `3.x` resolves at run
-        # time so the job does not stay on an old one.
-        python-version: ["3.11", "3.x"]
+        # time so the job does not stay on an old one. A pull request runs
+        # the floor only; a push to main runs both.
+        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11", "3.x"]') }}
 
     steps:
       - name: Check out repository
@@ -227,6 +328,8 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   java-sdk:
+    needs: changes
+    if: needs.changes.outputs.java == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -250,6 +353,8 @@ jobs:
         run: ./gradlew check
 
   spring-adapter:
+    needs: changes
+    if: needs.changes.outputs.spring == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -273,6 +378,8 @@ jobs:
         run: ./gradlew check
 
   spring-boot-starter:
+    needs: changes
+    if: needs.changes.outputs.spring_boot_starter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -300,6 +407,8 @@ jobs:
   # Dependabot does not see these versions: bump the patches by hand, and add
   # a line here when the default moves to the next one.
   spring-boot-older-lines:
+    needs: changes
+    if: needs.changes.outputs.spring_boot_starter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -307,7 +416,8 @@ jobs:
       fail-fast: false
       matrix:
         adapter: [spring, spring-boot-starter]
-        spring-boot: ["4.0.11", "4.1.4"]
+        # A pull request runs the oldest line only; a push to main runs both.
+        spring-boot: ${{ fromJSON(github.event_name == 'pull_request' && '["4.0.11"]' || '["4.0.11", "4.1.4"]') }}
 
     steps:
       - name: Check out repository
@@ -329,6 +439,8 @@ jobs:
         run: ./gradlew test -PspringBootTestVersion=${{ matrix.spring-boot }}
 
   jcache-adapter:
+    needs: changes
+    if: needs.changes.outputs.jcache == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -352,6 +464,8 @@ jobs:
         run: ./gradlew check
 
   dotnet-adapter:
+    needs: changes
+    if: needs.changes.outputs.dotnet_adapter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -375,6 +489,8 @@ jobs:
         run: dotnet test tests/Nanocached.Caching.Tests -v q --logger "console;verbosity=normal"
 
   django-adapter:
+    needs: changes
+    if: needs.changes.outputs.django == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -385,12 +501,12 @@ jobs:
         # floor Python (3.11), and the current line on the newest Python —
         # Django 6 needs 3.12+, so the floors pair up. Pinning Django here
         # means the floor is actually exercised rather than whatever
-        # `Django>=` happens to resolve to.
-        include:
-          - python-version: "3.11"
-            django: "Django~=5.2.0"
-          - python-version: "3.x"
-            django: "Django>=6.0"
+        # `Django>=` happens to resolve to. A pull request runs the floor
+        # pair only; a push to main runs both.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"python-version": "3.11", "django": "Django~=5.2.0"}]'
+          || '[{"python-version": "3.11", "django": "Django~=5.2.0"}, {"python-version": "3.x", "django": "Django>=6.0"}]') }}
 
     steps:
       - name: Check out repository
@@ -432,6 +548,8 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   cache-manager-adapter:
+    needs: changes
+    if: needs.changes.outputs.cache_manager == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -439,8 +557,9 @@ jobs:
       fail-fast: false
       matrix:
         # The supported floor (22), the current LTS line the package is
-        # developed on (24), and whatever `lts/*` is today.
-        node-version: [22, 24, lts/*]
+        # developed on (24), and whatever `lts/*` is today. A pull request
+        # runs the floor only; a push to main runs all three.
+        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[22]' || '[22, 24, "lts/*"]') }}
 
     steps:
       - name: Check out repository
@@ -484,6 +603,8 @@ jobs:
         run: pnpm test
 
   keyv-adapter:
+    needs: changes
+    if: needs.changes.outputs.keyv == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -491,8 +612,9 @@ jobs:
       fail-fast: false
       matrix:
         # The supported floor (22), the current LTS line the package is
-        # developed on (24), and whatever `lts/*` is today.
-        node-version: [22, 24, lts/*]
+        # developed on (24), and whatever `lts/*` is today. A pull request
+        # runs the floor only; a push to main runs all three.
+        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[22]' || '[22, 24, "lts/*"]') }}
 
     steps:
       - name: Check out repository
@@ -536,6 +658,8 @@ jobs:
         run: pnpm test
 
   rust-sdk:
+    needs: changes
+    if: needs.changes.outputs.rust_sdk == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -590,6 +714,8 @@ jobs:
         run: cargo check --all-features
 
   dotnet-sdk:
+    needs: changes
+    if: needs.changes.outputs.dotnet == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -613,6 +739,8 @@ jobs:
         run: dotnet test tests/Nanocached.Tests -v q --logger "console;verbosity=normal"
 
   go-sdk:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -621,8 +749,9 @@ jobs:
       matrix:
         # Go supports the two most recent release lines; the floor in
         # sdk/go/go.mod is the older of the two. Both are resolved at run
-        # time so the job does not drift onto an unsupported toolchain.
-        go-version: [oldstable, stable]
+        # time so the job does not drift onto an unsupported toolchain. A
+        # pull request runs the floor only; a push to main runs both.
+        go-version: ${{ fromJSON(github.event_name == 'pull_request' && '["oldstable"]' || '["oldstable", "stable"]') }}
 
     steps:
       - name: Check out repository
@@ -657,6 +786,8 @@ jobs:
     # every staged join) sat on main for three days that way. The harness
     # spawns the binaries as subprocesses and drives a join, a serialized
     # double join, and a SIGTERM decommission end to end over raw TCP.
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -687,6 +818,8 @@ jobs:
     # (they need Docker, minutes-to-an-hour, netem; the hostile-load suite
     # runs on a schedule in its own workflow). Just keeps them
     # syntactically valid and shellcheck-clean so they stay runnable.
+    needs: changes
+    if: needs.changes.outputs.e2e_scripts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
