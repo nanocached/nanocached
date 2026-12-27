@@ -2121,11 +2121,11 @@ public final class NanocachedClient implements AutoCloseable {
                         return;
                     }
                     try {
-                        applyReconnecting(() -> memberConnection(primary), connection -> {
-                            connection.set(repairNamespace, repairKey, repairValue, READ_REPAIR_TTL_SECONDS);
-                            return null;
-                        });
-                    } catch (NanocachedException ignored) {
+                        applyReconnectingNonIdempotent(
+                                () -> memberConnection(primary),
+                                connection -> connection.casSet(
+                                        repairNamespace, repairKey, repairValue, READ_REPAIR_TTL_SECONDS, CAS_ABSENT));
+                    } catch (NanocachedException error) {
                         // Swallowed by design — see the doc comment; now
                         // counted via stats().readRepairFailures. Narrowed
                         // to the connection layer's own failure types, so
@@ -2133,6 +2133,7 @@ public final class NanocachedClient implements AutoCloseable {
                         // NullPointerException) propagates instead of
                         // being treated identically to a dead primary.
                         readRepairFailures.incrementAndGet();
+                        if (error instanceof NanocachedException.WrongNode) maybeRefresh(true);
                     }
                 };
                 try {

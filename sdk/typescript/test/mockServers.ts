@@ -37,10 +37,6 @@ export interface MockNode extends MockServerBase {
   namespacedStore(namespace: string | Uint8Array): Map<string, Buffer>;
   /** Queue a one-off `W` reply for the next G/S/D request. */
   answerWrongNodeOnce(): void;
-  /** Queue a one-off `W` reply for the next S specifically (not G/D) —
-   * for tests that need a node to keep answering GET normally while a
-   * later SET against it (e.g. a read-repair write-back) fails. Mirrors
-   * the .NET mock's hook of the same name. */
   answerWrongNodeOnSetOnce(): void;
   /** Queue a one-off reply for the next G request on a tagged connection
    * that echoes the WRONG tag (the request's tag + 1) — the desync a
@@ -1302,6 +1298,12 @@ export async function startMockNode(
             if (retryableReplies > 0) {
               retryableReplies--;
               socket.write(`R${tag}\n`);
+              break;
+            }
+
+            if (wrongNodeOnSetReplies > 0) {
+              wrongNodeOnSetReplies--;
+              socket.write(`W${tag}\n`);
               break;
             }
 

@@ -3684,7 +3684,7 @@ public class NanocachedClientTests
         // The original TTL can't be recovered from a GET; a repair must
         // not use TTL 0 (no expiry), which would permanently resurrect
         // already-expired data — see ReadRepairTtlSeconds.
-        Assert.Equal(60, cluster.Nodes[owners[0]].LastSetTtl);
+        Assert.Equal(60, cluster.Nodes[owners[0]].TtlOf(Bytes(""), Bytes("k")));
     }
 
     // Issue #1289: read repair is always asynchronous, and the repair write
@@ -3855,6 +3855,32 @@ public class NanocachedClientTests
     }
 
     [Fact]
+    public async Task ASetAcknowledgedDuringTheReplicaRecheckIsNotOverwrittenByTheRepair()
+    {
+        using Cluster cluster = StartCluster(replication: 2);
+        IReadOnlyList<string> owners = OwnersOf("k");
+        MockNode primary = cluster.Nodes[owners[0]];
+        MockNode replica = cluster.Nodes[owners[1]];
+        string stored = MockNode.KeyOf(Bytes("k"));
+        replica.Store[stored] = Bytes("old");
+        replica.AfterNextGetHit(() => replica.DelayGets(300));
+
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(new NanocachedClient.Options
+        {
+            Addresses = { ("127.0.0.1", cluster.Discovery.Port) },
+            ReadRepair = true,
+        });
+
+        Assert.Equal("old", await client.GetAsync("k"));
+        await WaitForAsync(() => replica.GetCount == 2, "the recheck to read the replica");
+        await client.SetAsync("k", "new");
+        client.Close();
+
+        Assert.Equal(Bytes("new"), primary.Store[stored]);
+        Assert.Equal(0, client.Stats().ReadRepairFailures);
+    }
+
+    [Fact]
     public async Task StaysACleanMissWhenNoOwnerHasTheValue()
     {
         using Cluster cluster = StartCluster(replication: 2);
@@ -3891,9 +3917,6 @@ public class NanocachedClientTests
         using Cluster cluster = StartCluster(replication: 2);
         IReadOnlyList<string> owners = OwnersOf("k");
         cluster.Nodes[owners[1]].Store[MockNode.KeyOf(Bytes("k"))] = Bytes("from-replica");
-        // The initial GET (and read-repair's own probe) against the
-        // primary must still see a clean miss, so only the later repair
-        // SET is made to fail.
         cluster.Nodes[owners[0]].AnswerWrongNodeOnSetOnce();
 
         using NanocachedClient client = await NanocachedClient.ConnectAsync(new NanocachedClient.Options
@@ -3906,6 +3929,52 @@ public class NanocachedClientTests
 
         await WaitForAsync(() => client.Stats().ReadRepairFailures > 0, "the failed repair to be counted");
         Assert.False(cluster.Nodes[owners[0]].Store.ContainsKey(MockNode.KeyOf(Bytes("k"))));
+    }
+
+    [Fact]
+    public async Task ARepairRefusedByAFormerPrimaryRefreshesTheNodeList()
+    {
+        using Cluster cluster = StartCluster(replication: 2);
+        IReadOnlyList<string> owners = OwnersOf("k");
+        cluster.Nodes[owners[1]].Store[MockNode.KeyOf(Bytes("k"))] = Bytes("from-replica");
+        cluster.Nodes[owners[0]].AnswerWrongNodeOnSetOnce();
+
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(new NanocachedClient.Options
+        {
+            Addresses = { ("127.0.0.1", cluster.Discovery.Port) },
+            ReadRepair = true,
+        });
+        TimeSpan pastTheForcedRefreshInterval = TimeSpan.FromMilliseconds(250);
+        await Task.Delay(pastTheForcedRefreshInterval);
+        int fetches = cluster.Discovery.ConnectionCount;
+
+        Assert.Equal("from-replica", await client.GetAsync("k"));
+        await WaitForAsync(
+            () => cluster.Discovery.ConnectionCount == fetches + 1, "the refused repair to refresh the node list");
+        Assert.Equal(1, client.Stats().ReadRepairFailures);
+    }
+
+    [Fact]
+    public async Task ARepairWhoseReplyIsLostIsAReadRepairFailureNotABackgroundBug()
+    {
+        using Cluster cluster = StartCluster(replication: 2);
+        IReadOnlyList<string> owners = OwnersOf("k");
+        cluster.Nodes[owners[1]].Store[MockNode.KeyOf(Bytes("k"))] = Bytes("from-replica");
+        cluster.Nodes[owners[0]].FailCasAfterApplyOnce();
+
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(new NanocachedClient.Options
+        {
+            Addresses = { ("127.0.0.1", cluster.Discovery.Port) },
+            ReadRepair = true,
+        });
+
+        Assert.Equal(Bytes("from-replica"), await client.GetBytesAsync("k"));
+
+        await WaitForAsync(
+            () => client.Stats().ReadRepairFailures + client.Stats().BackgroundWriteBugs > 0,
+            "the lost reply to be counted");
+        Assert.Equal(1, client.Stats().ReadRepairFailures);
+        Assert.Equal(0, client.Stats().BackgroundWriteBugs);
     }
 
     [Fact]

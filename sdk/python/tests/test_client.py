@@ -5638,7 +5638,7 @@ class ReadRepairTests(unittest.IsolatedAsyncioTestCase):
                 # repair must not use TTL 0 (no expiry), which would
                 # permanently resurrect already-expired data — see
                 # _READ_REPAIR_TTL in client.py.
-                self.assertEqual(nodes[primary].last_set_ttl, 60)
+                self.assertEqual(nodes[primary].entry_ttl[(b"", b"k")], 60)
             finally:
                 await client.close()
         finally:
@@ -5679,6 +5679,30 @@ class ReadRepairTests(unittest.IsolatedAsyncioTestCase):
             client_module._READ_REPAIR_RECHECK_MIN, client_module._READ_REPAIR_RECHECK_MAX = (
                 default_bounds
             )
+            await discovery.close()
+            for node in nodes.values():
+                await node.close()
+
+    async def test_a_set_acknowledged_during_the_replica_recheck_is_not_overwritten(self):
+        nodes, discovery = await self.start_cluster()
+        try:
+            client = await NanocachedClient.connect(
+                [("127.0.0.1", discovery.port)], read_repair=True
+            )
+            try:
+                primary, replica = self.owners_of("k")
+                nodes[replica].store[b"k"] = b"old"
+
+                self.assertEqual(await client.get("k"), "old")
+                nodes[replica].delay_gets(0.2)
+                await wait_for(lambda: nodes[replica].get_count == 2, "the replica recheck")
+                await client.set("k", "new")
+                await asyncio.gather(*client._background_replica_writes)
+                self.assertEqual(nodes[primary].store[b"k"], b"new")
+                self.assertEqual(client.stats().read_repair_failures, 0)
+            finally:
+                await client.close()
+        finally:
             await discovery.close()
             for node in nodes.values():
                 await node.close()
@@ -7616,8 +7640,6 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
             key = "read-repair-write-back"
             primary, replica = self.owners_of(key)
             nodes[replica].store[key.encode()] = b"from-replica"
-            # GETs against the primary keep missing normally; only the
-            # repair's background S is answered with W and swallowed.
             nodes[primary].answer_wrong_node_on_set_once()
 
             self.assertEqual(client.stats().read_repair_failures, 0)
@@ -7634,6 +7656,28 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
                     await node.close()
                 except Exception:
                     pass
+
+    async def test_a_repair_refused_by_a_former_primary_refreshes_the_node_list(self):
+        nodes, discovery = await self.start_cluster()
+        client = await NanocachedClient.connect([("127.0.0.1", discovery.port)], read_repair=True)
+        try:
+            primary, replica = self.owners_of("k")
+            nodes[replica].store[b"k"] = b"from-replica"
+            nodes[primary].answer_wrong_node_on_set_once()
+            await asyncio.sleep(_FORCED_REFRESH_MIN_INTERVAL + 0.05)
+            fetches = discovery.list_count
+
+            self.assertEqual(await client.get("k"), "from-replica")
+            await wait_for(
+                lambda: discovery.list_count == fetches + 1,
+                "the refused repair to refresh the node list",
+            )
+            self.assertEqual(client.stats().read_repair_failures, 1)
+        finally:
+            await client.close()
+            await discovery.close()
+            for node in nodes.values():
+                await node.close()
 
     async def test_a_refresh_that_a_later_discovery_address_answers_is_not_a_failure(self):
         node = await MockNode().start()

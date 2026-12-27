@@ -423,7 +423,10 @@ class OwnerTrackingTest {
         assertEquals(Optional.of("v"), read.get(5, TimeUnit.SECONDS));
         Thread.sleep(200);
         assertFalse(join.kept.store.containsKey(key));
-        assertEquals(0, join.added.setFrames.get(), "a repair was written to a primary that holds the value");
+        assertEquals(
+                0,
+                join.added.setFrames.get() + join.added.casSetCount.get(),
+                "a repair was written to a primary that holds the value");
     }
 
     private final class Dropping {

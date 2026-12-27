@@ -7307,6 +7307,30 @@ describe("NanocachedClient read repair (read repair)", () => {
     });
   }
 
+  it("does not overwrite a set acknowledged while the replica's recheck answer is in transit", async () => {
+    const cluster = await startReplicatedCluster();
+    const client = await NanocachedClient.connect({
+      addresses: [{ host: "127.0.0.1", port: cluster.discovery.port }],
+      readRepair: true,
+    });
+    try {
+      const { primary, replica } = cluster.ownerOf("k");
+      replica.mock.store.set("k", Buffer.from("old"));
+
+      assert.equal(await client.get("k"), "old");
+      replica.mock.delayGets(200);
+      await waitFor(() => replica.mock.getCount() === 2, "the recheck to read the replica");
+      const landSetOnPrimaryBeforeItsReplicaLeg = () => primary.mock.store.set("k", Buffer.from("new"));
+      landSetOnPrimaryBeforeItsReplicaLeg();
+      await Promise.allSettled((client as any).backgroundReplicaWrites);
+      assert.equal(primary.mock.store.get("k")?.toString(), "new");
+      assert.equal(client.stats().readRepairFailures, 0);
+    } finally {
+      await client.close();
+      await cluster.close();
+    }
+  });
+
   it("stops a repair whose client was closed during the recheck wait", async () => {
     const defaults = { ...READ_REPAIR_TUNING };
     READ_REPAIR_TUNING.recheckMinMs = READ_REPAIR_TUNING.recheckMaxMs = 200;
@@ -8006,8 +8030,6 @@ describe("NanocachedClient.stats() (observability for by-design swallows)", () =
       const key = "read-repair-write-back";
       const { primary, replica } = cluster.ownerOf(key);
       replica.mock.store.set(key, Buffer.from("from-replica"));
-      // GETs against the primary keep missing normally; only the
-      // repair's background S is answered with W and swallowed.
       primary.mock.answerWrongNodeOnSetOnce();
 
       assert.equal(client.stats().readRepairFailures, 0);
@@ -8016,6 +8038,29 @@ describe("NanocachedClient.stats() (observability for by-design swallows)", () =
     } finally {
       await client.close();
       await cluster.close().catch(() => {});
+    }
+  });
+
+  it("refreshes the node list when a former primary refuses the repair", async () => {
+    const cluster = await startReplicatedCluster();
+    const client = await NanocachedClient.connect({
+      addresses: [{ host: "127.0.0.1", port: cluster.discovery.port }],
+      readRepair: true,
+    });
+    try {
+      const { primary, replica } = cluster.ownerOf("k");
+      replica.mock.store.set("k", Buffer.from("from-replica"));
+      primary.mock.answerWrongNodeOnSetOnce();
+      const pastTheForcedRefreshIntervalMs = 250;
+      await delay(pastTheForcedRefreshIntervalMs);
+      const fetches = cluster.discovery.listCount();
+
+      assert.equal(await client.get("k"), "from-replica");
+      await waitFor(() => cluster.discovery.listCount() === fetches + 1, "the refused repair to refresh the node list");
+      assert.equal(client.stats().readRepairFailures, 1);
+    } finally {
+      await client.close();
+      await cluster.close();
     }
   });
 

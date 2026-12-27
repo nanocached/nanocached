@@ -431,9 +431,11 @@ existed, err := client.Delete("greeting")</code></pre>
   Before writing, the repair waits for the round trip of the primary read
   that missed (at least 5&nbsp;ms, at most 50&nbsp;ms), then re-reads the
   primary, which must still miss, and the replica that answered, which
-  must still return the same bytes; otherwise it is skipped. This keeps a
-  read that races a delete from writing the deleted value back, except
-  when the delete reaches the replica later than that wait (see
+  must still return the same bytes; otherwise it is skipped. The write is
+  a put-if-absent, so it never replaces a value a newer set has stored on
+  the primary. The recheck keeps a read that races a delete from writing
+  the deleted value back, except when the delete reaches the replica later
+  than that wait (see
   <a href="architecture.html#accepted-behaviour">accepted behaviour</a>).
   Each SDK's README has a "Read repair" section.</li>
 </ul>

@@ -964,7 +964,7 @@ public sealed class MockNode : IDisposable
                             await Wire.WriteAsync(stream, $"R{tag}\n");
                             break;
                         }
-                        if (TakeWrongNode())
+                        if (TakeOne(ref _wrongNodeOnSetReplies) || TakeWrongNode())
                         {
                             await Wire.WriteAsync(stream, $"W{tag}\n");
                             break;

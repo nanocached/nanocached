@@ -1605,10 +1605,14 @@ class NanocachedClient:
                         return
                     try:
                         connection = await self._member_connection(primary)
-                        await connection.set(key, value, _READ_REPAIR_TTL, namespace)
-                    except _SWALLOWABLE_ERRORS:
+                        await connection.cas_set(
+                            key, value, CAS_ABSENT, _READ_REPAIR_TTL, namespace
+                        )
+                    except _SWALLOWABLE_ERRORS as error:
                         # Swallowed by design — see the docstring.
                         self._read_repair_failures += 1
+                        if isinstance(error, WrongNodeError):
+                            await self._maybe_refresh(force=True)
 
                 # Recheck self._closed here, immediately before
                 # registering the task: close() sets it before draining

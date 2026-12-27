@@ -1223,10 +1223,14 @@ func (c *Client) tryReadRepair(namespace, key []byte, askedFirst string, recheck
 		if name != names[0] {
 			primary := names[0]
 			repair := func(repairValue []byte) {
-				if err := c.applyReconnecting(primary, func(conn *connection) error {
-					return conn.setNS(namespace, key, repairValue, readRepairTTL)
+				if err := c.applyNonIdempotent(primary, func(conn *connection) error {
+					_, err := conn.casNS(namespace, key, repairValue, casCondAbsent, readRepairTTL)
+					return err
 				}); err != nil {
 					c.stats.readRepairFailures.Add(1)
+					if errors.Is(err, ErrWrongNode) {
+						c.maybeRefresh(true)
+					}
 				}
 			}
 			select {

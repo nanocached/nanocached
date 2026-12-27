@@ -92,7 +92,7 @@ type mockNode struct {
 	connectionCount  atomic.Int32
 	getCount         atomic.Int32
 	wrongNodeLeft    atomic.Int32
-	setWrongNodeLeft atomic.Int32 // like wrongNodeLeft, but only consumed by S (for isolating a repair write's failure from an unrelated G)
+	setWrongNodeLeft atomic.Int32
 	malformedLeft    atomic.Int32
 	// plusPrefixedLengthLeft is malformedLeft's sibling for issue #462:
 	// answer the next G with a `+`-prefixed value length ("V +5\n")
@@ -1128,7 +1128,7 @@ func (m *mockNode) serve(conn net.Conn) {
 				}
 				continue
 			}
-			if m.takeWrongNode() {
+			if m.takeOne(&m.setWrongNodeLeft) || m.takeWrongNode() {
 				if _, err := conn.Write([]byte("W" + tagSuffix + "\n")); err != nil {
 					return
 				}
@@ -5617,8 +5617,8 @@ func TestReadRepairFindsAValueOnAReplicaAndRepairsThePrimary(t *testing.T) {
 	if got := nodes[owners[1]].getCount.Load(); got != 2 {
 		t.Fatalf("replica getCount = %d, want 2 (the probe and the recheck)", got)
 	}
-	if got := nodes[owners[0]].lastSetTTL.Load(); got != "60" {
-		t.Fatalf("repair TTL = %v, want %d (readRepairTTL, not immortal)", got, readRepairTTL)
+	if got, _ := nodes[owners[0]].storedTTL(key); got != 60 {
+		t.Fatalf("repair TTL = %v, want 60 (readRepairTTL, not immortal)", got)
 	}
 }
 
@@ -5737,6 +5737,39 @@ func TestReadRepairSkipsAPrimaryThatNoLongerMisses(t *testing.T) {
 	}
 }
 
+func TestReadRepairDoesNotOverwriteASetAcknowledgedDuringTheReplicaRecheck(t *testing.T) {
+	lengthenReadRepairRecheck(t, 100*time.Millisecond)
+
+	nodes, discovery := startCluster(t, 2)
+	owners := ownersOf("k")
+	primary, replica := nodes[owners[0]], nodes[owners[1]]
+	replica.store.Store(storeKey{"", "k"}, []byte("old"))
+	client, err := Connect(Config{Addresses: []Address{addr(discovery.address())}, ReadRepair: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeClient := sync.OnceFunc(client.Close)
+	t.Cleanup(closeClient)
+
+	if value, ok, err := client.Get("k"); err != nil || !ok || value != "old" {
+		t.Fatalf("Get = %q, %v, %v, want the replica's value", value, ok, err)
+	}
+	replica.delayGets(200 * time.Millisecond)
+	if !waitUntil(t, 5*time.Second, func() bool { return replica.getCount.Load() == 2 }) {
+		t.Fatal("the recheck never read the replica")
+	}
+	if err := client.Set("k", "new", 0); err != nil {
+		t.Fatal(err)
+	}
+	closeClient()
+	if stored, _ := primary.storedValue("k"); stored != "new" {
+		t.Fatalf("primary holds %q, want the acknowledged set's value", stored)
+	}
+	if got := client.Stats().ReadRepairFailures; got != 0 {
+		t.Fatalf("ReadRepairFailures = %d, want 0 (finding the key present is not a failure)", got)
+	}
+}
+
 // A Close() that starts while a repair waits for its recheck skips the
 // repair (no recheck, no write) but still waits for the task to exit.
 func TestReadRepairSkipsTheRepairWhenCloseStartsDuringTheRecheckWait(t *testing.T) {
@@ -5787,13 +5820,34 @@ func TestADeadReplicaCountsAReplicaWriteFailureInStats(t *testing.T) {
 		"ReplicaWriteFailures to be counted")
 }
 
+func TestARepairRefusedByAFormerPrimaryRefreshesTheNodeList(t *testing.T) {
+	nodes, discovery := startCluster(t, 2)
+	owners := ownersOf("k")
+	nodes[owners[1]].store.Store(storeKey{"", "k"}, []byte("from-replica"))
+	nodes[owners[0]].setWrongNodeLeft.Add(1)
+	client, err := Connect(Config{Addresses: []Address{addr(discovery.address())}, ReadRepair: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	time.Sleep(forcedRefreshMinInterval + 50*time.Millisecond)
+	fetches := discovery.lCount.Load()
+
+	if value, ok, err := client.Get("k"); err != nil || !ok || value != "from-replica" {
+		t.Fatalf("Get = %q, %v, %v", value, ok, err)
+	}
+	waitFor(t, func() bool { return discovery.lCount.Load() == fetches+1 },
+		"the refused repair to refresh the node list")
+	if got := client.Stats().ReadRepairFailures; got != 1 {
+		t.Fatalf("ReadRepairFailures = %d, want 1", got)
+	}
+}
+
 func TestAFailedRepairWriteCountsAReadRepairFailureInStats(t *testing.T) {
 	nodes, discovery := startCluster(t, 2)
 	const key = "k"
 	owners := ownersOf(key)
 	nodes[owners[1]].store.Store(storeKey{"", key}, []byte("from-replica"))
-	// The repair write back to the primary fails; setWrongNodeLeft only
-	// affects S, so the G probes leading up to it are unaffected.
 	nodes[owners[0]].setWrongNodeLeft.Add(1)
 
 	client, err := Connect(Config{Addresses: []Address{addr(discovery.address())}, ReadRepair: true})

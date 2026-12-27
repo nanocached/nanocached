@@ -1897,11 +1897,12 @@ export class NanocachedClient {
           }
           try {
             const connection = await this.memberConnection(primaryName);
-            await connection.set(repair.key, repair.value!, READ_REPAIR_TTL_SECONDS, namespace);
+            await connection.cas(repair.key, repair.value!, { kind: "absent" }, READ_REPAIR_TTL_SECONDS, namespace);
           } catch (error) {
             // Swallowed by design — see the doc comment.
             if (!isSwallowable(error)) throw error;
             this.readRepairFailures++;
+            if (error instanceof WrongNodeError) await this.maybeRefreshNodeList({ force: true });
           }
         })();
         // This write is detached: tryReadRepair has already returned to
