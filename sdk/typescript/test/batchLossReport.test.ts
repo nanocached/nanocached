@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import {
   AlreadyClosedError,
+  AuthenticationError,
   ConnectionLostError,
+  DecompressionError,
   NanocachedClient,
   PartialConnectionLostError,
   PartialServerTooOldError,
@@ -170,87 +172,100 @@ describe("what a batched write says about a primary it lost (issue #2532)", () =
   }
 });
 
-describe("getManyAndTouch(keys, 0) keeps the values of the frames answered before a failing one (issue #2605)", () => {
-  const KEYS = Array.from({ length: MAX_BATCH_KEYS + 1 }, (_, i) => `k${i}`);
-  const CONSUMED = KEYS.slice(0, MAX_BATCH_KEYS);
+const KEYS = Array.from({ length: MAX_BATCH_KEYS + 1 }, (_, i) => `k${i}`);
+const ANSWERED = KEYS.slice(0, MAX_BATCH_KEYS);
+const ANSWERED_VALUES = new Map(ANSWERED.map((key) => [key, "v"]));
 
+type Target = "a single node" | "a proxy" | "a cluster";
+
+async function withServer(
+  target: Target,
+  run: (client: NanocachedClient, node: MockNode, discovery: Awaited<ReturnType<typeof startMockDiscovery>>) => Promise<void>,
+  { compress = false }: { compress?: boolean } = {},
+): Promise<void> {
+  const node = await startMockNode();
+  const discovery = await startMockDiscovery([{ name: PRIMARY, address: node.address }], { replication: 1 });
+  discovery.setProxies([{ name: "proxy", address: node.address }]);
+  try {
+    const client = await NanocachedClient.connect({
+      addresses: [{ host: "127.0.0.1", port: target === "a single node" ? node.port : discovery.port }],
+      viaProxy: target === "a proxy",
+      disableReconnectCooldown: true,
+      compress,
+    });
+    try {
+      await run(client, node, discovery);
+    } finally {
+      await client.close();
+    }
+  } finally {
+    await discovery.close();
+    await node.close();
+  }
+}
+
+function storeAll(node: MockNode): void {
+  for (const key of KEYS) node.store.set(key, Buffer.from("v"));
+}
+
+async function assertKeeps(
+  call: Promise<unknown>,
+  partialValues: unknown,
+  cause?: typeof RetryableError | typeof AuthenticationError | typeof AlreadyClosedError,
+  PartialError: typeof PartialConnectionLostError | typeof PartialServerTooOldError = PartialConnectionLostError,
+): Promise<void> {
+  await assert.rejects(call, (error: unknown) => {
+    assert.ok(error instanceof PartialError, String(error));
+    assert.deepEqual(error.partialValues, partialValues);
+    if (cause) assert.ok(error.cause instanceof cause, String(error.cause));
+    return true;
+  });
+}
+
+describe("getManyAndTouch(keys, 0) keeps the values of the frames answered before a failing one (issue #2605)", () => {
   async function withFailingServer(
-    viaProxy: boolean,
+    target: Target,
     answeredFrames: number,
     failure: MultiTouchFailure,
     run: (client: NanocachedClient) => Promise<void>,
   ): Promise<void> {
-    const node = await startMockNode();
-    for (const key of KEYS) node.store.set(key, Buffer.from("v"));
-    node.failMultiTouchAfter(answeredFrames, failure);
-    const discovery = await startMockDiscovery([]);
-    discovery.setProxies([{ name: "proxy", address: node.address }]);
-    try {
-      const client = await NanocachedClient.connect({
-        addresses: [{ host: "127.0.0.1", port: viaProxy ? discovery.port : node.port }],
-        viaProxy,
-      });
-      try {
-        await run(client);
-      } finally {
-        await client.close();
-      }
-    } finally {
-      await discovery.close();
-      await node.close();
-    }
-  }
-
-  async function assertKeepsConsumed(
-    call: Promise<unknown>,
-    PartialError: typeof PartialConnectionLostError | typeof PartialServerTooOldError,
-    { cause, value = "v" }: { cause?: typeof RetryableError | typeof AlreadyClosedError; value?: string | Buffer } = {},
-  ): Promise<void> {
-    await assert.rejects(call, (error: unknown) => {
-      assert.ok(error instanceof PartialError, String(error));
-      assert.deepEqual(error.partialValues, new Map(CONSUMED.map((key) => [key, value])));
-      if (cause) assert.ok(error.cause instanceof cause, String(error.cause));
-      return true;
+    await withServer(target, async (client, node) => {
+      storeAll(node);
+      node.failMultiTouchAfter(answeredFrames, failure);
+      await run(client);
     });
   }
 
-  for (const viaProxy of [true, false]) {
-    const target = viaProxy ? "a proxy" : "a single node";
-
+  for (const target of ["a proxy", "a single node"] as const) {
     it(`${target} answering R to a later frame`, async () => {
-      await withFailingServer(viaProxy, 1, "R", (client) =>
-        assertKeepsConsumed(client.getManyAndTouch(KEYS, 0), PartialConnectionLostError, { cause: RetryableError }),
+      await withFailingServer(target, 1, "R", (client) =>
+        assertKeeps(client.getManyAndTouch(KEYS, 0), ANSWERED_VALUES, RetryableError),
       );
     });
 
     it(`${target} answering En to a later frame`, async () => {
-      await withFailingServer(viaProxy, 1, "En", (client) =>
-        assertKeepsConsumed(client.getManyAndTouch(KEYS, 0), PartialServerTooOldError),
+      await withFailingServer(target, 1, "En", (client) =>
+        assertKeeps(client.getManyAndTouch(KEYS, 0), ANSWERED_VALUES, undefined, PartialServerTooOldError),
       );
     });
   }
 
   it("the raw-bytes form keeps them too", async () => {
-    await withFailingServer(true, 1, "R", (client) =>
-      assertKeepsConsumed(client.getManyAndTouchBytes(KEYS, 0), PartialConnectionLostError, {
-        cause: RetryableError,
-        value: Buffer.from("v"),
-      }),
+    await withFailingServer("a proxy", 1, "R", (client) =>
+      assertKeeps(client.getManyAndTouchBytes(KEYS, 0), new Map(ANSWERED.map((key) => [key, Buffer.from("v")])), RetryableError),
     );
   });
 
   it("the client closed before a later frame could be resent", async () => {
-    await withFailingServer(true, 1, "R", async (client) => {
-      const kept = assertKeepsConsumed(client.getManyAndTouch(KEYS, 0), PartialConnectionLostError, {
-        cause: AlreadyClosedError,
-      });
+    await withFailingServer("a proxy", 1, "R", async (client) => {
+      const kept = assertKeeps(client.getManyAndTouch(KEYS, 0), ANSWERED_VALUES, AlreadyClosedError);
       await waitFor(() => client.stats().transientRetries === 1, "the first R");
       await Promise.all([kept, client.close()]);
     });
   });
 
   it("nothing to keep: R to the first frame, or to a touchMany, stays a bare RetryableError", async () => {
-    await withFailingServer(true, 0, "R", async (client) => {
+    await withFailingServer("a proxy", 0, "R", async (client) => {
       await Promise.all([
         assert.rejects(client.getManyAndTouch(KEYS, 0), RetryableError),
         assert.rejects(client.touchMany(KEYS, 0), RetryableError),
@@ -331,4 +346,135 @@ describe("a value that does not decompress is left out of a getManyAndTouch part
       }
     });
   }
+});
+
+describe("getMany and setMany keep the answers of the frames before a failing one (issue #2646)", () => {
+  const VALUES = Object.fromEntries(KEYS.map((key) => [key, "v"]));
+
+  it("getMany in a cluster whose node rejects the redial", async () => {
+    await withServer("a cluster", async (client, node) => {
+      storeAll(node);
+      node.dropMultiGetOnce(1);
+      node.rejectLogins();
+      await assertKeeps(client.getMany(KEYS), ANSWERED_VALUES, AuthenticationError);
+    });
+  });
+
+  for (const target of ["a single node", "a proxy"] as const) {
+    it(`getMany against ${target} answering R to a later frame`, async () => {
+      await withServer(target, async (client, node) => {
+        storeAll(node);
+        node.answerRetryableAfterBatchFrames(1);
+        await assertKeeps(client.getMany(KEYS), ANSWERED_VALUES, RetryableError);
+      });
+    });
+
+    it(`setMany against ${target} answering R to a later frame`, async () => {
+      await withServer(target, async (client, node) => {
+        node.answerRetryableAfterBatchFrames(1);
+        await assertKeeps(client.setMany(VALUES), ANSWERED, RetryableError);
+      });
+    });
+  }
+
+  it("a cluster setMany does not report a frame the primary received as never sent", async () => {
+    await withServer("a cluster", async (client, node, discovery) => {
+      const keys = Array.from({ length: 2 * MAX_BATCH_KEYS + 1 }, (_, i) => `k${i}`);
+      discovery.delayLists(300);
+      node.answerRetryableAfterBatchFrames(1);
+      const call = failureOf(client.setMany(Object.fromEntries(keys.map((key) => [key, "v"]))));
+      await waitFor(() => client.stats().transientRetries === 3, "the first pass to give up");
+      node.answerRetryableAfterBatchFrames(1);
+      const error = await call;
+      assert.ok(error instanceof PartialConnectionLostError);
+      assert.deepEqual(error.partialValues, keys.slice(0, 2 * MAX_BATCH_KEYS));
+      assert.equal(error.requestWasSent, true);
+    });
+  });
+
+  it("the client closed before a later frame could be resent", async () => {
+    const calls: Array<[(client: NanocachedClient) => Promise<unknown>, unknown]> = [
+      [(client) => client.getMany(KEYS), ANSWERED_VALUES],
+      [(client) => client.setMany(VALUES), ANSWERED],
+    ];
+    for (const [call, partialValues] of calls) {
+      await withServer("a proxy", async (client, node) => {
+        storeAll(node);
+        node.answerRetryableAfterBatchFrames(1);
+        const kept = assertKeeps(call(client), partialValues, AlreadyClosedError);
+        await waitFor(() => client.stats().transientRetries === 1, "the first R");
+        await Promise.all([kept, client.close()]);
+      });
+    }
+  });
+
+  it("a value that does not decompress is left out instead of replacing the error", async () => {
+    await withServer(
+      "a proxy",
+      async (client, node) => {
+        await client.setMany(VALUES);
+        node.store.set("k0", Buffer.from("not compressed"));
+        node.answerRetryableAfterBatchFrames(1);
+        await assertKeeps(client.getMany(KEYS), new Map([...ANSWERED_VALUES].slice(1)), RetryableError);
+      },
+      { compress: true },
+    );
+  });
+
+  for (const target of ["a single node", "a cluster"] as const) {
+    it(`${target}: such a value does not replace a PartialWrongNodeError`, async () => {
+      await withServer(
+        target,
+        async (client, node) => {
+          await client.setMany({ bad: "v", good: "v", refused: "v" });
+          node.store.set("bad", Buffer.from("not compressed"));
+          node.answerMultiWrongNodeTimes("refused", 2);
+          await assert.rejects(client.getMany(["bad", "good", "refused"]), (error: unknown) => {
+            assert.ok(error instanceof PartialWrongNodeError, String(error));
+            assert.deepEqual(error.partialValues, new Map([["good", "v"]]));
+            return true;
+          });
+        },
+        { compress: true },
+      );
+    });
+  }
+
+  it("in a cluster such a value fails the batch only when nothing else does", async () => {
+    await withServer(
+      "a cluster",
+      async (client, node) => {
+        await client.setMany(VALUES);
+        node.store.set("k0", Buffer.from("not compressed"));
+        await assert.rejects(client.getMany(KEYS), DecompressionError);
+        node.dropMultiGetOnce(1);
+        node.rejectLogins();
+        await assertKeeps(client.getMany(KEYS), new Map([...ANSWERED_VALUES].slice(1)), AuthenticationError);
+      },
+      { compress: true },
+    );
+  });
+
+  it("nothing to keep: a failure of the first frame stays bare", async () => {
+    await withServer("a proxy", async (client, node) => {
+      node.answerRetryableAfterBatchFrames(0);
+      await Promise.all([
+        assert.rejects(client.getMany(KEYS), RetryableError),
+        assert.rejects(client.setMany(VALUES), RetryableError),
+      ]);
+    });
+    await withServer("a cluster", async (client, node) => {
+      node.dropMultiGetOnce();
+      node.rejectLogins();
+      await assert.rejects(client.getMany(KEYS), AuthenticationError);
+    });
+  });
+
+  it("a cluster getMany that found nothing before the redial was rejected stays an AuthenticationError", async () => {
+    await withServer("a cluster", async (client, node) => {
+      node.dropMultiGetOnce(1);
+      node.rejectLogins();
+      await assert.rejects(client.getMany(KEYS), AuthenticationError);
+    });
+  });
 });
