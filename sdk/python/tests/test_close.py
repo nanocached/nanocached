@@ -10,7 +10,7 @@ from typing import Any, cast
 from unittest import mock
 
 from mock_servers import MockDiscovery, MockNode
-from nanocached import ConnectFailedError, NanocachedClient
+from nanocached import AlreadyClosedError, ConnectFailedError, NanocachedClient
 from nanocached._connection import Connection
 from nanocached._hashring import HashRing
 
@@ -51,12 +51,15 @@ class TwoNodes(unittest.IsolatedAsyncioTestCase):
         await self.replica.close()
 
     async def redial_the_replica_slowly(self, seconds: float) -> None:
-        self.replica.drop_connections()
+        await self.redial_slowly(REPLICA, self.replica, seconds)
+
+    async def redial_slowly(self, name: str, node: MockNode, seconds: float) -> None:
+        node.drop_connections()
         await wait_until(
-            lambda: cast(Connection, self.client._members[REPLICA].connection).closed,
-            "the replica to disconnect",
+            lambda: cast(Connection, self.client._members[name].connection).closed,
+            f"{name} to disconnect",
         )
-        self.replica.delay_next_auth(seconds)
+        node.delay_next_auth(seconds)
 
 
 class CancelledCloseTests(TwoNodes):
@@ -86,6 +89,18 @@ class CancelledCloseTests(TwoNodes):
         await self.client.set(KEYS[0], "v")
         await wait_until(lambda: bool(self.client._redials), "the redial")
         await self.assert_a_cancelled_close_leaves_nothing_open()
+        await self.stop()
+
+    async def test_an_operation_waiting_for_the_redial_fails_as_closed(self) -> None:
+        await self.start()
+        await self.redial_slowly(PRIMARY, self.primary, 1.5)
+        get = asyncio.ensure_future(self.client.get(KEYS[0]))
+        await wait_until(lambda: bool(self.client._redials), "the redial")
+        await self.assert_a_cancelled_close_leaves_nothing_open()
+        done, _ = await asyncio.wait({get}, timeout=1)
+        self.assertEqual(done, {get}, "the get is still waiting")
+        self.assertFalse(get.cancelled(), "the get was cancelled, which nobody asked for")
+        self.assertIsInstance(get.exception(), AlreadyClosedError)
         await self.stop()
 
 

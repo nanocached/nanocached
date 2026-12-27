@@ -5045,7 +5045,12 @@ class NanocachedClient:
         return await asyncio.shield(task)
 
     async def _open_and_adopt(self, slot: str, address: str) -> Connection:
-        connection = await self._open_node_connection(address)
+        try:
+            connection = await self._open_node_connection(address)
+        except asyncio.CancelledError:
+            if self._closed:
+                raise AlreadyClosedError() from None
+            raise
 
         if slot == "":
             if self._single is not None and self._single.closed:
