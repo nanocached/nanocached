@@ -2924,10 +2924,11 @@ class NanocachedClient:
         reading as misses. Against a single node or a proxy the call raises
         at the first chunk that fails and the chunks after it are never
         sent (see touch_many()). Raises ServerTooOldError against a node that
-        predates the command — in a cluster, when other primaries had
-        already answered, the PartialServerTooOldError subclass carrying
-        their hits in ``partial_values`` (with ``ttl_seconds == 0`` those
-        values are consumed and would otherwise be lost)."""
+        predates the command — when other primaries, or earlier chunks of
+        the batch, had already answered, the PartialServerTooOldError
+        subclass carrying their hits in ``partial_values`` (with
+        ``ttl_seconds == 0`` those values are consumed and would otherwise
+        be lost)."""
         return await self._decode_batch(
             self._get_many_and_touch_bytes(b"", keys, ttl_seconds), lenient=ttl_seconds == 0
         )
@@ -2966,7 +2967,9 @@ class NanocachedClient:
         # it consumed, and any partial error being built (issue #1945).
         consumed = ttl_seconds == 0
 
-        def collect(results: dict[int, object]) -> dict[str | bytes, object]:
+        def collect(
+            results: dict[int, object], leave_out_undecodable: bool = consumed
+        ) -> dict[str | bytes, object]:
             out: dict[str | bytes, object] = {}
             for idx in sorted(results):
                 entry = results[idx]
@@ -2976,7 +2979,7 @@ class NanocachedClient:
                     try:
                         value = self._decompress_for_batch(entry, budget)  # type: ignore[arg-type]
                     except DecompressionError:
-                        if not consumed:
+                        if not leave_out_undecodable:
                             raise
                         continue
                 else:
@@ -2990,39 +2993,43 @@ class NanocachedClient:
                 self._single_connection, namespace, key_bytes_list, ttl_seconds, get
             )
             resolved = len(key_bytes_list) if error is None else failed_at
+
+            def collect_answered(
+                leave_out_undecodable: bool = consumed,
+            ) -> dict[str | bytes, object]:
+                return collect(
+                    {
+                        idx: entry
+                        for idx, entry in enumerate(entries[:resolved])
+                        if entry is not WRONG_NODE
+                    },
+                    leave_out_undecodable,
+                )
+
             if error is not None:
-                if _rejected_by_server(error):
-                    raise ServerTooOldError("y") from error
+                rejected = _rejected_by_server(error)
                 if get and failed_at > 0:
                     # As for get_many() (issue #411): single-node/proxy
                     # mode never retries a chunk failure, so the hits an
                     # earlier chunk already returned are attached.
+                    if rejected:
+                        raise PartialServerTooOldError(
+                            collect_answered(leave_out_undecodable=True)
+                        ) from error
                     raise PartialConnectionLostError(
-                        collect(
-                            {
-                                idx: entry
-                                for idx, entry in enumerate(entries[:failed_at])
-                                if entry is not WRONG_NODE
-                            }
-                        ),
+                        collect_answered(),
                         f"nanocached: get_many_and_touch lost its connection after "
                         f"{failed_at} of {len(key_bytes_list)} keys had already resolved: {error}",
                     ) from error
+                if rejected:
+                    raise ServerTooOldError("y") from error
                 raise error
             if any(entry is WRONG_NODE for entry in entries[:resolved]):
                 if get:
                     # As in a cluster: the hits the node returned are
                     # attached. With ttl_seconds == 0 they were consumed
                     # by the touch, so dropping them would lose them.
-                    raise PartialWrongNodeError(
-                        collect(
-                            {
-                                idx: entry
-                                for idx, entry in enumerate(entries[:resolved])
-                                if entry is not WRONG_NODE
-                            }
-                        )
-                    )
+                    raise PartialWrongNodeError(collect_answered())
                 raise WrongNodeError()
             return collect(dict(enumerate(entries)))
 

@@ -135,6 +135,7 @@ class MockNode:
         self.legacy_without_multi_touch = False
         # See fail_multi_touch_after(): None means "don't fail any".
         self._multi_touch_fail_after: int | None = None
+        self._multi_touch_en_after: int | None = None
         # See answer_multi_touch_bad_count_once().
         self._multi_touch_reply_count_override: int | None = None
         # Compare-and-set (issue #141): counts every `k`/`x` frame this
@@ -381,6 +382,9 @@ class MockNode:
         the connection instead of replying to the one right after (issue
         #871) — a connection drop on chunk N>1 of a chunked batch touch."""
         self._multi_touch_fail_after = successes
+
+    def answer_en_to_multi_touch_after(self, successes: int) -> None:
+        self._multi_touch_en_after = successes
 
     def answer_multi_touch_bad_count_once(self, count: int) -> None:
         """The next `y` reply reports exactly ``count`` roster entries no
@@ -1098,7 +1102,14 @@ class MockNode:
                     self.multi_touch_frames.append((namespace, keys, touch_ttl, get))
                     if self._touch_gate is not None:
                         await self._touch_gate.wait()
-                    if self.legacy_without_touch or self.legacy_without_multi_touch:
+                    en_after, self._multi_touch_en_after = self._multi_touch_en_after, None
+                    if en_after:
+                        self._multi_touch_en_after = en_after - 1
+                    if (
+                        en_after == 0
+                        or self.legacy_without_touch
+                        or self.legacy_without_multi_touch
+                    ):
                         writer.write(b"En\n")
                         await writer.drain()
                         return

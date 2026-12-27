@@ -99,10 +99,12 @@ class ServerTooOldError(NanocachedError):
 
 
 class PartialServerTooOldError(ServerTooOldError):
-    """Raised by get_many_and_touch/get_many_and_touch_bytes in a cluster
-    when a primary answered ``En`` to ``y`` while other primaries had
-    already resolved their keys. A subclass of ServerTooOldError, so
-    ``except ServerTooOldError:`` keeps working unchanged;
+    """Raised by get_many_and_touch/get_many_and_touch_bytes when a node
+    answered ``En`` to ``y`` after other keys of the batch had already
+    resolved: on other primaries in a cluster, or in an earlier chunk of
+    a batch against a single address or a proxy. A subclass of
+    ServerTooOldError, so ``except ServerTooOldError:`` keeps working
+    unchanged;
     ``partial_values`` holds every hit that DID resolve, keyed by the
     original object the caller passed — with ``ttl_seconds == 0`` those
     values were consumed on the nodes that returned them and cannot be
