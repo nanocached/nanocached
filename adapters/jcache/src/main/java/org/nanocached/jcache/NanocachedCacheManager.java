@@ -113,6 +113,10 @@ public final class NanocachedCacheManager implements CacheManager {
         if (raced != null) {
             throw new CacheException("nanocached-jcache: a cache named \"" + cacheName + "\" already exists");
         }
+        if (closed.get()) {
+            cache.close();
+            throw managerClosed();
+        }
         // Issue #331: only register the statistics MBean once this cache
         // instance has actually won the putIfAbsent race above — doing it
         // in NanocachedCache's constructor meant a losing createCache call
@@ -288,7 +292,11 @@ public final class NanocachedCacheManager implements CacheManager {
 
     private void requireNotClosed() {
         if (closed.get()) {
-            throw new IllegalStateException("nanocached-jcache: this CacheManager is closed");
+            throw managerClosed();
         }
+    }
+
+    private static IllegalStateException managerClosed() {
+        return new IllegalStateException("nanocached-jcache: this CacheManager is closed");
     }
 }

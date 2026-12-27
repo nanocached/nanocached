@@ -18,6 +18,7 @@ page](https://nanocached.org/compatibility.html).
 - A `createCache` that could not register its statistics MBean (another manager with the same URI and a different class loader has a cache of that name) threw but left the cache in the manager, so every later attempt failed with "already exists". The cache is now removed again. (#2538)
 - A `destroyCache` or `close` that ran while `createCache` or `enableStatistics` was still turning statistics on could leave the closed cache's statistics MBean registered for good. Statistics are no longer registered for a closed cache. (#2538)
 - `putAll` treated existing keys as new when their current values together exceeded the 16 MiB a batch reply can carry: it fired `Created` instead of `Updated`, applied the creation expiry, and with a zero update expiry stored the new value instead of removing the entry. It now reads again the keys a full reply may have left out. (#2538)
+- A `createCache` that `CacheManager.close()` overtook returned an open cache from the closed manager and, with statistics enabled, left its statistics MBean registered, so `createCache` of that name on a new manager with the same URI failed with `InstanceAlreadyExistsException`. It now throws `IllegalStateException`, as on a manager that was closed before the call, and leaves nothing behind. (#2617)
 
 ## [0.7.0] - 2026-12-01
 
