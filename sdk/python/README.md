@@ -339,9 +339,9 @@ after it are never sent, and `touch_many` attaches nothing to the error
 `partial_values`, when there were any). The error does not name the keys that
 were not reached, so send the whole batch again. A touch is idempotent, so a
 failed `touch_many` can simply be sent again. Both raise `ServerTooOldError`
-against a node that has `t` but not `y`; in a cluster, when other primaries
-had already answered, `get_many_and_touch` raises its subclass
-`PartialServerTooOldError` with their hits in `partial_values` (with
+against a node that has `t` but not `y`; when other primaries, or earlier
+chunks of the batch, had already answered, `get_many_and_touch` raises its
+subclass `PartialServerTooOldError` with their hits in `partial_values` (with
 `ttl_seconds=0` those values are consumed, so they are not read again).
 
 ## Batched get and set

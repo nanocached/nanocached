@@ -3488,6 +3488,42 @@ class MultiTouchTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_an_en_on_a_later_chunk_keeps_the_earlier_chunks_hits(self):
+        from nanocached._client import _MAX_BATCH_KEYS
+
+        client = await self.connect()
+        try:
+            values = {f"k{i}": f"v{i}" for i in range(_MAX_BATCH_KEYS + 1)}
+            first_chunk = {k: values[k] for k in list(values)[:_MAX_BATCH_KEYS]}
+            await client.set_many(values)
+            self.node.answer_en_to_multi_touch_after(1)
+            with self.assertRaises(PartialServerTooOldError) as raised:
+                await client.get_many_and_touch(list(values), 0)
+            self.assertEqual(raised.exception.partial_values, first_chunk)
+            self.assertEqual(raised.exception.command, "y")
+            self.assertEqual(await client.get_many(list(first_chunk)), {})
+
+            await client.set_many(values)
+            self.node.answer_en_to_multi_touch_after(1)
+            with self.assertRaises(PartialServerTooOldError) as raised_bytes:
+                await client.get_many_and_touch_bytes(list(values), 30)
+            self.assertEqual(
+                raised_bytes.exception.partial_values,
+                {k: v.encode() for k, v in first_chunk.items()},
+            )
+
+            self.node.answer_en_to_multi_touch_after(1)
+            with self.assertRaises(ServerTooOldError) as raised_plain:
+                await client.touch_many(list(values), 30)
+            self.assertNotIsInstance(raised_plain.exception, PartialServerTooOldError)
+
+            self.node.answer_en_to_multi_touch_after(0)
+            with self.assertRaises(ServerTooOldError) as raised_first:
+                await client.get_many_and_touch(list(values), 0)
+            self.assertNotIsInstance(raised_first.exception, PartialServerTooOldError)
+        finally:
+            await client.close()
+
     async def test_a_per_key_wrong_node_in_single_node_mode_raises_wrong_node_error(self):
         client = await self.connect()
         try:
