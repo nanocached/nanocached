@@ -30617,17 +30617,25 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_forwarded_clear_does_not_ping_pong_between_a_leaver_and_a_node_forwarding_to_it() {
-        // S handed its keys to joiner L (confirmed, forwarding window
-        // open); L is now decommissioning with S as its survivor. A
-        // client's `F` at S went to L, L mirrored it back to S as a
-        // client clear, S forwarded it to L again, … and every write
-        // either of them took meanwhile was wiped on each pass until a
-        // window closed. A forwarded clear (`f`) is not a client's: L
-        // applies it, and passes it on to its entrant only when it
-        // removed something there (it holds nothing), so the client's
-        // next write to S stays.
+    struct LeaverAndSurvivor {
+        survivor_addr: String,
+        leaver_addr: String,
+        survivor_tx: mpsc::Sender<CacheRequest>,
+        leaver_tx: mpsc::Sender<CacheRequest>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Drop for LeaverAndSurvivor {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    async fn leaver_whose_join_the_survivor_still_forwards(
+        join_confirmed: bool,
+    ) -> LeaverAndSurvivor {
         let s_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let l_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let s_addr = s_listener.local_addr().unwrap().to_string();
@@ -30652,7 +30660,7 @@ mod tests {
             acked_entries: Some(0),
             abort_requested: Arc::new(AtomicBool::new(false)),
             marked_keys: Vec::new(),
-            confirmed: true,
+            confirmed: join_confirmed,
             join_marks: JoinMarks::default(),
             pre_completion_ring: None,
             pending_clears: PendingClears::default(),
@@ -30678,8 +30686,23 @@ mod tests {
 
         let s_tasks = serve_test_node(s_listener, s_ctx, s_tx.clone()).await;
         let l_tasks = serve_test_node(l_listener, l_ctx, l_tx.clone()).await;
+        let mut tasks = vec![s_cache, l_cache];
+        tasks.extend(s_tasks);
+        tasks.extend(l_tasks);
+        LeaverAndSurvivor {
+            survivor_addr: s_addr,
+            leaver_addr: l_addr,
+            survivor_tx: s_tx,
+            leaver_tx: l_tx,
+            tasks,
+        }
+    }
 
-        let mut client = TcpStream::connect(&s_addr).await.unwrap();
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_clear_does_not_ping_pong_between_a_leaver_and_a_node_forwarding_to_it() {
+        let nodes = leaver_whose_join_the_survivor_still_forwards(true).await;
+
+        let mut client = TcpStream::connect(&nodes.survivor_addr).await.unwrap();
         client.write_all(b"F\n").await.unwrap();
         let mut ack = [0u8; 2];
         client.read_exact(&mut ack).await.unwrap();
@@ -30705,13 +30728,94 @@ mod tests {
             absent, 0,
             "the write after the clear was wiped by the clear circling"
         );
+    }
 
-        for task in s_tasks.into_iter().chain(l_tasks) {
-            task.abort();
+    async fn send_and_settle(client: &mut TcpStream, frames: impl Iterator<Item = String>) {
+        for frame in frames {
+            client.write_all(frame.as_bytes()).await.unwrap();
+            let mut ack = [0u8; 2];
+            client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"S\n");
         }
-        drop((s_tx, l_tx));
-        s_cache.abort();
-        l_cache.abort();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn assert_both_hold(nodes: &LeaverAndSurvivor, names: &[String], expected: Response) {
+        let mut wrong = Vec::new();
+        for (node, tx) in [
+            ("leaver", &nodes.leaver_tx),
+            ("survivor", &nodes.survivor_tx),
+        ] {
+            for name in names {
+                let key = key(name.as_bytes());
+                let held = send_command(tx, Command::Get { key }).await;
+                if held != expected {
+                    wrong.push((node, name, held));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "expected {expected:?}, got {wrong:?}");
+    }
+
+    fn names_the_leaver_owns(count: usize) -> Vec<String> {
+        let ring = HashRing::new(vec!["s".to_string(), "l".to_string()]);
+        (0..)
+            .map(|i| format!("k{i:03}"))
+            .filter(|name| ring.is_owner(&key(name.as_bytes()), "l", 1))
+            .take(count)
+            .collect()
+    }
+
+    async fn write_after_an_expiry_at_the_leaver(join_confirmed: bool) {
+        let nodes = leaver_whose_join_the_survivor_still_forwards(join_confirmed).await;
+        let names = names_the_leaver_owns(20);
+        let mut client = TcpStream::connect(&nodes.leaver_addr).await.unwrap();
+
+        let old = names.iter().map(|name| format!("S 4 3\n{name}old"));
+        send_and_settle(&mut client, old).await;
+        let expiry = names.iter().map(|name| format!("t 0 4 0\n{name}"));
+        send_and_settle(&mut client, expiry).await;
+        assert_both_hold(&nodes, &names, Response::NotFound).await;
+        let new = names.iter().map(|name| format!("S 4 3\n{name}new"));
+        send_and_settle(&mut client, new).await;
+        assert_both_hold(&nodes, &names, Response::Value(Bytes::from_static(b"new"))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_expiry_reaches_the_entrant_when_the_leaver_no_longer_holds_the_key() {
+        for join_confirmed in [true, false] {
+            let nodes = leaver_whose_join_the_survivor_still_forwards(join_confirmed).await;
+            let names = names_the_leaver_owns(1);
+            let k = key(names[0].as_bytes());
+            let old = Bytes::from_static(b"old");
+            let drained = Command::Set {
+                key: k.clone(),
+                value: old.clone(),
+                ttl: None,
+            };
+            send_command(&nodes.survivor_tx, drained).await;
+
+            let expiry = handoff_message(&k, &old, Some(Duration::ZERO), false, "tk-l");
+            let mut old_owner = TcpStream::connect(&nodes.leaver_addr).await.unwrap();
+            old_owner.write_all(&expiry).await.unwrap();
+            let mut ack = [0u8; 2];
+            old_owner.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"S\n");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            assert_both_hold(&nodes, &names, Response::NotFound).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_expiry_does_not_circle_between_a_leaver_and_a_confirmed_joins_old_owner() {
+        write_after_an_expiry_at_the_leaver(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_expiry_does_not_circle_between_a_leaver_and_an_entrant_yet_to_confirm_its_join()
+     {
+        write_after_an_expiry_at_the_leaver(false).await;
     }
 
     #[tokio::test(flavor = "current_thread")]

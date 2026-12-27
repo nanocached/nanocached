@@ -415,8 +415,9 @@ joiner holds the key from the handoff, and a put-if-absent landing after a
 client expired or deleted it there would bring it back. A decommissioning
 node relays a handoff it receives to its entrant only when it changed
 something, so its own drain echoing back through the entrant cannot
-circle; a TTL given, removed or set to zero counts as a change, a TTL
-merely shorter than the one held (what an echo carries) does not. Joins are serialized — one handoff at a
+circle; a TTL given, removed or set to zero counts as a change, while a TTL
+merely shorter than the one held (what an echo carries) or a repeated expiry
+of a key already gone does not. Joins are serialized — one handoff at a
 time, cluster-wide — so a fleet started at once simply queues; a source
 that has finished one handoff accepts the next join's request while it is
 still forwarding for the previous one, and keeps forwarding to the earlier
