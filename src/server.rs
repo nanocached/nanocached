@@ -7056,10 +7056,6 @@ enum TakenSlot {
     Completed(Box<ActiveMigration>),
 }
 
-/// The one abandon core behind `abandon_migration` (an `X`) and
-/// `abandon_departed_slot` (a `G`, issue #571): the slot that satisfies
-/// `matches` is told to stop and its forwards are revoked; a completed
-/// handoff is taken out, a running transfer is left to unwind.
 fn take_abandoned_slot(
     node_context: &NodeContext,
     matches: impl Fn(&ActiveMigration) -> bool,
@@ -7473,25 +7469,26 @@ async fn reset_to_fresh_joiner(node_context: &NodeContext) {
         .await;
 }
 
+fn revoke_lingering_forwards(node_context: &NodeContext) {
+    if let Some(active) = node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_mut()
+    {
+        for lingering in active.lingering.drain(..) {
+            lingering.forward_revoked.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 async fn drop_membership_and_cache(node_context: &NodeContext) {
     #[cfg(test)]
     node_context.observer.record(Observed::Rejoined);
     // First, so that nothing is served from what is about to go.
     node_context.promoted.store(false, Ordering::SeqCst);
-    // An outgoing join handoff still in flight is told to stop (issue #2515):
-    // run to its end, it would adopt the old membership's ring in
-    // place of the one this node is about to join under. Discovery abandoned
-    // that join when it evicted this node. What the handoff has already sent
-    // went to a joiner whose token that abandon replaces (`MembershipToken`).
-    if let Some(active) = node_context
-        .active_migration
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .as_ref()
-        .filter(|active| active.completed_at.is_none())
-    {
-        active.abort_requested.store(true, Ordering::SeqCst);
-    }
+    revoke_lingering_forwards(node_context);
+    take_abandoned_slot(node_context, |_| true);
     // Issue #2383: and nothing sent. The cache is cleared below, but a
     // re-replication pass reads each value just before sending it, so the
     // one it has read may still go out — the key the cluster has deleted
@@ -41229,6 +41226,42 @@ mod tests {
             shutdown_rx: watch::channel(false).1,
             drain: DrainState::default(),
             discovery_contact: Arc::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn starting_over_forwards_nothing_more_to_an_earlier_joiner() {
+        for completed_at in [None, Some(Instant::now())] {
+            let revoked = Arc::new(AtomicBool::new(false));
+            let mut handoff = test_active_migration(completed_at);
+            handoff.lingering.push(LingeringForward {
+                joining_name: "earlier-joiner".to_string(),
+                joining_addr: "127.0.0.1:10".to_string(),
+                joining_token: "tok-earlier-joiner".to_string(),
+                completed_at: Instant::now(),
+                forwarding_grace: Duration::from_secs(60),
+                forward_connection: Arc::new(AsyncMutex::new(None)),
+                forward_revoked: Arc::clone(&revoked),
+                displaced_nobody: true,
+            });
+            let node_context = test_node_context(
+                "self",
+                "tok-self",
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(Some(handoff))),
+            );
+            assert_eq!(lingering_clear_targets(&node_context).len(), 1);
+
+            reset_to_fresh_joiner(&node_context).await;
+
+            assert!(
+                lingering_clear_targets(&node_context).is_empty(),
+                "completed_at={completed_at:?}"
+            );
+            assert!(
+                revoked.load(Ordering::SeqCst),
+                "completed_at={completed_at:?}"
+            );
         }
     }
 
