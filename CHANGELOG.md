@@ -113,6 +113,13 @@ with its language's adapters.
   (about one stop in four at that moment), which then went on listing it until
   its liveness timeout. It now always deregisters before it exits. (#2635)
 
+- `nanocached-proxy`: SIGTERM or SIGINT now stops a proxy whose standard
+  output is a pipe that nothing reads any more, for example after its log
+  collector exited. Writing the line that announces the drain failed before
+  the drain was signalled, so the proxy went on serving until it was killed
+  and never deregistered from discovery. It now drains, deregisters and exits
+  with status 0 as it does with standard output open. (#2615)
+
 - `nanocached-node`: an expiry (a touch with a TTL of 0) of a key no longer
   goes on deleting values clients write to that key afterwards while a node
   leaves before its own join is confirmed. The leaving node and the node
