@@ -2276,6 +2276,40 @@ class NanocachedCacheTest {
     }
 
     @Test
+    void aCreateCacheOvertakenByManagerCloseClosesTheExpiryPolicyAndListenerItCreatedOnce() throws Exception {
+        CloseCounts counts = new CloseCounts();
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch managerClosed = new CountDownLatch(1);
+        MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    creating.countDown();
+                    try {
+                        managerClosed.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new CloseablePolicy(counts.policy);
+                })
+                .addCacheEntryListenerConfiguration(
+                        listenerConfiguration(() -> new CloseableListener(counts.listener)));
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> created = executor.submit(() -> manager.createCache("overtaken", config));
+            assertTrue(creating.await(5, TimeUnit.SECONDS));
+            manager.close();
+            managerClosed.countDown();
+            ExecutionException refused = assertThrows(ExecutionException.class, () -> created.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, refused.getCause());
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+    }
+
+    @Test
     void aListenerRegisteredAfterCreationIsClosedWithTheCacheAndADeregisteredOneIsNot() {
         AtomicInteger registered = new AtomicInteger();
         AtomicInteger deregistered = new AtomicInteger();
