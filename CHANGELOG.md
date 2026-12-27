@@ -95,6 +95,13 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-node`: a node that had been evicted and rejoined no longer
+  overwrites newer values on another owner with writes it had queued before.
+  After an eviction, the remaining owners mirror client writes to the owner
+  that replaces the evicted one; when the node holding such writes was evicted
+  too before it could send them, it sent them once it was back. It now drops
+  them when it starts over. (#2597)
+
 - `nanocached-discovery`: nodes waiting to join could stay waiting, for hours
   if nothing else joined, when the node first in the queue went away. It took
   a node that registered at the address of a member heard from less than 9 s
