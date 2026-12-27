@@ -1,7 +1,9 @@
 package org.nanocached.jcache;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -13,10 +15,19 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import javax.cache.CacheException;
 import javax.cache.CacheManager;
+import javax.cache.configuration.Factory;
 import javax.cache.configuration.FactoryBuilder;
 import javax.cache.configuration.MutableConfiguration;
+import javax.cache.expiry.EternalExpiryPolicy;
+import javax.cache.expiry.ExpiryPolicy;
 import javax.cache.integration.CacheLoader;
 import javax.cache.integration.CacheLoaderException;
 import javax.cache.spi.CachingProvider;
@@ -225,6 +236,56 @@ class NanocachedCacheManagerTest {
         config.setStatisticsEnabled(true);
         manager.createCache("raced", config);
         assertTrue(statisticsRegistered(manager, "raced"));
+    }
+
+    @Test
+    void aCreateCacheOvertakenByCloseThrowsAndLeavesNoOpenCacheOrStatisticsBehind() throws Exception {
+        CountDownLatch creating = new CountDownLatch(1);
+        CountDownLatch managerClosed = new CountDownLatch(1);
+        Factory<ExpiryPolicy> heldUntilTheManagerIsClosed = () -> {
+            creating.countDown();
+            try {
+                managerClosed.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return new EternalExpiryPolicy();
+        };
+        MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(heldUntilTheManagerIsClosed)
+                .setStatisticsEnabled(true);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        Throwable thrown = null;
+        javax.cache.Cache<String, String> returned = null;
+        try {
+            Future<javax.cache.Cache<String, String>> created =
+                    executor.submit(() -> manager.createCache("overtaken", config));
+            assertTrue(creating.await(5, TimeUnit.SECONDS));
+            manager.close();
+            managerClosed.countDown();
+            returned = created.get(5, TimeUnit.SECONDS);
+        } catch (ExecutionException failed) {
+            thrown = failed.getCause();
+        } finally {
+            executor.shutdownNow();
+        }
+        boolean returnedOpen = returned != null && !returned.isClosed();
+        boolean leftRegistered = statisticsRegistered(manager, "overtaken");
+        if (returned != null) {
+            returned.close();
+        }
+
+        Throwable createCacheThrew = thrown;
+        assertAll(
+                () -> assertInstanceOf(IllegalStateException.class, createCacheThrew),
+                () -> assertFalse(returnedOpen, "createCache returned an open cache"),
+                () -> assertFalse(leftRegistered, "the statistics MBean is still registered"));
+        Properties properties = new Properties();
+        properties.setProperty("nanocached.addresses", node.address());
+        CacheManager reopened = provider.getCacheManager(manager.getURI(), null, properties);
+        reopened.createCache("overtaken", new MutableConfiguration<String, String>().setStatisticsEnabled(true));
+        assertTrue(statisticsRegistered(reopened, "overtaken"));
     }
 
     private static boolean statisticsRegistered(CacheManager manager, String cacheName) throws Exception {
