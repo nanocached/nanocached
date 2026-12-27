@@ -55,6 +55,8 @@ export interface MockNode extends MockServerBase {
   dropGetOnce(skip?: number): void;
   dropMultiGetOnce(skip?: number): void;
   dropMultiSetOnce(skip?: number): void;
+  answerRetryableAfterBatchFrames(successes: number): void;
+  rejectLogins(): void;
   /** Issue #225: applies the next `i` request to the store exactly as
    * normal, then destroys the connection instead of writing the `I`
    * reply — the "primary applied it, the ack was lost" shape a
@@ -491,6 +493,14 @@ export async function startMockNode(
   let multiTouchFailAfter: number | undefined;
   let multiTouchFailure: MultiTouchFailure = "drop";
   let multiTouchBadCount: number | undefined;
+  let batchFramesBeforeRetryable = Infinity;
+  let requiredSecret = options.requiredSecret;
+  const answersRetryable = (): boolean => {
+    if (--batchFramesBeforeRetryable < 0) return true;
+    if (retryableReplies === 0) return false;
+    retryableReplies--;
+    return true;
+  };
   const touchLog: Array<{ namespace: string; key: string; ttl: number | null; get: boolean }> = [];
   let clears = 0;
   let failClearReplies = 0;
@@ -566,9 +576,7 @@ export async function startMockNode(
             buffer = buffer.subarray(bodyStart + secretLength);
 
             const accepted =
-              options.requiredSecret === undefined
-                ? secret.length > 0
-                : secret.equals(Buffer.from(options.requiredSecret, "utf8"));
+              requiredSecret === undefined ? secret.length > 0 : secret.equals(Buffer.from(requiredSecret, "utf8"));
             tagged = accepted && options.supportTags === true && parts[2] === "T";
             const sendAuthReply = () => {
               socket.write(accepted ? (tagged ? "OnT\n" : "On\n") : "En\n");
@@ -817,8 +825,7 @@ export async function startMockNode(
               break;
             }
 
-            if (retryableReplies > 0) {
-              retryableReplies--;
+            if (answersRetryable()) {
               socket.write(`R${tag}\n`);
               break;
             }
@@ -899,8 +906,7 @@ export async function startMockNode(
               return;
             }
 
-            if (retryableReplies > 0) {
-              retryableReplies--;
+            if (answersRetryable()) {
               socket.write(`R${tag}\n`);
               break;
             }
@@ -1503,6 +1509,12 @@ export async function startMockNode(
     },
     dropMultiSetOnce: (skip = 0) => {
       dropMultiSetsAt.add(multiSets + 1 + skip);
+    },
+    answerRetryableAfterBatchFrames: (successes) => {
+      batchFramesBeforeRetryable = successes;
+    },
+    rejectLogins: () => {
+      requiredSecret = "a secret no client has";
     },
     swallowGetOnce: () => {
       swallowedGets++;

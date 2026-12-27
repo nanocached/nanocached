@@ -21,7 +21,13 @@ import {
   type IdentifyResult,
 } from "./identify.js";
 import { HashRing } from "./hashRing.js";
-import { compressValue, decompressValue, DecompressionError, maxMultiGetDecompressedBytes } from "./compression.js";
+import {
+  compressValue,
+  decompressValue,
+  DecompressionError,
+  inflatedBeforeFailing,
+  maxMultiGetDecompressedBytes,
+} from "./compression.js";
 import { NanocachedError } from "./errors.js";
 import {
   checkKey,
@@ -125,12 +131,11 @@ export class PartialServerTooOldError<T = unknown> extends ServerTooOldError {
 
 /** Thrown by getMany/getManyBytes/setMany/setManyBytes (issue #411) when a
  * batch spans more than one `m`/`o` sub-frame (batch chunking, see
- * MAX_BATCH_KEYS/MAX_REQUEST_BYTES/`nextChunkEnd`) and the connection dies
- * partway through — on chunk 2 or later, after at least one earlier chunk
+ * MAX_BATCH_KEYS/MAX_REQUEST_BYTES/`nextChunkEnd`) and fails partway
+ * through — on chunk 2 or later, after at least one earlier chunk
  * already succeeded. Without this, that earlier success was silently
- * discarded: the bare `ConnectionLostError` (or raw Node socket error)
- * that killed the later chunk propagated alone, wrongly implying nothing
- * had been read or written. A subclass of `ConnectionLostError` (mirroring
+ * discarded: the bare error that ended the later chunk propagated
+ * alone, wrongly implying nothing had been read or written. A subclass of `ConnectionLostError` (mirroring
  * `PartialWrongNodeError`'s own relationship to `WrongNodeError`), so
  * existing `catch (ConnectionLostError)` handling keeps working unchanged,
  * and `requestWasSent` is forwarded from whichever chunk actually failed.
@@ -139,14 +144,17 @@ export class PartialServerTooOldError<T = unknown> extends ServerTooOldError {
  * string>` (getMany), mirroring `PartialWrongNodeError`'s get-side usage;
  * for setMany/setManyBytes it's the `string[]` of keys already confirmed
  * stored — unlike the wrong-node case (whose doc comment explains why a
- * plain `WrongNodeError` has nothing worth attaching), a connection loss
+ * plain `WrongNodeError` has nothing worth attaching), a failure
  * mid-batch DOES leave something meaningful to report. If the very first
  * chunk fails, there's no partial data yet, so the plain, unwrapped
- * connection error still propagates instead — only chunk 2+ failing after
+ * error still propagates instead — only chunk 2+ failing after
  * chunk 1 succeeded goes through this class.
  *
- * getManyAndTouch/getManyAndTouchBytes throw it for more than a lost
- * connection: see `getManyAndTouch`. */
+ * It is thrown for more than a lost connection: whatever ends the batch
+ * once an earlier chunk was answered, such as an `AuthenticationError` when
+ * the redial is rejected, a proxy's `RetryableError` or an
+ * `AlreadyClosedError`. That error is the `cause`, except for setMany and
+ * getManyAndTouch in a cluster. */
 export class PartialConnectionLostError<T = unknown> extends ConnectionLostError {
   constructor(
     public readonly partialValues: T,
@@ -187,6 +195,18 @@ function isSwallowable(error: unknown): boolean {
  * error may have been applied. */
 function wasNeverSent(error: unknown): boolean {
   return error instanceof ConnectionLostError && error.requestWasSent === false;
+}
+
+interface DecompressionBudget {
+  decompressed: number;
+  leftOut?: DecompressionError;
+}
+
+function partialLoss<T>(answered: T, failure: unknown): PartialConnectionLostError<T> {
+  return new PartialConnectionLostError(answered, (failure as Error).message, {
+    requestWasSent: failure instanceof ConnectionLostError ? failure.requestWasSent : true,
+    cause: failure,
+  });
 }
 
 function isUnexpected(error: unknown): boolean {
@@ -2507,21 +2527,17 @@ export class NanocachedClient {
     // A `ttlSeconds === 0` call has already expired every hit on all its
     // owners, so a hit that fails to decompress is left out rather than
     // failing the call: the error would lose every other value it consumed.
-    const budget = { decompressed: 0 };
+    const budget: DecompressionBudget = { decompressed: 0 };
     const collect: CollectTouched = (results, leaveOutUndecodable = ttlSeconds === 0) => {
       const out = new Map<string, boolean | Buffer>();
       for (const index of [...results.keys()].sort((a, b) => a - b)) {
         const answer = results.get(index)!;
         if (!get) out.set(keys[index], answer.kind === "touched");
         else if (answer.kind === "hit") {
-          let value: Buffer;
-          try {
-            value = this.decompressForBatch(answer.value, budget);
-          } catch (error) {
-            if (leaveOutUndecodable && error instanceof DecompressionError) continue;
-            throw error;
-          }
-          out.set(keys[index], value);
+          const value = leaveOutUndecodable
+            ? this.decompressOrLeaveOut(answer.value, budget)
+            : this.decompressForBatch(answer.value, budget);
+          if (value !== undefined) out.set(keys[index], value);
         }
       }
       return out;
@@ -2541,10 +2557,7 @@ export class NanocachedClient {
         const rejected = wasRejectedByServer(error);
         if (get && resolved > 0) {
           if (rejected) throw new PartialServerTooOldError(collectAnswered());
-          throw new PartialConnectionLostError(collectAnswered(), (error as Error).message, {
-            requestWasSent: error instanceof ConnectionLostError ? error.requestWasSent : true,
-            cause: error,
-          });
+          throw partialLoss(collectAnswered(), error);
         }
         throw rejected ? new ServerTooOldError("y") : error;
       }
@@ -3099,12 +3112,14 @@ export class NanocachedClient {
    * Larger batches are transparently split into more than one `m`
    * sub-frame per owner (batch chunking, see MAX_BATCH_KEYS and, for
    * the cumulative-bytes bound alongside it, MAX_REQUEST_BYTES /
-   * `nextChunkEnd`) — callers never need to think about this. If the
-   * connection dies partway through a chunked batch, after at least one
-   * earlier sub-frame already succeeded, this throws
+   * `nextChunkEnd`) — callers never need to think about this. If a
+   * chunked batch fails partway, for a lost connection or anything else,
+   * after at least one earlier sub-frame already succeeded, this throws
    * `PartialConnectionLostError` instead (issue #411) — same idea as
-   * `PartialWrongNodeError` above, just for a connection loss instead of
-   * stale routing. */
+   * `PartialWrongNodeError` above — with the failure as its `cause`. A
+   * value that does not decompress is left out of either error; without
+   * one, or once the batch's decompression budget is spent, it throws
+   * `DecompressionError`. */
   async getManyBytes(keys: readonly string[]): Promise<Map<string, Buffer>> {
     return this.getManyBytesInNamespace(EMPTY_NAMESPACE, keys);
   }
@@ -3141,7 +3156,7 @@ export class NanocachedClient {
     // Cumulative decompressed bytes across this whole response — see
     // maxMultiGetDecompressedBytes. Shared (by reference) across both
     // cluster passes so the bound spans the entire batch, not one pass.
-    const budget = { decompressed: 0 };
+    const budget: DecompressionBudget = { decompressed: 0 };
 
     if (this.target.kind !== "cluster") {
       let entries: MultiEntry[];
@@ -3149,30 +3164,36 @@ export class NanocachedClient {
         entries = await this.multiGetChunked(this.singleTargetExchange(), namespace, keyBytes);
       } catch (error) {
         // issue #411: a chunked batch's earlier sub-frames already
-        // resolved before the connection died on a later one — apply them
-        // to `values` and hand them back instead of discarding a
-        // mostly-successful batch.
+        // resolved — apply them to `values` and hand them back instead of
+        // discarding a mostly-successful batch.
         if (error instanceof PartialConnectionLostError) {
           const partial = error.partialValues as MultiEntry[];
           for (let i = 0; i < partial.length; i++) {
             const entry = partial[i];
-            if (entry.kind === "hit") values.set(keys[i], this.decompressForBatch(entry.value, budget));
+            const value = entry.kind === "hit" ? this.decompressReadableAgain(entry.value, budget) : undefined;
+            if (value !== undefined) values.set(keys[i], value);
           }
-          throw new PartialConnectionLostError(values, error.message, { requestWasSent: error.requestWasSent });
+          throw new PartialConnectionLostError(values, error.message, {
+            requestWasSent: error.requestWasSent,
+            cause: error.cause,
+          });
         }
         throw error;
       }
-      let wrongNode = false;
+      const refused = entries.some((entry) => entry.kind === "wrongNode");
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         // Same decompression `getBytesInNamespace` applies to a single
         // get (issue #294) — without it, a compress-enabled client's
         // batch reads would hand back marker-prefixed DEFLATE bytes
         // instead of the original value.
-        if (entry.kind === "hit") values.set(keys[i], this.decompressForBatch(entry.value, budget));
-        else if (entry.kind === "wrongNode") wrongNode = true;
+        if (entry.kind === "hit") {
+          const value = this.decompressReadableAgain(entry.value, budget);
+          if (value !== undefined) values.set(keys[i], value);
+          else if (!refused && budget.leftOut) throw budget.leftOut;
+        }
       }
-      if (wrongNode) throw new PartialWrongNodeError(values);
+      if (refused) throw new PartialWrongNodeError(values);
       return values;
     }
 
@@ -3205,10 +3226,14 @@ export class NanocachedClient {
         `nanocached: getMany/getManyBytes could not reach any owner of ${unreachable.length} of ${keys.length} keys: ` +
         (lastError instanceof Error ? lastError.message : String(lastError));
       const requestWasSent = lastError instanceof ConnectionLostError ? lastError.requestWasSent : true;
-      if (values.size > 0) throw new PartialConnectionLostError(values, message, { requestWasSent });
-      if (lastError instanceof PartialConnectionLostError) throw new ConnectionLostError(message, { requestWasSent });
-      throw lastError ?? new ConnectionLostError(message);
+      const cause = lastError instanceof PartialConnectionLostError ? lastError.cause : lastError;
+      if (values.size > 0 || budget.leftOut) throw new PartialConnectionLostError(values, message, { requestWasSent, cause });
+      if (lastError instanceof PartialConnectionLostError && isConnectionError(cause)) {
+        throw new ConnectionLostError(message, { requestWasSent });
+      }
+      throw cause ?? new ConnectionLostError(message);
     }
+    if (budget.leftOut) throw budget.leftOut;
     return values;
   }
 
@@ -3226,7 +3251,7 @@ export class NanocachedClient {
    * #410a) so the entry that actually crosses the cap is caught — and
    * excluded — rather than slipping through, which matters most when it
    * is the last hit in the response. */
-  private decompressForBatch(raw: Buffer, budget: { decompressed: number }): Buffer {
+  private decompressForBatch(raw: Buffer, budget: DecompressionBudget): Buffer {
     const value = this.compress ? decompressValue(raw) : raw;
     if (this.compress) {
       budget.decompressed += value.length;
@@ -3237,6 +3262,24 @@ export class NanocachedClient {
         );
       }
     }
+    return value;
+  }
+
+  private decompressOrLeaveOut(raw: Buffer, budget: DecompressionBudget): Buffer | undefined {
+    if (budget.decompressed > maxMultiGetDecompressedBytes) return undefined;
+    try {
+      return this.decompressForBatch(raw, budget);
+    } catch (error) {
+      if (!(error instanceof DecompressionError)) throw error;
+      budget.leftOut ??= error;
+      if (budget.decompressed <= maxMultiGetDecompressedBytes) budget.decompressed += inflatedBeforeFailing(raw);
+      return undefined;
+    }
+  }
+
+  private decompressReadableAgain(raw: Buffer, budget: DecompressionBudget): Buffer | undefined {
+    const value = this.decompressOrLeaveOut(raw, budget);
+    if (budget.leftOut && budget.decompressed > maxMultiGetDecompressedBytes) throw budget.leftOut;
     return value;
   }
 
@@ -3274,7 +3317,7 @@ export class NanocachedClient {
     keyBytes: readonly Buffer[],
     values: Map<string, Buffer>,
     retryIndices: readonly number[] | undefined,
-    budget: { decompressed: number },
+    budget: DecompressionBudget,
   ): Promise<{ wrongNode: number[]; unreachable: number[]; lastError: unknown }> {
     let pending = retryIndices ? [...retryIndices] : keyBytes.map((_, index) => index);
     const failed = new Map<number, string[]>();
@@ -3292,11 +3335,10 @@ export class NanocachedClient {
         return { owner, groupIndices, entries, error: undefined, resolved: groupIndices.length };
       } catch (error) {
         // issue #411: this owner's group already got chunked into more
-        // than one `m` sub-frame, and an earlier one succeeded before the
-        // connection died on a later one — keep what it already fetched
-        // instead of re-reading keys that are already resolved; only the
-        // indices the failing chunk never reached move on to their next
-        // owner.
+        // than one `m` sub-frame, and an earlier one succeeded — keep what
+        // it already fetched instead of re-reading keys that are already
+        // resolved; only the indices the failing chunk never reached move
+        // on to their next owner.
         if (error instanceof PartialConnectionLostError) {
           const partial = error.partialValues as MultiEntry[];
           return { owner, groupIndices, entries: partial, error, resolved: partial.length };
@@ -3336,7 +3378,10 @@ export class NanocachedClient {
           // Same decompression getBytesInNamespace applies to a single get
           // (issue #294) — a cluster-mode batch read must not hand back
           // marker-prefixed DEFLATE bytes when compress is enabled.
-          else if (entry.kind === "hit") values.set(keys[index], this.decompressForBatch(entry.value, budget));
+          else if (entry.kind === "hit") {
+            const value = this.decompressReadableAgain(entry.value, budget);
+            if (value !== undefined) values.set(keys[index], value);
+          }
         }
         if (error !== undefined) {
           lastError = error;
@@ -3367,17 +3412,7 @@ export class NanocachedClient {
         const chunkEntries = await exchange((connection) => connection.multiGet(chunk, namespace));
         for (let i = start; i < end; i++) entries[i] = chunkEntries[i - start];
       } catch (error) {
-        // issue #411: chunk `start`/`end` covers keyBytes[start..end); a
-        // connection-shaped failure here after at least one earlier chunk
-        // already landed (start > 0) must not silently drop entries
-        // [0..start) — only a chunk-1 failure has nothing worth
-        // preserving, so it falls through to the plain rethrow below.
-        if (start > 0 && isConnectionError(error)) {
-          throw new PartialConnectionLostError<MultiEntry[]>(entries.slice(0, start), (error as Error).message, {
-            requestWasSent: error instanceof ConnectionLostError ? error.requestWasSent : true,
-          });
-        }
-        throw error;
+        throw start > 0 && isSwallowable(error) ? partialLoss(entries.slice(0, start), error) : error;
       }
       start = end;
     }
@@ -3434,11 +3469,11 @@ export class NanocachedClient {
    * Larger batches are transparently split into more than one `o`
    * sub-frame per node (batch chunking, see MAX_BATCH_KEYS and, for
    * the cumulative-bytes bound alongside it, MAX_REQUEST_BYTES /
-   * `nextChunkEnd`). If the connection dies partway through a chunked
-   * sub-frame sequence, after at least one earlier one already stored its
-   * keys, this throws `PartialConnectionLostError` (issue #411) whose
-   * `.partialValues` lists the keys already confirmed stored, rather than
-   * an information-losing bare `ConnectionLostError`. */
+   * `nextChunkEnd`). If a chunked sub-frame sequence fails partway, for a
+   * lost connection or anything else, after at least one earlier one
+   * already stored its keys, this throws `PartialConnectionLostError`
+   * (issue #411) whose `.partialValues` lists the keys already confirmed
+   * stored, rather than an information-losing bare error. */
   async setManyBytes(values: Record<string, Uint8Array>, ttlSeconds = 0): Promise<void> {
     return this.setManyInNamespace(EMPTY_NAMESPACE, values, ttlSeconds);
   }
@@ -3475,9 +3510,9 @@ export class NanocachedClient {
       try {
         entries = await this.multiSetChunked(this.singleTargetExchange(), namespace, keyBytes, valueBytes, ttlSeconds);
       } catch (error) {
-        // issue #411: an earlier sub-frame already stored its keys before
-        // the connection died on a later one — report which keys are
-        // confirmed stored instead of an information-losing bare throw.
+        // issue #411: an earlier sub-frame already stored its keys — report
+        // which keys are confirmed stored instead of an information-losing
+        // bare throw.
         if (error instanceof PartialConnectionLostError) {
           const partial = error.partialValues as MultiAckEntry[];
           const stored: string[] = [];
@@ -3634,17 +3669,7 @@ export class NanocachedClient {
         for (let i = start; i < end; i++) entries[i] = chunkEntries[i - start];
       } catch (error) {
         if (connected && mayHaveBeenApplied(error)) for (let i = start; i < end; i++) onLost?.(i, error);
-        // multiGetChunked's write-side twin of the issue #411 fix — see
-        // its own comment for why start > 0 is the deciding factor.
-        // The failure rides as the cause, so a node's `En` on a later chunk
-        // still reads as one (wasRejectedByServer, leftTheList).
-        if (start > 0 && (isConnectionError(error) || error instanceof NotAdmittedError)) {
-          throw new PartialConnectionLostError<MultiAckEntry[]>(entries.slice(0, start), (error as Error).message, {
-            requestWasSent: error instanceof ConnectionLostError ? error.requestWasSent : true,
-            cause: error,
-          });
-        }
-        throw error;
+        throw start > 0 && isSwallowable(error) ? partialLoss(entries.slice(0, start), error) : error;
       }
       start = end;
     }
@@ -3751,9 +3776,8 @@ export class NanocachedClient {
           });
         } catch (error) {
           // issue #411: this leg already got chunked into more than one
-          // `o` sub-frame, and an earlier one succeeded before the
-          // connection died on a later one — without this, the whole leg
-          // (including chunks that already succeeded) got marked failed
+          // `o` sub-frame, and an earlier one succeeded — without this, the
+          // whole leg (including chunks that already succeeded) got marked failed
           // for both retry-index bookkeeping and
           // stats().replicaWriteFailures, overcounting failures for keys
           // that had already been stored. Indices covered by the partial
@@ -3762,7 +3786,8 @@ export class NanocachedClient {
           // the whole-leg-failure bookkeeping.
           if (error instanceof PartialConnectionLostError) {
             const partial = error.partialValues as MultiAckEntry[];
-            const departed = await this.leftTheList(name, error);
+            const failure = error.cause;
+            const departed = await this.leftTheList(name, failure);
             for (let i = 0; i < group.indices.length; i++) {
               if (i < partial.length) {
                 if (partial[i].kind === "stored") acknowledge(group.indices[i], group.isPrimary[i]);
@@ -3775,7 +3800,7 @@ export class NanocachedClient {
                 }
                 if (partial[i].kind === "wrongNode") refusedByPrimary(group.indices[i]);
               } else if (group.isPrimary[i]) {
-                unansweredByPrimary(group.indices[i], error);
+                unansweredByPrimary(group.indices[i], failure);
               } else {
                 this.replicaWriteFailures++;
                 // Issue #2332: a key the chunk never answered, on a member

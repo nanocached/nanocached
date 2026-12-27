@@ -64,6 +64,23 @@ export function compressValue(value: Buffer, threshold: number): Buffer {
   return Buffer.concat([Buffer.from([MARKER_RAW]), value]);
 }
 
+const MAX_DEFLATE_RATIO = 1032;
+
+const EARLY_REJECTION_LENGTH = 16 * 1024 - 1;
+
+export function inflatedBeforeFailing(value: Buffer): number {
+  if (value[0] !== MARKER_DEFLATE) return 0;
+  const body = value.subarray(1);
+  const atMost = Math.min(MAX_DECOMPRESSED_LENGTH, body.length * MAX_DEFLATE_RATIO);
+  if (atMost <= EARLY_REJECTION_LENGTH) return atMost;
+  try {
+    inflateRawSync(body, { maxOutputLength: EARLY_REJECTION_LENGTH });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ERR_BUFFER_TOO_LARGE") return EARLY_REJECTION_LENGTH;
+  }
+  return atMost;
+}
+
 /** The `get`/`getBytes` counterpart to `compressValue`. Only ever called
  * when `compress` is enabled on this client — see value compression. */
 export function decompressValue(value: Buffer): Buffer {

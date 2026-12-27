@@ -701,10 +701,15 @@ to return on success, so they just throw a plain `WrongNodeError` on
 the wrong-node condition — every other key in the batch was still
 stored; a key whose primary could not be reached at all (no `W` was
 ever received) throws `PartialConnectionLostError` instead,
-`.partialValues` the keys whose primary did store them. In
-single-node/proxy mode a `W` propagates immediately, exactly
-like `get`/`set`'s own single-mode behavior — there is no ring to
-refresh against.
+`.partialValues` the keys whose primary did store them. A batch split
+into several frames throws `PartialConnectionLostError` whatever ended it
+once an earlier frame was answered: a lost connection, an
+`AuthenticationError` when the reconnect was rejected, an
+`AlreadyClosedError` when the client was closed meanwhile, or a
+`RetryableError` from a proxy. `error.cause` says which, except for a
+cluster's `setMany`. In single-node/proxy mode a `W` propagates
+immediately, exactly like `get`/`set`'s own single-mode behavior — there
+is no ring to refresh against.
 
 Within one `setMany`/`setManyBytes` batch, the same node can be one
 key's primary and another key's replica at once; it receives exactly
