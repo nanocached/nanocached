@@ -473,6 +473,7 @@ class MidCallRefreshTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(value if read == "get_bytes" else value[0], b"v")
                 await cluster.drained()
                 self.assertEqual((old.set_count, added.set_count), (0, 0))
+                self.assertEqual((old.cas_set_count, added.cas_set_count), (0, 0))
 
 
 if __name__ == "__main__":

@@ -577,6 +577,13 @@ budget) and drained by `close()`. Past the cap the repair for that miss
 is simply skipped: it only fires on an already-rare clean miss, and
 losing one costs nothing beyond staying in the window for one more read.
 
+The repair never replaces a value: it is a put-if-absent, so a `set` that
+reaches the primary before it is kept. If that newer value expires or is
+evicted before the repair arrives, the older one is still written, for the
+60-second repair TTL. Only the key's primary accepts a put-if-absent: a node
+that no longer is the primary refuses the repair, and the client then
+refreshes its node list so that a later miss repairs the new primary.
+
 A delete reaches the key's primary first and its other owners about one
 round trip later, so a read that runs alongside a delete can find the
 primary already missing while a replica still holds the key. That read

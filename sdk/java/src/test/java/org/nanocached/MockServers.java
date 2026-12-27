@@ -195,6 +195,7 @@ final class MockServers {
         private volatile long setDelayMillis = 0;
         private volatile long getDelayMillis = 0;
         private volatile boolean failSets = false;
+        final AtomicInteger casSetRefusals = new AtomicInteger();
 
         /**
          * issue #225: one-off flags that make the next `i`/`k` frame apply normally (mutating the
@@ -1126,6 +1127,14 @@ final class MockServers {
                                 out.flush();
                                 break;
                             }
+                            if (failSets) {
+                                return;
+                            }
+                            if (casSetRefusals.getAndUpdate(left -> Math.max(0, left - 1)) > 0) {
+                                out.write(("W" + tagSuffix + "\n").getBytes(StandardCharsets.US_ASCII));
+                                out.flush();
+                                break;
+                            }
                             byte[] existing = namespacedGet(ns, key);
                             boolean matches = switch (cond) {
                                 case "A" -> existing == null;
@@ -1607,7 +1616,7 @@ final class MockServers {
         }
 
         /** As {@link #namespacedGet}, for a key's TTL (issue #129) — {@code null} means no TTL. */
-        private Long namespacedTtl(String ns, String key) {
+        Long namespacedTtl(String ns, String key) {
             if (ns.isEmpty()) return ttls.get(key);
             Map<String, Long> nsTtls = namespacedTtls.get(ns);
             return nsTtls == null ? null : nsTtls.get(key);

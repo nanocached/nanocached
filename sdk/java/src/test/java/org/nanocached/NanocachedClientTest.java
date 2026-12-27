@@ -5931,7 +5931,7 @@ class NanocachedClientTest {
                 // repair must not use TTL 0 (no expiry), which would
                 // permanently resurrect already-expired data — see
                 // READ_REPAIR_TTL_SECONDS.
-                assertEquals(60, cluster.nodes().get(owners.get(0)).lastSetTtl);
+                assertEquals(60L, cluster.nodes().get(owners.get(0)).namespacedTtl("", stored));
                 // Regression (issue: audit finding): tryReadRepair used to
                 // re-probe the primary too, before returning, wasting a
                 // GET on the owner known to have missed. The primary is now
@@ -6029,11 +6029,8 @@ class NanocachedClientTest {
                     release.countDown();
                 }
 
-                // The recheck has run once the primary saw its second G (a
-                // repair without one writes with the 60 s TTL); give a repair
-                // that would follow the recheck time to land.
                 waitFor(
-                        () -> primary.getCount.get() >= 2 || primary.lastSetTtl == 60,
+                        () -> primary.getCount.get() >= 2 || primary.casSetCount.get() >= 1,
                         "the repair's recheck of the primary, or the repair");
                 Thread.sleep(300);
                 byte[] atPrimary = primary.store.get(stored);
@@ -6063,6 +6060,34 @@ class NanocachedClientTest {
         assertNotRepairedAfter(
                 (primary, replica, stored) -> primary.store.put(stored, "fresh".getBytes(StandardCharsets.UTF_8)),
                 "fresh");
+    }
+
+    @Test
+    void aSetAcknowledgedDuringTheReplicaRecheckIsNotOverwrittenByTheRepair() throws Exception {
+        NanocachedClient.maxInFlightBackgroundReplicaWrites = 1;
+        try (Cluster cluster = startCluster(2)) {
+            List<String> owners = new HashRing(NAMES).owners("k".getBytes(StandardCharsets.UTF_8), 2);
+            MockNode primary = cluster.nodes().get(owners.get(0));
+            MockNode replica = cluster.nodes().get(owners.get(1));
+            String stored = MockNode.keyOf("k".getBytes(StandardCharsets.UTF_8));
+            replica.store.put(stored, "old".getBytes(StandardCharsets.UTF_8));
+
+            try (NanocachedClient client =
+                    connectWithReadRepair(cluster.discovery().port())) {
+                java.util.concurrent.CountDownLatch release = blockBackgroundLegs(client);
+                try {
+                    assertEquals(Optional.of("old"), client.get("k"));
+                    replica.delayGets(300);
+                } finally {
+                    release.countDown();
+                }
+                waitFor(() -> replica.getCount.get() == 2, "the recheck to read the replica");
+                client.set("k", "new");
+                client.close();
+                assertEquals("new", new String(primary.store.get(stored), StandardCharsets.UTF_8));
+                assertEquals(0, client.stats().readRepairFailures(), "finding the key present is not a failure");
+            }
+        }
     }
 
     @Test
@@ -7074,6 +7099,33 @@ class NanocachedClientTest {
     }
 
     @Test
+    void aRepairRefusedByAFormerPrimaryRefreshesTheNodeList() throws Exception {
+        try (Cluster cluster = startCluster(2)) {
+            List<String> owners = new HashRing(NAMES).owners("k".getBytes(StandardCharsets.UTF_8), 2);
+            cluster.nodes()
+                    .get(owners.get(1))
+                    .store
+                    .put(
+                            MockNode.keyOf("k".getBytes(StandardCharsets.UTF_8)),
+                            "from-replica".getBytes(StandardCharsets.UTF_8));
+            cluster.nodes().get(owners.get(0)).casSetRefusals.set(1);
+
+            try (NanocachedClient client =
+                    connectWithReadRepair(cluster.discovery().port())) {
+                long pastTheForcedRefreshIntervalMillis = 250;
+                Thread.sleep(pastTheForcedRefreshIntervalMillis);
+                int fetches = cluster.discovery().connectionCount.get();
+
+                assertEquals(Optional.of("from-replica"), client.get("k"));
+                waitFor(
+                        () -> cluster.discovery().connectionCount.get() == fetches + 1,
+                        "the refused repair to refresh the node list");
+                assertEquals(1, client.stats().readRepairFailures());
+            }
+        }
+    }
+
+    @Test
     void aFailedRepairWriteIncrementsReadRepairFailuresStat() throws Exception {
         try (Cluster cluster = startCluster(2)) {
             List<String> owners = new HashRing(NAMES).owners("k".getBytes(StandardCharsets.UTF_8), 2);
@@ -7084,13 +7136,6 @@ class NanocachedClientTest {
                     .put(
                             MockNode.keyOf("k".getBytes(StandardCharsets.UTF_8)),
                             "from-replica".getBytes(StandardCharsets.UTF_8));
-            // The primary stays up and misses the initial G (its store is
-            // empty), so read-repair triggers and aims its write back at
-            // the primary — but every S there is dropped (connection reset)
-            // rather than acked, so the repair deterministically fails and
-            // is counted. Deterministic in place of the previous
-            // delaySets()+close() race, which was timing-flaky on loaded
-            // CI runners.
             primary.failSets();
 
             try (NanocachedClient client =

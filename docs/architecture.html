@@ -1090,10 +1090,11 @@ here.</p>
   trip of the primary read (at least 5&nbsp;ms, at most 50&nbsp;ms) and
   is written only if the primary still misses and the replica still
   returns the same bytes, which a delete that has reached the replica
-  fails. Only a delete whose replica leg arrives after that wait gets past
-  it. In 500 delete-and-read races on a 2-node, 2-replica cluster on one
-  host, 421 left the key on the primary without the check and none with
-  it. Closing the gap would need a version on every write, a wire change;
+  fails. Two cases get past it: a delete whose replica leg arrives after
+  that wait, and a set that the primary stores after that check and loses
+  again, by expiry or eviction, before the repair arrives. In 500
+  delete-and-read races on a 2-node, 2-replica cluster on one host, 421
+  left the key on the primary without the check and none with it. Closing the gap would need a version on every write, a wire change;
   the read itself returning the value being deleted is the same race as a
   read just before the delete.</li>
   <li>Discovery can be restarted with its clock set back to before the

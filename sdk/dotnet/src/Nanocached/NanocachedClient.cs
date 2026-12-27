@@ -1412,12 +1412,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     }
                     try
                     {
-                        await ApplyReconnectingAsync<object?>(primary, async connection =>
-                        {
-                            await connection.SetAsync(repairNamespace, repairKey, repairValue, ReadRepairTtlSeconds)
-                                .ConfigureAwait(false);
-                            return null;
-                        }).ConfigureAwait(false);
+                        await ResendOnceIfNotSentAsync(
+                            primary,
+                            connection => connection.CasAsync(
+                                repairNamespace, repairKey, repairValue, CondAbsent, ReadRepairTtlSeconds))
+                            .ConfigureAwait(false);
                     }
                     catch (Exception error) when (error is NanocachedException or IOException
                         or System.Net.Sockets.SocketException or ObjectDisposedException)
@@ -1431,6 +1430,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                         // OperationCanceledException is deliberately not
                         // caught here either — it propagates too.
                         Interlocked.Increment(ref _readRepairFailures);
+                        if (error is WrongNodeException) await MaybeRefreshAsync(force: true).ConfigureAwait(false);
                     }
                 });
                 // Bounded and tracked (fire-and-forget replica writes's mechanism,
@@ -5031,35 +5031,23 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     {
         try
         {
+            return await ResendOnceIfNotSentAsync(slot, op).ConfigureAwait(false);
+        }
+        catch (ConnectionLostException error) when (!error.RequestNotSent)
+        {
+            throw new UnsafeToReplayException(error);
+        }
+    }
+
+    private async Task<T> ResendOnceIfNotSentAsync<T>(string? slot, Func<Connection, Task<T>> op)
+    {
+        try
+        {
             return await op(await SlotConnectionAsync(slot).ConfigureAwait(false)).ConfigureAwait(false);
         }
         catch (ConnectionLostException error) when (error.RequestNotSent)
         {
-            try
-            {
-                return await op(await SlotConnectionAsync(slot).ConfigureAwait(false)).ConfigureAwait(false);
-            }
-            // Issue #936: a retry that provably sent nothing (the redial
-            // itself failed to dial, or the write failed) is thrown plain,
-            // like the first attempt's not-sent failure: nothing reached
-            // any node, so WithClusterRetryAsync may refresh and reroute
-            // it around a dead primary.
-            catch (ConnectionLostException retryError) when (retryError.RequestNotSent)
-            {
-                throw;
-            }
-            catch (ConnectionLostException retryError)
-            {
-                // The redial's own attempt failed too — whatever the
-                // reason, this method never retries more than once (same
-                // bound as ApplyReconnectingAsync), and this failure must
-                // not be replayed further up either.
-                throw new UnsafeToReplayException(retryError);
-            }
-        }
-        catch (ConnectionLostException error)
-        {
-            throw new UnsafeToReplayException(error);
+            return await op(await SlotConnectionAsync(slot).ConfigureAwait(false)).ConfigureAwait(false);
         }
     }
 

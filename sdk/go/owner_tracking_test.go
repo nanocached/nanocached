@@ -457,7 +457,7 @@ func TestReadRepairProbesANewPrimaryThatJoinedWhileTheOldOneAnsweredAMiss(t *tes
 		t.Fatalf("Get = %q, %v, want the value the new primary holds", value, ok)
 	}
 	time.Sleep(200 * time.Millisecond)
-	if old.hasKey(key) || added.sCount.Load() != 0 {
+	if old.hasKey(key) || added.sCount.Load()+added.kCount.Load() != 0 {
 		t.Fatalf("a repair was written although the primary holds the value")
 	}
 }

@@ -657,5 +657,6 @@ public sealed class OwnerTrackingTests : IDisposable
         await WaitForBackgroundWritesAsync(client);
         Assert.Null(ValueOn(old, key));
         Assert.Equal(0, added.SetRequestCount);
+        Assert.Equal(0, added.CasRequestCount);
     }
 }

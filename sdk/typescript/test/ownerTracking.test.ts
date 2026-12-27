@@ -516,5 +516,6 @@ describe("owners are tracked by name across a refresh (issue #2516)", () => {
     await waitFor(() => internals(client).backgroundReplicaWrites.size === 0, "the background writes to end");
     assert.equal(nodes[0].store.has(key), false);
     assert.equal(added.setCount(), 0);
+    assert.equal(added.casCount(), 0);
   });
 });

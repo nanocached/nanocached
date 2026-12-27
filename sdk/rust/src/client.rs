@@ -2914,20 +2914,28 @@ impl NanocachedClient {
                                 let value = Arc::clone(&owned_value);
                                 async move {
                                     connection
-                                        .set(&namespace, &key, &value, READ_REPAIR_TTL, None)
+                                        .cas_set(
+                                            &namespace,
+                                            &key,
+                                            &value,
+                                            CasCondition::Absent,
+                                            READ_REPAIR_TTL,
+                                        )
                                         .await
                                 }
                             };
-                            if client
-                                .apply_reconnecting(Some(&primary), &op)
+                            if let Err(error) = client
+                                .apply_reconnecting_no_replay(Some(&primary), &op)
                                 .await
-                                .is_err()
                             {
                                 client
                                     .inner
                                     .stats
                                     .read_repair_failures
                                     .fetch_add(1, Ordering::Relaxed);
+                                if matches!(error, Error::WrongNode) {
+                                    client.force_refresh().await;
+                                }
                             }
                         });
                     }
@@ -7215,14 +7223,8 @@ impl NanocachedClient {
     /// server yet, exactly as safe to replay as get/set/delete's own case.
     /// `ConnectionLostAfterSend` — the frame WAS written and the reply is
     /// simply unknown — is never replayed: the server may already have
-    /// applied it, so this returns immediately instead. Deliberately
-    /// *not* downgraded to a plain `ConnectionLost` here (unlike
-    /// [`Self::apply_reconnecting`]): `with_cluster_retry`, this method's
-    /// only caller's caller, needs the undowngraded variant to likewise
-    /// skip its own whole-operation retry for the same reason — it
-    /// downgrades back to a plain `ConnectionLost` itself once that
-    /// decision is made, so the caller-visible error type is identical
-    /// either way. This makes these four methods at-least-once (not
+    /// applied it, so this returns immediately instead.
+    /// This makes these four methods at-least-once (not
     /// exactly-once) under connection loss, never worse — see their own
     /// doc comments.
     async fn apply_reconnecting_no_replay<T, F, Fut>(&self, slot: Option<&str>, op: &F) -> Result<T>

@@ -50,8 +50,6 @@ struct NodeState {
     open_connections: AtomicUsize,
     gets: AtomicUsize,
     wrong_node_replies: AtomicUsize,
-    /// Like `wrong_node_replies`, but only consumed by `S` — isolates a
-    /// repair write's failure from an unrelated `G`.
     set_wrong_node_replies: AtomicUsize,
     malformed_value_replies: AtomicUsize,
     stored_to_get_replies: AtomicUsize,
@@ -214,9 +212,6 @@ struct NodeState {
     /// verbatim (e.g. `t 0 3 30 G`), in receipt order — lets a test assert
     /// the exact frame (ttl field, `G`, tag) and which node got which form.
     touch_frames: Mutex<Vec<String>>,
-    /// Issue #825: the TTL (seconds) each touched or stored entry carries,
-    /// keyed by `store_key`; absent means no TTL. Only `s`/`S`/`t` write
-    /// it, and nothing here expires an entry on its own.
     ttls: Mutex<HashMap<Vec<u8>, u64>>,
     /// As `hang_after_incr`, for `t`: applied, then the connection closes
     /// without a reply. A touch is idempotent, so the client resends it.
@@ -985,7 +980,7 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     continue;
                 }
                 let composite = store_key(&namespace, &key);
-                let reply = if take_wrong_node(&state) {
+                let reply = if take_one(&state.set_wrong_node_replies) || take_wrong_node(&state) {
                     format!("W{tag_suffix}\n")
                 } else {
                     let mut store = state.store.lock().unwrap();
@@ -993,6 +988,12 @@ async fn serve_node(socket: TcpStream, state: Arc<NodeState>) {
                     if holds {
                         store.insert(composite.clone(), value);
                         drop(store);
+                        if parts.len() - usize::from(tagged) > 5 {
+                            let ttl: u64 = parts[5].parse().unwrap();
+                            state.ttls.lock().unwrap().insert(composite.clone(), ttl);
+                        } else {
+                            state.ttls.lock().unwrap().remove(&composite);
+                        }
                         state
                             .store_namespaces
                             .lock()
@@ -8353,8 +8354,8 @@ async fn finds_a_value_on_a_replica_and_repairs_the_primary() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(
-        primary.state.last_set_header.lock().unwrap().as_deref(),
-        Some("S 1 12 60"),
+        touch_ttl(primary, b"", "k"),
+        Some(60),
         "repair TTL should be READ_REPAIR_TTL (60s), not immortal (ttl_seconds 0)"
     );
     // Issue #2004: before writing, the repair re-probed the primary (still a
@@ -8375,14 +8376,9 @@ async fn finds_a_value_on_a_replica_and_repairs_the_primary() {
     }
 }
 
-/// Issue #2004: a read-repair read that hits a replica, then the replica's
-/// copy changes (`change` runs right after the read returned, before the
-/// background repair task gets to run), must not write the repair. Waits
-/// until the repair task has re-probed both owners, then a little longer,
-/// and returns the primary's mock state.
 async fn read_repair_after_change(
     change: impl FnOnce(&MockNode, &MockNode),
-) -> (Option<Vec<u8>>, Option<String>) {
+) -> (Option<Vec<u8>>, usize) {
     let (nodes, discovery) = start_cluster(2).await;
     let owners = owners_of("k");
     let primary = node_by_name(&nodes, &owners[0]);
@@ -8424,14 +8420,15 @@ async fn read_repair_after_change(
         .unwrap()
         .get(b"k".as_slice())
         .cloned();
-    let last_set = primary.state.last_set_header.lock().unwrap().clone();
+    let writes =
+        primary.state.sets.load(Ordering::SeqCst) + primary.state.cas_sets.load(Ordering::SeqCst);
 
     client.close().await;
     discovery.stop();
     for (_, node) in nodes {
         node.stop();
     }
-    (stored, last_set)
+    (stored, writes)
 }
 
 #[tokio::test]
@@ -8440,17 +8437,17 @@ async fn a_replica_copy_deleted_before_the_recheck_is_not_repaired_onto_the_prim
     // the primary misses while the replica still has the value. A
     // read-repair read in that window used to write the deleted value back
     // to the primary for 60 s.
-    let (stored, last_set) = read_repair_after_change(|_, replica| {
+    let (stored, writes) = read_repair_after_change(|_, replica| {
         replica.state.store.lock().unwrap().remove(b"k".as_slice());
     })
     .await;
     assert_eq!(stored, None, "the deleted value was written back");
-    assert_eq!(last_set, None, "no repair write may reach the primary");
+    assert_eq!(writes, 0, "no repair write may reach the primary");
 }
 
 #[tokio::test]
 async fn a_replica_copy_that_changed_before_the_recheck_is_not_repaired_onto_the_primary() {
-    let (stored, last_set) = read_repair_after_change(|_, replica| {
+    let (stored, writes) = read_repair_after_change(|_, replica| {
         replica
             .state
             .store
@@ -8460,12 +8457,12 @@ async fn a_replica_copy_that_changed_before_the_recheck_is_not_repaired_onto_the
     })
     .await;
     assert_eq!(stored, None);
-    assert_eq!(last_set, None);
+    assert_eq!(writes, 0);
 }
 
 #[tokio::test]
 async fn a_primary_that_has_the_key_at_the_recheck_is_not_overwritten() {
-    let (stored, last_set) = read_repair_after_change(|primary, _| {
+    let (stored, writes) = read_repair_after_change(|primary, _| {
         primary
             .state
             .store
@@ -8475,7 +8472,44 @@ async fn a_primary_that_has_the_key_at_the_recheck_is_not_overwritten() {
     })
     .await;
     assert_eq!(stored, Some(b"fresh".to_vec()));
-    assert_eq!(last_set, None);
+    assert_eq!(writes, 0);
+}
+
+#[tokio::test]
+async fn a_set_acknowledged_during_the_replica_recheck_is_not_overwritten_by_the_repair() {
+    let (nodes, discovery) = start_cluster(2).await;
+    let owners = owners_of("k");
+    let primary = node_by_name(&nodes, &owners[0]);
+    let replica = node_by_name(&nodes, &owners[1]);
+    put(replica, "k", "old");
+    let client = NanocachedClient::connect(options(discovery.port).read_repair(true))
+        .await
+        .unwrap();
+
+    assert_eq!(client.get("k").await.unwrap(), Some("old".to_string()));
+    replica.state.gets_delay_ms.store(200, Ordering::SeqCst);
+    wait_until("the recheck never read the replica", || {
+        replica.state.gets.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    client.set("k", "new", 0).await.unwrap();
+    client.close().await;
+
+    assert_eq!(
+        stored_value(primary, "k"),
+        Some("new".to_string()),
+        "the repair overwrote the acknowledged set"
+    );
+    assert_eq!(
+        client.stats().read_repair_failures,
+        0,
+        "a repair that finds the key present is not a failure"
+    );
+
+    discovery.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
 }
 
 #[tokio::test]
@@ -8538,6 +8572,39 @@ async fn a_dead_replica_counts_a_replica_write_failure_in_stats() {
 }
 
 #[tokio::test]
+async fn a_repair_refused_by_a_former_primary_refreshes_the_node_list() {
+    let (nodes, discovery) = start_cluster(2).await;
+    let owners = owners_of("k");
+    put(node_by_name(&nodes, &owners[1]), "k", "from-replica");
+    node_by_name(&nodes, &owners[0])
+        .state
+        .set_wrong_node_replies
+        .fetch_add(1, Ordering::SeqCst);
+    let client = NanocachedClient::connect(options(discovery.port).read_repair(true))
+        .await
+        .unwrap();
+    let past_the_forced_refresh_interval = Duration::from_millis(250);
+    tokio::time::sleep(past_the_forced_refresh_interval).await;
+    let fetches = discovery.l_requests.load(Ordering::SeqCst);
+
+    assert_eq!(
+        client.get("k").await.unwrap(),
+        Some("from-replica".to_string())
+    );
+    wait_until("the refused repair never refreshed the node list", || {
+        discovery.l_requests.load(Ordering::SeqCst) == fetches + 1
+    })
+    .await;
+    assert_eq!(client.stats().read_repair_failures, 1);
+
+    client.close().await;
+    discovery.stop();
+    for (_, node) in nodes {
+        node.stop();
+    }
+}
+
+#[tokio::test]
 async fn a_failed_repair_write_counts_a_read_repair_failure_in_stats() {
     let (nodes, discovery) = start_cluster(2).await;
     let owners = owners_of("k");
@@ -8547,8 +8614,6 @@ async fn a_failed_repair_write_counts_a_read_repair_failure_in_stats() {
         .lock()
         .unwrap()
         .insert(b"k".to_vec(), b"from-replica".to_vec());
-    // The repair write back to the primary fails; set_wrong_node_replies
-    // only affects `S`, so the `G` probes leading up to it are unaffected.
     node_by_name(&nodes, &owners[0])
         .state
         .set_wrong_node_replies

@@ -243,10 +243,6 @@ class MockNode:
         self._wrong_node_replies += 1
 
     def answer_wrong_node_on_set_once(self) -> None:
-        """Reply ``W`` to the next S specifically (not G/D) — for tests
-        that need a node to keep answering GET normally while a later
-        SET against it (e.g. a read-repair write-back) fails. Mirrors
-        the .NET mock's hook of the same name."""
         self._wrong_node_on_set_replies += 1
 
     def answer_wrong_tag_once(self) -> None:
@@ -953,6 +949,13 @@ class MockNode:
                     if self._retryable_replies > 0:
                         self._retryable_replies -= 1
                         writer.write(b"R" + tag_suffix + b"\n")
+                        await writer.drain()
+                        continue
+                    if self._set_delay > 0:
+                        await asyncio.sleep(self._set_delay)
+                    if self._wrong_node_on_set_replies > 0:
+                        self._wrong_node_on_set_replies -= 1
+                        writer.write(b"W" + tag_suffix + b"\n")
                         await writer.drain()
                         continue
                     if self._wrong_node_replies > 0:
