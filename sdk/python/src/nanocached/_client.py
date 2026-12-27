@@ -3974,8 +3974,8 @@ class NanocachedClient:
             self._keepalive_task.cancel()
 
         # A redial (issue #1) can still be running
-        # in the background — shielded from whichever caller originally
-        # triggered it, per asyncio.shield's own doc comment on _redial —
+        # in the background — it is its own task, which a cancelled
+        # caller does not cancel, per the doc comment on _redial —
         # after that caller has already moved on (e.g. a timed-out
         # asyncio.wait_for). Drained here the same way
         # _background_replica_writes already is: awaited (not cancelled),
@@ -4985,11 +4985,11 @@ class NanocachedClient:
         adopts the fresh connection into client state (issue #10): with
         adoption in the awaiting caller, a cancelled caller (e.g.
         asyncio.wait_for around a client call) would abandon the
-        shield-protected task's connection unreferenced — a leaked
+        dial task's connection unreferenced — a leaked
         socket. For the same reason, the in-flight entry is cleared by
         the dial task's own done-callback rather than by whichever
         awaiter happens to unwind first: if the originating awaiter is
-        cancelled while asyncio.shield keeps the dial running, the entry
+        cancelled while the dial keeps running, the entry
         must stay put until that dial actually finishes, or a later
         caller would start a redundant second dial to the same address.
 
@@ -5045,14 +5045,10 @@ class NanocachedClient:
         return await self._redial_outcome(task)
 
     async def _redial_outcome(self, redial: asyncio.Task[Connection]) -> Connection:
-        try:
-            return await asyncio.shield(redial)
-        except asyncio.CancelledError:
-            waiter = asyncio.current_task()
-            waiter_was_cancelled = waiter is not None and waiter.cancelling() > 0
-            if redial.cancelled() and self._closed and not waiter_was_cancelled:
-                raise AlreadyClosedError() from None
-            raise
+        await asyncio.wait({redial})
+        if redial.cancelled() and self._closed:
+            raise AlreadyClosedError()
+        return redial.result()
 
     async def _open_and_adopt(self, slot: str, address: str) -> Connection:
         connection = await self._open_node_connection(address)

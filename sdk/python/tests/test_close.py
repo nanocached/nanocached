@@ -118,6 +118,29 @@ class CancelledCloseTests(TwoNodes):
             self.assertIsInstance(get.exception(), AlreadyClosedError)
         await self.stop()
 
+    async def test_an_operation_of_a_task_that_handled_an_earlier_cancellation_fails_as_closed(
+        self,
+    ) -> None:
+        async def get_after_a_handled_cancellation() -> str | None:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                pass
+            return await self.client.get(KEYS[0])
+
+        await self.start()
+        await self.redial_slowly(PRIMARY, self.primary, 1.5)
+        get = asyncio.ensure_future(get_after_a_handled_cancellation())
+        await asyncio.sleep(0)
+        get.cancel()
+        await wait_until(lambda: bool(self.client._redials), "the redial")
+        await self.assert_a_cancelled_close_leaves_nothing_open()
+        done, _ = await asyncio.wait({get}, timeout=1)
+        self.assertEqual(done, {get}, "the get is still waiting")
+        self.assertFalse(get.cancelled(), "the get was cancelled, which nobody asked for")
+        self.assertIsInstance(get.exception(), AlreadyClosedError)
+        await self.stop()
+
     async def test_a_cancelled_operation_waiting_for_the_redial_stays_cancelled(self) -> None:
         await self.start()
         await self.redial_slowly(PRIMARY, self.primary, 1.5)
