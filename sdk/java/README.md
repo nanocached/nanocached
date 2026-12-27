@@ -284,10 +284,11 @@ answered, and `getCause()` says which: a lost connection, an
 `AuthenticationFailed` when the reconnect was rejected, an
 `AlreadyClosed` when the client was closed meanwhile, or a
 `RetryableError` from a proxy. A hit that cannot be decompressed is
-left out of them rather than replacing the error (a cluster's `getMany`
-still throws `DecompressionFailed`). In single-node/proxy
-mode a `W` propagates immediately, exactly like `get`/`set`'s own
-single-mode behavior — there is no ring to refresh against.
+left out of them, and of `PartialWrongNode`, rather than replacing the
+error; a `getMany` that fails for nothing else throws
+`DecompressionFailed`. In single-node/proxy mode a `W` propagates
+immediately, exactly like `get`/`set`'s own single-mode behavior — there
+is no ring to refresh against.
 
 A key that appears more than once in a `getMany`/`getManyBytes` list is
 fetched once (the result is a map anyway); in the positional
