@@ -65,6 +65,9 @@ internal static class Compression
     // cap as the other five SDKs.
     internal static long MaxMultiGetDecompressedBytes = 256L * 1024 * 1024;
 
+    private const long InflateReservation = MaxDecompressedLength + 1L;
+    private const int DefaultConcurrentInflates = 4;
+
     // Bounds how many bytes of DEFLATE output one client may be producing
     // at any one time, across every concurrent Get/GetMany. The two caps
     // above are per call: N concurrent reads of a value that expands to
@@ -77,7 +80,7 @@ internal static class Compression
     // What a caller holds after a read returns is the caller's. A mutable
     // field, not a const, only so a test can lower it; read once, when a
     // client is built.
-    internal static long MaxInflightDecompressedBytes = 256L * 1024 * 1024;
+    internal static long MaxInflightDecompressedBytes = DefaultConcurrentInflates * InflateReservation;
 
     /// <summary><see cref="MaxInflightDecompressedBytes"/> as a counting
     /// semaphore of bytes, one per <c>NanocachedClient</c>. Decompression
@@ -176,7 +179,7 @@ internal static class Compression
 
         if (marker == MarkerDeflate)
         {
-            long reserved = budget?.Acquire(MaxDecompressedLength + 1L) ?? 0;
+            long reserved = budget?.Acquire(InflateReservation) ?? 0;
             // Only a charged decompression is observable: the codec's own
             // tests (no budget) run in parallel with the client's.
             Action<string>? hook = budget is null ? null : InflateTestHook;

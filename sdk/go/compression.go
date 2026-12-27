@@ -38,6 +38,9 @@ const maxDecompressedLength = 64 * 1024 * 1024
 // lower it without allocating the real bound.
 var maxMultiGetDecompressedBytes int64 = 256 * 1024 * 1024
 
+const inflateReservation = maxDecompressedLength + 1
+const defaultConcurrentInflates = 4
+
 // maxInflightDecompressedBytes bounds how many bytes of DEFLATE output
 // one client may be producing at any one time, across every concurrent
 // Get/GetMany. The two caps above are per call: N concurrent reads of a
@@ -49,7 +52,7 @@ var maxMultiGetDecompressedBytes int64 = 256 * 1024 * 1024
 // run at once by default; the rest wait. What a caller holds after a
 // read returns is the caller's. A var, not a const, only so a test can
 // lower it.
-var maxInflightDecompressedBytes int64 = 256 * 1024 * 1024
+var maxInflightDecompressedBytes int64 = defaultConcurrentInflates * inflateReservation
 
 // inflateBudget is maxInflightDecompressedBytes as a counting semaphore
 // of bytes, one per Client (see Client.inflate).
@@ -142,7 +145,7 @@ func decompressValue(value []byte, budget *inflateBudget) ([]byte, error) {
 		return append([]byte(nil), body...), nil
 	case compressionMarkerDeflate:
 		if budget != nil {
-			reserved := budget.acquire(maxDecompressedLength + 1)
+			reserved := budget.acquire(inflateReservation)
 			defer budget.release(reserved)
 		}
 		if inflateTestHook != nil {

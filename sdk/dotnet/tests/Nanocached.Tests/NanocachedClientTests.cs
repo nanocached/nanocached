@@ -7153,6 +7153,51 @@ public class NanocachedClientTests
         }
     }
 
+    [Fact]
+    public async Task TheDefaultBudgetAdmitsFourConcurrentDecompressions()
+    {
+        const int documented = 4;
+        var readByThisTest = new AsyncLocal<bool>();
+        using var documentedReached = new ManualResetEventSlim();
+        int inFlight = 0;
+        int peak = 0;
+        Compression.InflateTestHook = phase =>
+        {
+            if (!readByThisTest.Value) return;
+            if (phase != "start")
+            {
+                Interlocked.Decrement(ref inFlight);
+                return;
+            }
+            int now = Interlocked.Increment(ref inFlight);
+            int seen;
+            while ((seen = Volatile.Read(ref peak)) < now && Interlocked.CompareExchange(ref peak, now, seen) != seen)
+            {
+            }
+            if (now >= documented) documentedReached.Set();
+            documentedReached.Wait(TimeSpan.FromSeconds(2));
+        };
+        try
+        {
+            using var node = new MockNode();
+            using NanocachedClient client = await NanocachedClient.ConnectAsync(CompressingOptions(node.Port));
+            string value = string.Concat(Enumerable.Repeat("0123456789", 200));
+            await client.SetAsync("k", value);
+
+            Task<string?>[] reads = Enumerable.Range(0, 8).Select(_ => Task.Run(() =>
+            {
+                readByThisTest.Value = true;
+                return client.GetAsync("k");
+            })).ToArray();
+            foreach (string? read in await Task.WhenAll(reads)) Assert.Equal(value, read);
+            Assert.Equal(documented, Volatile.Read(ref peak));
+        }
+        finally
+        {
+            Compression.InflateTestHook = null;
+        }
+    }
+
     // ── a stalled replica costs one request timeout, not two ────────
 
     [Fact]

@@ -20,6 +20,7 @@ was a server-only release.
 
 ### Fixed
 
+- With `Compress`, only three compressed values were decompressed at once per client, not the documented four: the budget was a flat 256 MiB, and each decompression reserves 64 MiB + 1 byte (the byte that tells a value of exactly the cap from a decompression bomb), so a fourth concurrent compressed read waited for another to finish. The budget is now 4 × (64 MiB + 1 byte). (#2621)
 - `SetMany`/`SetManyBytes`, when a key's primary could not be reached, could wrap a replica's failure as the reason, so `errors.Is` matched an error the primary never gave. They now wrap the primary's. (#2532)
 - When a node left the node list and returned while a redial to it was still running, a second connection to it was opened, and the redial that finished last replaced the live connection without closing it. `Close()` never saw the replaced one, which stayed open until the node's 60-second idle timeout. The connection already installed is now kept and the extra one is closed. (#2517)
 - With `FireAndForgetReplicas`, the background replica legs of two writes to one key could reach the replica in reverse, even when the caller waited for the first write before starting the second. The replica then kept the older value, or no value when a delete was followed by a set, until the key's next write or its TTL, and `Stats()` showed nothing. A leg now leaves out every key that a later write, delete, expiring touch or clear has already been sent to that replica for. A call never waits for another's background leg. (#2551)
