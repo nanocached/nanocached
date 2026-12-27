@@ -6426,3 +6426,211 @@ async fn a_standby_keeps_listing_an_evicted_node_once_it_has_rejoined() {
         node.abort();
     }
 }
+
+fn start_cuttable_relay(
+    listener: TcpListener,
+    to: u16,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    dials_while_cut: Arc<AtomicUsize>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            let cut = Arc::clone(&cut);
+            let dials_while_cut = Arc::clone(&dials_while_cut);
+            tokio::spawn(async move {
+                if cut.load(Ordering::SeqCst) {
+                    dials_while_cut.fetch_add(1, Ordering::SeqCst);
+                    let _ = tokio::io::copy(&mut inbound, &mut tokio::io::sink()).await;
+                    return;
+                }
+                let Ok(mut outbound) = TcpStream::connect(("127.0.0.1", to)).await else {
+                    return;
+                };
+                let (mut from_peer, mut to_peer) = inbound.split();
+                let (mut from_node, mut to_node) = outbound.split();
+                let mut request = [0u8; 16384];
+                let mut answer = [0u8; 16384];
+                loop {
+                    tokio::select! {
+                        read = from_peer.read(&mut request) => match read {
+                            Ok(n) if n > 0 => {
+                                if cut.load(Ordering::SeqCst) {
+                                    std::future::pending::<()>().await;
+                                }
+                                if to_node.write_all(&request[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        },
+                        read = from_node.read(&mut answer) => match read {
+                            Ok(n) if n > 0 => {
+                                if to_peer.write_all(&answer[..n]).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => return,
+                        },
+                    }
+                }
+            });
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WindowQueue {
+    TargetEvicted,
+    SenderEvicted,
+    SenderEvictedAfterTheWindow,
+    TargetCutOffButNeverEvicted,
+}
+
+#[derive(Debug)]
+struct WindowQueueOutcome {
+    keys: usize,
+    dials_while_cut: usize,
+    old_on_target: usize,
+    new_on_target: usize,
+}
+
+async fn scenario_writes_queued_for_a_promoted_owner_that_stops_answering(
+    case: WindowQueue,
+) -> WindowQueueOutcome {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let members = ["node-a", "node-b", "node-c"].map(str::to_string);
+    let ring = HashRing::new(members.to_vec());
+    let keys: Vec<String> = (0..400)
+        .map(|i| format!("q{i}"))
+        .filter(|key| {
+            let owners = ring.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2);
+            !owners.contains(&"node-b")
+        })
+        .take(60)
+        .collect();
+
+    let (mut dp, mut pa, mut pb, mut pb_behind, mut pc) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let b = pb_behind.number;
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let relay = start_cuttable_relay(pb.take_listener(), b, Arc::clone(&cut), Arc::clone(&dials));
+    let mut advertised = Port {
+        number: pb.number,
+        listener: pb_behind.listener.take(),
+    };
+    let Trio {
+        dport,
+        disc,
+        a,
+        nodes: [na, nb, nc],
+        mut client,
+        ..
+    } = trio(&mut dp, &mut pa, &mut advertised, &mut pc, &keys).await;
+
+    nc.abort();
+    run_until_members(dport, 2).await;
+    let until_the_cut = match case {
+        WindowQueue::SenderEvictedAfterTheWindow => 57,
+        _ => 8,
+    };
+    run_for(Duration::from_secs(until_the_cut)).await;
+
+    cut.store(true, Ordering::SeqCst);
+    for key in &keys {
+        assert_eq!(client.set(a, key, "old").await, "S");
+    }
+    let (silent, listed) = match case {
+        WindowQueue::SenderEvicted | WindowQueue::SenderEvictedAfterTheWindow => (Some(&na), b),
+        WindowQueue::TargetEvicted => (Some(&nb), a),
+        WindowQueue::TargetCutOffButNeverEvicted => (None, a),
+    };
+    if let Some(silent) = silent {
+        silent.gates.heartbeat.hold();
+        run_for(Duration::from_secs(9)).await;
+        assert_eq!(client.set(a, &keys[0], "old").await, "S");
+        run_until_members(dport, 1).await;
+        run_for(Duration::from_secs(10)).await;
+        for key in &keys {
+            assert_eq!(client.set(listed, key, "new").await, "S");
+        }
+    } else {
+        run_for(Duration::from_secs(15)).await;
+    }
+    let dials_while_cut = dials.load(Ordering::SeqCst);
+
+    cut.store(false, Ordering::SeqCst);
+    if let Some(silent) = silent {
+        silent.gates.heartbeat.release();
+    }
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(60)).await;
+
+    let mut out = WindowQueueOutcome {
+        keys: keys.len(),
+        dials_while_cut,
+        old_on_target: 0,
+        new_on_target: 0,
+    };
+    for key in &keys {
+        match client.value(b, key).await.as_deref() {
+            Some("old") => out.old_on_target += 1,
+            Some("new") => out.new_on_target += 1,
+            other => eprintln!("{key} on B: {other:?}"),
+        }
+    }
+    disc.abort();
+    relay.abort();
+    for node in [&na, &nb] {
+        node.abort();
+    }
+    out
+}
+
+async fn queued_writes_outcome(case: WindowQueue) -> WindowQueueOutcome {
+    let _spin = spin();
+    let out = scenario_writes_queued_for_a_promoted_owner_that_stops_answering(case).await;
+    eprintln!("{case:?}: {out:?}");
+    assert!(out.dials_while_cut > 0, "nothing was queued: {out:?}");
+    out
+}
+
+async fn assert_nothing_queued_overwrites(case: WindowQueue) {
+    let out = queued_writes_outcome(case).await;
+    assert_eq!(
+        (out.old_on_target, out.new_on_target),
+        (0, out.keys),
+        "{out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_queued_for_an_evicted_owner_do_not_reach_it_after_it_rejoins() {
+    assert_nothing_queued_overwrites(WindowQueue::TargetEvicted).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_an_evicted_sender_had_queued_do_not_go_out_after_it_rejoins() {
+    assert_nothing_queued_overwrites(WindowQueue::SenderEvicted).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_an_evicted_sender_had_queued_past_the_window_do_not_go_out_after_it_rejoins() {
+    assert_nothing_queued_overwrites(WindowQueue::SenderEvictedAfterTheWindow).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_queued_for_an_owner_that_stays_a_member_reach_it_once_it_answers() {
+    let out = queued_writes_outcome(WindowQueue::TargetCutOffButNeverEvicted).await;
+    assert_eq!(out.old_on_target, out.keys, "{out:?}");
+}

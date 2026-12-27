@@ -2095,6 +2095,7 @@ struct DiscoveryContact {
     /// old membership: once it sees the count moved, it neither installs
     /// itself, parks a ring change, nor flags a rerun.
     resets: AtomicU64,
+    forwards_revoked: Mutex<Arc<AtomicBool>>,
     /// The rerun of a stopped pass (`rerun_stopped_rereplication`) logged
     /// its failed roster fetch, and no fetch has succeeded since: a
     /// discovery that keeps refusing the fetch would otherwise log one line
@@ -2225,6 +2226,13 @@ impl DiscoveryContact {
         self.pass_stopped.store(false, Ordering::SeqCst);
         self.fetch_failure_logged.store(false, Ordering::SeqCst);
         self.resets.fetch_add(1, Ordering::SeqCst);
+        std::mem::take(
+            &mut *self
+                .forwards_revoked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+        .store(true, Ordering::SeqCst);
         self.pass_turns
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2236,6 +2244,15 @@ impl DiscoveryContact {
     /// See `resets`.
     fn resets(&self) -> u64 {
         self.resets.load(Ordering::SeqCst)
+    }
+
+    fn forwards_revoked_by_next_reset(&self) -> Arc<AtomicBool> {
+        Arc::clone(
+            &self
+                .forwards_revoked
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// See `PassTurn`.
@@ -2628,6 +2645,7 @@ struct RereplicationForward {
     /// One shared forwarding connection per target address, so the
     /// forward queue keeps a target's writes in order.
     connections: Mutex<HashMap<String, Arc<AsyncMutex<Option<ClientStream>>>>>,
+    revoked: Arc<AtomicBool>,
     /// Stamped when the pass returns; the window closes `grace` later.
     completed_at: Option<Instant>,
     grace: Duration,
@@ -2660,7 +2678,7 @@ impl RereplicationForward {
             addr,
             connection,
             token,
-            revoked: Arc::new(AtomicBool::new(false)),
+            revoked: Arc::clone(&self.revoked),
             as_handoff: false,
         })
     }
@@ -12841,6 +12859,9 @@ async fn run_superseding_rereplication(
             addresses: addresses.clone(),
             tokens: tokens.clone(),
             connections: Mutex::new(HashMap::new()),
+            revoked: node_context
+                .discovery_contact
+                .forwards_revoked_by_next_reset(),
             completed_at: None,
             grace: FORWARDING_GRACE_BASE,
         });
@@ -14595,7 +14616,7 @@ impl ForwardBatch {
     /// older value on the owner. The connection is enough: each one
     /// belongs to a single window, which also supplies the target's token
     /// and `as_handoff` (and its `revoked` flag, or a fresh never-set one
-    /// for a leave or re-replication window).
+    /// for a leave window).
     fn add(batches: &mut Vec<ForwardBatch>, target: ForwardTarget, name: Bytes, value: Bytes) {
         match batches
             .iter_mut()
@@ -28328,6 +28349,7 @@ mod tests {
             addresses,
             tokens,
             connections: Mutex::new(HashMap::new()),
+            revoked: Arc::default(),
             completed_at,
             grace: FORWARDING_GRACE_BASE,
         }
