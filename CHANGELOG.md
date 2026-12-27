@@ -353,6 +353,16 @@ with its language's adapters.
   refusing the `M` after an attempt whose ack was lost. A node that joins again
   after a failed attempt is held until that `X` is acknowledged, as it already
   was for the abandon's own. (#2535)
+- `nanocached-node`: a node that discovery had evicted, and that cleared its
+  cache to join again, could be promoted with old values. It kept its
+  membership token, so while its join waited behind another one it went on
+  storing the writes the other nodes still mirrored to its old membership,
+  and its own join's handoff did not replace them: keys rewritten after the
+  mirroring ended were served at the old value, and keys deleted after it
+  came back (7 of 57 and 5 of 54 keys, in a simulated run). It now joins
+  again under a new membership token, and refuses those writes. It
+  also withdraws its old registration from the standby discoveries, and
+  registers there again once it is promoted. (#2598)
 
 - Container images: a build of `main` waiting to be published is no longer
   dropped when another CI run finishes, and `:main` now goes to the newest

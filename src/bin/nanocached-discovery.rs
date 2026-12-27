@@ -3651,7 +3651,7 @@ fn promote_to_joined(registry: &Registry, name: &str) {
 }
 
 /// Whether a `J` for `name` comes from the very process discovery already
-/// promoted under it: the entry is `Joined` and `token` (per process, see
+/// promoted under it: the entry is `Joined` and `token` (see
 /// `NodeInfo::token`) is the one it registered with. That node sends `J`
 /// only while it has not seen its `R` — `wait_for_promotion` marks the entry
 /// `Joined` before writing `R`, and a write that fails, or a connection that
