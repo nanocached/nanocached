@@ -35,7 +35,8 @@ import ssl as ssl_module
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, TypeVar, cast
@@ -81,7 +82,7 @@ from ._identify import (
     connect_and_identify_proxy,
     split_host_port,
 )
-from ._write_order import TrackedWriteCall, WriteCall, WriteOrder
+from ._write_order import BatchLeg, TrackedWriteCall, WriteCall, WriteOrder
 
 _T = TypeVar("_T")
 # set_many()'s key type. Mapping is invariant in its keys, so a plain
@@ -776,6 +777,16 @@ def _rejected_by_server(error: BaseException) -> bool:
     """Whether ``error`` is, or was caused by, the node's ``En`` (issue
     #825)."""
     return _caused_by(error, _ServerRejectedError)
+
+
+@contextmanager
+def _reaching(call: WriteCall, node: str) -> Iterator[None]:
+    try:
+        yield
+    except BaseException as error:
+        if _may_have_written(error):
+            call.reached(node)
+        raise
 
 
 def _may_have_written(error: BaseException) -> bool:
@@ -1847,8 +1858,8 @@ class NanocachedClient:
                     lambda: self._write(
                         namespace,
                         key_bytes,
-                        lambda connection, _admit: connection.get_and_touch(
-                            key_bytes, ttl_seconds, namespace
+                        lambda connection, admit: connection.get_and_touch(
+                            key_bytes, ttl_seconds, namespace, admit
                         ),
                         replica_op=lambda connection, admit: connection.touch(
                             key_bytes, ttl_seconds, namespace, admit
@@ -2526,6 +2537,35 @@ class NanocachedClient:
             f"{len(key_bytes_list)} keys: {cause}",
         ) from cause
 
+    async def _send_chunk(
+        self,
+        connection_getter: Callable[[], Awaitable[Connection]],
+        keys: list[bytes],
+        start: int,
+        end: int,
+        leg: BatchLeg | None,
+        admit: Admit,
+        send: Callable[[Connection, list[int], Admit], Awaitable[Sequence[object]]],
+    ) -> list[object]:
+        while True:
+            entries: list[object] = [True] * (end - start)
+            positions = [
+                pos for pos in range(start, end) if leg is None or not leg.overtaken(keys[pos])
+            ]
+            if not positions:
+                return entries
+            if leg is not None:
+                admit = leg.admits([keys[pos] for pos in positions])
+            try:
+                answers = await send(await connection_getter(), positions, admit)
+            except _NotAdmittedError:
+                if leg is None:
+                    raise
+                continue
+            for pos, answer in zip(positions, answers, strict=True):
+                entries[pos - start] = answer
+            return entries
+
     async def _multi_set_chunked(
         self,
         connection_getter: Callable[[], Awaitable[Connection]],
@@ -2535,7 +2575,8 @@ class NanocachedClient:
         ttl_seconds: int,
         admit: Admit = None,
         on_chunk: Callable[[int, Sequence[object]], None] | None = None,
-    ) -> tuple[list[bool | object], BaseException | None, int, int]:
+        leg: BatchLeg | None = None,
+    ) -> tuple[list[object], BaseException | None, int, int]:
         """_multi_get_chunked's write-side twin: one or more ``o``
         sub-frames against ``connection_getter`` for keys/values (already
         grouped to one owner, or the single/proxy target), split into
@@ -2553,15 +2594,26 @@ class NanocachedClient:
         an entry a completed chunk genuinely reported apart from one
         never attempted, without needing failed_at at all. The fourth
         element, ``sent_end``, is _multi_touch_chunked's."""
-        entries: list[bool | object] = [False] * len(keys)
+        entries: list[object] = [False] * len(keys)
         bounds = _batch_chunk_bounds(
             namespace, [len(key) for key in keys], [len(value) for value in values], True
         )
+
+        def send(
+            connection: Connection, positions: list[int], admit: Admit
+        ) -> Awaitable[Sequence[object]]:
+            return connection.multi_set(
+                [keys[pos] for pos in positions],
+                [values[pos] for pos in positions],
+                ttl_seconds,
+                namespace,
+                admit,
+            )
+
         for start, end in bounds:
             try:
-                connection = await connection_getter()
-                chunk_entries = await connection.multi_set(
-                    keys[start:end], values[start:end], ttl_seconds, namespace, admit
+                chunk_entries = await self._send_chunk(
+                    connection_getter, keys, start, end, leg, admit, send
                 )
             except _SWALLOWABLE_ERRORS as error:
                 return (
@@ -2673,6 +2725,7 @@ class NanocachedClient:
                     group_values,
                     ttl_seconds,
                     on_chunk=on_chunk,
+                    leg=call.batch_leg_to(name),
                 )
                 departed = await self._left_the_list(name, error)
             except asyncio.CancelledError:
@@ -3089,6 +3142,7 @@ class NanocachedClient:
         get: bool,
         admit: Admit = None,
         on_chunk: Callable[[int, Sequence[object]], None] | None = None,
+        leg: BatchLeg | None = None,
     ) -> tuple[list[object], BaseException | None, int, int]:
         """_multi_get_chunked's twin for ``y``: one or more sub-frames
         against ``connection_getter`` for ``keys`` (already grouped to one
@@ -3109,19 +3163,18 @@ class NanocachedClient:
         from ``sent_end`` on were never sent."""
         entries: list[object] = [None] * len(keys)
         bounds = _batch_chunk_bounds(namespace, [len(key) for key in keys], None, True)
+
+        def send(
+            connection: Connection, positions: list[int], admit: Admit
+        ) -> Awaitable[Sequence[object]]:
+            touch = connection.multi_get_and_touch if get else connection.multi_touch
+            return touch([keys[pos] for pos in positions], ttl_seconds, namespace, admit)
+
         for start, end in bounds:
-            chunk = keys[start:end]
-            chunk_entries: Sequence[object]
             try:
-                connection = await connection_getter()
-                if get:
-                    chunk_entries = await connection.multi_get_and_touch(
-                        chunk, ttl_seconds, namespace
-                    )
-                else:
-                    chunk_entries = await connection.multi_touch(
-                        chunk, ttl_seconds, namespace, admit
-                    )
+                chunk_entries = await self._send_chunk(
+                    connection_getter, keys, start, end, leg, admit, send
+                )
             except _SWALLOWABLE_ERRORS as error:
                 return (
                     entries,
@@ -3212,6 +3265,7 @@ class NanocachedClient:
                     ttl_seconds,
                     get_form,
                     on_chunk=on_chunk,
+                    leg=call.batch_leg_to(name),
                 )
                 departed = await self._left_the_list(name, error)
             except asyncio.CancelledError:
@@ -3361,6 +3415,7 @@ class NanocachedClient:
                     0,
                     False,
                     on_chunk=on_chunk,
+                    leg=call.batch_leg_to(name),
                 )
                 departed = await self._left_the_list(name, error)
             except asyncio.CancelledError:
@@ -3496,9 +3551,11 @@ class NanocachedClient:
         primary, replicas = names[0], names[1:]
 
         connection = await self._member_connection(primary)
-        outcome = await connection.incr(key, delta, namespace)
+        with _reaching(call, primary):
+            outcome = await connection.incr(key, delta, namespace)
         if outcome is None:
             return None
+        call.reached(primary)
         call.settle(True)
         value_bytes, ttl_seconds = outcome
         if replicas:
@@ -3669,9 +3726,11 @@ class NanocachedClient:
         primary, replicas = names[0], names[1:]
 
         connection = await self._member_connection(primary)
-        stored = await connection.cas_set(key, value, cond, ttl_seconds, namespace)
+        with _reaching(call, primary):
+            stored = await connection.cas_set(key, value, cond, ttl_seconds, namespace)
         if not stored:
             return False
+        call.reached(primary)
         call.settle(True)
         if replicas:
             await self._replicate_cas_set_result(
@@ -3732,9 +3791,11 @@ class NanocachedClient:
         primary, replicas = names[0], names[1:]
 
         connection = await self._member_connection(primary)
-        deleted = await connection.cas_delete(key, cond, namespace)
+        with _reaching(call, primary):
+            deleted = await connection.cas_delete(key, cond, namespace)
         if not deleted:
             return False
+        call.reached(primary)
         call.settle(True)
         if replicas:
             await self._replicate_cas_delete_result(replicas, namespace, key, call, primary=primary)
@@ -3763,7 +3824,7 @@ class NanocachedClient:
         await self._before_operation_on_fresh_list()
         call = self._write_order.begin_clear(None)
         try:
-            await self._fan_out_clear(lambda connection: connection.clear_all())
+            await self._fan_out_clear(call, lambda connection, admit: connection.clear_all(admit))
         finally:
             call.end()
 
@@ -3778,11 +3839,13 @@ class NanocachedClient:
         await self._before_operation_on_fresh_list()
         call = self._write_order.begin_clear(namespace)
         try:
-            await self._fan_out_clear(lambda connection: connection.clear(namespace))
+            await self._fan_out_clear(
+                call, lambda connection, admit: connection.clear(namespace, admit)
+            )
         finally:
             call.end()
 
-    async def _fan_out_clear(self, op: Callable[[Connection], Awaitable[object]]) -> None:
+    async def _fan_out_clear(self, call: WriteCall, op: _ReplicaOp) -> None:
         """Shared by clear_all() and _clear() (issue #106): a clear isn't
         key-addressed like get/set/delete — a namespace's keys are spread
         over every node by HRW, so ``op`` (already bound to either
@@ -3803,7 +3866,7 @@ class NanocachedClient:
         node, no discovery) mode there is nothing to refresh from, so a
         failure there — like _with_wrong_node_retry's own single-mode
         case — just propagates immediately instead of retrying."""
-        failures = await self._clear_round(op)
+        failures = await self._clear_round(call, op)
         if not failures:
             return
 
@@ -3812,7 +3875,7 @@ class NanocachedClient:
             raise error
 
         await self._maybe_refresh(force=True)
-        failures = await self._clear_round(op)
+        failures = await self._clear_round(call, op)
         if not failures:
             return
 
@@ -3820,7 +3883,7 @@ class NanocachedClient:
         raise NanocachedError(f"nanocached: clear failed on: {names}")
 
     async def _clear_round(
-        self, op: Callable[[Connection], Awaitable[object]]
+        self, call: WriteCall, op: _ReplicaOp
     ) -> list[tuple[str, BaseException]]:
         """One fan-out pass for _fan_out_clear(): every node gets ``op``
         concurrently, with each failure captured here instead of raised
@@ -3831,14 +3894,14 @@ class NanocachedClient:
         the one connection there is."""
         if self._ring is None:
             try:
-                await op(await self._single_connection())
+                await op(await self._single_connection(), None)
             except _SWALLOWABLE_ERRORS as error:
                 return [(self._single_address or "?", error)]
             return []
 
         async def attempt(name: str) -> tuple[str, BaseException | None]:
             try:
-                await op(await self._member_connection(name))
+                await op(await self._member_connection(name), call.leg_to(name))
             except _SWALLOWABLE_ERRORS as error:
                 return name, error
             return name, None
@@ -4455,7 +4518,9 @@ class NanocachedClient:
 
         async def replica_write(name: str, detached: bool) -> None:
             try:
-                await op(await self._member_connection(name), None)
+                await op(await self._member_connection(name), fan.call.leg_to(name))
+            except _NotAdmittedError:
+                return
             except WrongNodeError:
                 self._replica_write_failures += 1
                 await follow_up(detached)
@@ -4564,7 +4629,7 @@ class NanocachedClient:
                     self._replica_write_failures += 1
                 return []
 
-            await self._follow_up(fan.call, leg_task, [fan.key], send)
+            await self._follow_up(fan.call, leg_task, name, [fan.key], send)
 
         owners = self._owner_names(fan.namespace, fan.key)
         added = [name for name in owners if name not in fan.sent]
@@ -4577,6 +4642,7 @@ class NanocachedClient:
         self,
         call: WriteCall,
         leg_task: asyncio.Task[Any] | None,
+        name: str,
         keys: list[bytes],
         send: Callable[[list[int], Admit], Awaitable[list[int]]],
     ) -> None:
@@ -4589,7 +4655,7 @@ class NanocachedClient:
         while remaining:
             ready, remaining, wait = call.sort_follow_up(keys, remaining)
             if ready:
-                remaining += await send(ready, call.admits([keys[idx] for idx in ready]))
+                remaining += await send(ready, call.admits(name, [keys[idx] for idx in ready]))
             elif leg_task is None or not self._write_order.park(leg_task, _MAX_WAITING_FOLLOW_UPS):
                 self._replica_write_failures += len(remaining)
                 return
@@ -4712,7 +4778,9 @@ class NanocachedClient:
                 self._replica_write_failures += sum(entry is not True for entry in entries[:done])
                 return positions[done:]
 
-            await self._follow_up(call, leg_task, [key_bytes_list[idx] for idx in indices], send)
+            await self._follow_up(
+                call, leg_task, name, [key_bytes_list[idx] for idx in indices], send
+            )
 
         by_owner = self._claim_added_owners(namespace, refused, key_bytes_list, sent)
         self._warn_unexpected(
@@ -4761,7 +4829,9 @@ class NanocachedClient:
                 )
                 return positions[done:]
 
-            await self._follow_up(call, leg_task, [key_bytes_list[idx] for idx in indices], send)
+            await self._follow_up(
+                call, leg_task, name, [key_bytes_list[idx] for idx in indices], send
+            )
 
         by_owner = self._claim_added_owners(namespace, refused, key_bytes_list, sent)
         self._warn_unexpected(
@@ -4806,7 +4876,7 @@ class NanocachedClient:
         call.primary = primary
 
         if primary_first:
-            result = await op(await self._member_connection(primary), None)
+            result = await op(await self._member_connection(primary), call.leg_to(primary))
             call.settle(True)
             # The ring in force now, not the one the primary was picked
             # from: a refresh may have landed while its answer was awaited.
@@ -4822,7 +4892,7 @@ class NanocachedClient:
 
         primary_error: BaseException | None = None
         try:
-            result = await op(await self._member_connection(primary), None)
+            result = await op(await self._member_connection(primary), call.leg_to(primary))
         except asyncio.CancelledError:
             # The caller gave up on this call (asyncio.wait_for, task
             # cancellation): propagate right away instead of first

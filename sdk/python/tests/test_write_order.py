@@ -23,7 +23,7 @@ def new_order():
 def state_of(call):
     ready, blocked, wait = call.sort_follow_up([b"k"], [0])
     state = SENT if ready else HELD if blocked else DROPPED
-    return state, wait, call.admits([b"k"])()
+    return state, wait, call.admits("node", [b"k"])()
 
 
 class WriteOrderTests(unittest.IsolatedAsyncioTestCase):
@@ -130,7 +130,9 @@ class FollowUpRequestTests(unittest.IsolatedAsyncioTestCase):
                     before = self.client.stats().replica_write_failures
 
                     async def leg(earlier=earlier):
-                        await self.client._follow_up(earlier, asyncio.current_task(), [b"k"], send)
+                        await self.client._follow_up(
+                            earlier, asyncio.current_task(), "node", [b"k"], send
+                        )
 
                     follow_up = asyncio.ensure_future(leg())
                     earlier.detach(follow_up)

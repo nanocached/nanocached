@@ -107,6 +107,7 @@ module = [
   "test_compression",
   "test_hashring",
   "test_owner_tracking",
+  "test_replica_leg_order",
   "test_replica_w_followup",
   "test_write_order",
   "mock_servers",
