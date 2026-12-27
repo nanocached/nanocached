@@ -158,6 +158,15 @@ pub(crate) async fn resolve_tls(
     Ok(None)
 }
 
+#[cfg(feature = "tls")]
+fn crypto_provider() -> std::sync::Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    use tokio_rustls::rustls::crypto::{aws_lc_rs, CryptoProvider};
+
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(aws_lc_rs::default_provider()))
+}
+
 /// Builds a rustls `ClientConfig`: a `ca` PEM file's certificate(s) as
 /// the sole trusted roots (replacing the platform store, not extending
 /// it — a private CA is then the only issuer this client accepts), or
@@ -210,7 +219,13 @@ fn build_tls_config(ca: Option<&std::path::Path>) -> Result<TlsConfig> {
         }
     }
 
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| {
+            Error::InvalidArgument(format!(
+                "nanocached: the installed rustls crypto provider cannot be used: {error}"
+            ))
+        })?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(std::sync::Arc::new(config))
