@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
+import { deflateRawSync } from "node:zlib";
 import {
   AlreadyClosedError,
   AuthenticationError,
@@ -13,6 +14,7 @@ import {
   RetryableError,
 } from "../src/index.js";
 import { MAX_BATCH_KEYS } from "../src/client.js";
+import { maxMultiGetDecompressedBytes, setMaxMultiGetDecompressedBytesForTest } from "../src/compression.js";
 import { HashRing } from "../src/hashRing.js";
 import { startMockDiscovery, startMockNode, unreachablePort, type MockNode, type MultiTouchFailure } from "./mockServers.js";
 
@@ -454,6 +456,71 @@ describe("getMany and setMany keep the answers of the frames before a failing on
       { compress: true },
     );
   });
+
+  it("a cluster reports the failure also when the only hits do not decompress", async () => {
+    await withServer(
+      "a cluster",
+      async (client, node) => {
+        node.store.set("k0", Buffer.from("not compressed"));
+        node.dropMultiGetOnce(1);
+        node.rejectLogins();
+        await assertKeeps(client.getMany(KEYS), new Map(), AuthenticationError);
+      },
+      { compress: true },
+    );
+  });
+
+  const CUT_SHORT = Buffer.concat([Buffer.from([1]), deflateRawSync(Buffer.alloc(200_000, "v")).subarray(0, -1)]);
+
+  it("getManyAndTouch(keys, 0) counts a failed decompression towards the budget", async () => {
+    const saved = maxMultiGetDecompressedBytes;
+    await withServer(
+      "a proxy",
+      async (client, node) => {
+        await client.setMany({ first: "v", last: "v" });
+        assert.deepEqual([...(await client.getManyAndTouch(["first", "last"], 0)).keys()], ["first", "last"]);
+        await client.setMany({ first: "v", last: "v" });
+        node.store.set("first", CUT_SHORT);
+        setMaxMultiGetDecompressedBytesForTest(100_000);
+        assert.deepEqual(await client.getManyAndTouch(["first", "last"], 0), new Map());
+      },
+      { compress: true },
+    ).finally(() => setMaxMultiGetDecompressedBytesForTest(saved));
+  });
+
+  it("values rejected before they inflate do not spend the decompression budget", async () => {
+    await withServer(
+      "a proxy",
+      async (client, node) => {
+        await client.setMany(VALUES);
+        const neverCompressed = Buffer.concat([Buffer.from([1]), Buffer.alloc(10_000, 0xff)]);
+        for (const key of KEYS.slice(1)) node.store.set(key, neverCompressed);
+        node.answerRetryableAfterBatchFrames(1);
+        await assertKeeps(client.getMany(KEYS), new Map([["k0", "v"]]), RetryableError);
+      },
+      { compress: true },
+    );
+  });
+
+  for (const target of ["a proxy", "a cluster"] as const) {
+    it(`${target}: a batch past its decompression budget throws DecompressionError whatever else failed`, async () => {
+      const saved = maxMultiGetDecompressedBytes;
+      await withServer(
+        target,
+        async (client, node) => {
+          await client.setMany(Object.fromEntries(KEYS.map((key) => [key, "v".repeat(1000)])));
+          setMaxMultiGetDecompressedBytesForTest(1500);
+          node.answerRetryableAfterBatchFrames(1);
+          await assert.rejects(client.getMany(KEYS), DecompressionError);
+          setMaxMultiGetDecompressedBytesForTest(100_000);
+          node.store.set("k0", CUT_SHORT);
+          node.answerRetryableAfterBatchFrames(1);
+          await assert.rejects(client.getMany(KEYS), DecompressionError);
+        },
+        { compress: true },
+      ).finally(() => setMaxMultiGetDecompressedBytesForTest(saved));
+    });
+  }
 
   it("nothing to keep: a failure of the first frame stays bare", async () => {
     await withServer("a proxy", async (client, node) => {

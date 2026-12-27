@@ -21,7 +21,13 @@ import {
   type IdentifyResult,
 } from "./identify.js";
 import { HashRing } from "./hashRing.js";
-import { compressValue, decompressValue, DecompressionError, maxMultiGetDecompressedBytes } from "./compression.js";
+import {
+  compressValue,
+  decompressValue,
+  DecompressionError,
+  inflatedBeforeFailing,
+  maxMultiGetDecompressedBytes,
+} from "./compression.js";
 import { NanocachedError } from "./errors.js";
 import {
   checkKey,
@@ -3112,7 +3118,8 @@ export class NanocachedClient {
    * `PartialConnectionLostError` instead (issue #411) — same idea as
    * `PartialWrongNodeError` above — with the failure as its `cause`. A
    * value that does not decompress is left out of either error; without
-   * one it throws `DecompressionError`. */
+   * one, or once the batch's decompression budget is spent, it throws
+   * `DecompressionError`. */
   async getManyBytes(keys: readonly string[]): Promise<Map<string, Buffer>> {
     return this.getManyBytesInNamespace(EMPTY_NAMESPACE, keys);
   }
@@ -3163,7 +3170,7 @@ export class NanocachedClient {
           const partial = error.partialValues as MultiEntry[];
           for (let i = 0; i < partial.length; i++) {
             const entry = partial[i];
-            const value = entry.kind === "hit" ? this.decompressOrLeaveOut(entry.value, budget) : undefined;
+            const value = entry.kind === "hit" ? this.decompressReadableAgain(entry.value, budget) : undefined;
             if (value !== undefined) values.set(keys[i], value);
           }
           throw new PartialConnectionLostError(values, error.message, {
@@ -3173,7 +3180,7 @@ export class NanocachedClient {
         }
         throw error;
       }
-      let wrongNode = false;
+      const refused = entries.some((entry) => entry.kind === "wrongNode");
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
         // Same decompression `getBytesInNamespace` applies to a single
@@ -3181,12 +3188,12 @@ export class NanocachedClient {
         // batch reads would hand back marker-prefixed DEFLATE bytes
         // instead of the original value.
         if (entry.kind === "hit") {
-          const value = this.decompressOrLeaveOut(entry.value, budget);
+          const value = this.decompressReadableAgain(entry.value, budget);
           if (value !== undefined) values.set(keys[i], value);
-        } else if (entry.kind === "wrongNode") wrongNode = true;
+          else if (!refused && budget.leftOut) throw budget.leftOut;
+        }
       }
-      if (wrongNode) throw new PartialWrongNodeError(values);
-      if (budget.leftOut) throw budget.leftOut;
+      if (refused) throw new PartialWrongNodeError(values);
       return values;
     }
 
@@ -3220,7 +3227,7 @@ export class NanocachedClient {
         (lastError instanceof Error ? lastError.message : String(lastError));
       const requestWasSent = lastError instanceof ConnectionLostError ? lastError.requestWasSent : true;
       const cause = lastError instanceof PartialConnectionLostError ? lastError.cause : lastError;
-      if (values.size > 0) throw new PartialConnectionLostError(values, message, { requestWasSent, cause });
+      if (values.size > 0 || budget.leftOut) throw new PartialConnectionLostError(values, message, { requestWasSent, cause });
       if (lastError instanceof PartialConnectionLostError && isConnectionError(cause)) {
         throw new ConnectionLostError(message, { requestWasSent });
       }
@@ -3265,8 +3272,15 @@ export class NanocachedClient {
     } catch (error) {
       if (!(error instanceof DecompressionError)) throw error;
       budget.leftOut ??= error;
+      if (budget.decompressed <= maxMultiGetDecompressedBytes) budget.decompressed += inflatedBeforeFailing(raw);
       return undefined;
     }
+  }
+
+  private decompressReadableAgain(raw: Buffer, budget: DecompressionBudget): Buffer | undefined {
+    const value = this.decompressOrLeaveOut(raw, budget);
+    if (budget.leftOut && budget.decompressed > maxMultiGetDecompressedBytes) throw budget.leftOut;
+    return value;
   }
 
   /** One pass of getManyBytes' cluster routing, with the same owner
@@ -3365,7 +3379,7 @@ export class NanocachedClient {
           // (issue #294) — a cluster-mode batch read must not hand back
           // marker-prefixed DEFLATE bytes when compress is enabled.
           else if (entry.kind === "hit") {
-            const value = this.decompressOrLeaveOut(entry.value, budget);
+            const value = this.decompressReadableAgain(entry.value, budget);
             if (value !== undefined) values.set(keys[index], value);
           }
         }
