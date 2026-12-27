@@ -1,8 +1,12 @@
 package org.nanocached.jcache;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -248,9 +252,14 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         this.classLoader = manager.getClassLoader();
         this.configuration = configuration;
         this.expiryPolicy = configuration.getExpiryPolicyFactory().create();
-        for (CacheEntryListenerConfiguration<K, V> listenerConfig :
-                configuration.getCacheEntryListenerConfigurations()) {
-            addListener(listenerConfig);
+        try {
+            for (CacheEntryListenerConfiguration<K, V> listenerConfig :
+                    configuration.getCacheEntryListenerConfigurations()) {
+                addListener(listenerConfig, false);
+            }
+        } catch (RuntimeException | Error error) {
+            closeResources();
+            throw error;
         }
         // Issue #331: statistics-MBean registration is deferred to
         // NanocachedCacheManager.createCache, after it wins the
@@ -1055,6 +1064,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         if (closed.compareAndSet(false, true)) {
             unregisterStatisticsMBean();
             manager.unregister(name, this);
+            closeResources();
         }
     }
 
@@ -1066,6 +1076,29 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
     void markClosed() {
         if (closed.compareAndSet(false, true)) {
             unregisterStatisticsMBean();
+            closeResources();
+        }
+    }
+
+    private void closeResources() {
+        List<RegisteredListener<K, V>> registered;
+        synchronized (listeners) {
+            registered = List.copyOf(listeners);
+        }
+        Set<Object> resources = Collections.newSetFromMap(new IdentityHashMap<>());
+        resources.add(expiryPolicy);
+        registered.forEach(registration -> resources.add(registration.listener()));
+        resources.forEach(this::closeIfCloseable);
+    }
+
+    private void closeIfCloseable(Object resource) {
+        if (resource instanceof Closeable closeable) {
+            try {
+                closeable.close();
+            } catch (IOException | RuntimeException | LinkageError error) {
+                System.err.println("nanocached-jcache: closing "
+                        + resource.getClass().getName() + " of cache " + name + " failed: " + error);
+            }
         }
     }
 
@@ -1089,44 +1122,59 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
     public void registerCacheEntryListener(CacheEntryListenerConfiguration<K, V> config) {
         requireNotClosed();
         Objects.requireNonNull(config, "cacheEntryListenerConfiguration");
-        // Under the registration lock, so the configuration's listener list
-        // and the delivery list change together (the constructor's
-        // configuration already lists the listeners it registers).
-        synchronized (listeners) {
-            addListener(config);
-            synchronized (this) {
-                configuration.addCacheEntryListenerConfiguration(config);
-            }
-        }
+        addListener(config, true);
     }
 
     /**
      * Registers {@code config}, from {@link #registerCacheEntryListener} and from the cache's own
-     * configuration alike.
+     * configuration alike; the latter already lists it, so only the former records it there.
      *
      * @throws IllegalArgumentException if an equal configuration is already registered, as JSR-107
      *     requires: the second registration would deliver every event twice, and {@link
      *     #deregisterCacheEntryListener} (which matches by {@code equals}) would remove both
      */
-    private void addListener(CacheEntryListenerConfiguration<K, V> config) {
-        // One registration at a time, so two threads registering equal
-        // configurations cannot both pass the check.
+    private void addListener(CacheEntryListenerConfiguration<K, V> config, boolean recordInConfiguration) {
         synchronized (listeners) {
-            for (RegisteredListener<K, V> registered : listeners) {
-                if (registered.config().equals(config)) {
-                    throw new IllegalArgumentException(
-                            "nanocached-jcache: this CacheEntryListenerConfiguration is already registered on cache "
-                                    + name);
-                }
-            }
-            CacheEntryListener<? super K, ? super V> listenerInstance =
-                    config.getCacheEntryListenerFactory().create();
+            requireNotRegistered(config);
+        }
+        CacheEntryListener<? super K, ? super V> listenerInstance =
+                config.getCacheEntryListenerFactory().create();
+        boolean registered = false;
+        try {
             CacheEntryEventFilter<? super K, ? super V> filterInstance =
                     config.getCacheEntryEventFilterFactory() != null
                             ? config.getCacheEntryEventFilterFactory().create()
                             : null;
-            listeners.add(new RegisteredListener<>(config, listenerInstance, filterInstance));
+            synchronized (listeners) {
+                requireNotRegistered(config);
+                requireNotClosed();
+                listeners.add(new RegisteredListener<>(config, listenerInstance, filterInstance));
+                registered = true;
+                if (recordInConfiguration) {
+                    synchronized (this) {
+                        configuration.addCacheEntryListenerConfiguration(config);
+                    }
+                }
+            }
+        } finally {
+            if (!registered && !isRegistered(listenerInstance)) {
+                closeIfCloseable(listenerInstance);
+            }
         }
+    }
+
+    private void requireNotRegistered(CacheEntryListenerConfiguration<K, V> config) {
+        for (RegisteredListener<K, V> registered : listeners) {
+            if (registered.config().equals(config)) {
+                throw new IllegalArgumentException(
+                        "nanocached-jcache: this CacheEntryListenerConfiguration is already registered on cache "
+                                + name);
+            }
+        }
+    }
+
+    private boolean isRegistered(CacheEntryListener<? super K, ? super V> listener) {
+        return listeners.stream().anyMatch(registered -> registered.listener() == listener);
     }
 
     @Override
