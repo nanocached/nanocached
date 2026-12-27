@@ -16378,9 +16378,9 @@ const REPORT_COMPLETE_RETRY_MAX: Duration = Duration::from_secs(10);
 /// eviction, a later `M` superseding it), not yet confirmed (the joiner
 /// in a roster means discovery has had every report), and its forwarding
 /// window open (the heartbeat keeps it open while discovery lists the
-/// joiner or does not answer, see `renew_forwarding_window`), so that no
-/// report follows a write this node did not forward. Both are looked at
-/// after a failure and again right before the next attempt. Nothing else sends
+/// joiner or does not answer, see `renew_forwarding_window`). The slot is
+/// looked at after a failure and again right before the next attempt.
+/// Nothing else sends
 /// `C` again — the heartbeat's pending-joiner question is answered `K`
 /// while the joiner is registered — so one lost report used to hold the
 /// join, and every join queued behind it, until discovery's migration
