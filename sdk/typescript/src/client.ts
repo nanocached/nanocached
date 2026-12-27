@@ -256,8 +256,12 @@ async function dialMember(options: IdentifyOptions): Promise<IdentifyResult> {
     return await connectAndIdentify(options);
   } catch (error) {
     if (!(error instanceof HandshakeError)) throw error;
-    throw new ConnectionLostError(error.message, { requestWasSent: false, cause: error });
+    throw neverSentConnectionLoss(error);
   }
+}
+
+function neverSentConnectionLoss(handshakeFailure: HandshakeError): ConnectionLostError {
+  return new ConnectionLostError(handshakeFailure.message, { requestWasSent: false, cause: handshakeFailure });
 }
 
 /** What one setMany call learns across its two multiSetPass passes.
@@ -899,7 +903,8 @@ function trackOpenTarget(key: string, sockets: Array<Socket | TLSSocket>): void 
  * `NanocachedClient.connect`'s cluster branch; `"hard"` (a listed address
  * that fails with an actual programming bug surfacing from the dial)
  * aborts connect() outright. An address that identifies as something other
- * than a node is `"unreachable"` with a `cooldownError`. */
+ * than a node, or that does not complete the `A` handshake, is
+ * `"unreachable"` with a `cooldownError`. */
 type ClusterDialOutcome =
   | { node: DiscoveredNode; kind: "ok"; socket: Socket | TLSSocket; tagged: boolean }
   | { node: DiscoveredNode; kind: "unreachable"; error: Error; cooldownError?: Error }
@@ -929,6 +934,9 @@ async function dialClusterNode(
     identified = await connectAndIdentify({ host, port, authSecret, tls, ca });
   } catch (error) {
     if (!isSwallowable(error)) return { node, kind: "hard", error: error as Error };
+    if (error instanceof HandshakeError) {
+      return { node, kind: "unreachable", error, cooldownError: neverSentConnectionLoss(error) };
+    }
     // Connection-level failure (issue #67): typically a node that just
     // died and discovery hasn't evicted yet — its liveness window is
     // seconds long, and every key is still served by another owner when
