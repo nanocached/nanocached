@@ -175,6 +175,22 @@ impl WriteCall {
         answer
     }
 
+    pub(crate) async fn answer_of<T>(
+        &self,
+        request: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        struct Unanswered<'a>(&'a WriteCall);
+        impl Drop for Unanswered<'_> {
+            fn drop(&mut self) {
+                self.0.reached(&self.0.primary());
+            }
+        }
+        let unanswered = Unanswered(self);
+        let answer = request.await;
+        std::mem::forget(unanswered);
+        self.attempted(answer)
+    }
+
     pub(crate) fn reached(&self, node: &str) {
         let Some(order) = &self.order else { return };
         if !self.writes {

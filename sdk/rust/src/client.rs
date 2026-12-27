@@ -5488,7 +5488,7 @@ impl NanocachedClient {
 
         call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            call.attempted(connection.incr(namespace, key, delta).await)
+            call.answer_of(connection.incr(namespace, key, delta)).await
         };
         let Some((value, ttl_seconds)) = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5699,11 +5699,8 @@ impl NanocachedClient {
 
         call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            call.attempted(
-                connection
-                    .cas_set(namespace, key, value, condition, ttl_seconds)
-                    .await,
-            )
+            call.answer_of(connection.cas_set(namespace, key, value, condition, ttl_seconds))
+                .await
         };
         let stored = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5796,7 +5793,8 @@ impl NanocachedClient {
 
         call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            call.attempted(connection.cas_delete(namespace, key, digest).await)
+            call.answer_of(connection.cas_delete(namespace, key, digest))
+                .await
         };
         let deleted = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
