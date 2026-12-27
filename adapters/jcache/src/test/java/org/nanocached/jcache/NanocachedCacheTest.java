@@ -2,6 +2,7 @@ package org.nanocached.jcache;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,6 +19,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -2185,11 +2187,11 @@ class NanocachedCacheTest {
 
     private static final class FailingToClose implements CacheEntryCreatedListener<String, String>, Closeable {
         private final AtomicInteger closes;
-        private final boolean unchecked;
+        private final Throwable failure;
 
-        FailingToClose(AtomicInteger closes, boolean unchecked) {
+        FailingToClose(AtomicInteger closes, Throwable failure) {
             this.closes = closes;
-            this.unchecked = unchecked;
+            this.failure = failure;
         }
 
         @Override
@@ -2198,10 +2200,13 @@ class NanocachedCacheTest {
         @Override
         public void close() throws IOException {
             closes.incrementAndGet();
-            if (unchecked) {
-                throw new IllegalStateException("listener close failed");
+            if (failure instanceof IOException checked) {
+                throw checked;
             }
-            throw new IOException("listener close failed");
+            if (failure instanceof Error error) {
+                throw error;
+            }
+            throw (RuntimeException) failure;
         }
     }
 
@@ -2289,7 +2294,7 @@ class NanocachedCacheTest {
     }
 
     @Test
-    void aListenerWhoseRegistrationRacesTheCloseIsClosedOrRefused() throws Exception {
+    void aRegistrationOvertakenByCloseIsRefusedAndItsListenerClosed() throws Exception {
         AtomicInteger closes = new AtomicInteger();
         CountDownLatch creatingTheListener = new CountDownLatch(1);
         CountDownLatch cacheClosed = new CountDownLatch(1);
@@ -2307,12 +2312,11 @@ class NanocachedCacheTest {
             Future<?> registering = executor.submit(() -> cache.registerCacheEntryListener(config));
             assertTrue(creatingTheListener.await(5, TimeUnit.SECONDS));
             Future<?> closing = executor.submit(cache::close);
-            while (!cache.isClosed()) {
-                Thread.onSpinWait();
-            }
-            cacheClosed.countDown();
-            registering.get(5, TimeUnit.SECONDS);
             closing.get(5, TimeUnit.SECONDS);
+            cacheClosed.countDown();
+            ExecutionException refused =
+                    assertThrows(ExecutionException.class, () -> registering.get(5, TimeUnit.SECONDS));
+            assertInstanceOf(IllegalStateException.class, refused.getCause());
         } finally {
             executor.shutdownNow();
         }
@@ -2321,9 +2325,56 @@ class NanocachedCacheTest {
     }
 
     @Test
+    void aListenerFactoryThatClosesTheCacheGetsItsListenerClosedAndTheRegistrationRefused() {
+        AtomicInteger closes = new AtomicInteger();
+        CacheEntryListenerConfiguration<String, String> config = listenerConfiguration(() -> {
+            cache.close();
+            return new CloseableListener(closes);
+        });
+
+        assertThrows(IllegalStateException.class, () -> cache.registerCacheEntryListener(config));
+
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    void aListenerInstanceRegisteredTwiceIsClosedOnce() {
+        AtomicInteger closes = new AtomicInteger();
+        CloseableListener shared = new CloseableListener(closes);
+        cache.registerCacheEntryListener(new MutableCacheEntryListenerConfiguration<>(() -> shared, null, false, true));
+        cache.registerCacheEntryListener(new MutableCacheEntryListenerConfiguration<>(() -> shared, null, true, true));
+
+        cache.close();
+
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    void aFailedRegistrationDoesNotCloseAListenerInstanceThatIsStillRegistered() {
+        AtomicInteger closes = new AtomicInteger();
+        CloseableListener shared = new CloseableListener(closes);
+        cache.registerCacheEntryListener(new MutableCacheEntryListenerConfiguration<>(() -> shared, null, false, true));
+
+        assertThrows(
+                IllegalStateException.class,
+                () -> cache.registerCacheEntryListener(new MutableCacheEntryListenerConfiguration<>(
+                        () -> shared,
+                        () -> {
+                            throw new IllegalStateException("filter factory failed");
+                        },
+                        true,
+                        true)));
+        assertEquals(0, closes.get());
+
+        cache.close();
+        assertEquals(1, closes.get());
+    }
+
+    @Test
     void aResourceThatFailsToCloseStopsNeitherTheCloseNorTheOtherResources() {
         AtomicInteger failingWithIoException = new AtomicInteger();
         AtomicInteger failingWithRuntimeException = new AtomicInteger();
+        AtomicInteger failingWithLinkageError = new AtomicInteger();
         CloseCounts counts = new CloseCounts();
         Cache<String, String> closeable = manager.createCache(
                 "closeable",
@@ -2331,10 +2382,12 @@ class NanocachedCacheTest {
                         .setTypes(String.class, String.class)
                         .setStatisticsEnabled(true)
                         .setExpiryPolicyFactory(() -> new CloseablePolicy(counts.policy))
-                        .addCacheEntryListenerConfiguration(
-                                listenerConfiguration(() -> new FailingToClose(failingWithIoException, false)))
-                        .addCacheEntryListenerConfiguration(
-                                listenerConfiguration(() -> new FailingToClose(failingWithRuntimeException, true)))
+                        .addCacheEntryListenerConfiguration(listenerConfiguration(
+                                () -> new FailingToClose(failingWithIoException, new IOException("close failed"))))
+                        .addCacheEntryListenerConfiguration(listenerConfiguration(() -> new FailingToClose(
+                                failingWithRuntimeException, new IllegalStateException("close failed"))))
+                        .addCacheEntryListenerConfiguration(listenerConfiguration(() ->
+                                new FailingToClose(failingWithLinkageError, new NoClassDefFoundError("close failed"))))
                         .addCacheEntryListenerConfiguration(
                                 listenerConfiguration(() -> new CloseableListener(counts.listener))));
 
@@ -2343,10 +2396,11 @@ class NanocachedCacheTest {
         assertTrue(closeable.isClosed());
         assertNull(manager.getCache("closeable"));
         assertEquals(
-                List.of(1, 1, 1, 1),
+                List.of(1, 1, 1, 1, 1),
                 List.of(
                         failingWithIoException.get(),
                         failingWithRuntimeException.get(),
+                        failingWithLinkageError.get(),
                         counts.policy.get(),
                         counts.listener.get()));
         manager.createCache("closeable", new MutableConfiguration<String, String>().setStatisticsEnabled(true));
