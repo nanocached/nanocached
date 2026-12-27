@@ -6635,6 +6635,149 @@ async fn writes_queued_for_an_owner_that_stays_a_member_reach_it_once_it_answers
     assert_eq!(out.old_on_target, out.keys, "{out:?}");
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JoinWindowQueue {
+    SenderEvicted,
+    SenderEvictedAfterTheWindow,
+    TargetEvictedAfterTheWindow,
+    TargetCutOffButNeverEvicted,
+}
+
+async fn scenario_writes_queued_for_a_joiner_that_stops_answering(
+    case: JoinWindowQueue,
+) -> WindowQueueOutcome {
+    let keys: Vec<String> = (0..60).map(|i| format!("jw{i}")).collect();
+    let (mut dp, mut pa, mut pb, mut pb_behind) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let (dport, a, b) = (dp.number, pa.number, pb_behind.number);
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let relay = start_cuttable_relay(pb.take_listener(), b, Arc::clone(&cut), Arc::clone(&dials));
+    let mut advertised = Port {
+        number: pb.number,
+        listener: pb_behind.listener.take(),
+    };
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut advertised, dport, Some("node-b"));
+    run_until_members(dport, 2).await;
+    let until_the_cut = match case {
+        JoinWindowQueue::SenderEvictedAfterTheWindow
+        | JoinWindowQueue::TargetEvictedAfterTheWindow => 50,
+        JoinWindowQueue::SenderEvicted | JoinWindowQueue::TargetCutOffButNeverEvicted => 8,
+    };
+    run_for(Duration::from_secs(until_the_cut)).await;
+    for key in &keys {
+        for port in [a, b] {
+            assert_eq!(client.set(port, key, "v1").await, "S");
+        }
+    }
+    run_for(Duration::from_secs(1)).await;
+
+    cut.store(true, Ordering::SeqCst);
+    let (silent, listed) = match case {
+        JoinWindowQueue::SenderEvicted | JoinWindowQueue::SenderEvictedAfterTheWindow => {
+            (Some(&na), b)
+        }
+        JoinWindowQueue::TargetEvictedAfterTheWindow => (Some(&nb), a),
+        JoinWindowQueue::TargetCutOffButNeverEvicted => (None, a),
+    };
+    if let Some(silent) = silent {
+        silent.gates.heartbeat.hold();
+    }
+    for key in &keys {
+        assert_eq!(client.set(a, key, "old").await, "S");
+    }
+    if silent.is_some() {
+        run_for(Duration::from_secs(9)).await;
+        assert_eq!(client.set(a, "other-traffic", "x").await, "S");
+        run_until_members(dport, 1).await;
+        run_for(Duration::from_secs(10)).await;
+        for key in &keys {
+            assert_eq!(client.set(listed, key, "new").await, "S");
+        }
+        assert_eq!(client.set(a, "traffic-past-the-window", "x").await, "S");
+    } else {
+        run_for(Duration::from_secs(15)).await;
+    }
+    let dials_while_cut = dials.load(Ordering::SeqCst);
+
+    cut.store(false, Ordering::SeqCst);
+    if let Some(silent) = silent {
+        silent.gates.heartbeat.release();
+    }
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(60)).await;
+
+    let mut out = WindowQueueOutcome {
+        keys: keys.len(),
+        dials_while_cut,
+        old_on_target: 0,
+        new_on_target: 0,
+    };
+    for key in &keys {
+        match client.value(b, key).await.as_deref() {
+            Some("old") => out.old_on_target += 1,
+            Some("new") => out.new_on_target += 1,
+            other => eprintln!("{key} on B: {other:?}"),
+        }
+    }
+    disc.abort();
+    relay.abort();
+    for node in [&na, &nb] {
+        node.abort();
+    }
+    out
+}
+
+async fn join_window_outcome(case: JoinWindowQueue) -> WindowQueueOutcome {
+    let _spin = spin();
+    let out = scenario_writes_queued_for_a_joiner_that_stops_answering(case).await;
+    eprintln!("{case:?}: {out:?}");
+    assert!(out.dials_while_cut > 0, "nothing was queued: {out:?}");
+    out
+}
+
+async fn assert_nothing_queued_for_a_joiner_overwrites(case: JoinWindowQueue) {
+    let out = join_window_outcome(case).await;
+    assert_eq!(
+        (out.old_on_target, out.new_on_target),
+        (0, out.keys),
+        "{out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_an_evicted_sender_had_queued_for_a_joiner_do_not_go_out_after_it_rejoins() {
+    assert_nothing_queued_for_a_joiner_overwrites(JoinWindowQueue::SenderEvicted).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_an_evicted_sender_had_queued_for_a_joiner_past_its_window_do_not_go_out_after_it_rejoins()
+ {
+    assert_nothing_queued_for_a_joiner_overwrites(JoinWindowQueue::SenderEvictedAfterTheWindow)
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_queued_for_a_joiner_evicted_past_its_window_do_not_reach_it_after_it_rejoins() {
+    assert_nothing_queued_for_a_joiner_overwrites(JoinWindowQueue::TargetEvictedAfterTheWindow)
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn writes_queued_for_a_joiner_that_stays_a_member_reach_it_once_it_answers() {
+    let out = join_window_outcome(JoinWindowQueue::TargetCutOffButNeverEvicted).await;
+    assert_eq!(out.old_on_target, out.keys, "{out:?}");
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_evicted_node_that_rejoins_keeps_the_copies_a_handoff_it_had_completed_took_from_it() {
     use crate::hash_ring::HashRing;

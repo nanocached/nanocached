@@ -125,6 +125,14 @@ with its language's adapters.
   too before it could send them, it sent them once it was back. It now drops
   them when it starts over. (#2597)
 
+- `nanocached-node`: the same for writes queued for a node that had just
+  joined. A member mirrors client writes to a new node for a while after its
+  join (60 s or more). When the member could not reach the new node, was
+  evicted after that time had passed, and joined again, it sent the writes it
+  still held, and they replaced newer values on the new node (59 of 60 keys,
+  in a simulated run) until the next write or expiry. Whatever a node has
+  queued for another node is now dropped when it starts over. (#2627)
+
 - `nanocached-discovery`: nodes waiting to join could stay waiting, for hours
   if nothing else joined, when the node first in the queue went away. It took
   a node that registered at the address of a member heard from less than 9 s

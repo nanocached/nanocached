@@ -2614,6 +2614,7 @@ impl LeaveState {
             connection,
             token,
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         })
     }
@@ -2679,6 +2680,7 @@ impl RereplicationForward {
             connection,
             token,
             revoked: Arc::clone(&self.revoked),
+            sender_started_over: Arc::clone(&self.revoked),
             as_handoff: false,
         })
     }
@@ -4614,6 +4616,9 @@ fn route_clear(node_context: &NodeContext, scope: &ClearScope) -> ClearRoute {
             connection: Arc::clone(&active.forward_connection),
             token: active.joining_token.clone(),
             revoked: Arc::clone(&active.forward_revoked),
+            sender_started_over: node_context
+                .discovery_contact
+                .forwards_revoked_by_next_reset(),
             // The queue the client writes' forwards wait on: the joiner
             // refuses plain frames until it is promoted (see
             // `migration_targets_for_hashed`). A clear is a handoff frame
@@ -4631,6 +4636,9 @@ fn route_clear(node_context: &NodeContext, scope: &ClearScope) -> ClearRoute {
         connection: Arc::clone(&active.forward_connection),
         token: active.joining_token.clone(),
         revoked: Arc::clone(&active.forward_revoked),
+        sender_started_over: node_context
+            .discovery_contact
+            .forwards_revoked_by_next_reset(),
         as_handoff: false,
     })
 }
@@ -9330,12 +9338,13 @@ impl LingeringForward {
         self.completed_at.elapsed() < self.forwarding_grace
     }
 
-    fn target(&self) -> ForwardTarget {
+    fn target(&self, sender_started_over: Arc<AtomicBool>) -> ForwardTarget {
         ForwardTarget {
             addr: self.joining_addr.clone(),
             connection: Arc::clone(&self.forward_connection),
             token: self.joining_token.clone(),
             revoked: Arc::clone(&self.forward_revoked),
+            sender_started_over,
             // A lingering joiner is a confirmed member with a ring view
             // of its own, which may lag the slot's — see
             // `ForwardTarget::as_handoff`.
@@ -14331,6 +14340,7 @@ struct ForwardTarget {
     /// (`forward_revoked`); `leave_target_for` hands out a fresh `false`
     /// — a leaver's own targets are not recycled under it.
     revoked: Arc<AtomicBool>,
+    sender_started_over: Arc<AtomicBool>,
     /// Send a forwarded client `Set`/`Delete` to this target as a `U`/`u`
     /// (unconditional handoff frame) rather than a plain `S`/`D`. Set for
     /// a join's targets — the slot's own joiner (`migration_targets_for`)
@@ -14922,6 +14932,7 @@ impl ForwardTarget {
             connection: Arc::clone(&self.connection),
             token: self.token.clone(),
             revoked: Arc::clone(&self.revoked),
+            sender_started_over: Arc::clone(&self.sender_started_over),
             as_handoff: self.as_handoff,
         }
     }
@@ -15530,7 +15541,9 @@ async fn forward_with_retries(
         // Issue #474: re-checked before every attempt, not just once —
         // the wait for the lock above and each failed attempt's timeout
         // are exactly the windows in which the target goes stale.
-        if target.revoked.load(Ordering::SeqCst) {
+        if target.revoked.load(Ordering::SeqCst)
+            || target.sender_started_over.load(Ordering::SeqCst)
+        {
             return;
         }
         match write.attempt(&node_context, &target, &mut connection).await {
@@ -15964,6 +15977,9 @@ fn unconfirmed_join_target_for(node_context: &NodeContext, key: &Key) -> Option<
         connection: Arc::clone(&active.forward_connection),
         token: active.joining_token.clone(),
         revoked: Arc::clone(&active.forward_revoked),
+        sender_started_over: node_context
+            .discovery_contact
+            .forwards_revoked_by_next_reset(),
         as_handoff: true,
     })
 }
@@ -16106,6 +16122,9 @@ fn migration_targets_for_hashed(
             connection: Arc::clone(&active.forward_connection),
             token: active.joining_token.clone(),
             revoked: Arc::clone(&active.forward_revoked),
+            sender_started_over: node_context
+                .discovery_contact
+                .forwards_revoked_by_next_reset(),
             // The joiner refuses plain frames until it is promoted — see
             // `ForwardTarget::as_handoff`.
             as_handoff: true,
@@ -16119,7 +16138,13 @@ fn migration_targets_for_hashed(
                 active.replication,
             )
         {
-            targets.push(lingering.target());
+            targets.push(
+                lingering.target(
+                    node_context
+                        .discovery_contact
+                        .forwards_revoked_by_next_reset(),
+                ),
+            );
         }
     }
     targets
@@ -16156,7 +16181,13 @@ fn lingering_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
     active
         .lingering
         .iter()
-        .map(LingeringForward::target)
+        .map(|lingering| {
+            lingering.target(
+                node_context
+                    .discovery_contact
+                    .forwards_revoked_by_next_reset(),
+            )
+        })
         .collect()
 }
 
@@ -19585,6 +19616,7 @@ mod tests {
             connection: Arc::clone(&connection),
             token: String::new(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         let mut batches = Vec::new();
@@ -19617,6 +19649,7 @@ mod tests {
                 connection: Arc::clone(connection),
                 token: token.to_string(),
                 revoked: Arc::new(AtomicBool::new(false)),
+                sender_started_over: Arc::default(),
                 as_handoff: false,
             };
         let leave = Arc::new(AsyncMutex::new(None));
@@ -19904,6 +19937,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
 
@@ -20007,6 +20041,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
 
@@ -20095,6 +20130,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         });
 
@@ -20184,6 +20220,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
 
@@ -20266,6 +20303,7 @@ mod tests {
             connection: Arc::clone(&connection),
             token: "tok-target".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         let write = || OwnedForwardedWrite::Set {
@@ -20296,6 +20334,7 @@ mod tests {
             connection: Arc::clone(&connection),
             token: "tok-target-restarted".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         forward_with_retries(node_context.clone(), restarted_target, write()).await;
@@ -20376,6 +20415,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: token.to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: true,
         };
         let set = || OwnedForwardedWrite::HandoffSet {
@@ -20593,6 +20633,7 @@ mod tests {
             connection: Arc::clone(&connection),
             token: token.to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         let write = || OwnedForwardedWrite::Set {
@@ -20682,6 +20723,7 @@ mod tests {
             connection: Arc::clone(&connection),
             token: "tok-target".to_string(),
             revoked: Arc::clone(&revoked),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         let write = || OwnedForwardedWrite::Set {
@@ -20821,6 +20863,7 @@ mod tests {
                 connection: Arc::clone(&connection),
                 token: "tok-target".to_string(),
                 revoked: Arc::new(AtomicBool::new(false)),
+                sender_started_over: Arc::default(),
                 as_handoff: false,
             },
             OwnedForwardedWrite::Set {
@@ -20841,6 +20884,7 @@ mod tests {
                 connection: Arc::clone(&connection),
                 token: "tok-target".to_string(),
                 revoked: Arc::new(AtomicBool::new(false)),
+                sender_started_over: Arc::default(),
                 as_handoff: false,
             },
             OwnedForwardedWrite::Set {
@@ -20987,6 +21031,7 @@ mod tests {
                         connection: Arc::new(AsyncMutex::new(None)),
                         token: "tok-target".to_string(),
                         revoked: Arc::new(AtomicBool::new(false)),
+                        sender_started_over: Arc::default(),
                         as_handoff: false,
                     },
                     OwnedForwardedWrite::Set {
@@ -25731,6 +25776,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-joiner-0".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         }
     }
@@ -29321,6 +29367,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: String::new(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         let item = |name: &'static [u8], len: usize| {
@@ -36331,6 +36378,7 @@ mod tests {
             connection: Arc::clone(&lingering_connection),
             token: "tok-joiner-prev".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: true,
         };
         queues
@@ -36376,6 +36424,7 @@ mod tests {
             connection: next_joiners_connection,
             token: "tok-joiner-0".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: true,
         };
         queues
@@ -47529,6 +47578,7 @@ mod tests {
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
             revoked: Arc::new(AtomicBool::new(false)),
+            sender_started_over: Arc::default(),
             as_handoff: false,
         };
         let message = match write.frame(&target) {
