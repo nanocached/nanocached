@@ -4075,6 +4075,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         call.Primary = names[0];
         var primaryResult = await ApplyReconnectingNotIdempotentAsync(
             names[0], RecordingAttempts(call, connection => connection.IncrAsync(namespaceBytes, key, delta))).ConfigureAwait(false);
+        if (primaryResult is not null) call.Reached(names[0]);
         call.Settle(wrote: primaryResult is not null);
         if (primaryResult is null) return null;
 
@@ -4444,6 +4445,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         bool stored = await ApplyReconnectingNotIdempotentAsync(
             names[0], RecordingAttempts(call, connection => connection.CasAsync(namespaceBytes, key, value, cond, ttlSeconds)))
             .ConfigureAwait(false);
+        if (stored) call.Reached(names[0]);
         call.Settle(wrote: stored);
         if (!stored) return false;
 
@@ -4479,6 +4481,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         bool removed = await ApplyReconnectingNotIdempotentAsync(
             names[0], RecordingAttempts(call, connection => connection.RemoveIfMatchesAsync(namespaceBytes, key, digest)))
             .ConfigureAwait(false);
+        if (removed) call.Reached(names[0]);
         call.Settle(wrote: removed);
         if (!removed) return false;
 
@@ -4902,6 +4905,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             catch (Exception error) when (MayHaveWritten(error))
             {
                 call.MayHaveWritten = true;
+                if (call.Primary is { } primary) call.Reached(primary);
                 throw;
             }
         };

@@ -170,8 +170,36 @@ impl WriteCall {
     pub(crate) fn attempted<T>(&self, answer: Result<T>) -> Result<T> {
         if answer.as_ref().is_err_and(may_have_been_applied) {
             self.may_have_written.store(true, Ordering::SeqCst);
+            self.reached(&self.primary());
         }
         answer
+    }
+
+    pub(crate) async fn answer_of<T>(
+        &self,
+        request: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        struct Unanswered<'a>(&'a WriteCall);
+        impl Drop for Unanswered<'_> {
+            fn drop(&mut self) {
+                self.0.reached(&self.0.primary());
+            }
+        }
+        let unanswered = Unanswered(self);
+        let answer = request.await;
+        std::mem::forget(unanswered);
+        self.attempted(answer)
+    }
+
+    pub(crate) fn reached(&self, node: &str) {
+        let Some(order) = &self.order else { return };
+        if !self.writes {
+            return;
+        }
+        let mut state = order.lock();
+        for (namespace, key) in &self.keys {
+            state.tracked(namespace, key).mark_sent(node, self.began);
+        }
     }
 
     pub(crate) fn settle(&self, wrote: bool) {
@@ -189,15 +217,11 @@ impl WriteCall {
             return;
         }
         let may_have_written = self.may_have_written.load(Ordering::SeqCst);
-        let primary = self.primary();
         for (position, (namespace, key)) in self.keys.iter().enumerate() {
             let entry = state.tracked(namespace, key);
             entry.undecided.retain(|&began| began != self.began);
             if may_have_written || wrote(position) {
                 entry.written = entry.written.max(self.began);
-                if !primary.is_empty() {
-                    entry.mark_sent(&primary, self.began);
-                }
             }
         }
     }
@@ -563,24 +587,38 @@ mod tests {
     }
 
     #[test]
-    fn a_call_overtakes_older_legs_on_a_primary_only_if_it_may_have_written_there() {
-        for (wrote, unsure, sent) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
+    fn a_call_overtakes_older_legs_only_on_a_node_it_may_have_written_on() {
+        type Later = fn(&WriteCall);
+        let rounds: [(&str, Later, bool); 4] = [
+            ("answered by the node", |later| later.reached("a"), false),
+            (
+                "reply lost by the node",
+                |later| {
+                    let lost = Error::ConnectionLostAfterSend("reply lost".to_string());
+                    let _ = later.attempted(Err::<(), _>(lost));
+                },
+                false,
+            ),
+            (
+                "never sent to the node",
+                |later| {
+                    let unsent = Error::ConnectionLost("connection is closed".to_string());
+                    let _ = later.attempted(Err::<(), _>(unsent));
+                },
+                true,
+            ),
+            ("not attempted", |_| {}, true),
+        ];
+        for (name, attempt, sent) in rounds {
             let order = Arc::new(WriteOrder::default());
             let earlier = order.begin(b"", &[b"k"], true);
             earlier.settle(true);
             let later = order.begin(b"", &[b"k"], true);
             later.sent_to_primary("a");
-            if unsure {
-                let lost = Err::<(), _>(Error::ConnectionLostAfterSend("reply lost".to_string()));
-                let _ = later.attempted(lost);
-            }
-            later.settle(wrote);
-            assert_eq!(earlier.sending_to("a"), sent, "{wrote} {unsure}");
-            assert!(earlier.sending_to("b"));
+            attempt(&later);
+            later.settle(true);
+            assert_eq!(earlier.sending_to("a"), sent, "{name}");
+            assert!(earlier.sending_to("b"), "{name}");
         }
     }
 

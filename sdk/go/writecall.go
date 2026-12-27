@@ -78,8 +78,20 @@ func (w *writeCall) tracked(op func(*connection) error) func(*connection) error 
 		err := op(conn)
 		if mayHaveWritten(err) {
 			w.unsure = true
+			w.reached(w.primary)
 		}
 		return err
+	}
+}
+
+func (w *writeCall) reached(node string) {
+	if w.order == nil || !w.writes {
+		return
+	}
+	w.order.mu.Lock()
+	defer w.order.mu.Unlock()
+	for _, id := range w.keys {
+		w.order.keys[id].markSent(node, w.began)
 	}
 }
 
@@ -151,9 +163,6 @@ func (w *writeCall) settleEach(wrote func(key string) bool) {
 			entry.undecided = slices.DeleteFunc(entry.undecided, func(call *writeCall) bool { return call == w })
 			if wrote(id.key) {
 				entry.written = max(entry.written, w.began)
-				if w.primary != "" {
-					entry.markSent(w.primary, w.began)
-				}
 			}
 		}
 	}

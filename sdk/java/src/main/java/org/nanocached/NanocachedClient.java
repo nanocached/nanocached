@@ -5558,7 +5558,10 @@ public final class NanocachedClient implements AutoCloseable {
     }
 
     private static <T> ConnectionOp<T> primaryOp(WriteOrder.Call call, ConnectionOp<T> op) {
-        return notingLostReply(op, lost -> call.lostReply = lost);
+        return notingLostReply(op, lost -> {
+            call.lostReply = lost;
+            call.reached(call.primary);
+        });
     }
 
     private static <T> ConnectionOp<T> notingLostReply(
@@ -7061,6 +7064,7 @@ public final class NanocachedClient implements AutoCloseable {
             List<String> names,
             WriteOp<Void> op,
             java.util.function.Supplier<WriteOp<Void>> backgroundSafeOp) {
+        call.reached(names.get(0));
         call.settle(true);
         ReplicaFanout fan = new ReplicaFanout(call, names.subList(0, 1), true);
         List<CompletableFuture<Void>> replicaWrites =

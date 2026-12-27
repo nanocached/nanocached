@@ -142,10 +142,18 @@ internal sealed class WriteOrder
                         entry.Undecided.Remove(this);
                         if (!wrote(i)) continue;
                         entry.Written = Math.Max(entry.Written, _began);
-                        if (Primary is { } primary) entry.MarkSent(primary, _began);
                     }
                 }
                 _settledSignal?.TrySetResult();
+            }
+        }
+
+        public void Reached(string node)
+        {
+            if (_order is null || !_writes) return;
+            lock (_order._lock)
+            {
+                foreach (ScopedKey id in _keys) _order._keys[id].MarkSent(node, _began);
             }
         }
 

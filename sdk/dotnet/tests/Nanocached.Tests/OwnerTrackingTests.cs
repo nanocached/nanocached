@@ -563,13 +563,13 @@ public sealed class OwnerTrackingTests : IDisposable
 
     private const string Key = "k";
 
-    private async Task<Ranked> StartThreeRankedNodesAsync()
+    private async Task<Ranked> StartThreeRankedNodesAsync(Action<NanocachedClient.Options>? configure = null)
     {
         IReadOnlyList<string> ranked =
             new HashRing(new[] { "n-one", "n-two", "n-three" }).Owners(Encoding.UTF8.GetBytes(Key), 3);
         (string Name, MockNode Node)[] nodes = ranked.Select(name => (name, Own(new MockNode()))).ToArray();
         MockDiscovery discovery = Own(new MockDiscovery(nodes.Select(n => (n.Name, n.Node.Address)).ToList(), 2));
-        return new Ranked(await ConnectAsync(discovery), discovery, nodes);
+        return new Ranked(await ConnectAsync(discovery, configure), discovery, nodes);
     }
 
     [Fact]
@@ -633,6 +633,61 @@ public sealed class OwnerTrackingTests : IDisposable
 
         await Assert.ThrowsAsync<ConnectionLostException>(() => delete.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Null(ValueOn(cluster.Nodes[2].Node, Key));
+    }
+
+    private static WriteOrder.WriteCall AnsweredWrite(NanocachedClient client)
+    {
+        WriteOrder.WriteCall call = client.BeginWrite(Array.Empty<byte>(), new[] { Encoding.UTF8.GetBytes(Key) }, writes: true);
+        call.Settle(wrote: true);
+        return call;
+    }
+
+    [Fact]
+    public async Task ADeleteThatNeverReachedTheNewPrimaryDoesNotStopAnOlderLegToIt()
+    {
+        Ranked cluster = await StartThreeRankedNodesAsync(options => options.FireAndForgetReplicas = true);
+        (string promotedName, MockNode promoted) = cluster.Nodes[1];
+        Store(promoted, Key, "held before");
+        using WriteOrder.WriteCall earlier = AnsweredWrite(cluster.Client);
+        MockNode dropped = cluster.Nodes[0].Node;
+        dropped.GoSilentAfterHandshake();
+        Task<bool> delete = cluster.Client.DeleteAsync(Key);
+        await WaitForAsync(() => dropped.DeleteRequestCount == 1, "the delete to reach the old primary");
+        promoted.Dispose();
+
+        await cluster.DropFirstAsync(1);
+
+        await Assert.ThrowsAsync<ConnectionLostException>(() => delete.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("held before", ValueOn(promoted, Key));
+        Assert.True(earlier.LegTo(promotedName)!());
+    }
+
+    [Theory]
+    [InlineData("incr")]
+    [InlineData("replaceIfPresent")]
+    [InlineData("deleteIfMatches")]
+    public async Task AnOlderLegIsLeftOutOnceTheReplyToALaterCallIsLost(string later)
+    {
+        Ranked cluster = await StartThreeRankedNodesAsync(options => options.FireAndForgetReplicas = true);
+        (string primaryName, MockNode primary) = cluster.Nodes[0];
+        using WriteOrder.WriteCall earlier = AnsweredWrite(cluster.Client);
+        primary.GoSilentAfterHandshake();
+        Task call = later switch
+        {
+            "incr" => cluster.Client.IncrAsync(Key, 1),
+            "replaceIfPresent" => cluster.Client.ReplaceIfPresentAsync(Key, "2"),
+            "deleteIfMatches" => cluster.Client.DeleteIfMatchesAsync(
+                Key, NanocachedClient.ContentDigest(Encoding.UTF8.GetBytes("1"))),
+            _ => throw new ArgumentOutOfRangeException(nameof(later)),
+        };
+        await WaitForAsync(
+            () => primary.IncrRequestCount + primary.CasRequestCount + primary.CasDeleteRequestCount == 1,
+            "the call to reach the primary");
+
+        primary.DropConnections();
+
+        await Assert.ThrowsAsync<ConnectionLostException>(() => call.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(earlier.LegTo(primaryName)!());
     }
 
     [Fact]

@@ -14930,6 +14930,96 @@ async fn a_delete_reaches_the_last_owner_when_refreshes_drop_both_primaries_it_w
 }
 
 #[tokio::test]
+async fn a_delete_that_never_reached_the_new_primary_does_not_stop_an_older_leg_to_it() {
+    let (nodes, discovery) = start_ranked_cluster("k").await;
+    let client = NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+        .await
+        .unwrap();
+    let (promoted_name, promoted) = &nodes[1];
+    put(promoted, "k", "held before");
+    let earlier_leg_is_sent_to = client.answered_write_for_test(b"k");
+    nodes[0].1.state.silent.store(true, Ordering::SeqCst);
+    let (result, ()) = tokio::join!(client.delete("k"), async {
+        held_a_request(&nodes[0].1).await;
+        promoted.stop();
+        list_only(&client, &discovery, &nodes[1..]).await;
+    });
+    assert!(
+        matches!(result, Err(Error::ConnectionLost(_))),
+        "{result:?}"
+    );
+    assert_eq!(
+        stored_value(promoted, "k").as_deref(),
+        Some("held before"),
+        "the delete reached the new primary"
+    );
+    assert!(earlier_leg_is_sent_to(promoted_name));
+    client.close().await;
+}
+
+#[tokio::test]
+async fn an_older_leg_is_left_out_once_the_reply_to_a_later_call_is_lost() {
+    for later in ["incr", "replace_if_present", "delete_if_matches"] {
+        let (nodes, discovery) = start_ranked_cluster("k").await;
+        let client =
+            NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+                .await
+                .unwrap();
+        let (primary_name, primary) = &nodes[0];
+        let earlier_leg_is_sent_to = client.answered_write_for_test(b"k");
+        primary.state.silent.store(true, Ordering::SeqCst);
+        let call = async {
+            match later {
+                "incr" => client.incr("k", 1).await.map(drop),
+                "replace_if_present" => client.replace_if_present("k", "2", 0).await.map(drop),
+                _ => client
+                    .delete_if_matches("k", nanocached::content_digest(b"1"))
+                    .await
+                    .map(drop),
+            }
+        };
+        let (result, ()) = tokio::join!(call, async {
+            held_a_request(primary).await;
+            primary.stop();
+        });
+        assert!(result.is_err(), "{later}: {result:?}");
+        assert!(!earlier_leg_is_sent_to(primary_name), "{later}");
+        client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn an_older_leg_is_left_out_once_a_later_call_is_dropped_unanswered() {
+    for later in ["incr", "replace_if_present", "delete_if_matches"] {
+        let (nodes, discovery) = start_ranked_cluster("k").await;
+        let client =
+            NanocachedClient::connect(options(discovery.port).fire_and_forget_replicas(true))
+                .await
+                .unwrap();
+        let (primary_name, primary) = &nodes[0];
+        let earlier_leg_is_sent_to = client.answered_write_for_test(b"k");
+        primary.state.silent.store(true, Ordering::SeqCst);
+        let call = async {
+            match later {
+                "incr" => drop(client.incr("k", 1).await),
+                "replace_if_present" => drop(client.replace_if_present("k", "2", 0).await),
+                _ => drop(
+                    client
+                        .delete_if_matches("k", nanocached::content_digest(b"1"))
+                        .await,
+                ),
+            }
+        };
+        tokio::select! {
+            () = call => panic!("{later}: answered by a silent primary"),
+            () = held_a_request(primary) => {}
+        }
+        assert!(!earlier_leg_is_sent_to(primary_name), "{later}");
+        client.close().await;
+    }
+}
+
+#[tokio::test]
 async fn read_repair_probes_a_new_primary_that_joined_while_the_old_one_answered_a_miss() {
     let key = &keys_whose_primary_becomes_added(1)[0];
     let (nodes, discovery) = start_cluster(2).await;

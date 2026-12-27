@@ -258,6 +258,7 @@ func (c *Client) cas(call *writeCall, namespace, key []byte, value []byte, calle
 		call.primary = names[0]
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && stored {
+			call.reached(names[0])
 			var callerValue []byte
 			if callerOwnsValue {
 				callerValue = value
@@ -355,6 +356,7 @@ func (c *Client) deleteIfMatches(call *writeCall, namespace, key []byte, digest 
 		call.primary = names[0]
 		primaryErr = c.applyNonIdempotent(names[0], primaryOp)
 		if primaryErr == nil && deleted {
+			call.reached(names[0])
 			call.settle(true)
 			c.fanReplicas(call, namespace, key, newSentOwners(names), names[1:], func(conn *connection, admit func() bool) error {
 				_, delErr := conn.deleteNS(namespace, key, admit)

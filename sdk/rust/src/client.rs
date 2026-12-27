@@ -2684,6 +2684,17 @@ impl NanocachedClient {
             .store(ms, Ordering::SeqCst);
     }
 
+    /// Begins a write of `key` in the default namespace that is answered at
+    /// once, and returns whether a leg of it to the named node would still
+    /// be sent. Public-but-hidden purely as a test hook.
+    #[cfg(feature = "__test_hooks")]
+    #[doc(hidden)]
+    pub fn answered_write_for_test(&self, key: &[u8]) -> impl Fn(&str) -> bool {
+        let call = self.begin_write(DEFAULT_NAMESPACE, &[key]);
+        call.settle(true);
+        move |node| call.sending_to(node)
+    }
+
     /// Runs a forced node-list refresh, as a failed operation does (with
     /// the usual single-flight and minimum interval). Public-but-hidden
     /// purely as a test hook (issue #2332).
@@ -5477,7 +5488,7 @@ impl NanocachedClient {
 
         call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            call.attempted(connection.incr(namespace, key, delta).await)
+            call.answer_of(connection.incr(namespace, key, delta)).await
         };
         let Some((value, ttl_seconds)) = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5485,6 +5496,7 @@ impl NanocachedClient {
         else {
             return Ok(None);
         };
+        call.reached(primary);
         call.settle(true);
 
         let value_bytes = value.to_string().into_bytes();
@@ -5687,11 +5699,8 @@ impl NanocachedClient {
 
         call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            call.attempted(
-                connection
-                    .cas_set(namespace, key, value, condition, ttl_seconds)
-                    .await,
-            )
+            call.answer_of(connection.cas_set(namespace, key, value, condition, ttl_seconds))
+                .await
         };
         let stored = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5699,6 +5708,7 @@ impl NanocachedClient {
         if !stored {
             return Ok(false);
         }
+        call.reached(primary);
         call.settle(true);
 
         let body = WriteBody::Set { value, ttl_seconds };
@@ -5783,7 +5793,8 @@ impl NanocachedClient {
 
         call.sent_to_primary(primary);
         let primary_op = |connection: Arc<Connection>| async move {
-            call.attempted(connection.cas_delete(namespace, key, digest).await)
+            call.answer_of(connection.cas_delete(namespace, key, digest))
+                .await
         };
         let deleted = self
             .apply_reconnecting_no_replay(Some(primary), &primary_op)
@@ -5791,6 +5802,7 @@ impl NanocachedClient {
         if !deleted {
             return Ok(false);
         }
+        call.reached(primary);
         call.settle(true);
 
         let refused = self
