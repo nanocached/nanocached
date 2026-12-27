@@ -1,4 +1,6 @@
-use crate::cache::{Cache, CasCondition, CasResult, IncrResult, JoinMarks, parse_decimal_i64};
+use crate::cache::{
+    Cache, CasCondition, CasResult, HandoffDeleted, IncrResult, JoinMarks, parse_decimal_i64,
+};
 use crate::hash_ring::{HashRing, KeyHash, KeyHasher};
 use crate::key::Key;
 use crate::response::{MultiAckEntry, MultiEntry, Response};
@@ -696,13 +698,11 @@ impl Command {
                 // Verified by the connection handler before this ever
                 // reaches `execute` — see `Command::HandoffDelete::token`.
                 token: _,
-            } => {
-                if cache.handoff_delete(&key) {
-                    Response::Deleted
-                } else {
-                    Response::NotFound
-                }
-            }
+            } => match cache.handoff_delete(&key) {
+                HandoffDeleted::Removed => Response::Deleted,
+                HandoffDeleted::Absent => Response::NotFound,
+                HandoffDeleted::Repeated => Response::NotFoundRepeated,
+            },
 
             Self::Incr { key, delta } => match cache.incr(&key, delta) {
                 IncrResult::Value(value, remaining_ttl) => {

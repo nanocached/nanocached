@@ -5930,10 +5930,9 @@ async fn serve_connection(
                 // Decommission mirror, as for `U` above and the `D` arm
                 // below: a delete that lands after this node's drain
                 // snapshot must reach the entrant too, or it comes back.
-                // As for `U`: a delete that found nothing here (`N`) is an
-                // echo or a repeat, and nothing of it is left to leave with
-                // this node.
-                if matches!(response, Response::Deleted) {
+                // As for `U`: a delete that found the key gone and already
+                // tombstoned is an echo or a repeat.
+                if !matches!(response, Response::NotFoundRepeated) {
                     for target in handoff_targets_for(&node_context, &key) {
                         spawn_forward(
                             &config,
@@ -29599,18 +29598,20 @@ mod tests {
         peer_task.abort();
 
         let frames = frames.lock().unwrap().clone();
-        // The two handoffs that changed this node's store go on to the
-        // entrant; the `u` found nothing here (`N`), so there is nothing
-        // of it to leave with this node, and it is not relayed.
         assert_eq!(
             frames.len(),
-            2,
-            "the handoffs that changed something must forward to the entrant: {frames:?}"
+            3,
+            "each handoff must forward to the entrant once: {frames:?}"
         );
         let expected_a = format!("U 0 {} 2 8\ntok-peer{name_a}v1", name_a.len()).into_bytes();
         let expected_b = format!("U 0 {} 2 8 A\ntok-peer{name_b}v2", name_b.len()).into_bytes();
+        let expected_c = format!("u 0 {} 8\ntok-peer{name_c}", name_c.len()).into_bytes();
         assert!(frames.contains(&expected_a), "unconditional U: {frames:?}");
         assert!(frames.contains(&expected_b), "put-if-absent U: {frames:?}");
+        assert!(
+            frames.contains(&expected_c),
+            "the first u of a key not held here: {frames:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -30851,6 +30852,61 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
 
             assert_both_hold(&nodes, &names, Response::NotFound).await;
+        }
+    }
+
+    async fn drained_keys_only_the_survivor_still_holds(
+        nodes: &LeaverAndSurvivor,
+        count: usize,
+    ) -> Vec<String> {
+        let names = names_the_leaver_owns(count);
+        for name in &names {
+            let drained = Command::Set {
+                key: key(name.as_bytes()),
+                value: Bytes::from_static(b"old"),
+                ttl: None,
+            };
+            send_command(&nodes.survivor_tx, drained).await;
+        }
+        names
+    }
+
+    async fn forward_deletes_to_the_leaver(nodes: &LeaverAndSurvivor, names: &[String]) {
+        let mut old_owner = TcpStream::connect(&nodes.leaver_addr).await.unwrap();
+        for name in names {
+            let delete = handoff_delete_message(&key(name.as_bytes()), "tk-l");
+            old_owner.write_all(&delete).await.unwrap();
+            let mut ack = [0u8; 2];
+            old_owner.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"N\n");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_delete_reaches_the_entrant_when_the_leaver_no_longer_holds_the_key() {
+        for join_confirmed in [true, false] {
+            let nodes = leaver_whose_join_the_survivor_still_forwards(join_confirmed).await;
+            let names = drained_keys_only_the_survivor_still_holds(&nodes, 1).await;
+
+            forward_deletes_to_the_leaver(&nodes, &names).await;
+
+            assert_both_hold(&nodes, &names, Response::NotFound).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarded_delete_of_a_key_the_leaver_no_longer_holds_does_not_circle() {
+        for join_confirmed in [true, false] {
+            let nodes = leaver_whose_join_the_survivor_still_forwards(join_confirmed).await;
+            let names = drained_keys_only_the_survivor_still_holds(&nodes, 20).await;
+            forward_deletes_to_the_leaver(&nodes, &names).await;
+
+            let mut client = TcpStream::connect(&nodes.leaver_addr).await.unwrap();
+            let new = names.iter().map(|name| format!("S 4 3\n{name}new"));
+            send_and_settle(&mut client, new).await;
+
+            assert_both_hold(&nodes, &names, Response::Value(Bytes::from_static(b"new"))).await;
         }
     }
 

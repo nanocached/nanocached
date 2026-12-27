@@ -90,6 +90,7 @@ enum Seen {
     Touch(Option<(Bytes, Option<Duration>)>),
     Many(Vec<Option<Bytes>>),
     Cas(CasResult),
+    HandoffDelete(HandoffDeleted),
     Reclaim(ReclaimReport),
     Peek(Option<(Key, Bytes, Option<Duration>)>),
     Keys(HashSet<Key>),
@@ -275,10 +276,15 @@ impl Model {
             .is_some_and(|stamped| now.duration_since(*stamped) < HANDOFF_TOMBSTONE_TTL)
     }
 
-    fn handoff_delete(&mut self, key: &Key, now: Instant) -> bool {
+    fn handoff_delete(&mut self, key: &Key, now: Instant) -> HandoffDeleted {
+        let already_relayed = self.tombstoned(key, now);
         let removed = self.delete(key, now);
         self.tombstone(key, now);
-        removed
+        match (removed, already_relayed) {
+            (true, _) => HandoffDeleted::Removed,
+            (false, false) => HandoffDeleted::Absent,
+            (false, true) => HandoffDeleted::Repeated,
+        }
     }
 
     fn apply(&mut self, op: &Op, now: Instant) -> Seen {
@@ -395,8 +401,7 @@ impl Model {
             Op::HandoffSet(key, value, ttl, ahead_of_ring) => {
                 self.note_handoff(*ahead_of_ring, now);
                 if *ttl == Some(Duration::ZERO) {
-                    let tombstoned = self.tombstoned(key, now);
-                    return Seen::Flag(self.handoff_delete(key, now) || !tombstoned);
+                    return Seen::Flag(self.handoff_delete(key, now) != HandoffDeleted::Repeated);
                 }
                 let expires_at = expiry(*ttl, now);
                 let unchanged = self.entries.get(key).is_some_and(|entry| {
@@ -425,7 +430,7 @@ impl Model {
                 self.insert(key.clone(), value.0.clone(), expiry(*ttl, now));
                 Seen::Cas(CasResult::Stored)
             }
-            Op::HandoffDelete(key) => Seen::Flag(self.handoff_delete(key, now)),
+            Op::HandoffDelete(key) => Seen::HandoffDelete(self.handoff_delete(key, now)),
             Op::Mark(key) => {
                 if let Some(entry) = self.entries.get_mut(key) {
                     entry.marked = true;
@@ -582,7 +587,7 @@ fn run(cache: &mut Cache, op: &Op, now: Instant) -> Seen {
         Op::HandoffSetIfAbsent(key, value, ttl, ahead_of_ring) => Seen::Cas(
             cache.handoff_set_if_absent_at(key, value.0.clone(), *ttl, *ahead_of_ring, now),
         ),
-        Op::HandoffDelete(key) => Seen::Flag(cache.handoff_delete_at(key, now)),
+        Op::HandoffDelete(key) => Seen::HandoffDelete(cache.handoff_delete_at(key, now)),
         Op::Mark(key) => {
             cache.mark_migrated(key);
             Seen::Nothing

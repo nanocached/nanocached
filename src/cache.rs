@@ -514,6 +514,21 @@ pub struct ReclaimReport {
     pub handoff_writes: u64,
 }
 
+/// What a relayed delete (`u`) found — see [`Cache::handoff_delete`]. A
+/// leaving node relays the delete to its entrant unless it is `Repeated`:
+/// the entrant may still hold a key this node no longer does, while a
+/// delete that finds the key gone and tombstoned is the echo of one this
+/// node already relayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffDeleted {
+    /// A live entry was removed.
+    Removed,
+    /// No live entry, and no live tombstone before this delete left one.
+    Absent,
+    /// No live entry, and a live tombstone already covered the key.
+    Repeated,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CasResult {
     /// The condition held; the new value is now stored.
@@ -1016,8 +1031,7 @@ impl Cache {
             // Left as an entry that had just expired, the key counted as
             // absent to that copy, which brought it back on the joiner;
             // the joiner's next re-replication handed it on from there.
-            let already_relayed = self.tombstoned_at(&key, now);
-            return self.handoff_delete_at(&key, now) || !already_relayed;
+            return self.handoff_delete_at(&key, now) != HandoffDeleted::Repeated;
         }
         let expires_at = ttl.and_then(|ttl| now.checked_add(ttl));
         let unchanged = self.peek(&key).is_some_and(|entry| {
@@ -1262,20 +1276,30 @@ impl Cache {
     /// refused (`handoff_set_if_absent`); an unconditional handoff and a
     /// client write are not affected, they are newer than the delete by
     /// construction.
-    pub fn handoff_delete(&mut self, key: &Key) -> bool {
+    ///
+    /// Returns what the delete found, which decides whether a leaving
+    /// node relays it to its entrant — see [`HandoffDeleted`].
+    pub fn handoff_delete(&mut self, key: &Key) -> HandoffDeleted {
         self.handoff_delete_at(key, Instant::now())
     }
 
-    fn handoff_delete_at(&mut self, key: &Key, now: Instant) -> bool {
+    fn handoff_delete_at(&mut self, key: &Key, now: Instant) -> HandoffDeleted {
         trace!(
             &key.name,
             "handoff_delete key={} present={}",
             crate::trace::name(&key.name),
             self.peek(key).is_some()
         );
+        let already_relayed = self.tombstoned_at(key, now);
         let removed = self.delete_at(key, now);
         self.tombstone(key, now);
-        removed
+        if removed {
+            HandoffDeleted::Removed
+        } else if already_relayed {
+            HandoffDeleted::Repeated
+        } else {
+            HandoffDeleted::Absent
+        }
     }
 
     /// Records `key` as handoff-deleted at `now` — see `handoff_delete`.
@@ -2557,7 +2581,7 @@ mod tests {
         assert!(cache.delete(&key(b"a")));
         assert!(!cache.delete(&key(b"a")));
         assert!(!cache.delete(&key(b"missing")));
-        assert!(cache.handoff_delete(&key(b"b")));
+        assert_eq!(cache.handoff_delete(&key(b"b")), HandoffDeleted::Removed);
 
         assert_eq!(cache.stats().deletes, 1);
     }
@@ -4773,7 +4797,7 @@ mod tests {
         // delete the tombstone records is newer than what the sender read.
         cache.set(key(b"t"), Bytes::from_static(b"old"));
         cache.mark_migrated(&key(b"t"));
-        assert!(cache.handoff_delete(&key(b"t")));
+        assert_eq!(cache.handoff_delete(&key(b"t")), HandoffDeleted::Removed);
         assert!(matches!(
             cache.handoff_set_if_absent(&key(b"t"), Bytes::from_static(b"back"), None, false),
             CasResult::Mismatch
@@ -4790,7 +4814,7 @@ mod tests {
         // fresh copy an owner offers once this node owns the key again.
         let mut cache = Cache::new(UNBOUNDED);
         let before = cache.used_bytes;
-        assert!(!cache.handoff_delete(&key(b"k")));
+        assert_eq!(cache.handoff_delete(&key(b"k")), HandoffDeleted::Absent);
         cache.handoff_set(key(b"k"), Bytes::from_static(b"new"), None, false);
         cache.mark_migrated(&key(b"k"));
         assert_eq!(cache.sweep_keeping(&|_| false), 1);
@@ -5271,7 +5295,7 @@ mod tests {
             "a TTL given to a key that had none is a change (issue #975)"
         );
         assert!(cache.handoff_set(k.clone(), Bytes::from_static(b"v2"), None, false));
-        assert!(cache.handoff_delete(&k));
+        assert_eq!(cache.handoff_delete(&k), HandoffDeleted::Removed);
         assert!(
             cache.handoff_set(k.clone(), Bytes::from_static(b"v2"), None, false),
             "absent, so a change"
@@ -5332,6 +5356,31 @@ mod tests {
     }
 
     #[test]
+    fn handoff_delete_reports_a_repeat_only_for_an_absent_key_under_a_live_tombstone() {
+        let mut cache = Cache::new(UNBOUNDED);
+        let k = key(b"k");
+        let t0 = Instant::now();
+        assert_eq!(cache.handoff_delete_at(&k, t0), HandoffDeleted::Absent);
+        assert_eq!(cache.handoff_delete_at(&k, t0), HandoffDeleted::Repeated);
+        assert_eq!(
+            cache.handoff_delete_at(&k, t0 + HANDOFF_TOMBSTONE_TTL),
+            HandoffDeleted::Absent,
+            "the tombstone has expired"
+        );
+        cache.handoff_set_at(k.clone(), Bytes::from_static(b"v"), None, false, t0);
+        assert_eq!(
+            cache.handoff_delete_at(&k, t0 + HANDOFF_TOMBSTONE_TTL),
+            HandoffDeleted::Removed,
+            "a live entry under a live tombstone"
+        );
+        assert_eq!(
+            cache.handoff_delete_at(&key(b"other"), t0 + HANDOFF_TOMBSTONE_TTL),
+            HandoffDeleted::Absent,
+            "another key's tombstone does not cover this one"
+        );
+    }
+
+    #[test]
     fn a_handoff_delete_keeps_a_later_put_if_absent_handoff_of_the_key_out() {
         // A join transfer (or a re-replication) reads a key, a client's
         // delete is relayed to the joiner as `u` and lands first, then the
@@ -5340,8 +5389,9 @@ mod tests {
         // same key, so this cannot be ordered on the sender's side.
         let mut cache = Cache::new(UNBOUNDED);
         let k = key(b"k");
-        assert!(
-            !cache.handoff_delete(&k),
+        assert_eq!(
+            cache.handoff_delete(&k),
+            HandoffDeleted::Absent,
             "nothing here yet, still a tombstone"
         );
         assert_eq!(
@@ -5360,7 +5410,7 @@ mod tests {
         assert!(cache.handoff_set(k.clone(), Bytes::from_static(b"v1"), None, true));
         assert_eq!(cache.get(&k), Some(Bytes::from_static(b"v1")));
         // A present key deleted by `u` is removed and tombstoned alike.
-        assert!(cache.handoff_delete(&k));
+        assert_eq!(cache.handoff_delete(&k), HandoffDeleted::Removed);
         assert_eq!(
             cache.handoff_set_if_absent(&k, Bytes::from_static(b"v0"), None, true),
             CasResult::Mismatch
