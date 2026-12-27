@@ -95,6 +95,15 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-proxy`: requests that nodes answer `W` at the same time, as after
+  a ring change, no longer wait up to 5 s for a node list the proxy already
+  has. The proxy took only about 17 of them into each forced refresh, one
+  refresh per second; now every request waiting when a refresh starts shares
+  it, so a burst is answered in about a second with at most two fetches from
+  discovery. If that fetch fails, the proxy tries again a second later while
+  requests are still waiting, instead of at its next periodic refresh, by
+  which time they had given up. (#2602)
+
 - `nanocached-node`: a node that had been evicted and rejoined no longer
   overwrites newer values on another owner with writes it had queued before.
   After an eviction, the remaining owners mirror client writes to the owner

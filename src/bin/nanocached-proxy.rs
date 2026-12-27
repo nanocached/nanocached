@@ -1162,7 +1162,7 @@ struct ProxyContext {
     /// clear fan-out failed) instead of waiting out the interval. Carries
     /// a `RefreshWaiter` that the refresher completes once a fetch that
     /// started after the nudge has landed — see `force_refresh`.
-    refresh_now: mpsc::Sender<RefreshWaiter>,
+    refresh_now: mpsc::UnboundedSender<RefreshWaiter>,
     /// Issue #110: the proxy-wide shared backend connections — one
     /// tagged, pipelined connection per node, multiplexing every client
     /// connection's traffic. This is what collapses the node-side
@@ -1557,7 +1557,7 @@ fn batch_read_share_warning(primaries: usize, ip_share: usize) -> Option<String>
 async fn run_refresher(
     config: RefresherConfig,
     ring_tx: watch::Sender<Option<Arc<RingView>>>,
-    mut refresh_rx: mpsc::Receiver<RefreshWaiter>,
+    mut refresh_rx: mpsc::UnboundedReceiver<RefreshWaiter>,
     backends: Arc<SharedBackends>,
 ) {
     let RefresherConfig {
@@ -1573,10 +1573,6 @@ async fn run_refresher(
     // Said once, the first time the roster is that large.
     let mut warned_about_batch_share = false;
 
-    // `force_refresh` callers waiting on the next successful fetch. Kept
-    // across a failed fetch (the old wait was for "the view changes", which
-    // a failed fetch never did, so a caller still got the next periodic
-    // refresh's chance), and dropped when the caller gives up.
     let mut waiters: Vec<RefreshWaiter> = Vec::new();
 
     loop {
@@ -1687,15 +1683,15 @@ async fn run_refresher(
         let refresh_sleep = sleep(REFRESH_INTERVAL);
         tokio::pin!(refresh_sleep);
         let nudged = loop {
+            if !waiters.is_empty() {
+                break true;
+            }
             tokio::select! {
                 _ = &mut refresh_sleep => break false,
                 () = drained(&mut drain), if !draining => break false,
                 received = refresh_rx.recv() => match received {
                     None => return,
-                    Some(waiter) => {
-                        waiters.push(waiter);
-                        break true;
-                    }
+                    Some(waiter) => waiters.push(waiter),
                 },
                 () = &mut announcing, if !announce_done => announce_done = true,
             }
@@ -1718,9 +1714,9 @@ async fn run_refresher(
                     () = &mut announcing, if !announce_done => announce_done = true,
                 }
             }
-            while let Ok(waiter) = refresh_rx.try_recv() {
-                waiters.push(waiter);
-            }
+        }
+        while let Ok(waiter) = refresh_rx.try_recv() {
+            waiters.push(waiter);
         }
     }
 }
@@ -4964,12 +4960,8 @@ fn current_ring(context: &ProxyContext) -> Option<Arc<RingView>> {
 /// changing, which would never fire for an unchanged roster.
 async fn force_refresh(context: &ProxyContext) {
     let (waiter, done) = oneshot::channel();
-    let _ = timeout(UPSTREAM_IO_TIMEOUT, async {
-        if context.refresh_now.send(waiter).await.is_ok() {
-            let _ = done.await;
-        }
-    })
-    .await;
+    let _ = context.refresh_now.send(waiter);
+    let _ = timeout(UPSTREAM_IO_TIMEOUT, done).await;
 }
 
 /// What a driver hands back for the writer to send: the full client-form
@@ -10108,7 +10100,7 @@ async fn run(
     let secret = read_auth_secret()?;
 
     let (ring_tx, ring_rx) = watch::channel(None);
-    let (refresh_tx, refresh_rx) = mpsc::channel(16);
+    let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
     let (drain_tx, drain_rx) = watch::channel(false);
     let identity = ProxyIdentity::generate();
     println!("INFO proxy identity: {}", identity.name);
@@ -14693,7 +14685,7 @@ mod tests {
         IpInFlightShares,
     ) {
         let (ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, refresh_rx) = mpsc::channel(16);
+        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let (drain_tx, drain_rx) = watch::channel(false);
         let secret = secret.map(|secret| Bytes::from(secret.to_string()));
         tokio::spawn(run_refresher(
@@ -14880,7 +14872,7 @@ mod tests {
         tls_acceptor: TlsAcceptor,
     ) -> String {
         let (ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, refresh_rx) = mpsc::channel(16);
+        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let (_drain_tx, drain_rx) = watch::channel(false);
         let backends = Arc::new(SharedBackends::new());
         tokio::spawn(run_refresher(
@@ -15138,7 +15130,7 @@ mod tests {
 
     fn bare_context() -> ProxyContext {
         let (_ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, _refresh_rx) = mpsc::channel(1);
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
         let (_drain_tx, drain_rx) = watch::channel(false);
         ProxyContext {
             secret: None,
@@ -17160,6 +17152,68 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hundred_forced_refreshes_at_once_share_two_roster_fetches() {
+        let node = MockNode::start().await;
+        let discovery =
+            start_mock_discovery_handle(vec![("node-a".to_string(), node.addr.clone())], 1).await;
+        let (_proxy, _drain, context) =
+            start_proxy_with_drain(&discovery.addr, None, 64, None).await;
+        let baseline = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        let started = std::time::Instant::now();
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let context = Arc::clone(&context);
+            callers.spawn(async move { force_refresh(&context).await });
+        }
+        while let Some(done) = callers.join_next().await {
+            done.unwrap();
+        }
+
+        assert!(
+            started.elapsed() < UPSTREAM_IO_TIMEOUT,
+            "a caller gave up waiting: {:?}",
+            started.elapsed()
+        );
+        let fetches = discovery.roster_fetches.load(Ordering::SeqCst) - baseline;
+        assert!(
+            (1..=2).contains(&fetches),
+            "{fetches} roster fetches for one burst"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forced_refresh_is_retried_after_a_failed_fetch_while_callers_wait() {
+        let node = MockNode::start().await;
+        let discovery =
+            start_mock_discovery_handle(vec![("node-a".to_string(), node.addr.clone())], 1).await;
+        let (_proxy, _drain, context) =
+            start_proxy_with_drain(&discovery.addr, None, 64, None).await;
+        let roster = std::mem::take(&mut *discovery.roster.lock().unwrap());
+        let baseline = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        let started = std::time::Instant::now();
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let context = Arc::clone(&context);
+            callers.spawn(async move { force_refresh(&context).await });
+        }
+        while discovery.roster_fetches.load(Ordering::SeqCst) == baseline {
+            sleep(Duration::from_millis(1)).await;
+        }
+        *discovery.roster.lock().unwrap() = roster;
+        while let Some(done) = callers.join_next().await {
+            done.unwrap();
+        }
+
+        assert!(
+            started.elapsed() < UPSTREAM_IO_TIMEOUT,
+            "a caller gave up waiting: {:?}",
+            started.elapsed()
+        );
+    }
+
     /// An identical roster is not republished (a `ring` subscriber isn't
     /// woken for nothing), yet `force_refresh` still returns as soon as
     /// the fetch completes rather than waiting out `UPSTREAM_IO_TIMEOUT`
@@ -17240,7 +17294,7 @@ mod tests {
             start_mock_discovery_handle(vec![("node-a".to_string(), node.addr.clone())], 1).await;
         let black_hole = start_black_hole_node().await;
         let (ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, refresh_rx) = mpsc::channel(16);
+        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let (_drain_tx, drain_rx) = watch::channel(false);
         tokio::spawn(run_refresher(
             RefresherConfig {
@@ -17273,7 +17327,7 @@ mod tests {
         // pending for a whole `UPSTREAM_IO_TIMEOUT`.
         let (waiter, done) = oneshot::channel();
         let started = std::time::Instant::now();
-        refresh_tx.send(waiter).await.unwrap();
+        refresh_tx.send(waiter).unwrap();
         timeout(UPSTREAM_IO_TIMEOUT, done)
             .await
             .expect("the forced refresh completes")
@@ -17993,7 +18047,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(None).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -18124,7 +18178,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(None).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -18178,7 +18232,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(None).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -18299,7 +18353,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(None).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -18393,7 +18447,7 @@ mod tests {
         // the standalone constructor used by start_proxy is private —
         // simplest is a dedicated context.
         let (ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, _refresh_rx) = mpsc::channel(4);
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
         let (_drain_tx, drain_rx) = watch::channel(false);
         let context = Arc::new(ProxyContext {
             secret: None,
@@ -18465,7 +18519,7 @@ mod tests {
         // handler tasks. With the cap exhausted, a new connection must
         // be dropped rather than answered.
         let (ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, _refresh_rx) = mpsc::channel(4);
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
         let (_drain_tx, drain_rx) = watch::channel(false);
         let context = Arc::new(ProxyContext {
             secret: None,
@@ -18649,7 +18703,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn readyz_answers_draining_during_a_drain() {
         let (ring_tx, ring_rx) = watch::channel(None);
-        let (refresh_tx, _refresh_rx) = mpsc::channel(4);
+        let (refresh_tx, _refresh_rx) = mpsc::unbounded_channel();
         let (drain_tx, drain_rx) = watch::channel(false);
         let context = Arc::new(ProxyContext {
             secret: None,
@@ -22178,7 +22232,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(Some(ring)).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -22231,7 +22285,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(Some(ring)).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -22301,7 +22355,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(Some(ring)).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -22354,7 +22408,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(Some(ring)).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -22411,7 +22465,7 @@ mod tests {
             secret: None,
             tls_connector: None,
             ring: watch::channel(ring).1,
-            refresh_now: mpsc::channel(4).0,
+            refresh_now: mpsc::unbounded_channel().0,
             drain: watch::channel(false).1,
             backends: Arc::new(SharedBackends::new()),
             requests_total: std::sync::atomic::AtomicU64::new(0),
@@ -23657,7 +23711,7 @@ mod tests {
         discovery.roster.lock().unwrap().clear();
         let before = discovery.roster_fetches.load(Ordering::SeqCst);
         let (waiter, _done) = oneshot::channel();
-        context.refresh_now.send(waiter).await.unwrap();
+        context.refresh_now.send(waiter).unwrap();
         timeout(UPSTREAM_IO_TIMEOUT, async {
             while discovery.roster_fetches.load(Ordering::SeqCst) == before {
                 sleep(Duration::from_millis(10)).await;
