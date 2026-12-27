@@ -44,6 +44,41 @@ func TestARequestOnAConnectionPoisonedByATimeoutIsNotSentAndNotTimedOut(t *testi
 	}
 }
 
+func TestAWriteCutShortByTheConnectionClosingIsTimedOutOnlyIfTheDeadlineClosedIt(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		closedBy     error
+		wantTimedOut bool
+	}{
+		{"request deadline", timedOut(connectionLost("no response from server", nil)), true},
+		{"lost connection", connectionLost("connection failed", errors.New("EOF")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			conn := newConnection(client, func() {}, false, nil)
+
+			failed := make(chan error, 1)
+			go func() {
+				_, _, _, _, err := conn.attemptRequest(func(uint32) []byte { return []byte("G 1\nk") })
+				failed <- err
+			}()
+			if _, err := server.Read(make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			conn.poison(tc.closedBy)
+
+			err := <-failed
+			if !errors.Is(err, ErrConnectionLost) || !errors.Is(err, errRequestNotSent) {
+				t.Fatalf("err = %v, want ErrConnectionLost with the not-sent marker", err)
+			}
+			if got := errors.Is(err, errRequestTimedOut); got != tc.wantTimedOut {
+				t.Fatalf("timed out = %v, want %v (err = %v)", got, tc.wantTimedOut, err)
+			}
+		})
+	}
+}
+
 func TestParseStrictUintRejectsAnythingButDigits(t *testing.T) {
 	tests := []struct {
 		name    string

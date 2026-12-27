@@ -871,6 +871,12 @@ func (c *connection) poisonRejecting(err, rejected error) {
 	}
 }
 
+func (c *connection) closedByTimeout() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return errors.Is(c.lastErr, errRequestTimedOut)
+}
+
 // request builds a frame via build, sends it, and waits for its matched
 // response — transparently retrying on the retryable-error status `R`
 // (issue #125): up to len(transientRetryDelays) retries of the SAME
@@ -979,7 +985,7 @@ func (c *connection) attemptRequest(build func(tag uint32) []byte, admit ...func
 		// are drained as timed out too, as readLoop's deadline expiry
 		// reports them, so the retry layer does not redial and resend
 		// them against the same stalled peer.
-		if isTimeout(writeErr) {
+		if isTimeout(writeErr) || c.closedByTimeout() {
 			err = timedOut(err)
 		}
 		c.poison(err)
