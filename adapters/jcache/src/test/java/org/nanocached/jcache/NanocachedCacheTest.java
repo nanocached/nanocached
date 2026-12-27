@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.util.HashMap;
@@ -15,10 +17,16 @@ import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.cache.Cache;
 import javax.cache.CacheManager;
 import javax.cache.configuration.CacheEntryListenerConfiguration;
+import javax.cache.configuration.Factory;
 import javax.cache.configuration.FactoryBuilder;
 import javax.cache.configuration.MutableCacheEntryListenerConfiguration;
 import javax.cache.configuration.MutableConfiguration;
@@ -2124,5 +2132,262 @@ class NanocachedCacheTest {
                 assertThrows(IllegalArgumentException.class, () -> KeyCodec.toKeyBytes('\uD800'));
         assertTrue(error.getMessage().contains("lone surrogate"), error.getMessage());
         assertEquals("Character:x", new String(KeyCodec.toKeyBytes('x'), java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static final class CloseCounts {
+        final AtomicInteger policy = new AtomicInteger();
+        final AtomicInteger listener = new AtomicInteger();
+    }
+
+    private static final class CloseablePolicy implements ExpiryPolicy, Closeable {
+        private final AtomicInteger closes;
+
+        CloseablePolicy(AtomicInteger closes) {
+            this.closes = closes;
+        }
+
+        @Override
+        public Duration getExpiryForCreation() {
+            return Duration.ETERNAL;
+        }
+
+        @Override
+        public Duration getExpiryForAccess() {
+            return null;
+        }
+
+        @Override
+        public Duration getExpiryForUpdate() {
+            return Duration.ETERNAL;
+        }
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
+        }
+    }
+
+    private static final class CloseableListener implements CacheEntryCreatedListener<String, String>, Closeable {
+        private final AtomicInteger closes;
+
+        CloseableListener(AtomicInteger closes) {
+            this.closes = closes;
+        }
+
+        @Override
+        public void onCreated(Iterable<CacheEntryEvent<? extends String, ? extends String>> events) {}
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
+        }
+    }
+
+    private static final class FailingToClose implements CacheEntryCreatedListener<String, String>, Closeable {
+        private final AtomicInteger closes;
+        private final boolean unchecked;
+
+        FailingToClose(AtomicInteger closes, boolean unchecked) {
+            this.closes = closes;
+            this.unchecked = unchecked;
+        }
+
+        @Override
+        public void onCreated(Iterable<CacheEntryEvent<? extends String, ? extends String>> events) {}
+
+        @Override
+        public void close() throws IOException {
+            closes.incrementAndGet();
+            if (unchecked) {
+                throw new IllegalStateException("listener close failed");
+            }
+            throw new IOException("listener close failed");
+        }
+    }
+
+    private static CacheEntryListenerConfiguration<String, String> listenerConfiguration(
+            Factory<? extends CacheEntryCreatedListener<String, String>> listenerFactory) {
+        return new MutableCacheEntryListenerConfiguration<>(listenerFactory, null, false, true);
+    }
+
+    private Cache<String, String> createCacheWithCloseableResources(String name, CloseCounts counts) {
+        MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> new CloseablePolicy(counts.policy))
+                .addCacheEntryListenerConfiguration(
+                        listenerConfiguration(() -> new CloseableListener(counts.listener)));
+        return manager.createCache(name, config);
+    }
+
+    @Test
+    void cacheCloseClosesItsCloseableExpiryPolicyAndListenerOnce() {
+        CloseCounts counts = new CloseCounts();
+        Cache<String, String> closeable = createCacheWithCloseableResources("closeable", counts);
+        closeable.put("a", "1");
+        assertEquals(0, counts.policy.get());
+        assertEquals(0, counts.listener.get());
+
+        closeable.close();
+        closeable.close();
+
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+    }
+
+    @Test
+    void destroyCacheClosesTheCachesCloseableExpiryPolicyAndListener() {
+        CloseCounts counts = new CloseCounts();
+        createCacheWithCloseableResources("closeable", counts);
+
+        manager.destroyCache("closeable");
+
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+    }
+
+    @Test
+    void managerCloseClosesEveryCachesCloseableExpiryPolicyAndListener() {
+        CloseCounts first = new CloseCounts();
+        CloseCounts second = new CloseCounts();
+        createCacheWithCloseableResources("first", first);
+        createCacheWithCloseableResources("second", second);
+
+        manager.close();
+
+        assertEquals(
+                List.of(1, 1, 1, 1),
+                List.of(first.policy.get(), first.listener.get(), second.policy.get(), second.listener.get()));
+    }
+
+    @Test
+    void providerCloseClosesTheCachesCloseableExpiryPolicyAndListener() {
+        CloseCounts counts = new CloseCounts();
+        createCacheWithCloseableResources("closeable", counts);
+
+        provider.close();
+
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+    }
+
+    @Test
+    void aListenerRegisteredAfterCreationIsClosedWithTheCacheAndADeregisteredOneIsNot() {
+        AtomicInteger registered = new AtomicInteger();
+        AtomicInteger deregistered = new AtomicInteger();
+        CacheEntryListenerConfiguration<String, String> kept =
+                listenerConfiguration(() -> new CloseableListener(registered));
+        CacheEntryListenerConfiguration<String, String> dropped =
+                listenerConfiguration(() -> new CloseableListener(deregistered));
+        cache.registerCacheEntryListener(kept);
+        cache.registerCacheEntryListener(dropped);
+        cache.deregisterCacheEntryListener(dropped);
+
+        cache.close();
+
+        assertEquals(1, registered.get());
+        assertEquals(0, deregistered.get());
+    }
+
+    @Test
+    void aListenerWhoseRegistrationRacesTheCloseIsClosedOrRefused() throws Exception {
+        AtomicInteger closes = new AtomicInteger();
+        CountDownLatch creatingTheListener = new CountDownLatch(1);
+        CountDownLatch cacheClosed = new CountDownLatch(1);
+        CacheEntryListenerConfiguration<String, String> config = listenerConfiguration(() -> {
+            creatingTheListener.countDown();
+            try {
+                cacheClosed.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return new CloseableListener(closes);
+        });
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> registering = executor.submit(() -> cache.registerCacheEntryListener(config));
+            assertTrue(creatingTheListener.await(5, TimeUnit.SECONDS));
+            Future<?> closing = executor.submit(cache::close);
+            while (!cache.isClosed()) {
+                Thread.onSpinWait();
+            }
+            cacheClosed.countDown();
+            registering.get(5, TimeUnit.SECONDS);
+            closing.get(5, TimeUnit.SECONDS);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertEquals(1, closes.get());
+    }
+
+    @Test
+    void aResourceThatFailsToCloseStopsNeitherTheCloseNorTheOtherResources() {
+        AtomicInteger failingWithIoException = new AtomicInteger();
+        AtomicInteger failingWithRuntimeException = new AtomicInteger();
+        CloseCounts counts = new CloseCounts();
+        Cache<String, String> closeable = manager.createCache(
+                "closeable",
+                new MutableConfiguration<String, String>()
+                        .setTypes(String.class, String.class)
+                        .setStatisticsEnabled(true)
+                        .setExpiryPolicyFactory(() -> new CloseablePolicy(counts.policy))
+                        .addCacheEntryListenerConfiguration(
+                                listenerConfiguration(() -> new FailingToClose(failingWithIoException, false)))
+                        .addCacheEntryListenerConfiguration(
+                                listenerConfiguration(() -> new FailingToClose(failingWithRuntimeException, true)))
+                        .addCacheEntryListenerConfiguration(
+                                listenerConfiguration(() -> new CloseableListener(counts.listener))));
+
+        closeable.close();
+
+        assertTrue(closeable.isClosed());
+        assertNull(manager.getCache("closeable"));
+        assertEquals(
+                List.of(1, 1, 1, 1),
+                List.of(
+                        failingWithIoException.get(),
+                        failingWithRuntimeException.get(),
+                        counts.policy.get(),
+                        counts.listener.get()));
+        manager.createCache("closeable", new MutableConfiguration<String, String>().setStatisticsEnabled(true));
+    }
+
+    @Test
+    void aCreateCacheThatFailsOnAFilterFactoryClosesWhatItAlreadyCreated() {
+        CloseCounts counts = new CloseCounts();
+        MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> new CloseablePolicy(counts.policy))
+                .addCacheEntryListenerConfiguration(new MutableCacheEntryListenerConfiguration<>(
+                        () -> new CloseableListener(counts.listener),
+                        () -> {
+                            throw new IllegalStateException("filter factory failed");
+                        },
+                        false,
+                        true));
+
+        assertThrows(IllegalStateException.class, () -> manager.createCache("never-created", config));
+
+        assertNull(manager.getCache("never-created"));
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+    }
+
+    @Test
+    void aRegistrationWhoseFilterFactoryFailsClosesTheListenerItCreated() {
+        AtomicInteger closes = new AtomicInteger();
+        CacheEntryListenerConfiguration<String, String> config = new MutableCacheEntryListenerConfiguration<>(
+                () -> new CloseableListener(closes),
+                () -> {
+                    throw new IllegalStateException("filter factory failed");
+                },
+                false,
+                true);
+
+        assertThrows(IllegalStateException.class, () -> cache.registerCacheEntryListener(config));
+
+        assertEquals(1, closes.get());
+        cache.put("a", "1");
+        assertEquals("1", cache.get("a"));
     }
 }

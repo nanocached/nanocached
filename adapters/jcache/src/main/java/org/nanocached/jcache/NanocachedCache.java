@@ -1,5 +1,7 @@
 package org.nanocached.jcache;
 
+import java.io.Closeable;
+import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -248,9 +250,14 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         this.classLoader = manager.getClassLoader();
         this.configuration = configuration;
         this.expiryPolicy = configuration.getExpiryPolicyFactory().create();
-        for (CacheEntryListenerConfiguration<K, V> listenerConfig :
-                configuration.getCacheEntryListenerConfigurations()) {
-            addListener(listenerConfig);
+        try {
+            for (CacheEntryListenerConfiguration<K, V> listenerConfig :
+                    configuration.getCacheEntryListenerConfigurations()) {
+                addListener(listenerConfig);
+            }
+        } catch (RuntimeException error) {
+            closeResources();
+            throw error;
         }
         // Issue #331: statistics-MBean registration is deferred to
         // NanocachedCacheManager.createCache, after it wins the
@@ -1055,6 +1062,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         if (closed.compareAndSet(false, true)) {
             unregisterStatisticsMBean();
             manager.unregister(name, this);
+            closeResources();
         }
     }
 
@@ -1066,6 +1074,27 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
     void markClosed() {
         if (closed.compareAndSet(false, true)) {
             unregisterStatisticsMBean();
+            closeResources();
+        }
+    }
+
+    private void closeResources() {
+        List<RegisteredListener<K, V>> registered;
+        synchronized (listeners) {
+            registered = List.copyOf(listeners);
+        }
+        closeIfCloseable(expiryPolicy);
+        registered.forEach(registration -> closeIfCloseable(registration.listener()));
+    }
+
+    private void closeIfCloseable(Object resource) {
+        if (resource instanceof Closeable closeable) {
+            try {
+                closeable.close();
+            } catch (IOException | RuntimeException error) {
+                System.err.println("nanocached-jcache: closing "
+                        + resource.getClass().getName() + " of cache " + name + " failed: " + error);
+            }
         }
     }
 
@@ -1093,6 +1122,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         // and the delivery list change together (the constructor's
         // configuration already lists the listeners it registers).
         synchronized (listeners) {
+            requireNotClosed();
             addListener(config);
             synchronized (this) {
                 configuration.addCacheEntryListenerConfiguration(config);
@@ -1121,10 +1151,15 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
             }
             CacheEntryListener<? super K, ? super V> listenerInstance =
                     config.getCacheEntryListenerFactory().create();
-            CacheEntryEventFilter<? super K, ? super V> filterInstance =
-                    config.getCacheEntryEventFilterFactory() != null
-                            ? config.getCacheEntryEventFilterFactory().create()
-                            : null;
+            CacheEntryEventFilter<? super K, ? super V> filterInstance;
+            try {
+                filterInstance = config.getCacheEntryEventFilterFactory() != null
+                        ? config.getCacheEntryEventFilterFactory().create()
+                        : null;
+            } catch (RuntimeException error) {
+                closeIfCloseable(listenerInstance);
+                throw error;
+            }
             listeners.add(new RegisteredListener<>(config, listenerInstance, filterInstance));
         }
     }
