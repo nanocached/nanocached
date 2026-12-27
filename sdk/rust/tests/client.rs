@@ -311,7 +311,11 @@ impl MockNode {
 
     async fn start_on(state: NodeState, port: u16) -> Self {
         let state = Arc::new(state);
-        let listener = bind_listener(port).await;
+        let listener = if state.stop_reading_after_handshake.load(Ordering::SeqCst) {
+            bind_listener_with_small_receive_buffer(port).await
+        } else {
+            bind_listener(port).await
+        };
         let port = listener.local_addr().unwrap().port();
         let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(false);
 
@@ -1547,6 +1551,19 @@ async fn unused_port() -> u16 {
 /// ephemeral port it gets is never a registered one.
 async fn bind_listener(port: u16) -> TcpListener {
     bind_listener_avoiding(port, |got| DEAD_PORTS.lock().unwrap().contains(&got)).await
+}
+
+async fn bind_listener_with_small_receive_buffer(port: u16) -> TcpListener {
+    loop {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket.bind(([127, 0, 0, 1], port).into()).unwrap();
+        let got = socket.local_addr().unwrap().port();
+        if port != 0 || !DEAD_PORTS.lock().unwrap().contains(&got) {
+            return socket.listen(1024).unwrap();
+        }
+    }
 }
 
 async fn bind_listener_avoiding(port: u16, avoid: impl Fn(u16) -> bool) -> TcpListener {
@@ -3342,6 +3359,50 @@ async fn requests_pipelined_behind_a_timed_out_request_time_out_with_it() {
         node.state.connections.load(Ordering::SeqCst),
         1,
         "nothing is redialed"
+    );
+
+    client.close().await;
+    node.stop();
+}
+
+#[tokio::test]
+async fn a_write_blocked_behind_a_timed_out_request_times_out_with_it() {
+    let node = MockNode::start_with(NodeState {
+        stop_reading_after_handshake: std::sync::atomic::AtomicBool::new(true),
+        ..NodeState::default()
+    })
+    .await;
+    let client =
+        NanocachedClient::connect(options(node.port).request_timeout(Duration::from_millis(500)))
+            .await
+            .unwrap();
+
+    let first = {
+        let client = client.clone();
+        tokio::spawn(async move { client.get("a").await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = tokio::time::Instant::now();
+    let blocked = client.put_if_absent("b", "x".repeat(1_000_000), 0).await;
+
+    assert!(
+        matches!(blocked, Err(Error::ConnectionLost(_))),
+        "put_if_absent = {blocked:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "put_if_absent took {:?}, want it failed with the get",
+        started.elapsed()
+    );
+    assert_eq!(
+        node.state.connections.load(Ordering::SeqCst),
+        1,
+        "nothing is redialed"
+    );
+    let first = first.await.unwrap();
+    assert!(
+        matches!(first, Err(Error::ConnectionLost(_))),
+        "first = {first:?}"
     );
 
     client.close().await;

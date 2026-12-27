@@ -219,6 +219,19 @@ impl Shared {
         let _ = shutdown.send(true);
     }
 
+    fn closed_error(&self) -> Error {
+        // Issue #2162: closed because a request ahead of this one ran
+        // out its deadline with no response at all, which this one
+        // would wait out again if it were redialed and sent again. The
+        // other SDKs fail it as timed out too; the client does not
+        // resend a timed-out request.
+        if self.timed_out.load(Ordering::SeqCst) {
+            Error::ConnectionLostTimedOut("nanocached: request timed out: no response from the server within the request timeout".to_string())
+        } else {
+            Error::ConnectionLost("nanocached: connection closed".to_string())
+        }
+    }
+
     fn elapsed_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
@@ -1039,9 +1052,8 @@ impl Connection {
             // seen at once (`borrow_and_update`), not waited for.
             let mut shutdown_rx = self.shutdown.subscribe();
             let write_result = if *shutdown_rx.borrow_and_update() {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "connection closed",
+                Err(Error::ConnectionLost(
+                    "nanocached: connection failed: connection closed".to_string(),
                 ))
             } else {
                 tokio::select! {
@@ -1056,11 +1068,8 @@ impl Connection {
                     result = async {
                         write_half.write_all(&frame).await?;
                         write_half.flush().await
-                    } => result,
-                    _ = shutdown_rx.changed() => Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "connection closed while the request was being written",
-                    )),
+                    } => result.map_err(Error::from),
+                    _ = shutdown_rx.changed() => Err(self.shared.closed_error()),
                 }
             };
             guard.completed = true;
@@ -1068,9 +1077,7 @@ impl Connection {
             if let Err(error) = write_result {
                 drop(state);
                 self.close();
-                return Err(Error::ConnectionLost(format!(
-                    "nanocached: connection failed: {error}"
-                )));
+                return Err(error);
             }
         }
 
@@ -1710,15 +1717,7 @@ fn reject_pending(shared: &Shared, first_error: Option<&SlotError>) {
     for slot in pending {
         let error = match first_error {
             Some(error) => error.clone(),
-            // Issue #2162: closed because a request ahead of this one ran
-            // out its deadline with no response at all, which this one
-            // would wait out again if it were redialed and sent again. The
-            // other SDKs fail it as timed out too; the client does not
-            // resend a timed-out request.
-            None if shared.timed_out.load(Ordering::SeqCst) => {
-                Error::ConnectionLostTimedOut("nanocached: request timed out: no response from the server within the request timeout".to_string()).into()
-            }
-            None => Error::ConnectionLost("nanocached: connection closed".to_string()).into(),
+            None => shared.closed_error().into(),
         };
         let _ = slot.tx.send(Err(error));
     }
