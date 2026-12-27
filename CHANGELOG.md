@@ -108,6 +108,11 @@ with its language's adapters.
   requests are still waiting, instead of at its next periodic refresh, by
   which time they had given up. (#2602)
 
+- `nanocached-proxy`: a proxy stopped while it was fetching the node list,
+  with no client connected, could exit without deregistering from discovery
+  (about one stop in four at that moment), which then went on listing it until
+  its liveness timeout. It now always deregisters before it exits. (#2635)
+
 - `nanocached-node`: an expiry (a touch with a TTL of 0) of a key no longer
   goes on deleting values clients write to that key afterwards while a node
   leaves before its own join is confirmed. The leaving node and the node

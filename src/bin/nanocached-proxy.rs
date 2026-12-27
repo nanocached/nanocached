@@ -1575,18 +1575,16 @@ async fn run_refresher(
 
     let mut waiters: Vec<RefreshWaiter> = Vec::new();
 
-    loop {
+    'cycles: loop {
         let draining = *drain.borrow();
         if draining && let Some(deregistered) = deregistered.take() {
-            let (discovery, secret, tls_connector) =
-                (discovery.clone(), secret.clone(), tls_connector.clone());
-            let announced = announce.take();
-            tokio::spawn(async move {
-                if let Some((identity, _)) = announced {
-                    deregister_from_all(&discovery, &secret, &tls_connector, &identity).await;
-                }
-                let _ = deregistered.send(());
-            });
+            spawn_deregistration(
+                &discovery,
+                &secret,
+                &tls_connector,
+                announce.take(),
+                deregistered,
+            );
         }
 
         match fetch_roster(&discovery, &secret, &tls_connector).await {
@@ -1690,7 +1688,7 @@ async fn run_refresher(
                 _ = &mut refresh_sleep => break false,
                 () = drained(&mut drain), if !draining => break false,
                 received = refresh_rx.recv() => match received {
-                    None => return,
+                    None => break 'cycles,
                     Some(waiter) => waiters.push(waiter),
                 },
                 () = &mut announcing, if !announce_done => announce_done = true,
@@ -1719,6 +1717,35 @@ async fn run_refresher(
             waiters.push(waiter);
         }
     }
+
+    if *drain.borrow()
+        && let Some(deregistered) = deregistered.take()
+    {
+        spawn_deregistration(
+            &discovery,
+            &secret,
+            &tls_connector,
+            announce.take(),
+            deregistered,
+        );
+    }
+}
+
+fn spawn_deregistration(
+    discovery: &[String],
+    secret: &Option<Bytes>,
+    tls_connector: &Option<TlsConnector>,
+    announced: Option<(ProxyIdentity, u16)>,
+    deregistered: oneshot::Sender<()>,
+) {
+    let (discovery, secret, tls_connector) =
+        (discovery.to_vec(), secret.clone(), tls_connector.clone());
+    tokio::spawn(async move {
+        if let Some((identity, _)) = announced {
+            deregister_from_all(&discovery, &secret, &tls_connector, &identity).await;
+        }
+        let _ = deregistered.send(());
+    });
 }
 
 /// Issue #124: leaves `Q` immediately — a stopped proxy must not linger
@@ -18658,6 +18685,60 @@ mod tests {
                 Observed::Closed,
             ]
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_whose_last_context_is_dropped_at_once_still_deregisters() {
+        for round in 0..64 {
+            let discovery = start_mock_discovery_handle(Vec::new(), 1).await;
+            let (ring_tx, _ring_rx) = watch::channel(None);
+            let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+            let (drain_tx, drain_rx) = watch::channel(false);
+            let (deregistered_tx, deregistered_rx) = oneshot::channel();
+            tokio::spawn(run_refresher(
+                RefresherConfig {
+                    discovery: vec![discovery.addr.clone()],
+                    secret: None,
+                    tls_connector: None,
+                    announce: Some((
+                        ProxyIdentity {
+                            name: "proxy-under-test".to_string(),
+                            token: "tk-drain".to_string(),
+                        },
+                        1,
+                    )),
+                    drain: drain_rx,
+                    deregistered: deregistered_tx,
+                    ip_in_flight_share: ip_in_flight_share(DEFAULT_MAX_IN_FLIGHT_BYTES),
+                },
+                ring_tx,
+                refresh_rx,
+                Arc::new(SharedBackends::new()),
+            ));
+            timeout(UPSTREAM_IO_TIMEOUT, async {
+                while discovery.announces.load(Ordering::SeqCst) == 0 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the refresher announces after its first fetch");
+
+            drain_tx.send(true).unwrap();
+            drop(refresh_tx);
+
+            let finished = timeout(UPSTREAM_IO_TIMEOUT, deregistered_rx)
+                .await
+                .expect("the refresher reports the end of the deregistration");
+            assert!(
+                finished.is_ok(),
+                "round {round}: the refresher ended without deregistering"
+            );
+            assert_eq!(
+                discovery.deregistered.lock().unwrap().as_slice(),
+                ["proxy-under-test".to_string()],
+                "round {round}"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
