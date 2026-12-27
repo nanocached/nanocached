@@ -92,6 +92,11 @@ pub enum Response {
     StoredUnchanged,
     Deleted,
     NotFound,
+    /// `NotFound`, for a `u` (relayed delete) that found the key gone and
+    /// already tombstoned: the same `N\n` on the wire, told apart only
+    /// so a leaving node does not relay to its entrant the echo of a
+    /// delete it has relayed — see `Cache::handoff_delete`.
+    NotFoundRepeated,
     Busy,
     AuthOk,
     Unauthorized,
@@ -297,7 +302,7 @@ impl Response {
         match self {
             Self::Stored | Self::StoredUnchanged => b"S\n".to_vec(),
             Self::Deleted => b"D\n".to_vec(),
-            Self::NotFound => b"N\n".to_vec(),
+            Self::NotFound | Self::NotFoundRepeated => b"N\n".to_vec(),
             Self::Busy => b"B\n".to_vec(),
             Self::AuthOk => b"On\n".to_vec(),
             Self::Unauthorized => b"En\n".to_vec(),
@@ -370,7 +375,7 @@ impl Response {
         match self {
             Self::Stored | Self::StoredUnchanged => format!("S {tag}\n").into_bytes(),
             Self::Deleted => format!("D {tag}\n").into_bytes(),
-            Self::NotFound => format!("N {tag}\n").into_bytes(),
+            Self::NotFound | Self::NotFoundRepeated => format!("N {tag}\n").into_bytes(),
             Self::WrongNode => format!("W {tag}\n").into_bytes(),
             Self::Cleared(_) => format!("C {tag}\n").into_bytes(),
             Self::NotNumeric => format!("T {tag}\n").into_bytes(),

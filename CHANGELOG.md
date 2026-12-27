@@ -123,6 +123,14 @@ with its language's adapters.
   TTL ran out on the way was relayed without end the same way, using CPU but
   losing nothing. (#2603)
 
+- `nanocached-node`: a delete forwarded to a leaving node now reaches the node
+  taking its keys over also when the leaving node no longer holds the key, for
+  example because it evicted it after handing it over. The leaving node passed
+  a forwarded delete on only when it removed a value itself, so the new owner
+  went on serving the deleted value until the key's next write or expiry. It
+  now passes on the first delete of a key it does not hold and stops only a
+  repeat, which it recognizes by the tombstone the first one left. (#2640)
+
 - `nanocached-node`: a node that had been evicted and rejoined no longer
   overwrites newer values on another owner with writes it had queued before.
   After an eviction, the remaining owners mirror client writes to the owner
