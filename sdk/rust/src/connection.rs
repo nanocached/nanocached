@@ -2917,14 +2917,18 @@ mod tests {
     #[cfg(feature = "tls")]
     mod tls_flush {
         use super::*;
+        use crate::identify::resolve_tls;
         use tokio::net::{TcpSocket, TcpStream};
         use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-        use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+        use tokio_rustls::rustls::{crypto::aws_lc_rs, ServerConfig};
         use tokio_rustls::{TlsAcceptor, TlsConnector};
 
         // Throwaway test-only credentials (100-year validity): a CA and a
         // `localhost` / `127.0.0.1` server leaf signed by it.
-        const CA_PEM: &str = include_str!("../tests/fixtures/tls-test-ca.pem");
+        const CA_PATH: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tls-test-ca.pem"
+        );
         const SERVER_CERT_PEM: &str = include_str!("../tests/fixtures/tls-test-server.pem");
         const SERVER_KEY_PEM: &str = include_str!("../tests/fixtures/tls-test-server-key.pem");
 
@@ -2984,10 +2988,13 @@ mod tests {
                 rustls_pemfile::private_key(&mut SERVER_KEY_PEM.as_bytes())
                     .unwrap()
                     .unwrap();
-            let server_config = ServerConfig::builder()
-                .with_no_client_auth()
-                .with_single_cert(certs, key)
-                .unwrap();
+            let server_config =
+                ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key)
+                    .unwrap();
             let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
             // Set before `listen`, so the accepted socket inherits it.
@@ -3005,20 +3012,17 @@ mod tests {
                 serve_one_set(tcp, acceptor).await;
             });
 
-            let mut roots = RootCertStore::empty();
-            for cert in rustls_pemfile::certs(&mut CA_PEM.as_bytes()) {
-                roots.add(cert.unwrap()).unwrap();
-            }
-            let client_config = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let client_config = resolve_tls(true, Some(std::path::Path::new(CA_PATH)))
+                .await
+                .unwrap()
+                .unwrap();
             let client_socket = TcpSocket::new_v4().unwrap();
             client_socket
                 .set_send_buffer_size(SMALL_SOCKET_BUFFER)
                 .unwrap();
             let tcp = client_socket.connect(addr).await.unwrap();
             tcp.set_nodelay(true).unwrap();
-            let tls = TlsConnector::from(Arc::new(client_config))
+            let tls = TlsConnector::from(client_config)
                 .connect(ServerName::try_from("localhost").unwrap(), tcp)
                 .await
                 .unwrap();

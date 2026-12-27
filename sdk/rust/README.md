@@ -771,6 +771,12 @@ trust store; with it, `ca`'s certificate(s) replace that store entirely.
 An unreadable or unparseable CA file is a `connect()`-time error, as is
 `tls(true)` when the crate was built with `default-features = false`.
 
+TLS uses rustls with the aws-lc-rs crypto provider, whichever rustls
+providers the rest of the application enables. To use another one, install it
+with rustls's `CryptoProvider::install_default()` before `connect()`: a client
+keeps the provider it connected with. If none is installed by then, the client
+uses aws-lc-rs even when rustls's `custom-provider` feature is on.
+
 ```rust
 let options = Options::new()
     .addresses([("cache.internal", 8357)])
