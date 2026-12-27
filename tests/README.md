@@ -3,7 +3,9 @@
 The node, discovery and proxy binaries are checked by the layers below. Each
 row says which kind of bug the layer is there to catch and when it runs. A
 layer that only runs nightly or by hand finds a bug after it is merged; a new
-test goes into the cheapest layer that can show the bug.
+test goes into the cheapest layer that can show the bug. "Every push" is every
+push to `main` and every pull request that changes a file the layer reads
+(the `changes` job in `.github/workflows/ci.yaml` lists them).
 
 | Layer | Where | Catches | Runs |
 |---|---|---|---|
