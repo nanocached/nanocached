@@ -13,6 +13,7 @@ page](https://nanocached.org/compatibility.html).
 
 ### Fixed
 
+- `CachingProvider.close()` could drop a manager that another caller's `getCacheManager` created while the close was still running: the manager stayed open with its connections, a later `close()` did not close it, and `getCacheManager` returned a different manager for the same URI and class loader. Such a manager is now either closed by that `close()` or stays the one the provider returns, so the next `close()` closes it. (#2616)
 - `destroyCache` on an unreachable node removed the cache from the manager but left it open, with its statistics MBean registered even after the manager was closed, so with statistics enabled the next `createCache` of that name failed with `InstanceAlreadyExistsException`. The cache is now closed before its data is cleared: `destroyCache` still throws, the name can be used again, and calling `destroyCache` again retries the clear. (#2538)
 - A `createCache` that could not register its statistics MBean (another manager with the same URI and a different class loader has a cache of that name) threw but left the cache in the manager, so every later attempt failed with "already exists". The cache is now removed again. (#2538)
 - A `destroyCache` or `close` that ran while `createCache` or `enableStatistics` was still turning statistics on could leave the closed cache's statistics MBean registered for good. Statistics are no longer registered for a closed cache. (#2538)

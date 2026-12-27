@@ -292,8 +292,7 @@ public final class NanocachedCachingProvider implements CachingProvider {
 
     @Override
     public void close() {
-        managers.values().forEach(NanocachedCacheManager::close);
-        managers.clear();
+        closeMatching(key -> true);
     }
 
     @Override
