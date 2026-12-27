@@ -6302,3 +6302,127 @@ async fn old_owners_replace_lost_copies_after_a_joiner_dies_with_the_discovery_t
         "A and B, the only members left, did not replace the copies lost with C"
     );
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_that_rejoins_does_not_keep_the_writes_still_mirrored_to_it() {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let _spin = spin();
+    let keys: Vec<String> = (0..200).map(|i| format!("cc{i}")).collect();
+    let (mut dp, mut pa, mut pb, mut pc, mut pd, mut pe) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let c = pc.number;
+    let mut trio = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+    let (a, b) = (trio.a, trio.b);
+    let nd = start_node(&mut pd, trio.dport, Some("node-d"));
+    run_until_members(trio.dport, 4).await;
+    run_for(Duration::from_secs(20)).await;
+
+    nd.abort();
+    run_until_members(trio.dport, 3).await;
+    run_for(Duration::from_secs(6)).await;
+    let mirror_window_opened = tokio::time::Instant::now();
+
+    trio.nodes[2].gates.heartbeat.hold();
+    run_until_members(trio.dport, 2).await;
+    trio.nodes[0].gates.transfer.hold();
+    trio.nodes[1].gates.transfer.hold();
+    let ne = start_node(&mut pe, trio.dport, Some("node-e"));
+    trio.nodes[2].gates.heartbeat.release();
+    run_for(Duration::from_secs(8)).await;
+    for key in &keys {
+        for port in [a, b] {
+            assert_eq!(trio.client.set(port, key, "v2").await, "S", "{key}");
+        }
+    }
+
+    run_for(Duration::from_secs(63).saturating_sub(mirror_window_opened.elapsed())).await;
+    let (rewritten, deleted) = keys.split_at(keys.len() / 2);
+    for port in [a, b] {
+        for key in rewritten {
+            assert_eq!(trio.client.set(port, key, "v3").await, "S", "{key}");
+        }
+        for key in deleted {
+            assert_ne!(trio.client.delete(port, key).await, "W", "{key}");
+        }
+    }
+
+    trio.nodes[0].gates.transfer.release();
+    trio.nodes[1].gates.transfer.release();
+    run_until_members(trio.dport, 4).await;
+    run_for(Duration::from_secs(20)).await;
+
+    let members = roster(trio.dport).await;
+    let ring = HashRing::new(members.into_iter().map(|(name, _)| name).collect());
+    let owned_by_c =
+        |key: &&String| ring.is_owner(&Key::unnamespaced(Bytes::from((*key).clone())), "node-c", 2);
+    let (mut checked_rewritten, mut stale, mut checked_deleted, mut revived) = (0, 0, 0, 0);
+    for key in rewritten.iter().filter(owned_by_c) {
+        checked_rewritten += 1;
+        stale += usize::from(trio.client.value(c, key).await.as_deref() != Some("v3"));
+    }
+    for key in deleted.iter().filter(owned_by_c) {
+        checked_deleted += 1;
+        revived += usize::from(trio.client.holds(c, key).await);
+    }
+
+    trio.disc.abort();
+    for node in trio.nodes.iter().chain([&ne]) {
+        node.abort();
+    }
+    assert!(
+        checked_rewritten > 0 && checked_deleted > 0,
+        "nothing to check"
+    );
+    assert_eq!(
+        (stale, revived),
+        (0, 0),
+        "stale and revived, of {checked_rewritten} rewritten and {checked_deleted} deleted keys"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_standby_keeps_listing_an_evicted_node_once_it_has_rejoined() {
+    let _spin = spin();
+    let (mut dp, mut sp, mut pa, mut pb, mut pc) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let sport = sp.number;
+    let (trio, standby) = trio_with(&mut dp, Some(&mut sp), &mut pa, &mut pb, &mut pc, &[]).await;
+    trio.nodes[2].gates.heartbeat.hold();
+    run_until_members(trio.dport, 2).await;
+    trio.nodes[2].gates.heartbeat.release();
+    run_until_members(trio.dport, 3).await;
+    run_until_members(sport, 3).await;
+    run_for(Duration::from_secs(5)).await;
+
+    let rejoined = tokio::time::Instant::now();
+    while rejoined.elapsed() < Duration::from_secs(30) {
+        assert_eq!(
+            roster(sport).await.len(),
+            3,
+            "the standby dropped C {}s after it rejoined",
+            rejoined.elapsed().as_secs()
+        );
+        run_for(Duration::from_secs(1)).await;
+    }
+
+    trio.disc.abort();
+    if let Some(standby) = standby {
+        standby.abort();
+    }
+    for node in &trio.nodes {
+        node.abort();
+    }
+}

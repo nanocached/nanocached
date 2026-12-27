@@ -153,8 +153,14 @@ unreachable.</p>
   discovery, which remembers for an hour the names it evicted, answers
   such a node&rsquo;s re-announce with <code>G</code> instead of
   registering it. The node answers every key request <code>W</code>,
-  clears its cache, and joins again like a new node: the owners hand it
-  the keys it owns now. What it held before the eviction is not kept,
+  clears its cache, and joins again like a new node, under a new
+  membership token: the owners hand it the keys it owns now, and a write
+  another node still mirrors to its old membership is refused. It
+  withdraws the old registration from every standby discovery, within
+  one heartbeat interval, and registers there again once it has been
+  promoted. A standby it cannot tell takes it back only once it has
+  evicted the old entry.
+  What it held before the eviction is not kept,
   at any replication factor. A discovery that has just been restarted
   remembers nothing, and the nodes that kept heartbeating through the
   restart re-register at once, as before. Nodes are not evicted by a
@@ -451,7 +457,7 @@ Kubernetes) and two replicas make discovery effectively always
 available.</p>
 <p>Membership carries a second, per-node secret alongside the shared
 one: each node registers with a random <em>membership token</em> (a
-joiner that starts its join over takes a new one), and
+node that starts over takes a new one), and
 the frames that skip a node's wrong-node check — a join's
 <code>M</code>, a decommission's or re-replication's
 <code>U</code>/<code>u</code> — must present the <em>receiver's</em>

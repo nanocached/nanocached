@@ -1397,8 +1397,8 @@ static PENDING_FORWARD_WAITERS: AtomicUsize = AtomicUsize::new(0);
 /// the fresh process would get a single fail-fast attempt instead of its
 /// own full `KEY_TRANSFER_ATTEMPTS` budget, even though it's a different
 /// incarnation entirely and may well be reachable now. `ForwardTarget::
-/// token` (the target's membership token, unique per process
-/// incarnation — see that field's own doc comment) tells the two apart:
+/// token` (the target's membership token, never shared by two process
+/// incarnations — see that field's own doc comment) tells the two apart:
 /// a restart always registers with a new token, so keying on both means a
 /// new incarnation always starts with a clean slate.
 static RECENT_FORWARD_FAILURES: std::sync::OnceLock<Mutex<RecentForwardFailures>> =
@@ -1728,8 +1728,10 @@ async fn drain_connection_tasks(
 /// This node's membership token (issue #34): presented on `J`/`P`/`H`/`C`,
 /// and the token every `M`/`X`/`U`/`u`/`f` sent to this node must carry.
 ///
-/// Issue #2374: it is replaced when an unfinished join is dropped
-/// (`discard_unfinished_join`). Discovery hands the joiner's token to the
+/// Issues #2374 and #2598: it is replaced whenever the node starts over
+/// (`reset_to_fresh_joiner`), after an unfinished join or an eviction. A
+/// member that still mirrors its writes to the evicted node does so under
+/// the old token. Likewise, discovery hands the joiner's token to the
 /// sources of a join in their `M`, so every frame the sources of the
 /// abandoned attempt still send — a source evicted mid-join, which gets no
 /// `X`, streaming the rest of its handoff; a join-flip re-replication pass
@@ -1811,8 +1813,7 @@ struct NodeContext {
     /// `name` and never persisted or shared with anything but the
     /// discovery servers — presented on `J`/`P`/`H`/`C` so nothing that
     /// merely knows this node's public name (every `L` response lists it)
-    /// can speak for it. Unlike `name` it is replaced when an unfinished
-    /// join is dropped, see `MembershipToken`.
+    /// can speak for it.
     token: MembershipToken,
     discovery_addr: String,
     /// Set while `run_migration` is active, cleared when it finishes (see
@@ -6830,7 +6831,7 @@ async fn serve_cache(
 /// connection's own source IP plus that port (addresses derived from the registration connection). Discovery holds
 /// this connection open and pushes `R\n` on it once this node is promoted
 /// to `Joined`.
-/// `token` is this node's per-process membership token (issue #34),
+/// `token` is this node's current membership token (issue #34),
 /// generated alongside `name` and presented on every command naming this
 /// node — the discovery server binds it to `name` at registration and
 /// rejects any later `P`/`H`/`C` for the name that doesn't present it.
@@ -7438,23 +7439,7 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
         "WARN discovery at {discovery_addr} ended this node's earlier join attempt: dropping \
          what that attempt handed it and joining again"
     );
-    // Issue #2374: under a new token, so that nothing the earlier
-    // attempt's sources still send lands in the cleared cache — see
-    // `MembershipToken`. Discovery's `G` comes once the abandon has sent
-    // `X` to the sources it still has registered, but a source it evicted
-    // mid-join gets none and goes on with its handoff, and a join-flip
-    // re-replication pass is not stopped by `X` at all. Only here, not in
-    // `discard_state_to_rejoin`: an evicted member's `P` to a standby that
-    // still lists it must keep matching there. This node was not promoted
-    // in this attempt, so a standby lists it under the old token only if
-    // an earlier membership of it is still there (it was a member, was
-    // evicted, and this join again was abandoned); that standby refuses the
-    // `P` after the next promotion until it evicts the silent entry, which
-    // delays only its own listing of the node.
-    node_context
-        .token
-        .replace_and(reset_to_fresh_joiner(node_context))
-        .await;
+    reset_to_fresh_joiner(node_context).await;
     #[cfg(test)]
     node_context
         .gates
@@ -7463,9 +7448,14 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
     true
 }
 
-/// Puts the node back where a fresh joiner starts: not promoted, no
-/// membership view, an empty cache. The caller then sends `J`.
 async fn reset_to_fresh_joiner(node_context: &NodeContext) {
+    node_context
+        .token
+        .replace_and(drop_membership_and_cache(node_context))
+        .await;
+}
+
+async fn drop_membership_and_cache(node_context: &NodeContext) {
     #[cfg(test)]
     node_context.observer.record(Observed::Rejoined);
     // First, so that nothing is served from what is about to go.
@@ -7551,6 +7541,7 @@ async fn register_with_discovery(
     // Cleared when discovery rejected `J … G` (`Ed`): it predates the field,
     // and plain `J`s are all it takes.
     let mut join_retry_supported = true;
+    let mut standby_registration: Option<Arc<str>> = None;
 
     loop {
         // When the last heartbeat on this connection was sent (issue
@@ -7565,6 +7556,26 @@ async fn register_with_discovery(
         // `discard_state_to_rejoin`) is not promoted again until that join
         // ends, and the standby must not list it meanwhile.
         if let DiscoveryRole::Standby(promoted_rx) = &mut role {
+            if let Some(old_token) =
+                standby_registration.take_if(|token| !node_context.token.matches(token))
+            {
+                let left = tokio::select! {
+                    _ = shutdown_rx.changed() => return,
+                    result = leave_replica(
+                        &node_context,
+                        &discovery_addr,
+                        &old_token,
+                        None,
+                    ) => result,
+                };
+                if let Err(error) = left {
+                    eprintln!(
+                        "WARN could not withdraw this node's earlier registration from standby \
+                         discovery at {discovery_addr}: {error}"
+                    );
+                    standby_registration = Some(old_token);
+                }
+            }
             while !*promoted_rx.borrow() {
                 tokio::select! {
                     _ = shutdown_rx.changed() => return,
@@ -7664,21 +7675,13 @@ async fn register_with_discovery(
                     DiscoveryRole::Primary(promoted_tx) if !*promoted_tx.borrow()
                 );
                 let retrying_join = sending_join && unfinished_join && join_retry_supported;
-                // Built for each connection: the token changes when an
-                // unfinished join is dropped (issue #2374,
-                // `discard_unfinished_join`).
+                let token = node_context.token.get();
                 let registration = if sending_join {
                     // A `J` sent again after an attempt whose connection
                     // ended without `R` (see `discard_unfinished_join`):
                     // discovery answers `G` if that attempt is gone, and the
                     // node clears what it handed it before the plain `J`.
-                    registration_message(
-                        'J',
-                        &node_context.name,
-                        port,
-                        &node_context.token.get(),
-                        retrying_join,
-                    )
+                    registration_message('J', &node_context.name, port, &token, retrying_join)
                 } else {
                     // Only the primary's announce can send this node back
                     // through a join: its roster is the one this node
@@ -7688,7 +7691,7 @@ async fn register_with_discovery(
                         'P',
                         &node_context.name,
                         port,
-                        &node_context.token.get(),
+                        &token,
                         matches!(role, DiscoveryRole::Primary(_)),
                     )
                 };
@@ -7774,6 +7777,9 @@ async fn register_with_discovery(
                             println!("INFO joined the cluster via discovery at {discovery_addr}");
                         } else {
                             println!("INFO re-registered with discovery at {discovery_addr}");
+                        }
+                        if matches!(role, DiscoveryRole::Standby(_)) {
+                            standby_registration = Some(token);
                         }
 
                         if let DiscoveryRole::Primary(promoted_tx) = &role {
@@ -11884,33 +11890,8 @@ async fn send_leave(
         let addr = addr.clone();
         let connected = Arc::clone(connected);
         leaves.spawn(async move {
-            let result = timeout(OUTBOUND_IO_TIMEOUT, async {
-                let mut stream = connect_and_authenticate_noting(
-                    &node_context,
-                    &addr,
-                    AuthPeer::Discovery,
-                    Some(&connected),
-                )
-                .await?;
-                let token = node_context.token.get();
-                let mut frame =
-                    format!("V {} {}\n", node_context.name.len(), token.len()).into_bytes();
-                frame.extend_from_slice(node_context.name.as_bytes());
-                frame.extend_from_slice(token.as_bytes());
-                stream.write_all(&frame).await?;
-                stream.flush().await?;
-                let mut ack = [0u8; 2];
-                stream.read_exact(&mut ack).await?;
-                if &ack != b"R\n" {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "discovery did not acknowledge the leave",
-                    ));
-                }
-                io::Result::Ok(())
-            })
-            .await
-            .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "leave timed out")));
+            let token = node_context.token.get();
+            let result = leave_replica(&node_context, &addr, &token, Some(&connected)).await;
             (index, addr, result)
         });
     }
@@ -11955,6 +11936,35 @@ async fn send_leave(
         }
     }
     outcome
+}
+
+async fn leave_replica(
+    node_context: &NodeContext,
+    addr: &str,
+    token: &str,
+    connected: Option<&AtomicBool>,
+) -> io::Result<()> {
+    timeout(OUTBOUND_IO_TIMEOUT, async {
+        let mut stream =
+            connect_and_authenticate_noting(node_context, addr, AuthPeer::Discovery, connected)
+                .await?;
+        let mut frame = format!("V {} {}\n", node_context.name.len(), token.len()).into_bytes();
+        frame.extend_from_slice(node_context.name.as_bytes());
+        frame.extend_from_slice(token.as_bytes());
+        stream.write_all(&frame).await?;
+        stream.flush().await?;
+        let mut ack = [0u8; 2];
+        stream.read_exact(&mut ack).await?;
+        if &ack != b"R\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "discovery did not acknowledge the leave",
+            ));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "leave timed out")))
 }
 
 /// The `U` frame (issue #124) — `set_message`'s shape with the handoff
@@ -46192,11 +46202,13 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 128];
                     let n = connection.read(&mut buffer).await.unwrap_or(0);
+                    let frame = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    let leaves = frame.starts_with('V');
                     events.lock().unwrap().push(format!(
-                        "announced:{}",
-                        String::from_utf8_lossy(&buffer[..n])
+                        "{}:{frame}",
+                        if leaves { "left" } else { "announced" }
                     ));
-                    if connection.write_all(b"R\n").await.is_err() {
+                    if connection.write_all(b"R\n").await.is_err() || leaves {
                         return;
                     }
                     loop {
@@ -46271,6 +46283,7 @@ mod tests {
         // The standby's connection for this node is dropped meanwhile, and
         // not taken again, and the node serves nothing.
         wait_for("standby-closed").await;
+        wait_for("left:V 9 12\ntest-nodetk-test-node").await;
         sleep(Duration::from_millis(200)).await;
         assert!(!seen("released"));
         assert_eq!(
@@ -46306,25 +46319,20 @@ mod tests {
             events.contains(&"second:P 9 8356 12 G\ntest-nodetk-test-node".to_string()),
             "{events:?}"
         );
-        assert!(
-            events.contains(&"third:J 9 8356 12\ntest-nodetk-test-node".to_string()),
-            "{events:?}"
-        );
-        // The standby is a standby: its announce carries no `G`.
-        assert!(
-            events
-                .iter()
-                .filter(|e| e.starts_with("announced:"))
-                .all(|e| e == "announced:P 9 8356 12\ntest-nodetk-test-node"),
-            "{events:?}"
-        );
+        let new_token = events
+            .iter()
+            .find_map(|e| e.strip_prefix("third:J 9 8356 36\ntest-node"))
+            .unwrap_or_else(|| panic!("no rejoin under a new token: {events:?}"));
+        let announces: Vec<&String> = events
+            .iter()
+            .filter(|e| e.starts_with("announced:"))
+            .collect();
         assert_eq!(
-            events
-                .iter()
-                .filter(|e| e.starts_with("announced:"))
-                .count(),
-            2,
-            "{events:?}"
+            announces,
+            [
+                "announced:P 9 8356 12\ntest-nodetk-test-node",
+                &format!("announced:P 9 8356 36\ntest-node{new_token}"),
+            ]
         );
     }
 
