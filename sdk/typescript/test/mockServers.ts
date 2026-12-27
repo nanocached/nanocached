@@ -26,6 +26,8 @@ interface MockServerBase {
   close(): Promise<void>;
 }
 
+export type MultiTouchFailure = "drop" | "R" | "En";
+
 export interface MockNode extends MockServerBase {
   store: Map<string, Buffer>;
   /** The default-namespace store, keyed by namespace (issue #105) —
@@ -83,10 +85,11 @@ export interface MockNode extends MockServerBase {
    * which the per-key `touches` above cannot. `ttl` is `null` when the
    * field was omitted (remove the TTL). */
   multiTouchFrames(): Array<{ namespace: string; keys: string[]; ttl: number | null; get: boolean }>;
-  /** Answers the next `successes` `y` frames normally, then destroys the
-   * connection instead of replying to the one right after — a connection
-   * drop on chunk N>1 of a chunked batch touch. */
-  failMultiTouchAfter(successes: number): void;
+  /** Answers the next `successes` `y` frames normally, then fails chunk
+   * N>1 of a chunked batch touch: `"drop"` destroys the connection instead
+   * of replying to the one frame right after, `"En"` refuses that frame and
+   * closes, and `"R"` answers every later frame with the retryable status. */
+  failMultiTouchAfter(successes: number, failure?: MultiTouchFailure): void;
   /** The next `y` reply reports exactly `count` roster entries whatever
    * the request's key count (issue #181's desync, for `y`). */
   answerMultiTouchBadCountOnce(count: number): void;
@@ -486,6 +489,7 @@ export async function startMockNode(
   let deleteRequests = 0;
   const multiTouchLog: Array<{ namespace: string; keys: string[]; ttl: number | null; get: boolean }> = [];
   let multiTouchFailAfter: number | undefined;
+  let multiTouchFailure: MultiTouchFailure = "drop";
   let multiTouchBadCount: number | undefined;
   const touchLog: Array<{ namespace: string; key: string; ttl: number | null; get: boolean }> = [];
   let clears = 0;
@@ -1186,9 +1190,13 @@ export async function startMockNode(
             if (multiTouchFailAfter !== undefined) {
               if (multiTouchFailAfter > 0) {
                 multiTouchFailAfter--;
+              } else if (multiTouchFailure === "R") {
+                reply(`R${tag}\n`);
+                break;
               } else {
                 multiTouchFailAfter = undefined;
-                socket.destroy();
+                if (multiTouchFailure === "En") socket.end("En\n");
+                else socket.destroy();
                 return;
               }
             }
@@ -1516,8 +1524,9 @@ export async function startMockNode(
     },
     touches: () => [...touchLog],
     multiTouchFrames: () => multiTouchLog.map((frame) => ({ ...frame, keys: [...frame.keys] })),
-    failMultiTouchAfter: (successes) => {
+    failMultiTouchAfter: (successes, failure = "drop") => {
       multiTouchFailAfter = successes;
+      multiTouchFailure = failure;
     },
     answerMultiTouchBadCountOnce: (count) => {
       multiTouchBadCount = count;

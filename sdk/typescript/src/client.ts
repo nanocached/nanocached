@@ -105,10 +105,12 @@ export class PartialWrongNodeError<T = unknown> extends WrongNodeError {
   }
 }
 
-/** Thrown by getManyAndTouch/getManyAndTouchBytes (issue #924) in a
- * cluster when one primary answered `En` to `y` while other primaries had
- * already resolved their keys. A subclass of `ServerTooOldError`, so
- * existing `catch (ServerTooOldError)` handling keeps working unchanged.
+/** Thrown by getManyAndTouch/getManyAndTouchBytes (issue #924) when a
+ * node answered `En` to `y` after other keys of the batch had already
+ * resolved: on other primaries in a cluster, or in an earlier frame of a
+ * chunked batch against a single node or a proxy. A subclass of
+ * `ServerTooOldError`, so existing `catch (ServerTooOldError)` handling
+ * keeps working unchanged.
  * `partialValues` holds every hit that DID resolve — a `Map<string,
  * Buffer>` from getManyAndTouchBytes, `Map<string, string>` from
  * getManyAndTouch — which with `ttlSeconds === 0` were consumed on the
@@ -141,7 +143,10 @@ export class PartialServerTooOldError<T = unknown> extends ServerTooOldError {
  * mid-batch DOES leave something meaningful to report. If the very first
  * chunk fails, there's no partial data yet, so the plain, unwrapped
  * connection error still propagates instead — only chunk 2+ failing after
- * chunk 1 succeeded goes through this class. */
+ * chunk 1 succeeded goes through this class.
+ *
+ * getManyAndTouch/getManyAndTouchBytes throw it for more than a lost
+ * connection: see `getManyAndTouch`. */
 export class PartialConnectionLostError<T = unknown> extends ConnectionLostError {
   constructor(
     public readonly partialValues: T,
@@ -341,6 +346,8 @@ type TouchAnswer =
   | { readonly kind: "touched" }
   | { readonly kind: "missing" }
   | { readonly kind: "wrongNode" };
+
+type CollectTouched = (answers: ReadonlyMap<number, TouchAnswer>, leaveOutUndecodable?: boolean) => Map<string, boolean | Buffer>;
 
 /** What one touchMany/getManyAndTouch call learns across its two
  * multiTouchPass passes. `results` maps a key index to its primary's
@@ -2055,9 +2062,13 @@ export class NanocachedClient {
    * resent (issue #901): it may have expired and consumed its values
    * already, so those keys throw `PartialConnectionLostError` at once
    * instead of reading as misses. Throws `ServerTooOldError` against a
-   * node that predates the command, at once, as `touchMany` does — in a
-   * cluster, when other primaries had already answered, its subclass
-   * `PartialServerTooOldError` carrying their hits in `.partialValues`.
+   * node that predates the command, at once, as `touchMany` does — when
+   * other primaries, or earlier frames of the batch, had already answered,
+   * its subclass `PartialServerTooOldError` carrying their hits in
+   * `.partialValues`. Against a single node or a proxy, any other failure
+   * of a later frame (a `RetryableError` too) throws
+   * `PartialConnectionLostError` with the earlier frames' hits and that
+   * failure as its `cause`.
    *
    * Decoding follows `getMany` — one value that is not valid UTF-8 (or,
    * with `compress`, fails to decompress) fails the whole call — except
@@ -2495,11 +2506,9 @@ export class NanocachedClient {
     // See getManyBytesInNamespace: one decompression budget for the response.
     // A `ttlSeconds === 0` call has already expired every hit on all its
     // owners, so a hit that fails to decompress is left out rather than
-    // failing the call: the error would lose every other value it consumed
-    // (and the `Partial*` result).
-    const consumed = ttlSeconds === 0;
+    // failing the call: the error would lose every other value it consumed.
     const budget = { decompressed: 0 };
-    const collect = (results: ReadonlyMap<number, TouchAnswer>): Map<string, boolean | Buffer> => {
+    const collect: CollectTouched = (results, leaveOutUndecodable = ttlSeconds === 0) => {
       const out = new Map<string, boolean | Buffer>();
       for (const index of [...results.keys()].sort((a, b) => a - b)) {
         const answer = results.get(index)!;
@@ -2509,7 +2518,7 @@ export class NanocachedClient {
           try {
             value = this.decompressForBatch(answer.value, budget);
           } catch (error) {
-            if (consumed && error instanceof DecompressionError) continue;
+            if (leaveOutUndecodable && error instanceof DecompressionError) continue;
             throw error;
           }
           out.set(keys[index], value);
@@ -2526,26 +2535,21 @@ export class NanocachedClient {
         ttlSeconds,
         get,
       );
+      const collectAnswered = () =>
+        collect(new Map(entries.flatMap((entry, i) => (entry.kind === "wrongNode" ? [] : [[i, entry] as const]))), true);
       if (error !== undefined) {
-        if (wasRejectedByServer(error)) throw new ServerTooOldError("y");
-        // issue #411, as for getMany: an earlier sub-frame already
-        // resolved before the connection died on a later one — a get
-        // hands back what it fetched; a plain touch has nothing partial
-        // worth attaching.
-        if (get && resolved > 0 && isConnectionError(error)) {
-          const answered = new Map<number, TouchAnswer>();
-          for (let i = 0; i < resolved; i++) if (entries[i].kind !== "wrongNode") answered.set(i, entries[i]);
-          throw new PartialConnectionLostError(collect(answered), (error as Error).message, {
+        const rejected = wasRejectedByServer(error);
+        if (get && resolved > 0) {
+          if (rejected) throw new PartialServerTooOldError(collectAnswered());
+          throw new PartialConnectionLostError(collectAnswered(), (error as Error).message, {
             requestWasSent: error instanceof ConnectionLostError ? error.requestWasSent : true,
+            cause: error,
           });
         }
-        throw error;
+        throw rejected ? new ServerTooOldError("y") : error;
       }
       if (entries.some((entry) => entry.kind === "wrongNode")) {
-        if (get)
-          throw new PartialWrongNodeError(
-            collect(new Map(entries.flatMap((entry, i) => (entry.kind === "wrongNode" ? [] : [[i, entry] as const])))),
-          );
+        if (get) throw new PartialWrongNodeError(collectAnswered());
         throw new WrongNodeError();
       }
       return collect(new Map(entries.map((entry, i) => [i, entry] as const)));
@@ -2563,7 +2567,7 @@ export class NanocachedClient {
     ttlSeconds: number | null,
     get: boolean,
     method: string,
-    collect: (answers: ReadonlyMap<number, TouchAnswer>) => Map<string, true | false | Buffer>,
+    collect: CollectTouched,
   ): Promise<Map<string, true | false | Buffer>> {
     const results = new Map<number, TouchAnswer>();
     const lost = new Set<number>();
@@ -2584,7 +2588,7 @@ export class NanocachedClient {
     // With `get`, the hits other primaries already returned ride along
     // (issue #924): a `ttlSeconds === 0` call consumed them.
     const tooOld = (): ServerTooOldError =>
-      get && state.results.size > 0 ? new PartialServerTooOldError(collect(state.results)) : new ServerTooOldError("y");
+      get && state.results.size > 0 ? new PartialServerTooOldError(collect(state.results, true)) : new ServerTooOldError("y");
     let retryIndices: number[];
     let finalRejection: boolean;
     // A detached leg's follow-up waits for the passes to end (issue #2308):
@@ -2646,7 +2650,7 @@ export class NanocachedClient {
     if (retryIndices.length === 0 && state.lost.size === 0) return collect(state.results);
     if (state.rejected) throw tooOld();
     if (state.lost.size === 0 && retryIndices.some((index) => state.wrongNode.has(index))) {
-      if (get) throw new PartialWrongNodeError(collect(state.results));
+      if (get) throw new PartialWrongNodeError(collect(state.results, true));
       throw new WrongNodeError();
     }
     // No primary answered `W` for these keys: each one's primary was
@@ -2660,7 +2664,8 @@ export class NanocachedClient {
       `nanocached: ${method} could not reach the primary of ${retryIndices.length + state.lost.size} of ${keyBytes.length} keys: ` +
       (cause instanceof Error ? cause.message : "no owner is reachable for these keys");
     const requestWasSent = cause instanceof ConnectionLostError ? cause.requestWasSent : true;
-    if (get && state.results.size > 0) throw new PartialConnectionLostError(collect(state.results), message, { requestWasSent });
+    if (get && state.results.size > 0)
+      throw new PartialConnectionLostError(collect(state.results, true), message, { requestWasSent });
     if (cause instanceof Error) throw cause;
     throw new ConnectionLostError(message);
   }
@@ -3031,6 +3036,7 @@ export class NanocachedClient {
       if (error instanceof PartialConnectionLostError) {
         throw new PartialConnectionLostError(this.decodePartial(error.partialValues as Map<string, Buffer>), error.message, {
           requestWasSent: error.requestWasSent,
+          cause: error.cause,
         });
       }
       if (error instanceof PartialServerTooOldError) {

@@ -632,10 +632,14 @@ primary that cannot be reached on both passes throws its connection error
 (`PartialConnectionLostError` with `.partialValues` for `getManyAndTouch`,
 when some keys did resolve). A touch is idempotent, so a failed `touchMany`
 can simply be sent again. Both throw `ServerTooOldError` (its `command` is
-`"y"`) against a node that has `t` but not `y`; in a cluster, when other
-primaries had already answered, `getManyAndTouch` throws its subclass
-`PartialServerTooOldError` with their hits in `.partialValues` (with
-`ttlSeconds` `0` those values are consumed, so they are not read again).
+`"y"`) against a node that has `t` but not `y`; when other primaries, or
+earlier frames of the batch, had already answered, `getManyAndTouch` throws
+its subclass `PartialServerTooOldError` with their hits in `.partialValues`
+(with `ttlSeconds` `0` those values are consumed, so they are not read
+again). Against a single node or a proxy, any other failure of a later frame
+of a `getManyAndTouch` throws `PartialConnectionLostError` with the earlier
+frames' hits in `.partialValues` and the failure as its `cause`, a
+`RetryableError` included.
 
 ## Batched get and set
 
