@@ -269,6 +269,12 @@ impl Model {
         }
     }
 
+    fn tombstoned(&self, key: &Key, now: Instant) -> bool {
+        self.tombstones
+            .get(key)
+            .is_some_and(|stamped| now.duration_since(*stamped) < HANDOFF_TOMBSTONE_TTL)
+    }
+
     fn handoff_delete(&mut self, key: &Key, now: Instant) -> bool {
         let removed = self.delete(key, now);
         self.tombstone(key, now);
@@ -389,8 +395,8 @@ impl Model {
             Op::HandoffSet(key, value, ttl, ahead_of_ring) => {
                 self.note_handoff(*ahead_of_ring, now);
                 if *ttl == Some(Duration::ZERO) {
-                    self.handoff_delete(key, now);
-                    return Seen::Flag(true);
+                    let tombstoned = self.tombstoned(key, now);
+                    return Seen::Flag(self.handoff_delete(key, now) || !tombstoned);
                 }
                 let expires_at = expiry(*ttl, now);
                 let unchanged = self.entries.get(key).is_some_and(|entry| {
@@ -403,15 +409,18 @@ impl Model {
             }
             Op::HandoffSetIfAbsent(key, value, ttl, ahead_of_ring) => {
                 self.note_handoff(*ahead_of_ring, now);
-                let tombstoned = self
-                    .tombstones
-                    .get(key)
-                    .is_some_and(|stamped| now.duration_since(*stamped) < HANDOFF_TOMBSTONE_TTL);
-                let refused = tombstoned
+                let refused = self.tombstoned(key, now)
                     || (!self.holds(key, CasCondition::Absent, now)
                         && !self.entries.get(key).is_some_and(|entry| entry.marked));
                 if refused {
                     return Seen::Cas(CasResult::Mismatch);
+                }
+                if *ttl == Some(Duration::ZERO) {
+                    return Seen::Cas(if self.delete(key, now) {
+                        CasResult::Stored
+                    } else {
+                        CasResult::Mismatch
+                    });
                 }
                 self.insert(key.clone(), value.0.clone(), expiry(*ttl, now));
                 Seen::Cas(CasResult::Stored)
@@ -701,11 +710,11 @@ fn wrote(op: &Op, seen: &Seen) -> Option<Bytes> {
     match (op, seen) {
         (Op::Set(key, ..), _)
         | (Op::Incr(key, _), Seen::Incr(IncrResult::Value(..)))
-        | (Op::CasSet(key, ..), Seen::Cas(CasResult::Stored))
-        | (Op::HandoffSetIfAbsent(key, ..), Seen::Cas(CasResult::Stored)) => {
-            Some(key.namespace.clone())
-        }
-        (Op::HandoffSet(key, _, ttl, _), _) if *ttl != Some(Duration::ZERO) => {
+        | (Op::CasSet(key, ..), Seen::Cas(CasResult::Stored)) => Some(key.namespace.clone()),
+        (Op::HandoffSet(key, _, ttl, _), _)
+        | (Op::HandoffSetIfAbsent(key, _, ttl, _), Seen::Cas(CasResult::Stored))
+            if *ttl != Some(Duration::ZERO) =>
+        {
             Some(key.namespace.clone())
         }
         (Op::SetMany(namespace, items, _), _) if !items.is_empty() => Some(namespace.clone()),

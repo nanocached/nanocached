@@ -104,6 +104,16 @@ with its language's adapters.
   requests are still waiting, instead of at its next periodic refresh, by
   which time they had given up. (#2602)
 
+- `nanocached-node`: an expiry (a touch with a TTL of 0) of a key no longer
+  goes on deleting values clients write to that key afterwards while a node
+  leaves before its own join is confirmed. The leaving node and the node
+  taking its keys over relayed the expiry to each other without end, because
+  a repeated expiry of a key already gone counted as a change; each pass
+  deleted the key again on both. A write that follows the expiry at once can
+  still be deleted by the expiry's single return. A re-replicated copy whose
+  TTL ran out on the way was relayed without end the same way, using CPU but
+  losing nothing. (#2603)
+
 - `nanocached-node`: a node that had been evicted and rejoined no longer
   overwrites newer values on another owner with writes it had queued before.
   After an eviction, the remaining owners mirror client writes to the owner

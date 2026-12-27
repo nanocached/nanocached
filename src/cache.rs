@@ -956,7 +956,9 @@ impl Cache {
     /// not a change; a TTL given to a key that had none, removed from one
     /// that had, or a TTL of zero — a forwarded expiry — is (issue #975:
     /// an expiry relayed to a leaving node through a window went no
-    /// further, and the entrant kept the key alive).
+    /// further, and the entrant kept the key alive), even if the key is not
+    /// here: the entrant may still hold it. Only an expiry that finds the
+    /// key gone and tombstoned is not, it is the echo (issue #2603).
     ///
     /// A TTL of zero is applied as [`Self::handoff_delete`]: the key is
     /// removed and tombstoned, not stored as an entry that has just
@@ -1014,8 +1016,8 @@ impl Cache {
             // Left as an entry that had just expired, the key counted as
             // absent to that copy, which brought it back on the joiner;
             // the joiner's next re-replication handed it on from there.
-            self.handoff_delete_at(&key, now);
-            return true;
+            let already_relayed = self.tombstoned_at(&key, now);
+            return self.handoff_delete_at(&key, now) || !already_relayed;
         }
         let expires_at = ttl.and_then(|ttl| now.checked_add(ttl));
         let unchanged = self.peek(&key).is_some_and(|entry| {
@@ -1090,6 +1092,14 @@ impl Cache {
         );
         if refused {
             return CasResult::Mismatch;
+        }
+        let expired_on_the_way = ttl.is_some_and(|ttl| ttl.is_zero());
+        if expired_on_the_way {
+            return if self.delete_at(key, now) {
+                CasResult::Stored
+            } else {
+                CasResult::Mismatch
+            };
         }
         let expires_at = ttl.and_then(|ttl| now.checked_add(ttl));
         self.insert(key.clone(), value, expires_at);
@@ -5286,6 +5296,10 @@ mod tests {
             "an expiry"
         );
         assert!(
+            !cache.handoff_set(k.clone(), Bytes::from_static(b"v2"), ttl(0), false),
+            "the same expiry again"
+        );
+        assert!(
             cache.handoff_set(k.clone(), Bytes::from_static(b"v2"), ttl(60), false),
             "expired, so a change"
         );
@@ -5293,6 +5307,28 @@ mod tests {
             cache.handoff_set(k.clone(), Bytes::from_static(b"v2"), None, false),
             "a TTL removed"
         );
+    }
+
+    #[test]
+    fn a_put_if_absent_handoff_that_expired_on_the_way_changes_nothing() {
+        let mut cache = Cache::new(UNBOUNDED);
+        let k = key(b"k");
+        let expired = Some(Duration::ZERO);
+        assert_eq!(
+            cache.handoff_set_if_absent(&k, Bytes::from_static(b"v"), expired, false),
+            CasResult::Mismatch
+        );
+        assert_eq!(cache.get(&k), None);
+        assert_eq!(
+            cache.handoff_set_if_absent(&k, Bytes::from_static(b"v"), None, false),
+            CasResult::Stored,
+            "it leaves no tombstone against a live copy"
+        );
+        assert_eq!(
+            cache.handoff_set_if_absent(&k, Bytes::from_static(b"w"), expired, false),
+            CasResult::Mismatch
+        );
+        assert_eq!(cache.get(&k), Some(Bytes::from_static(b"v")));
     }
 
     #[test]
