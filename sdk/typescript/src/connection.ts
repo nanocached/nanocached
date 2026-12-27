@@ -392,8 +392,9 @@ export class Connection {
     key: string | Uint8Array,
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
+    admit?: Admission,
   ): Promise<Buffer | null> {
-    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, true, tag, namespace));
+    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, true, tag, namespace), admit);
     if (response.kind === "value") return response.value ?? Buffer.alloc(0);
     if (response.kind === "notFound") return null;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -513,16 +514,16 @@ export class Connection {
    * `NanocachedClient` that turns this per-connection primitive into a
    * cluster-wide operation by fanning it out to every node — see its
    * `fanoutClear`. */
-  async clear(namespace: Uint8Array = EMPTY_NAMESPACE): Promise<void> {
-    const response = await this.send((tag) => encodeClear(namespace, tag));
+  async clear(namespace: Uint8Array = EMPTY_NAMESPACE, admit?: Admission): Promise<void> {
+    const response = await this.send((tag) => encodeClear(namespace, tag), admit);
     if (response.kind !== "cleared") throw this.mismatch(response);
   }
 
   /** Flushes every namespace on this node, default included (issue
    * #106) — the `F` command's per-connection primitive; see `clear` and
    * `NanocachedClient.clearAll` for the cluster-wide fan-out. */
-  async clearAll(): Promise<void> {
-    const response = await this.send((tag) => encodeClearAll(tag));
+  async clearAll(admit?: Admission): Promise<void> {
+    const response = await this.send((tag) => encodeClearAll(tag), admit);
     if (response.kind !== "cleared") throw this.mismatch(response);
   }
 
@@ -599,8 +600,9 @@ export class Connection {
     keys: readonly Uint8Array[],
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
+    admit?: Admission,
   ): Promise<MultiEntry[]> {
-    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, true, tag, namespace));
+    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, true, tag, namespace), admit);
     if (response.kind !== "multi" || response.entries === undefined) throw this.mismatch(response);
     if (response.entries.length !== keys.length) {
       throw this.desynced(
@@ -755,13 +757,6 @@ export class Connection {
           );
           return;
         }
-        if (admit !== undefined) {
-          if (!admit()) {
-            reject(new NotAdmittedError());
-            return;
-          }
-          this.lastUsed = performance.now();
-        }
         // The tag is claimed in the same synchronous span that enqueues the
         // waiter and writes the frame (request pipelining's enqueue+write atomicity),
         // so tag order can never skew from queue/wire order (echoed response tags).
@@ -775,6 +770,13 @@ export class Connection {
         } catch (error) {
           reject(error);
           return;
+        }
+        if (admit !== undefined) {
+          if (!admit()) {
+            reject(new NotAdmittedError());
+            return;
+          }
+          this.lastUsed = performance.now();
         }
         const waiter: Waiter = { resolve, reject, tag };
         this.pending.push(waiter);

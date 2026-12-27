@@ -1131,9 +1131,9 @@ here.</p>
   write wait for the one before it. Without fire-and-forget the write waits
   for its replica legs and the race does not exist.</li>
   <li>With fire-and-forget replica writes, a replica can miss two writes when
-  one fails. An SDK that runs each leg as a thread or task of its own does
-  not send a leg to a replica that a later write of the same client to the
-  key has already been sent to, so the older write cannot land last. If the
+  one fails. An SDK does not send a leg to a replica that a later write of
+  the same client to the key has already been sent to, so the older write
+  cannot land last. If the
   later leg then fails, that replica has neither write and keeps what it held
   before both, until the key&rsquo;s next write or its TTL; the failure is
   counted. An increment or compare-and-set counts as sent only once its node
