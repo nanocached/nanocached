@@ -278,7 +278,14 @@ to return on success, so they just throw a plain
 other key in the batch was still stored; a key whose primary could not
 be reached at all (no `W` was ever received) throws
 `NanocachedException.PartialConnectionLostSet` instead, with the keys
-whose primary did acknowledge in `succeededKeys`. In single-node/proxy
+whose primary did acknowledge in `succeededKeys`. These partial
+exceptions are thrown whatever ended the batch after some keys had been
+answered, and `getCause()` says which: a lost connection, an
+`AuthenticationFailed` when the reconnect was rejected, an
+`AlreadyClosed` when the client was closed meanwhile, or a
+`RetryableError` from a proxy. A hit that cannot be decompressed is
+left out of them rather than replacing the error (a cluster's `getMany`
+still throws `DecompressionFailed`). In single-node/proxy
 mode a `W` propagates immediately, exactly like `get`/`set`'s own
 single-mode behavior — there is no ring to refresh against.
 

@@ -1915,16 +1915,17 @@ final class MockServers {
     /**
      * A node that answers each {@code t} / {@code y} frame with whatever bytes a script returns for
      * its header line, so a test can put an exact wire reply (the proxy's {@code R}, a bare {@code
-     * E}, ...) in front of the client. {@code null} from the script closes the connection. Only the
-     * touch, {@code i}, {@code G} and {@code o} frames are understood after the handshake; each one is counted
-     * in {@link #frames} and recorded in {@link #headers}. Every accepted connection is counted in
-     * {@link #connections}.
+     * E}, ...) in front of the client. {@code null} from the script closes the connection. Each
+     * frame is counted in {@link #frames} and recorded in {@link #headers}. Every accepted
+     * connection is counted in {@link #connections}.
      */
     static final class ScriptedNode implements AutoCloseable {
         final ServerSocket server;
         final AtomicInteger frames = new AtomicInteger();
         final AtomicInteger connections = new AtomicInteger();
         final List<String> headers = new CopyOnWriteArrayList<>();
+        volatile boolean rejectLogins;
+        volatile boolean hangUpAfterReply;
         private final boolean acceptTags;
         private final java.util.function.Function<String, String> script;
 
@@ -1965,6 +1966,11 @@ final class MockServers {
                 OutputStream out = socket.getOutputStream();
                 String[] hello = readLine(in).split(" ");
                 in.readNBytes(Integer.parseInt(hello[1]));
+                if (rejectLogins) {
+                    out.write("En\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    return;
+                }
                 boolean tagged = acceptTags && hello.length > 2 && hello[2].equals("T");
                 out.write((tagged ? "OnT\n" : "On\n").getBytes(StandardCharsets.US_ASCII));
                 out.flush();
@@ -1974,7 +1980,7 @@ final class MockServers {
                     int body = 0;
                     if (p[0].equals("t")) {
                         body = Integer.parseInt(p[1]) + Integer.parseInt(p[2]);
-                    } else if (p[0].equals("y")) {
+                    } else if (p[0].equals("y") || p[0].equals("m")) {
                         body = Integer.parseInt(p[1]);
                         int count = Integer.parseInt(p[2]);
                         for (int i = 0; i < count; i++) body += Integer.parseInt(p[3 + i]);
@@ -1994,6 +2000,7 @@ final class MockServers {
                     if (reply == null) return;
                     out.write(reply.getBytes(StandardCharsets.UTF_8));
                     out.flush();
+                    if (hangUpAfterReply) return;
                 }
             } catch (IOException closed) {
                 // the client went away
