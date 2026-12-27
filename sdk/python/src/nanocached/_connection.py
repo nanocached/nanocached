@@ -578,14 +578,18 @@ class Connection:
         raise self._mismatch(marker)
 
     async def get_and_touch(
-        self, key: bytes, ttl_seconds: int | None, namespace: bytes = b""
+        self,
+        key: bytes,
+        ttl_seconds: int | None,
+        namespace: bytes = b"",
+        admit: Admit = None,
     ) -> bytes | None:
         """Sends one ``t ... G`` request to *this* node only (issue #825):
         replaces the entry's TTL and returns its raw value, or ``None``
         for a miss. The reply's own TTL field (the TTL now in effect) is
         read and dropped — the caller just set it."""
         marker, payload = await self._request(
-            lambda tag: _encode_touch(key, ttl_seconds, True, tag, namespace)
+            lambda tag: _encode_touch(key, ttl_seconds, True, tag, namespace), admit
         )
         if marker == b"V":
             if isinstance(payload, tuple):
@@ -766,7 +770,11 @@ class Connection:
         raise self._mismatch(marker)
 
     async def multi_get_and_touch(
-        self, keys: Sequence[bytes], ttl_seconds: int | None, namespace: bytes = b""
+        self,
+        keys: Sequence[bytes],
+        ttl_seconds: int | None,
+        namespace: bytes = b"",
+        admit: Admit = None,
     ) -> list[bytes | _MultiWrongNode | None]:
         """Sends one ``y ... G`` request to *this* node only (issue #871)
         and returns multi_get()'s roster for it: the hit's raw bytes (the
@@ -775,7 +783,7 @@ class Connection:
         WRONG_NODE. Unlike get_and_touch(), the reply carries no per-key
         TTL: every key has the one the frame carried."""
         marker, entries = await self._request(
-            lambda tag: _encode_multi_touch(keys, ttl_seconds, True, tag, namespace)
+            lambda tag: _encode_multi_touch(keys, ttl_seconds, True, tag, namespace), admit
         )
         if marker == b"M":
             assert entries is not None
@@ -787,21 +795,21 @@ class Connection:
             return entries  # type: ignore[return-value]
         raise self._mismatch(marker)
 
-    async def clear(self, namespace: bytes = b"") -> None:
+    async def clear(self, namespace: bytes = b"", admit: Admit = None) -> None:
         """Drops every entry in ``namespace`` on this node (issue #106) —
         a namespace-length of 0 clears the default namespace. Never
         answers ``W``: a clear isn't key-addressed (every node holds a
         share of every namespace's keys, see docs/protocol.html
         "c / F"), so any marker other than ``C`` is a desync exactly like
         get/set/delete's own _mismatch path."""
-        marker, _ = await self._request(lambda tag: _encode_clear(namespace, tag))
+        marker, _ = await self._request(lambda tag: _encode_clear(namespace, tag), admit)
         if marker != b"C":
             raise self._mismatch(marker)
 
-    async def clear_all(self) -> None:
+    async def clear_all(self, admit: Admit = None) -> None:
         """Drops every namespace on this node, the default one included
         (issue #106) — see clear()."""
-        marker, _ = await self._request(lambda tag: _encode_clear_all(tag))
+        marker, _ = await self._request(lambda tag: _encode_clear_all(tag), admit)
         if marker != b"C":
             raise self._mismatch(marker)
 

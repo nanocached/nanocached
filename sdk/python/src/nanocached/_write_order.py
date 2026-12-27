@@ -7,13 +7,30 @@ from typing import Any
 
 
 class _KeyWrites:
-    __slots__ = ("calls", "scoped", "undecided", "written")
+    __slots__ = ("calls", "scoped", "sent_to", "undecided", "written")
 
     def __init__(self, scoped: tuple[bytes, bytes]) -> None:
         self.scoped = scoped
         self.calls = 0
         self.written = 0
         self.undecided: dict[TrackedWriteCall, None] = {}
+        self.sent_to: dict[str, int] = {}
+
+    def mark_sent(self, node: str, began: int) -> None:
+        if self.sent_to.get(node, 0) < began:
+            self.sent_to[node] = began
+
+
+class BatchLeg:
+    def __init__(self, call: TrackedWriteCall, node: str) -> None:
+        self._call = call
+        self._node = node
+
+    def overtaken(self, key: bytes) -> bool:
+        return self._call.overtaken(self._node, self._call.entry(key))
+
+    def admits(self, keys: Sequence[bytes]) -> Callable[[], bool]:
+        return lambda: self._call.sending(self._node, [self._call.entry(key) for key in keys])
 
 
 class WriteOrder:
@@ -61,6 +78,15 @@ class WriteCall:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        pass
+
+    def leg_to(self, node: str) -> Callable[[], bool] | None:
+        return None
+
+    def batch_leg_to(self, node: str) -> BatchLeg | None:
+        return None
+
+    def reached(self, node: str) -> None:
         pass
 
     def settle(self, wrote: bool) -> None:
@@ -152,8 +178,34 @@ class TrackedWriteCall(WriteCall):
             if not entry.calls:
                 del self._order.keys[entry.scoped]
 
+    def entry(self, key: bytes) -> _KeyWrites:
+        return self._order.keys[(self._namespace, key)]
+
+    def overtaken(self, node: str, entry: _KeyWrites) -> bool:
+        return self.settled_at != 0 and entry.sent_to.get(node, 0) > self.settled_at
+
+    def sending(self, node: str, entries: Sequence[_KeyWrites]) -> bool:
+        if any(self.overtaken(node, entry) for entry in entries):
+            return False
+        self._mark_sent(node, entries)
+        return True
+
+    def _mark_sent(self, node: str, entries: Sequence[_KeyWrites]) -> None:
+        if self._writes:
+            for entry in entries:
+                entry.mark_sent(node, self.began)
+
+    def reached(self, node: str) -> None:
+        self._mark_sent(node, self._entries)
+
+    def leg_to(self, node: str) -> Callable[[], bool]:
+        return lambda: self.sending(node, self._entries)
+
+    def batch_leg_to(self, node: str) -> BatchLeg:
+        return BatchLeg(self, node)
+
     def _later(self, key: bytes) -> tuple[bool, TrackedWriteCall | None]:
-        entry = self._order.keys[(self._namespace, key)]
+        entry = self.entry(key)
         if entry.written > self.settled_at:
             return True, None
         for other in entry.undecided:
@@ -179,5 +231,11 @@ class TrackedWriteCall(WriteCall):
                 wait = undecided.settled_event()
         return ready, blocked, wait
 
-    def admits(self, keys: Sequence[bytes]) -> Callable[[], bool]:
-        return lambda: all(self._later(key) == (False, None) for key in keys)
+    def admits(self, node: str, keys: Sequence[bytes]) -> Callable[[], bool]:
+        def admit() -> bool:
+            if any(self._later(key) != (False, None) for key in keys):
+                return False
+            self._mark_sent(node, [self.entry(key) for key in keys])
+            return True
+
+        return admit
