@@ -16377,8 +16377,10 @@ const REPORT_COMPLETE_RETRY_MAX: Duration = Duration::from_secs(10);
 /// `unconfirmed_completed_joiner`), not revoked or aborted (an `X`, an
 /// eviction, a later `M` superseding it), not yet confirmed (the joiner
 /// in a roster means discovery has had every report), and its forwarding
-/// window open (the heartbeat keeps it open while discovery lists the
-/// joiner or does not answer, see `renew_forwarding_window`). Nothing else sends
+/// window open until the next attempt (the heartbeat keeps it open while
+/// discovery lists the joiner or does not answer, see
+/// `renew_forwarding_window`), so that no report follows a write this node
+/// did not forward. Nothing else sends
 /// `C` again — the heartbeat's pending-joiner question is answered `K`
 /// while the joiner is registered — so one lost report used to hold the
 /// join, and every join queued behind it, until discovery's migration
@@ -16407,7 +16409,7 @@ async fn report_complete_while_current(
             }
             Err(error) => error,
         };
-        let pending_window_open = node_context
+        let window_outlasts_backoff = node_context
             .active_migration
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -16419,14 +16421,14 @@ async fn report_complete_while_current(
                     && active.completed_at.is_some()
                     && !active.confirmed
             })
-            .map(|active| active.forwarding_open());
-        match pending_window_open {
+            .map(|active| active.window_left().is_some_and(|left| left > backoff));
+        match window_outlasts_backoff {
             Some(true) => {}
             Some(false) => {
                 eprintln!(
                     "WARN reporting the completed handoff to {joining_name} to discovery at {} \
                      failed: {error}; giving up after {attempt} attempts, this node's forwarding \
-                     window for the joiner has closed",
+                     window for the joiner closes before the next one",
                     node_context.discovery_addr
                 );
                 return;
@@ -17156,7 +17158,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
         node_context.shutdown_rx = shutdown_rx;
         let renewal = async {
-            sleep(Duration::from_millis(300)).await;
+            sleep(Duration::from_millis(50)).await;
             renew_forwarding_window(&node_context, &identity);
         };
         let (acked, ()) = tokio::join!(
@@ -17205,7 +17207,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_failed_completion_report_is_not_sent_again_once_the_forwarding_window_has_closed() {
+    async fn a_failed_completion_report_is_not_sent_again_past_the_forwarding_window() {
         let (discovery_addr, reports) = flaky_discovery(usize::MAX).await;
         let slot = Arc::new(Mutex::new(Some(ActiveMigration {
             forwarding_grace: Duration::from_millis(1200),
@@ -17223,7 +17225,7 @@ mod tests {
         )
         .await
         .expect("bounded by the window");
-        assert_eq!(reports.load(Ordering::SeqCst), 3);
+        assert_eq!(reports.load(Ordering::SeqCst), 2);
     }
 
     // The whole `C` report shares one OUTBOUND_IO_TIMEOUT: a discovery that
