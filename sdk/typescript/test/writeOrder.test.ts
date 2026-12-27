@@ -11,7 +11,7 @@ const KEYS = [Buffer.from("k")];
 
 function followUpState(order: WriteOrder, call: WriteCall): { state: string; settled: Promise<void> | undefined } {
   const { ready, blocked, settled } = order.sortFollowUp(call, DEFAULT, KEYS, [0]);
-  assert.equal(order.admits(call, DEFAULT, KEYS)(), ready.length === 1);
+  assert.equal(order.admits(call, "node", DEFAULT, KEYS)(), ready.length === 1);
   return { state: ready.length === 1 ? "sent" : blocked.length === 1 ? "held" : "dropped", settled };
 }
 

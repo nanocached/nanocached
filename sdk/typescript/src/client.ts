@@ -10,7 +10,7 @@ import {
   wasRejectedByServer,
   WrongNodeError,
 } from "./connection.js";
-import { NotAdmittedError, WriteCall, WriteOrder, type Admission } from "./writeOrder.js";
+import { NotAdmittedError, WriteCall, WriteOrder, type Admission, type BatchLeg } from "./writeOrder.js";
 import { ServerTooOldError } from "./connection.js";
 import {
   connectAndIdentify,
@@ -2319,15 +2319,7 @@ export class NanocachedClient {
     const fan = new ReplicaFanout(names, true);
     const results = await Promise.allSettled(
       replicaNames.map(async (name) => {
-        try {
-          const connection = await this.memberConnection(name);
-          await op(connection);
-        } catch (error) {
-          if (!isSwallowable(error)) throw error;
-          this.replicaWriteFailures++;
-          // Issue #2332: as is one failed on a member the list has since dropped.
-          if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) fan.refused = true;
-        }
+        if (await this.sendReplicaLeg(call, name, op)) fan.refused = true;
       }),
     );
     for (const result of results) {
@@ -2424,7 +2416,7 @@ export class NanocachedClient {
                 call,
                 key,
                 namespace,
-                (connection, bytes) => connection.getAndTouch(bytes.key, ttlSeconds, namespace),
+                (connection, bytes, admit) => connection.getAndTouch(bytes.key, ttlSeconds, namespace, admit),
                 (connection, bytes, admit) => connection.touch(bytes.key, ttlSeconds, namespace, admit),
                 expiring,
                 expiring,
@@ -2672,6 +2664,33 @@ export class NanocachedClient {
     throw new ConnectionLostError(message);
   }
 
+  private async sendChunk<T>(
+    exchange: Exchange,
+    keyBytes: readonly Buffer[],
+    start: number,
+    end: number,
+    leftOut: T,
+    { leg, admit }: { leg?: BatchLeg; admit?: Admission },
+    send: (connection: Connection, positions: readonly number[], admit?: Admission) => Promise<T[]>,
+  ): Promise<T[]> {
+    for (;;) {
+      const entries = new Array<T>(end - start).fill(leftOut);
+      const positions: number[] = [];
+      for (let i = start; i < end; i++) if (!leg?.overtaken(keyBytes[i])) positions.push(i);
+      if (positions.length === 0) return entries;
+      const admission = leg ? leg.admits(positions.map((i) => keyBytes[i])) : admit;
+      try {
+        const answers = await exchange((connection) => send(connection, positions, admission));
+        positions.forEach((position, i) => {
+          entries[position - start] = answers[i];
+        });
+        return entries;
+      } catch (error) {
+        if (leg === undefined || !(error instanceof NotAdmittedError)) throw error;
+      }
+    }
+  }
+
   /** multiGetChunked's twin for `y`, chunked like `m` (MAX_BATCH_KEYS,
    * MAX_REQUEST_BYTES; `nextChunkEnd`). `get` selects the `G` form. Unlike
    * multiGetChunked it does not throw on a failure: it returns the answers
@@ -2689,7 +2708,7 @@ export class NanocachedClient {
     keyBytes: readonly Buffer[],
     ttlSeconds: number | null,
     get: boolean,
-    admit?: Admission,
+    admission: { leg?: BatchLeg; admit?: Admission } = {},
   ): Promise<{ entries: TouchAnswer[]; resolved: number; sentEnd: number; error: unknown }> {
     const entries: TouchAnswer[] = [];
     for (let start = 0; start < keyBytes.length;) {
@@ -2702,13 +2721,21 @@ export class NanocachedClient {
       );
       let connected = false;
       try {
-        const chunk = keyBytes.slice(start, end);
-        const answers = await exchange<Array<TouchAnswer | MultiEntry>>((connection) => {
-          connected = true;
-          return get
-            ? connection.multiGetAndTouch(chunk, ttlSeconds, namespace)
-            : connection.multiTouch(chunk, ttlSeconds, namespace, admit);
-        });
+        const answers = await this.sendChunk<TouchAnswer | MultiEntry>(
+          exchange,
+          keyBytes,
+          start,
+          end,
+          { kind: "touched" },
+          admission,
+          (connection, positions, admit) => {
+            connected = true;
+            const chunk = positions.map((i) => keyBytes[i]);
+            return get
+              ? connection.multiGetAndTouch(chunk, ttlSeconds, namespace, admit)
+              : connection.multiTouch(chunk, ttlSeconds, namespace, admit);
+          },
+        );
         for (const entry of answers) entries.push(entry.kind === "miss" ? { kind: "missing" } : entry);
       } catch (error) {
         if (!isSwallowable(error)) throw error;
@@ -2799,6 +2826,7 @@ export class NanocachedClient {
           leg.indices.map((index) => keyBytes[index]),
           ttlSeconds,
           leg.get,
+          { leg: state.followUp.call.batchLegTo(leg.name, namespace) },
         );
         // A failure after the frame was written (requestWasSent) of a touch
         // that expires: the node may have applied it, and a resend would
@@ -2928,6 +2956,7 @@ export class NanocachedClient {
           indices.map((index) => keyBytes[index]),
           0,
           false,
+          { leg: followUp.call.batchLegTo(name, namespace) },
         );
         const refused: number[] = [];
         const departed = await this.leftTheList(name, error);
@@ -3564,7 +3593,7 @@ export class NanocachedClient {
     keyBytes: readonly Buffer[],
     valueBytes: readonly Buffer[],
     ttlSeconds: number,
-    { admit, onLost }: { admit?: Admission; onLost?: (index: number, error: unknown) => void } = {},
+    { onLost, ...admission }: { leg?: BatchLeg; admit?: Admission; onLost?: (index: number, error: unknown) => void } = {},
   ): Promise<MultiAckEntry[]> {
     const entries: MultiAckEntry[] = new Array(keyBytes.length);
     for (let start = 0; start < keyBytes.length;) {
@@ -3577,10 +3606,24 @@ export class NanocachedClient {
       );
       let connected = false;
       try {
-        const chunkEntries = await exchange((connection) => {
-          connected = true;
-          return connection.multiSet(keyBytes.slice(start, end), valueBytes.slice(start, end), ttlSeconds, namespace, admit);
-        });
+        const chunkEntries = await this.sendChunk<MultiAckEntry>(
+          exchange,
+          keyBytes,
+          start,
+          end,
+          { kind: "stored" },
+          admission,
+          (connection, positions, admit) => {
+            connected = true;
+            return connection.multiSet(
+              positions.map((i) => keyBytes[i]),
+              positions.map((i) => valueBytes[i]),
+              ttlSeconds,
+              namespace,
+              admit,
+            );
+          },
+        );
         for (let i = start; i < end; i++) entries[i] = chunkEntries[i - start];
       } catch (error) {
         if (connected && mayHaveBeenApplied(error)) for (let i = start; i < end; i++) onLost?.(i, error);
@@ -3694,6 +3737,7 @@ export class NanocachedClient {
           const groupKeyBytes = group.indices.map((index) => keyBytes[index]);
           const groupValueBytes = group.indices.map((index) => valueBytes[index]);
           entries = await this.multiSetChunked(this.memberExchange(name), namespace, groupKeyBytes, groupValueBytes, ttlSeconds, {
+            leg: tracker.call.batchLegTo(name, namespace),
             onLost: (i, error) => {
               if (group.isPrimary[i]) tracker.primaryLost.set(group.indices[i], error);
             },
@@ -3924,14 +3968,14 @@ export class NanocachedClient {
    * for the client's own `clear_all`-style flush of every namespace at
    * once. See `fanoutClear` for the shared fan-out/retry mechanics. */
   private clearInNamespace(namespace: Uint8Array): Promise<void> {
-    return this.fanoutClear(namespace, (connection) => connection.clear(namespace));
+    return this.fanoutClear(namespace, (connection, admit) => connection.clear(namespace, admit));
   }
 
   /** Flushes every namespace, the default one included (issue #106) —
    * the client-level counterpart to a namespace handle's `clear()`. See
    * `fanoutClear`. */
   async clearAll(): Promise<void> {
-    return this.fanoutClear(undefined, (connection) => connection.clearAll());
+    return this.fanoutClear(undefined, (connection, admit) => connection.clearAll(admit));
   }
 
   /** Returns a lightweight handle scoped to `ns` (first-class namespaces,
@@ -3998,11 +4042,21 @@ export class NanocachedClient {
     }
   }
 
-  private async sendToPrimary<T>(call: WriteCall, send: () => Promise<T>): Promise<T> {
+  private async sendToPrimary<T>(
+    call: WriteCall,
+    name: string,
+    send: () => Promise<T>,
+    wrote: (result: T) => boolean = () => true,
+  ): Promise<T> {
     try {
-      return await send();
+      const result = await send();
+      if (wrote(result)) call.reached(name);
+      return result;
     } catch (error) {
-      if (mayHaveBeenApplied(error)) call.mayHaveWritten = true;
+      if (mayHaveBeenApplied(error)) {
+        call.mayHaveWritten = true;
+        call.reached(name);
+      }
       throw error;
     }
   }
@@ -4364,28 +4418,15 @@ export class NanocachedClient {
       // Before the first `await`: a background leg may resume after the
       // call has resolved.
       const bytes = slot ? detachBytes() : liveBytes;
+      const send = (connection: Connection, admit?: Admission): Promise<unknown> => replicaOp(connection, bytes, admit);
+      let refused: boolean;
       try {
-        const connection = await this.memberConnection(name);
-        await replicaOp(connection, bytes);
+        refused = await this.sendReplicaLeg(call, name, send);
       } catch (error) {
-        // Swallowed by design — see the doc comment. Counted in
-        // stats().replicaWriteFailures, whether this leg ran
-        // synchronously or as a fireAndForgetReplicas background write —
-        // both paths share this function. An actual programming bug
-        // (isSwallowable) still propagates.
-        if (!isSwallowable(error)) {
-          if (slot) backgroundBugs.push(error);
-          throw error;
-        }
-        this.replicaWriteFailures++;
-        // Issue #2332: a connection error on a member the list has since
-        // dropped stands in for the `W` it would have answered.
-        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
-          await this.followUpRefusedLeg(call, fan, slot, bytes.key, namespace, (connection, admit) =>
-            replicaOp(connection, bytes, admit),
-          );
-        }
+        if (slot) backgroundBugs.push(error);
+        throw error;
       }
+      if (refused) await this.followUpRefusedLeg(call, fan, slot, bytes.key, namespace, send);
     };
 
     // Fire-and-forget replica writes: with fireAndForgetReplicas, up to
@@ -4455,7 +4496,10 @@ export class NanocachedClient {
       const connection = primaryNotResendable
         ? await this.dialForWrite(() => this.memberConnection(primaryName))
         : await this.memberConnection(primaryName);
-      primary = { ok: true, value: await this.sendToPrimary(call, () => op(connection, liveBytes)) };
+      primary = {
+        ok: true,
+        value: await this.sendToPrimary(call, primaryName, () => op(connection, liveBytes, call.legTo(primaryName))),
+      };
     } catch (error) {
       primary = { ok: false, error };
     }
@@ -4493,6 +4537,22 @@ export class NanocachedClient {
     if (syncBug) throw syncBug.reason;
     if (backgroundBugs.length > 0) throw backgroundBugs[0];
     throw primary.error;
+  }
+
+  private async sendReplicaLeg(
+    call: WriteCall,
+    name: string,
+    send: (connection: Connection, admit?: Admission) => Promise<unknown>,
+  ): Promise<boolean> {
+    try {
+      await send(await this.memberConnection(name), call.legTo(name));
+      return false;
+    } catch (error) {
+      if (error instanceof NotAdmittedError) return false;
+      if (!isSwallowable(error)) throw error;
+      this.replicaWriteFailures++;
+      return error instanceof WrongNodeError || (await this.leftTheList(name, error));
+    }
   }
 
   /** Issue #2332: whether a replica leg to `name` that failed with `error`
@@ -4599,7 +4659,7 @@ export class NanocachedClient {
       for (const name of added) sent.add(name);
       const results = await Promise.allSettled(
         added.map((name) =>
-          this.followUp(call, slot, namespace, [keyBytesOf(key)], async (only, admit) => {
+          this.followUp(call, slot, name, namespace, [keyBytesOf(key)], async (only, admit) => {
             try {
               await send(await this.memberConnection(name), admit);
             } catch (error) {
@@ -4622,6 +4682,7 @@ export class NanocachedClient {
   private async followUp(
     call: WriteCall,
     slot: BackgroundSlot | undefined,
+    name: string,
     namespace: Uint8Array,
     keys: readonly Uint8Array[],
     send: (positions: number[], admit?: Admission) => Promise<number[]>,
@@ -4647,6 +4708,7 @@ export class NanocachedClient {
         if (ready.length > 0) {
           const admit = order.admits(
             call,
+            name,
             namespace,
             ready.map((position) => keys[position]),
           );
@@ -4697,6 +4759,7 @@ export class NanocachedClient {
           this.followUp(
             call,
             slot,
+            name,
             namespace,
             group.map((index) => keyBytes[index]),
             async (positions, admit) => {
@@ -4754,6 +4817,7 @@ export class NanocachedClient {
           this.followUp(
             call,
             slot,
+            name,
             namespace,
             group.map((index) => keyBytes[index]),
             async (positions, admit) => {
@@ -4763,7 +4827,7 @@ export class NanocachedClient {
                 positions.map((position) => keyBytes[group[position]]),
                 ttlSeconds,
                 false,
-                admit,
+                { admit },
               );
               for (const entry of entries) if (entry.kind === "wrongNode") this.replicaWriteFailures++;
               const unanswered = positions.slice(resolved);
@@ -4873,7 +4937,12 @@ export class NanocachedClient {
     }
 
     const primaryConnection = await this.dialForWrite(() => this.memberConnection(primaryName));
-    const result = await this.sendToPrimary(call, () => primaryConnection.incr(key, delta, namespace));
+    const result = await this.sendToPrimary(
+      call,
+      primaryName,
+      () => primaryConnection.incr(key, delta, namespace),
+      (answer) => answer !== null,
+    );
     if (result === null || replicaNames.length === 0) {
       return result === null ? null : { value: result.value, raw: result.raw };
     }
@@ -4895,18 +4964,8 @@ export class NanocachedClient {
       const legKey = slot ? detachBytes().key : key;
       const send = (connection: Connection, admit?: Admission): Promise<void> =>
         connection.set(legKey, valueBytes, ttlSeconds, namespace, admit);
-      try {
-        const connection = await this.memberConnection(name);
-        await send(connection);
-      } catch (error) {
-        // Swallowed by design — see the doc comment above (and
-        // writeToOwners', which this mirrors). An actual programming bug
-        // (isSwallowable) still propagates.
-        if (!isSwallowable(error)) throw error;
-        this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
-          await this.followUpRefusedLeg(call, fan, slot, legKey, namespace, send);
-        }
+      if (await this.sendReplicaLeg(call, name, send)) {
+        await this.followUpRefusedLeg(call, fan, slot, legKey, namespace, send);
       }
     };
 
@@ -4996,7 +5055,12 @@ export class NanocachedClient {
     }
 
     const primaryConnection = await this.dialForWrite(() => this.memberConnection(primaryName));
-    const stored = await this.sendToPrimary(call, () => primaryConnection.cas(key, value, cond, ttlSeconds, namespace));
+    const stored = await this.sendToPrimary(
+      call,
+      primaryName,
+      () => primaryConnection.cas(key, value, cond, ttlSeconds, namespace),
+      (written) => written,
+    );
     if (!stored || replicaNames.length === 0) {
       return stored;
     }
@@ -5009,18 +5073,8 @@ export class NanocachedClient {
       const bytes = slot ? detachBytes() : undefined;
       const send = (connection: Connection, admit?: Admission): Promise<void> =>
         connection.set(bytes?.key ?? key, bytes?.value ?? value, ttlSeconds, namespace, admit);
-      try {
-        const connection = await this.memberConnection(name);
-        await send(connection);
-      } catch (error) {
-        // Swallowed by design — see the doc comment above (and
-        // incrOnOwners'/writeToOwners', which this mirrors). An actual
-        // programming bug (isSwallowable) still propagates.
-        if (!isSwallowable(error)) throw error;
-        this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
-          await this.followUpRefusedLeg(call, fan, slot, bytes?.key ?? key, namespace, send);
-        }
+      if (await this.sendReplicaLeg(call, name, send)) {
+        await this.followUpRefusedLeg(call, fan, slot, bytes?.key ?? key, namespace, send);
       }
     };
 
@@ -5085,7 +5139,12 @@ export class NanocachedClient {
     }
 
     const primaryConnection = await this.dialForWrite(() => this.memberConnection(primaryName));
-    const deleted = await this.sendToPrimary(call, () => primaryConnection.casDelete(key, token, namespace));
+    const deleted = await this.sendToPrimary(
+      call,
+      primaryName,
+      () => primaryConnection.casDelete(key, token, namespace),
+      (written) => written,
+    );
     if (!deleted || replicaNames.length === 0) {
       return deleted;
     }
@@ -5097,15 +5156,8 @@ export class NanocachedClient {
       // Before the first `await`, as in writeToOwners.
       const legKey = slot ? detachBytes().key : key;
       const send = (connection: Connection, admit?: Admission): Promise<boolean> => connection.delete(legKey, namespace, admit);
-      try {
-        const connection = await this.memberConnection(name);
-        await send(connection);
-      } catch (error) {
-        if (!isSwallowable(error)) throw error;
-        this.replicaWriteFailures++;
-        if (error instanceof WrongNodeError || (await this.leftTheList(name, error))) {
-          await this.followUpRefusedLeg(call, fan, slot, legKey, namespace, send);
-        }
+      if (await this.sendReplicaLeg(call, name, send)) {
+        await this.followUpRefusedLeg(call, fan, slot, legKey, namespace, send);
       }
     };
 
@@ -5152,19 +5204,22 @@ export class NanocachedClient {
    * own failures are already counted in stats().refreshFailures, so
    * nothing new needs tracking here (per issue #106: reuse an existing
    * counter that fits rather than adding one). */
-  private async fanoutClear(namespace: Uint8Array | undefined, send: (connection: Connection) => Promise<void>): Promise<void> {
+  private async fanoutClear(
+    namespace: Uint8Array | undefined,
+    send: (connection: Connection, admit?: Admission) => Promise<void>,
+  ): Promise<void> {
     if (this.closed) throw new AlreadyClosedError();
     await this.maybeRefreshNodeList();
 
-    if (this.target.kind !== "cluster") return this.singleTargetExchange()(send);
+    if (this.target.kind !== "cluster") return this.singleTargetExchange()((connection) => send(connection));
 
     const call = this.fireAndForgetReplicas ? this.writeOrder.beginClear(namespace) : new WriteCall();
     try {
-      let failedNodes = await this.clearFanoutAttempt(send);
+      let failedNodes = await this.clearFanoutAttempt(call, send);
       if (failedNodes.length === 0) return;
 
       await this.maybeRefreshNodeList({ force: true });
-      failedNodes = await this.clearFanoutAttempt(send);
+      failedNodes = await this.clearFanoutAttempt(call, send);
       if (failedNodes.length === 0) return;
 
       throw new NanocachedError(`nanocached: clear failed on node(s): ${failedNodes.join(", ")}`);
@@ -5180,10 +5235,15 @@ export class NanocachedClient {
    * `this.target.members` fresh, so a second call after a node-list
    * refresh naturally targets the refreshed list, not the one this
    * fan-out started with. */
-  private async clearFanoutAttempt(send: (connection: Connection) => Promise<void>): Promise<string[]> {
+  private async clearFanoutAttempt(
+    call: WriteCall,
+    send: (connection: Connection, admit?: Admission) => Promise<void>,
+  ): Promise<string[]> {
     if (this.target.kind !== "cluster") return [];
     const names = [...this.target.members.keys()];
-    const results = await Promise.allSettled(names.map((name) => this.memberConnection(name).then(send)));
+    const results = await Promise.allSettled(
+      names.map((name) => this.memberConnection(name).then((connection) => send(connection, call.legTo(name)))),
+    );
     return names.filter((_, index) => results[index].status === "rejected");
   }
 
