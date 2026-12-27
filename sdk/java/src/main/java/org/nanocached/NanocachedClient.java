@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -484,7 +485,7 @@ public final class NanocachedClient implements AutoCloseable {
     // 400 keys x 5 KiB values would otherwise pack a single ~2 MiB `o`
     // frame the server drops the connection over with no response
     // (request_is_too_large, src/server.rs) rather than answer.
-    private static final int MAX_BATCH_KEYS = 400;
+    static final int MAX_BATCH_KEYS = 400;
 
     public static Options builder() {
         return new Options();
@@ -2450,7 +2451,8 @@ public final class NanocachedClient implements AutoCloseable {
             List<Connection.MultiEntry> entries;
             try {
                 entries = multiGetChunked(this::singleConnection, namespace, keys);
-            } catch (ChunkedConnectionFailure partial) {
+            } catch (ChunkedFailure partial) {
+                if (partial.nothingAnswered()) throw partial.cause;
                 throw partialConnectionLostRaw(partial, values, budget);
             }
             List<Integer> unresolved = new ArrayList<>();
@@ -2511,14 +2513,14 @@ public final class NanocachedClient implements AutoCloseable {
 
     /**
      * Builds {@link NanocachedException.PartialConnectionLostRaw} from a {@link
-     * ChunkedConnectionFailure} escaping single-mode {@link #multiGetChunked} (issue #411): splices
+     * ChunkedFailure} escaping single-mode {@link #multiGetChunked} (issue #411): splices
      * every already-resolved entry from the chunk(s) before the failure into {@code values} exactly
      * like the success path does, and collects every position that did NOT resolve — a per-key
      * {@code W} within an already-completed chunk, or any position from the failing chunk onward —
      * into {@code unresolvedIndices}.
      */
     private NanocachedException.PartialConnectionLostRaw partialConnectionLostRaw(
-            ChunkedConnectionFailure failure, byte[][] values, long[] budget) {
+            ChunkedFailure failure, byte[][] values, long[] budget) {
         List<Integer> unresolved = new ArrayList<>();
         List<Connection.MultiEntry> entries = failure.partialEntries;
         for (int i = 0; i < entries.size(); i++) {
@@ -2526,7 +2528,11 @@ public final class NanocachedClient implements AutoCloseable {
             if (entry == null || entry.wrongNode()) {
                 unresolved.add(i);
             } else if (entry.ok()) {
-                values[i] = decompressForBatch(entry.value(), budget);
+                try {
+                    values[i] = decompressForBatch(entry.value(), budget);
+                } catch (NanocachedException.DecompressionFailed undecodable) {
+                    unresolved.add(i);
+                }
             }
         }
         return new NanocachedException.PartialConnectionLostRaw(
@@ -2574,40 +2580,7 @@ public final class NanocachedClient implements AutoCloseable {
         }
     }
 
-    /**
-     * Internal signal thrown by {@link #multiGetChunked}/{@link #multiSetChunked} (issue #411) when
-     * a chunk after the first hits a connection failure {@link #applyReconnecting}'s own built-in
-     * redial-and-retry couldn't recover from: carries every earlier chunk's already-resolved {@link
-     * Connection.MultiEntry} results (the failing chunk's own positions, and every chunk after it,
-     * stay {@code null}) plus the {@link NanocachedException.ConnectionLost} that escaped, so a
-     * caller can build a partial-success exception instead of losing that data. Never thrown when
-     * the very first chunk fails — there's nothing partial to carry then, so the plain {@code
-     * ConnectionLost} propagates unwrapped, exactly as it always has.
-     *
-     * <p>Purely internal plumbing: every direct caller of {@link #multiGetChunked}/{@link
-     * #multiSetChunked} must catch this alongside {@link NanocachedException.ConnectionLost} — it
-     * must never itself escape a public API method.
-     */
-    private static final class ChunkedConnectionFailure extends RuntimeException {
-        final List<Connection.MultiEntry> partialEntries;
-        final NanocachedException.ConnectionLost cause;
-
-        ChunkedConnectionFailure(List<Connection.MultiEntry> partialEntries, NanocachedException.ConnectionLost cause) {
-            super(cause);
-            this.partialEntries = partialEntries;
-            this.cause = cause;
-        }
-    }
-
-    /**
-     * {@link ChunkedConnectionFailure}'s twin for {@link #multiTouchChunked}, whose {@code cause}
-     * may also be a {@link NanocachedException.RetryableError}: the proxy's {@code R} (issue #937),
-     * which is not a {@link NanocachedException.ConnectionLost}. The entries of the chunks that did
-     * resolve ride along, as they do for a connection failure — with {@code ttl == 0} those chunks
-     * expired their keys and the values they returned are gone. Purely internal: every caller of
-     * {@code multiTouchChunked} must catch it.
-     */
-    private static final class ChunkedTouchFailure extends RuntimeException {
+    private static final class ChunkedFailure extends Exception {
         final List<Connection.MultiEntry> partialEntries;
         final NanocachedException cause;
 
@@ -2615,15 +2588,18 @@ public final class NanocachedClient implements AutoCloseable {
          * Issue #901: how many leading keys of the call the failed request may have reached the
          * node with — {@code 0} unless it was an expiring ({@code ttl == 0}) touch whose frame may
          * have been applied, in which case the unresolved keys below this index must not be resent.
-         * Always {@code 0} for an {@code R}, which means the chunk was not applied.
          */
         final int sentEnd;
 
-        ChunkedTouchFailure(List<Connection.MultiEntry> partialEntries, NanocachedException cause, int sentEnd) {
+        ChunkedFailure(List<Connection.MultiEntry> partialEntries, NanocachedException cause, int sentEnd) {
             super(cause);
             this.partialEntries = partialEntries;
             this.cause = cause;
             this.sentEnd = sentEnd;
+        }
+
+        boolean nothingAnswered() {
+            return partialEntries.stream().allMatch(Objects::isNull);
         }
     }
 
@@ -2635,16 +2611,10 @@ public final class NanocachedClient implements AutoCloseable {
      * size (issue #222), so a batch of individually valid keys can't sum past the server's
      * MAX_REQUEST_SIZE frame cap. A single key always fits one sub-frame by itself — {@link
      * #validateKey} already rejected anything that wouldn't.
-     *
-     * <p>Issue #411: if a chunk after the first fails on a connection error {@link
-     * #applyReconnecting} couldn't recover from, throws {@link ChunkedConnectionFailure} carrying
-     * every earlier chunk's results instead of just letting the bare {@link
-     * NanocachedException.ConnectionLost} propagate and discard them — every caller must catch it.
-     * The very first chunk failing still throws the plain {@code ConnectionLost} unwrapped, since
-     * there is nothing partial to carry.
      */
     private List<Connection.MultiEntry> multiGetChunked(
-            java.util.function.Supplier<Connection> connectionFor, byte[] namespace, byte[][] keys) {
+            java.util.function.Supplier<Connection> connectionFor, byte[] namespace, byte[][] keys)
+            throws ChunkedFailure {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         int start = 0;
         while (start < keys.length) {
@@ -2653,9 +2623,8 @@ public final class NanocachedClient implements AutoCloseable {
             List<Connection.MultiEntry> chunkEntries;
             try {
                 chunkEntries = applyReconnecting(connectionFor, connection -> connection.multiGet(namespace, chunk));
-            } catch (NanocachedException.ConnectionLost failure) {
-                if (start == 0) throw failure;
-                throw new ChunkedConnectionFailure(entries, failure);
+            } catch (NanocachedException failure) {
+                throw new ChunkedFailure(entries, failure, 0);
             }
             for (int i = start; i < end; i++) {
                 entries.set(i, chunkEntries.get(i - start));
@@ -2834,7 +2803,7 @@ public final class NanocachedClient implements AutoCloseable {
      * elsewhere) adds whatever the group's chunk(s) never resolved to {@code moved} so {@link
      * #multiGetPass} can send those keys to their next owner — the whole group when its first chunk
      * failed, only the tail from the failing chunk onward when an earlier chunk had already
-     * succeeded (issue #411: a {@link ChunkedConnectionFailure}'s already-resolved entries are
+     * succeeded (issue #411: a {@link ChunkedFailure}'s already-resolved entries are
      * kept, not re-fetched) — and records the failure in {@code lastError}. {@code wrongNode} and
      * {@code moved} must already be thread-safe lists — this runs concurrently with every other
      * owner's leg, mirroring {@link #runMultiSetLeg}.
@@ -2863,37 +2832,23 @@ public final class NanocachedClient implements AutoCloseable {
         }
 
         List<Connection.MultiEntry> entries;
-        // How many leading entries are real results: the group size on
-        // success; on a ChunkedConnectionFailure the count of entries the
-        // chunks before the failing one already fetched (its entries from
-        // the failing chunk onward are null); 0 when the first chunk
-        // itself failed.
-        int resolved;
         try {
             entries = multiGetChunked(() -> memberConnection(owner), namespace, groupKeys);
-            resolved = entries.size();
-        } catch (ChunkedConnectionFailure partial) {
+        } catch (ChunkedFailure partial) {
             entries = partial.partialEntries;
-            resolved = 0;
-            while (resolved < entries.size() && entries.get(resolved) != null) resolved++;
             lastError.set(partial.cause);
-        } catch (NanocachedException connectionFailure) {
-            entries = Collections.emptyList();
-            resolved = 0;
-            lastError.set(connectionFailure);
         }
 
-        for (int i = 0; i < resolved; i++) {
+        for (int i = 0; i < entries.size(); i++) {
             int idx = groupIndices.get(i);
             Connection.MultiEntry entry = entries.get(i);
-            if (entry.wrongNode()) {
+            if (entry == null) {
+                moved.add(idx);
+            } else if (entry.wrongNode()) {
                 wrongNode.add(idx);
             } else if (entry.ok()) {
                 values[idx] = decompressForBatch(entry.value(), budget);
             }
-        }
-        if (resolved < groupIndices.size()) {
-            moved.addAll(groupIndices.subList(resolved, groupIndices.size()));
         }
     }
 
@@ -3301,7 +3256,8 @@ public final class NanocachedClient implements AutoCloseable {
      * <p>Also with {@code ttlSeconds == 0}, a hit that cannot be decompressed (or exceeds the
      * response's decompression budget) or is not valid UTF-8 is left out of the result, or of the
      * partial exception's, rather than throwing (issue #1946): the touch has already expired every
-     * hit, so an exception would lose all of them. Other TTLs throw as {@link #getMany(List)} does.
+     * hit, so an exception would lose all of them. Other TTLs throw as {@link #getMany(List)} does,
+     * unless the call fails anyway: then a hit that cannot be decompressed counts as unresolved.
      * The same holds for {@link #getManyAndTouchBytes(List, long)} and {@link
      * #getManyAndTouchBytes(byte[][], long)}, minus the UTF-8 check.
      *
@@ -3432,6 +3388,7 @@ public final class NanocachedClient implements AutoCloseable {
         // decompressForBatch.
         long[] budget = {0};
         byte[][] values = new byte[keys.length][];
+        List<Integer> unresolved = new ArrayList<>(outcome.unresolved);
         boolean anyHit = false;
         for (int i = 0; i < keys.length; i++) {
             Connection.MultiEntry answer = outcome.answers[i];
@@ -3442,7 +3399,9 @@ public final class NanocachedClient implements AutoCloseable {
                     // With 0 the touch has already consumed every hit on
                     // every owner (issue #1946): throwing would lose them
                     // all, so this one is left out and the rest returned.
-                    if (ttlSeconds != 0) throw undecodable;
+                    if (ttlSeconds == 0) continue;
+                    if (outcome.unresolved.isEmpty()) throw undecodable;
+                    unresolved.add(i);
                     continue;
                 }
                 anyHit = true;
@@ -3453,9 +3412,9 @@ public final class NanocachedClient implements AutoCloseable {
             // The hits other primaries returned ride along (issue #924):
             // a ttlSeconds == 0 call consumed them.
             if (!anyHit) throw new NanocachedException.ServerTooOld("y", outcome.cause);
-            throw new NanocachedException.PartialServerTooOldRaw(outcome.cause, values, outcome.unresolved);
+            throw new NanocachedException.PartialServerTooOldRaw(outcome.cause, values, unresolved);
         }
-        if (outcome.wrongNode) throw new NanocachedException.PartialWrongNodeRaw(values, outcome.unresolved);
+        if (outcome.wrongNode) throw new NanocachedException.PartialWrongNodeRaw(values, unresolved);
         // No primary answered `W` for these keys: each one's primary was
         // unreachable on both passes. That is a connection loss, reported
         // with whatever did resolve attached — or as the bare connection
@@ -3464,7 +3423,7 @@ public final class NanocachedClient implements AutoCloseable {
                 ? outcome.cause
                 : new NanocachedException.ConnectionLost("nanocached: no owner is reachable for these keys", null);
         if (!anyHit) throw cause;
-        throw new NanocachedException.PartialConnectionLostRaw(cause.getMessage(), cause, values, outcome.unresolved);
+        throw new NanocachedException.PartialConnectionLostRaw(cause.getMessage(), cause, values, unresolved);
     }
 
     /** The distinct keys of a batch, and where each caller position's key sits among them. */
@@ -3708,12 +3667,9 @@ public final class NanocachedClient implements AutoCloseable {
             NanocachedException failure = null;
             try {
                 entries = multiTouchChunked(this::singleConnection, namespace, keys, wireTtl, get, ignored -> null);
-            } catch (ChunkedTouchFailure partial) {
+            } catch (ChunkedFailure partial) {
                 entries = partial.partialEntries;
                 failure = partial.cause;
-            } catch (NanocachedException.ConnectionLost bare) {
-                entries = Collections.nCopies(keys.length, null);
-                failure = bare;
             }
             List<Integer> unresolved = new ArrayList<>();
             boolean wrongNode = false;
@@ -3812,10 +3768,9 @@ public final class NanocachedClient implements AutoCloseable {
     /**
      * {@link #multiGetChunked}'s twin for {@code y}: one or more sub-frames against whatever {@code
      * connectionFor} resolves to, chunked like {@code m} (see {@link #multiGetChunkEnd}). {@code
-     * get} selects the {@code G} form. Throws {@link ChunkedTouchFailure} when a chunk fails (issue
-     * #411) — also the first, unlike {@code m} — so that it can say how far a {@code ttl == 0}
-     * request may have been applied (issue #901); every caller must catch it. A chunk answered
-     * {@code R} (issue #937) fails the same way, with nothing counted as sent.
+     * get} selects the {@code G} form. Throws {@link ChunkedFailure} when a chunk fails (issue
+     * #411), so that it can say how far a {@code ttl == 0}
+     * request may have been applied (issue #901).
      */
     private List<Connection.MultiEntry> multiTouchChunked(
             java.util.function.Supplier<Connection> connectionFor,
@@ -3823,7 +3778,8 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] keys,
             Long wireTtl,
             boolean get,
-            WriteOrder.Admission admission) {
+            WriteOrder.Admission admission)
+            throws ChunkedFailure {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         boolean expiring = expiresAtOnce(wireTtl);
         int start = 0;
@@ -3843,20 +3799,13 @@ public final class NanocachedClient implements AutoCloseable {
                 chunkEntries = expiring
                         ? applyReconnectingUnlessSent(connectionFor, chunkOp)
                         : applyReconnecting(connectionFor, chunkOp);
-            } catch (NanocachedException.ConnectionLost failure) {
+            } catch (NanocachedException failure) {
                 // Issue #901: with ttl 0 a chunk whose frame may have been
                 // applied (not provably unsent, and not an `En`, which
                 // applied nothing) must not be resent; later chunks were
                 // never sent.
-                boolean mayHaveApplied =
-                        expiring && !failure.notSent() && !(failure instanceof NanocachedException.ServerRejected);
-                throw new ChunkedTouchFailure(entries, failure, mayHaveApplied ? end : 0);
-            } catch (NanocachedException.RetryableError retryable) {
-                // Issue #937: the proxy's `R` means the request was NOT
-                // applied, so even with ttl 0 this chunk is not "sent" for
-                // the purposes of sentEnd, and the earlier chunks' entries
-                // are kept exactly as for a connection failure.
-                throw new ChunkedTouchFailure(entries, retryable, 0);
+                boolean mayHaveApplied = expiring && isLostReply(failure);
+                throw new ChunkedFailure(entries, failure, mayHaveApplied ? end : 0);
             } catch (WriteOrder.NotAdmitted refused) {
                 if (positions.stream().noneMatch(position -> admission.overtaken(keys[position]))) return entries;
                 continue;
@@ -4061,13 +4010,10 @@ public final class NanocachedClient implements AutoCloseable {
                     wireTtl,
                     leg.get,
                     state.call.batchLegTo(leg.owner));
-        } catch (ChunkedTouchFailure partial) {
+        } catch (ChunkedFailure partial) {
             entries = partial.partialEntries;
             failure = partial.cause;
             sentEnd = partial.sentEnd;
-        } catch (NanocachedException connectionFailure) {
-            entries = Collections.nCopies(groupKeys.length, null);
-            failure = connectionFailure;
         }
         if (failure != null && leg.isPrimary.contains(Boolean.TRUE)) {
             state.lastCause.set(failure);
@@ -4325,7 +4271,8 @@ public final class NanocachedClient implements AutoCloseable {
                         wireTtlSeconds,
                         ignored -> null,
                         position -> {});
-            } catch (ChunkedConnectionFailure partial) {
+            } catch (ChunkedFailure partial) {
+                if (partial.nothingAnswered()) throw partial.cause;
                 throw partialConnectionLostSetRaw(partial);
             }
             for (Connection.MultiEntry entry : entries) {
@@ -4440,13 +4387,12 @@ public final class NanocachedClient implements AutoCloseable {
 
     /**
      * Builds {@link NanocachedException.PartialConnectionLostSetRaw} from a {@link
-     * ChunkedConnectionFailure} escaping single-mode {@link #multiSetChunked} (issue #411): every
+     * ChunkedFailure} escaping single-mode {@link #multiSetChunked} (issue #411): every
      * position the chunk(s) before the failure actually confirmed stored ({@code entry.ok()}) goes
      * into {@code succeededIndices} — a position whose chunk never even ran ({@code null}) or that
      * came back {@code W} isn't "succeeded", so it's left out.
      */
-    private NanocachedException.PartialConnectionLostSetRaw partialConnectionLostSetRaw(
-            ChunkedConnectionFailure failure) {
+    private NanocachedException.PartialConnectionLostSetRaw partialConnectionLostSetRaw(ChunkedFailure failure) {
         List<Integer> succeeded = new ArrayList<>();
         List<Connection.MultiEntry> entries = failure.partialEntries;
         for (int i = 0; i < entries.size(); i++) {
@@ -4463,9 +4409,6 @@ public final class NanocachedClient implements AutoCloseable {
      * and {@link #MAX_REQUEST_BYTES} of cumulative wire size (issue #222) — a batch of individually
      * valid (per {@link #validateKeyAndValue}) pairs can't sum past the server's MAX_REQUEST_SIZE
      * frame cap. A single pair always fits one sub-frame by itself.
-     *
-     * <p>Issue #411: same {@link ChunkedConnectionFailure} contract as {@link #multiGetChunked} —
-     * every caller must catch it.
      */
     private List<Connection.MultiEntry> multiSetChunked(
             java.util.function.Supplier<Connection> connectionFor,
@@ -4474,7 +4417,8 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] values,
             Long ttlSeconds,
             WriteOrder.Admission admission,
-            IntConsumer mayBeStored) {
+            IntConsumer mayBeStored)
+            throws ChunkedFailure {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         int start = 0;
         while (start < keys.length) {
@@ -4494,9 +4438,8 @@ public final class NanocachedClient implements AutoCloseable {
                                 connection -> connection.multiSet(
                                         namespace, keyChunk, valueChunk, ttlSeconds, admission.check(keyChunk)),
                                 lost -> positions.forEach(mayBeStored::accept)));
-            } catch (NanocachedException.ConnectionLost failure) {
-                if (positions.size() == end) throw failure;
-                throw new ChunkedConnectionFailure(entries, failure);
+            } catch (NanocachedException failure) {
+                throw new ChunkedFailure(entries, failure, 0);
             } catch (WriteOrder.NotAdmitted refused) {
                 if (positions.stream().noneMatch(position -> admission.overtaken(keys[position]))) return entries;
                 continue;
@@ -4835,11 +4778,8 @@ public final class NanocachedClient implements AutoCloseable {
                             tracker.primaryLost.add(batch.indices.get(position));
                         }
                     });
-        } catch (ChunkedConnectionFailure partial) {
+        } catch (ChunkedFailure partial) {
             return applyLegOutcome(name, batch, partial.partialEntries, partial.cause, retry, tracker);
-        } catch (NanocachedException connectionFailure) {
-            return applyLegOutcome(
-                    name, batch, Collections.nCopies(batch.indices.size(), null), connectionFailure, retry, tracker);
         }
 
         return applyLegOutcome(name, batch, entries, null, retry, tracker);
@@ -5565,10 +5505,16 @@ public final class NanocachedClient implements AutoCloseable {
             try {
                 return op.apply(connection);
             } catch (NanocachedException.ConnectionLost lost) {
-                if (!lost.notSent() && !(lost instanceof NanocachedException.ServerRejected)) onLostReply.accept(lost);
+                if (isLostReply(lost)) onLostReply.accept(lost);
                 throw lost;
             }
         };
+    }
+
+    private static boolean isLostReply(NanocachedException failure) {
+        return failure instanceof NanocachedException.ConnectionLost lost
+                && !lost.notSent()
+                && !(lost instanceof NanocachedException.ServerRejected);
     }
 
     private void beforeTouch(long ttlSeconds) {
@@ -6851,10 +6797,8 @@ public final class NanocachedClient implements AutoCloseable {
                                 ignored -> admit,
                                 position -> {});
                         failed = false;
-                    } catch (ChunkedConnectionFailure partial) {
+                    } catch (ChunkedFailure partial) {
                         entries = partial.partialEntries;
-                    } catch (NanocachedException lost) {
-                        entries = Collections.nCopies(groupKeys.length, null);
                     }
                     List<Integer> notAdmitted = new ArrayList<>();
                     for (int i = 0; i < positions.size(); i++) {
@@ -6902,10 +6846,8 @@ public final class NanocachedClient implements AutoCloseable {
                         entries = multiTouchChunked(
                                 () -> memberConnection(owner), namespace, groupKeys, wireTtl, false, ignored -> admit);
                         failed = false;
-                    } catch (ChunkedTouchFailure partial) {
+                    } catch (ChunkedFailure partial) {
                         entries = partial.partialEntries;
-                    } catch (NanocachedException lost) {
-                        entries = Collections.nCopies(groupKeys.length, null);
                     }
                     List<Integer> notAdmitted = new ArrayList<>();
                     for (int i = 0; i < positions.size(); i++) {

@@ -349,11 +349,13 @@ public class NanocachedException extends RuntimeException {
      * {@code m} sub-frame (batch chunking, issue #222) and a chunk after the first hits a
      * connection failure the client's own built-in reconnect-and-retry couldn't recover from — the
      * analogue of {@link PartialWrongNode}, but for connection loss mid-batch instead of a stale
-     * routing table. {@code partialValues} holds every key the earlier, already-succeeded chunk(s)
-     * resolved, so that data isn't silently discarded behind what would otherwise look like a batch
-     * that wrote/read nothing at all. Never thrown when the very first chunk fails — there is
-     * nothing partial to carry then, so a plain {@link ConnectionLost} propagates instead, exactly
-     * as it always has.
+     * routing table. The cause is what ended the batch: the last connection failure, or an {@link
+     * AuthenticationFailed} when the reconnect was rejected, an {@link AlreadyClosed} when the
+     * client was closed meanwhile, a {@link RetryableError} from a proxy. {@code partialValues}
+     * holds every key the earlier, already-succeeded chunk(s) resolved, so that data isn't silently
+     * discarded behind what would otherwise look like a batch that wrote/read nothing at all. Never
+     * thrown when the very first chunk fails — there is nothing partial to carry then, so the plain
+     * failure propagates instead, exactly as it always has.
      *
      * <p>A subclass of {@link ConnectionLost} (not {@link WrongNode}), so existing {@code catch
      * (ConnectionLost)} handling keeps working unchanged and this is trivially distinguishable from
@@ -419,7 +421,7 @@ public class NanocachedException extends RuntimeException {
      * Raised by {@link NanocachedClient#setMany}/{@link NanocachedClient#setManyBytes(Map, long)}
      * (issue #411) when a batch spans more than one {@code o} sub-frame (batch chunking, issue
      * #222) and a chunk after the first hits a connection failure the client's own built-in
-     * reconnect-and-retry couldn't recover from.
+     * reconnect-and-retry couldn't recover from. The cause is as for {@link PartialConnectionLost}.
      *
      * <p>Unlike the wrong-node case ({@link WrongNode} — see {@link PartialWrongNode}'s own doc
      * comment for why a plain, non-carrying exception is enough there), a connection failure
