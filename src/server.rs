@@ -16377,10 +16377,10 @@ const REPORT_COMPLETE_RETRY_MAX: Duration = Duration::from_secs(10);
 /// `unconfirmed_completed_joiner`), not revoked or aborted (an `X`, an
 /// eviction, a later `M` superseding it), not yet confirmed (the joiner
 /// in a roster means discovery has had every report), and its forwarding
-/// window open until the next attempt (the heartbeat keeps it open while
-/// discovery lists the joiner or does not answer, see
-/// `renew_forwarding_window`), so that no report follows a write this node
-/// did not forward. Nothing else sends
+/// window open (the heartbeat keeps it open while discovery lists the
+/// joiner or does not answer, see `renew_forwarding_window`), so that no
+/// report follows a write this node did not forward. Both are looked at
+/// after a failure and again right before the next attempt. Nothing else sends
 /// `C` again — the heartbeat's pending-joiner question is answered `K`
 /// while the joiner is registered — so one lost report used to hold the
 /// join, and every join queued behind it, until discovery's migration
@@ -16409,38 +16409,13 @@ async fn report_complete_while_current(
             }
             Err(error) => error,
         };
-        let window_outlasts_backoff = node_context
-            .active_migration
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-            .filter(|active| {
-                Arc::ptr_eq(&active.forward_revoked, identity)
-                    && !active.forward_revoked.load(Ordering::SeqCst)
-                    && !active.abort_requested.load(Ordering::SeqCst)
-                    && active.completed_at.is_some()
-                    && !active.confirmed
-            })
-            .map(|active| active.window_left().is_some_and(|left| left > backoff));
-        match window_outlasts_backoff {
-            Some(true) => {}
-            Some(false) => {
-                eprintln!(
-                    "WARN reporting the completed handoff to {joining_name} to discovery at {} \
-                     failed: {error}; giving up after {attempt} attempts, this node's forwarding \
-                     window for the joiner closes before the next one",
-                    node_context.discovery_addr
-                );
-                return;
-            }
-            None => {
-                eprintln!(
-                    "WARN reporting the completed handoff to {joining_name} to discovery at {} \
-                     failed: {error}; not retried, the join has been decided since",
-                    node_context.discovery_addr
-                );
-                return;
-            }
+        if let Some(reason) = completion_report_is_over(node_context, identity) {
+            eprintln!(
+                "WARN reporting the completed handoff to {joining_name} to discovery at {} \
+                 failed: {error}; not retried after {attempt} attempts, {reason}",
+                node_context.discovery_addr
+            );
+            return;
         }
         eprintln!(
             "WARN reporting the completed handoff to {joining_name} to discovery at {} failed: \
@@ -16451,8 +16426,40 @@ async fn report_complete_while_current(
         if wait_or_shutdown(backoff, &mut shutdown_rx).await {
             return;
         }
+        if let Some(reason) = completion_report_is_over(node_context, identity) {
+            eprintln!(
+                "WARN reporting the completed handoff to {joining_name} to discovery at {}: not \
+                 retried after {attempt} attempts, {reason}",
+                node_context.discovery_addr
+            );
+            return;
+        }
         backoff = (backoff * 2).min(REPORT_COMPLETE_RETRY_MAX);
         attempt += 1;
+    }
+}
+
+fn completion_report_is_over(
+    node_context: &NodeContext,
+    identity: &Arc<AtomicBool>,
+) -> Option<&'static str> {
+    let slot = node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pending = slot.as_ref().filter(|active| {
+        Arc::ptr_eq(&active.forward_revoked, identity)
+            && !active.forward_revoked.load(Ordering::SeqCst)
+            && !active.abort_requested.load(Ordering::SeqCst)
+            && active.completed_at.is_some()
+            && !active.confirmed
+    });
+    match pending {
+        None => Some("the join has been decided since"),
+        Some(active) if !active.forwarding_open() => {
+            Some("this node's forwarding window for the joiner has closed")
+        }
+        Some(_) => None,
     }
 }
 
@@ -17204,6 +17211,36 @@ mod tests {
             .expect("gives up at once");
             assert_eq!(reports.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_completion_report_is_not_sent_again_when_the_join_is_decided_during_the_wait()
+    {
+        let (discovery_addr, reports) = flaky_discovery(usize::MAX).await;
+        let slot = Arc::new(Mutex::new(Some(completed_unconfirmed_slot())));
+        let identity = Arc::clone(&slot.lock().unwrap().as_ref().unwrap().forward_revoked);
+        let mut node_context = test_node_context(
+            "reporter",
+            "tk-reporter",
+            Arc::new(Mutex::new(None)),
+            Arc::clone(&slot),
+        );
+        node_context.discovery_addr = discovery_addr;
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        node_context.shutdown_rx = shutdown_rx;
+        let confirmation = async {
+            sleep(Duration::from_millis(50)).await;
+            slot.lock().unwrap().as_mut().unwrap().confirmed = true;
+        };
+        let (stopped, ()) = tokio::join!(
+            timeout(
+                Duration::from_secs(5),
+                report_complete_while_current(&node_context, "joiner", Some(7), &identity),
+            ),
+            confirmation
+        );
+        stopped.expect("stops after the first wait");
+        assert_eq!(reports.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
