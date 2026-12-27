@@ -198,7 +198,9 @@ final class Compression {
                         if (total > MAX_DECOMPRESSED_LENGTH) {
                             throw new NanocachedException.DecompressionFailed(
                                     "nanocached: decompressed value exceeds the maximum size — "
-                                            + "possible decompression bomb");
+                                            + "possible decompression bomb",
+                                    null,
+                                    inflater.getBytesWritten());
                         }
                         buffer =
                                 Arrays.copyOf(buffer, (int) Math.min(2L * buffer.length, MAX_DECOMPRESSED_LENGTH + 1L));
@@ -210,14 +212,18 @@ final class Compression {
                         throw new NanocachedException.DecompressionFailed(
                                 "nanocached: failed to decompress a value marked as compressed — "
                                         + "did every client sharing this key enable compress "
-                                        + "(value compression)? (truncated DEFLATE stream)");
+                                        + "(value compression)? (truncated DEFLATE stream)",
+                                null,
+                                inflater.getBytesWritten());
                     }
                     total += produced;
                 }
                 if (total > MAX_DECOMPRESSED_LENGTH) {
                     throw new NanocachedException.DecompressionFailed(
                             "nanocached: decompressed value exceeds the maximum size — "
-                                    + "possible decompression bomb");
+                                    + "possible decompression bomb",
+                            null,
+                            inflater.getBytesWritten());
                 }
                 return Arrays.copyOf(buffer, total);
             } catch (DataFormatException error) {
@@ -226,7 +232,8 @@ final class Compression {
                                 + "client sharing this key enable compress (value compression)? ("
                                 + error.getMessage()
                                 + ")",
-                        error);
+                        error,
+                        inflater.getBytesWritten());
             } finally {
                 inflater.end();
                 if (hook != null) hook.accept("end");

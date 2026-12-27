@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -34,6 +35,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -2437,6 +2439,7 @@ public final class NanocachedClient implements AutoCloseable {
         beforeOperation();
 
         byte[][] values = new byte[keys.length][];
+        NavigableMap<Integer, NanocachedException.DecompressionFailed> undecodable = new ConcurrentSkipListMap<>();
         // Cumulative decompressed bytes across this whole response — see
         // decompressForBatch. A shared one-element holder so the bound
         // spans both cluster passes, not one pass.
@@ -2455,20 +2458,27 @@ public final class NanocachedClient implements AutoCloseable {
                 if (partial.nothingAnswered()) throw partial.cause;
                 throw partialConnectionLostRaw(partial, values, budget);
             }
+            boolean refused = entries.stream().anyMatch(Connection.MultiEntry::wrongNode);
             List<Integer> unresolved = new ArrayList<>();
             for (int i = 0; i < entries.size(); i++) {
                 Connection.MultiEntry entry = entries.get(i);
-                if (entry.ok()) {
-                    values[i] = decompressForBatch(entry.value(), budget);
-                } else if (entry.wrongNode()) {
+                if (entry.wrongNode()) {
                     unresolved.add(i);
+                } else if (entry.ok()) {
+                    decompressInto(values, i, entry.value(), budget, undecodable);
+                    if (!refused && !undecodable.isEmpty()) {
+                        throw undecodable.firstEntry().getValue();
+                    }
                 }
             }
-            if (!unresolved.isEmpty()) throw new NanocachedException.PartialWrongNodeRaw(values, unresolved);
+            if (refused) {
+                unresolved.addAll(undecodable.keySet());
+                throw new NanocachedException.PartialWrongNodeRaw(values, unresolved);
+            }
             return values;
         }
 
-        MultiGetPassOutcome outcome = multiGetPass(namespace, keys, values, null, budget);
+        MultiGetPassOutcome outcome = multiGetPass(namespace, keys, values, null, budget, undecodable);
         NanocachedException lastError = outcome.lastError;
         if (!outcome.wrongNode.isEmpty() || !outcome.unreachable.isEmpty()) {
             // One bounded refresh-and-retry, as before, over everything
@@ -2479,12 +2489,13 @@ public final class NanocachedClient implements AutoCloseable {
             maybeRefresh(true);
             List<Integer> pending = new ArrayList<>(outcome.wrongNode);
             pending.addAll(outcome.unreachable);
-            outcome = multiGetPass(namespace, keys, values, pending, budget);
+            outcome = multiGetPass(namespace, keys, values, pending, budget, undecodable);
             if (outcome.lastError != null) lastError = outcome.lastError;
         }
         if (!outcome.wrongNode.isEmpty()) {
             List<Integer> unresolved = new ArrayList<>(outcome.wrongNode);
             unresolved.addAll(outcome.unreachable);
+            unresolved.addAll(undecodable.keySet());
             throw new NanocachedException.PartialWrongNodeRaw(values, unresolved);
         }
         if (!outcome.unreachable.isEmpty()) {
@@ -2504,10 +2515,13 @@ public final class NanocachedClient implements AutoCloseable {
                     break;
                 }
             }
-            if (!anyResolved) throw lastError;
+            if (!anyResolved && undecodable.isEmpty()) throw lastError;
+            List<Integer> unresolved = new ArrayList<>(outcome.unreachable);
+            unresolved.addAll(undecodable.keySet());
             throw new NanocachedException.PartialConnectionLostRaw(
-                    lastError.getMessage(), lastError, values, outcome.unreachable);
+                    lastError.getMessage(), lastError, values, unresolved);
         }
+        if (!undecodable.isEmpty()) throw undecodable.firstEntry().getValue();
         return values;
     }
 
@@ -2522,19 +2536,17 @@ public final class NanocachedClient implements AutoCloseable {
     private NanocachedException.PartialConnectionLostRaw partialConnectionLostRaw(
             ChunkedFailure failure, byte[][] values, long[] budget) {
         List<Integer> unresolved = new ArrayList<>();
+        Map<Integer, NanocachedException.DecompressionFailed> undecodable = new HashMap<>();
         List<Connection.MultiEntry> entries = failure.partialEntries;
         for (int i = 0; i < entries.size(); i++) {
             Connection.MultiEntry entry = entries.get(i);
             if (entry == null || entry.wrongNode()) {
                 unresolved.add(i);
             } else if (entry.ok()) {
-                try {
-                    values[i] = decompressForBatch(entry.value(), budget);
-                } catch (NanocachedException.DecompressionFailed undecodable) {
-                    unresolved.add(i);
-                }
+                decompressInto(values, i, entry.value(), budget, undecodable);
             }
         }
+        unresolved.addAll(undecodable.keySet());
         return new NanocachedException.PartialConnectionLostRaw(
                 failure.cause.getMessage(), failure.cause, values, unresolved);
     }
@@ -2567,16 +2579,47 @@ public final class NanocachedClient implements AutoCloseable {
      */
     private byte[] decompressForBatch(byte[] raw, long[] budget) {
         synchronized (budget) {
-            byte[] value = maybeDecompress(raw);
+            requireWithinBatchBudget(budget);
+            byte[] value;
+            try {
+                value = maybeDecompress(raw);
+            } catch (NanocachedException.DecompressionFailed failure) {
+                budget[0] += failure.inflatedBytes;
+                throw failure;
+            }
             if (compress) {
                 budget[0] += value.length;
-                if (budget[0] > Compression.maxMultiGetDecompressedBytes) {
-                    throw new NanocachedException.DecompressionFailed(
-                            "nanocached: cumulative decompressed size of this getMany response "
-                                    + "exceeds the maximum — possible decompression bomb across the batch");
-                }
+                requireWithinBatchBudget(budget);
             }
             return value;
+        }
+    }
+
+    private static void requireWithinBatchBudget(long[] budget) {
+        if (isSpent(budget)) {
+            throw new NanocachedException.DecompressionFailed(
+                    "nanocached: cumulative decompressed size of this getMany response "
+                            + "exceeds the maximum — possible decompression bomb across the batch");
+        }
+    }
+
+    private static boolean isSpent(long[] budget) {
+        return budget[0] > Compression.maxMultiGetDecompressedBytes;
+    }
+
+    private void decompressInto(
+            byte[][] values,
+            int position,
+            byte[] raw,
+            long[] budget,
+            Map<Integer, NanocachedException.DecompressionFailed> undecodable) {
+        try {
+            values[position] = decompressForBatch(raw, budget);
+        } catch (NanocachedException.DecompressionFailed failure) {
+            synchronized (budget) {
+                if (isSpent(budget)) throw failure;
+            }
+            undecodable.put(position, failure);
         }
     }
 
@@ -2723,7 +2766,12 @@ public final class NanocachedClient implements AutoCloseable {
      * and once more, if needed, after a single forced refresh.
      */
     private MultiGetPassOutcome multiGetPass(
-            byte[] namespace, byte[][] keyBytes, byte[][] values, List<Integer> retryIndices, long[] budget) {
+            byte[] namespace,
+            byte[][] keyBytes,
+            byte[][] values,
+            List<Integer> retryIndices,
+            long[] budget,
+            Map<Integer, NanocachedException.DecompressionFailed> undecodable) {
         List<Integer> pending;
         if (retryIndices == null) {
             pending = new ArrayList<>(keyBytes.length);
@@ -2769,7 +2817,16 @@ public final class NanocachedClient implements AutoCloseable {
                 String owner = group.getKey();
                 List<Integer> groupIndices = group.getValue();
                 Runnable leg = () -> runMultiGetLeg(
-                        namespace, owner, groupIndices, keyBytes, values, wrongNode, moved, lastError, budget);
+                        namespace,
+                        owner,
+                        groupIndices,
+                        keyBytes,
+                        values,
+                        wrongNode,
+                        moved,
+                        lastError,
+                        budget,
+                        undecodable);
                 // issue #277: routed through submitReplicaWrite (rather
                 // than a raw CompletableFuture.supplyAsync onto
                 // replicaWriters, as this used to be) so a leg racing
@@ -2795,9 +2852,9 @@ public final class NanocachedClient implements AutoCloseable {
 
     /**
      * One owner group's {@code m} exchange, run on {@link #replicaWriters} by {@link #multiGetPass}
-     * (via {@link #submitReplicaWrite}): a hit is spliced into {@code values} (decompression
-     * failures propagate, aborting the batch immediately — never fed into the retry pass, since
-     * they're a client-side {@code compress} mismatch, not a routing outcome); a per-key {@code W}
+     * (via {@link #submitReplicaWrite}): a hit is spliced into {@code values} (one that
+     * cannot be decompressed goes to {@code undecodable}, never into the retry pass, since that's a
+     * client-side {@code compress} mismatch, not a routing outcome); a per-key {@code W}
      * is added to {@code wrongNode}; a connection-level failure (indistinguishable from a
      * possibly-idle-closed connection, same stance {@link #applyReconnecting}'s own callers take
      * elsewhere) adds whatever the group's chunk(s) never resolved to {@code moved} so {@link
@@ -2808,7 +2865,7 @@ public final class NanocachedClient implements AutoCloseable {
      * {@code moved} must already be thread-safe lists — this runs concurrently with every other
      * owner's leg, mirroring {@link #runMultiSetLeg}.
      *
-     * <p>{@link #decompressForBatch}'s {@link NanocachedException.DecompressionFailed} is
+     * <p>The {@link NanocachedException.DecompressionFailed} of a spent {@code budget} is
      * deliberately left uncaught here rather than folded into the connection-failure guard — it
      * needs to escape this leg, not be swallowed — but that means it can reach {@link
      * #drainLegsKeepingFirstBug} on a leg other than the first to fail, since every owner's leg
@@ -2825,7 +2882,8 @@ public final class NanocachedClient implements AutoCloseable {
             List<Integer> wrongNode,
             List<Integer> moved,
             java.util.concurrent.atomic.AtomicReference<NanocachedException> lastError,
-            long[] budget) {
+            long[] budget,
+            Map<Integer, NanocachedException.DecompressionFailed> undecodable) {
         byte[][] groupKeys = new byte[groupIndices.size()][];
         for (int i = 0; i < groupIndices.size(); i++) {
             groupKeys[i] = keyBytes[groupIndices.get(i)];
@@ -2847,7 +2905,7 @@ public final class NanocachedClient implements AutoCloseable {
             } else if (entry.wrongNode()) {
                 wrongNode.add(idx);
             } else if (entry.ok()) {
-                values[idx] = decompressForBatch(entry.value(), budget);
+                decompressInto(values, idx, entry.value(), budget, undecodable);
             }
         }
     }
@@ -3388,25 +3446,29 @@ public final class NanocachedClient implements AutoCloseable {
         // decompressForBatch.
         long[] budget = {0};
         byte[][] values = new byte[keys.length][];
-        List<Integer> unresolved = new ArrayList<>(outcome.unresolved);
+        Map<Integer, NanocachedException.DecompressionFailed> undecodable = new HashMap<>();
         boolean anyHit = false;
         for (int i = 0; i < keys.length; i++) {
             Connection.MultiEntry answer = outcome.answers[i];
-            if (answer != null && answer.ok()) {
+            if (answer == null || !answer.ok()) continue;
+            if (ttlSeconds == 0) {
                 try {
                     values[i] = decompressForBatch(answer.value(), budget);
-                } catch (NanocachedException.DecompressionFailed undecodable) {
+                } catch (NanocachedException.DecompressionFailed leftOut) {
                     // With 0 the touch has already consumed every hit on
                     // every owner (issue #1946): throwing would lose them
                     // all, so this one is left out and the rest returned.
-                    if (ttlSeconds == 0) continue;
-                    if (outcome.unresolved.isEmpty()) throw undecodable;
-                    unresolved.add(i);
                     continue;
                 }
-                anyHit = true;
+            } else if (outcome.unresolved.isEmpty()) {
+                values[i] = decompressForBatch(answer.value(), budget);
+            } else {
+                decompressInto(values, i, answer.value(), budget, undecodable);
             }
+            anyHit |= values[i] != null;
         }
+        List<Integer> unresolved = new ArrayList<>(outcome.unresolved);
+        unresolved.addAll(undecodable.keySet());
         if (outcome.unresolved.isEmpty()) return values;
         if (outcome.rejected) {
             // The hits other primaries returned ride along (issue #924):

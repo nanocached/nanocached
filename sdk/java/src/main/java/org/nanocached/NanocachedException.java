@@ -174,12 +174,19 @@ public class NanocachedException extends RuntimeException {
      * {@code compress}), not a transient failure.
      */
     public static final class DecompressionFailed extends NanocachedException {
+        final long inflatedBytes;
+
         public DecompressionFailed(String message) {
-            super(message);
+            this(message, null, 0);
         }
 
         public DecompressionFailed(String message, Throwable cause) {
+            this(message, cause, 0);
+        }
+
+        DecompressionFailed(String message, Throwable cause, long inflatedBytes) {
             super(message, cause);
+            this.inflatedBytes = inflatedBytes;
         }
     }
 

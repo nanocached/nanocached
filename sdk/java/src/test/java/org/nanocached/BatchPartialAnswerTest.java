@@ -6,11 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -22,6 +24,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.nanocached.MockServers.MockDiscovery;
+import org.nanocached.MockServers.MockNode;
 import org.nanocached.MockServers.ScriptedNode;
 import org.nanocached.NanocachedClient.Address;
 
@@ -96,20 +99,129 @@ class BatchPartialAnswerTest {
         }
     }
 
-    @Test
-    void aHitThatCannotBeDecompressedDoesNotReplaceTheErrorOfAFailedBatch() throws Exception {
-        assertReportsTheUndecodableHitAsUnresolved(client -> client.getManyBytes(keyBytes()));
-        assertReportsTheUndecodableHitAsUnresolved(client -> client.getManyAndTouchBytes(keyBytes(), 30));
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aHitThatCannotBeDecompressedDoesNotReplaceTheErrorOfAFailedBatch(boolean cluster) throws Exception {
+        assertReportsTheUndecodableHitAsUnresolved(cluster, client -> client.getManyBytes(keyBytes()));
+        assertReportsTheUndecodableHitAsUnresolved(cluster, client -> client.getManyAndTouchBytes(keyBytes(), 30));
     }
 
-    private static void assertReportsTheUndecodableHitAsUnresolved(Consumer<NanocachedClient> batch) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aHitThatCannotBeDecompressedDoesNotReplaceAWrongNodeError(boolean cluster) throws Exception {
+        Function<String, String> lastKeyRefused =
+                header -> header.split(" ")[2].equals("3") ? "M 3 2 2 W\n?v\0v" : "M 1 W\n";
+        byte[][] keys = {{'a'}, {'b'}, {'c'}};
+        try (Target target = new Target(cluster, lastKeyRefused, true)) {
+            var failure =
+                    assertThrows(NanocachedException.PartialWrongNodeRaw.class, () -> target.client.getManyBytes(keys));
+            assertArrayEquals(new int[] {0, 2}, failure.unresolvedIndices);
+            assertArrayEquals(new byte[] {'v'}, failure.partialValues[1]);
+        }
+    }
+
+    @Test
+    void aClusterReportsAnUndecodableHitAlsoWhenNothingElseWasFound() throws Exception {
+        Function<String, String> undecodableThenFailing = answerThen(() -> "R\n");
+        try (Target target = new Target(true, undecodableThenFailing, true)) {
+            var failure = assertThrows(
+                    NanocachedException.PartialConnectionLostRaw.class, () -> target.client.getManyBytes(keyBytes()));
+            assertEquals(KEYS.size(), failure.unresolvedIndices.length);
+            assertInstanceOf(NanocachedException.RetryableError.class, failure.getCause());
+        }
+    }
+
+    @Test
+    void aSpentDecompressionBudgetStopsAFailedGetMany() throws Exception {
+        withCompressedValues((client, node, decompressions) -> {
+            node.closeAfterNextMultiGet();
+            assertThrows(NanocachedException.DecompressionFailed.class, () -> client.getMany(KEYS));
+            assertEquals(2, decompressions.get());
+        });
+    }
+
+    @Test
+    void aFailedDecompressionSpendsTheBudgetToo() throws Exception {
+        withCompressedValues((client, node, decompressions) -> {
+            byte[] whole = Compression.compressValue("v".repeat(5000).getBytes(StandardCharsets.UTF_8), 1);
+            byte[] truncated = Arrays.copyOf(whole, whole.length - 1);
+            node.store.replaceAll((key, value) -> truncated);
+            assertEquals(Map.of(), client.getManyAndTouch(KEYS, 0));
+            assertEquals(1, decompressions.getAndSet(0));
+            for (String key : KEYS) node.store.put(MockNode.keyOf(key.getBytes(StandardCharsets.UTF_8)), truncated);
+            node.closeAfterNextMultiGet();
+            assertThrows(NanocachedException.DecompressionFailed.class, () -> client.getMany(KEYS));
+            assertEquals(1, decompressions.get());
+        });
+    }
+
+    @Test
+    void valuesRejectedBeforeTheyInflateDoNotSpendTheBudget() throws Exception {
+        withCompressedValues((client, node, decompressions) -> {
+            byte[] neverCompressed = new byte[10_000];
+            Arrays.fill(neverCompressed, (byte) 0xFF);
+            neverCompressed[0] = 0x01;
+            for (String key : KEYS.subList(1, KEYS.size())) {
+                node.store.put(MockNode.keyOf(key.getBytes(StandardCharsets.UTF_8)), neverCompressed);
+            }
+            node.closeAfterNextMultiGet();
+            var failure =
+                    assertThrows(NanocachedException.PartialConnectionLostStrings.class, () -> client.getMany(KEYS));
+            assertEquals(Set.of(KEYS.get(0)), failure.partialValues.keySet());
+        });
+    }
+
+    @Test
+    void anExpiringTouchDecompressesNothingMoreOnceItsBudgetIsSpent() throws Exception {
+        withCompressedValues((client, node, decompressions) -> {
+            assertEquals(Set.of(KEYS.get(0)), client.getManyAndTouch(KEYS, 0).keySet());
+            assertEquals(2, decompressions.get());
+        });
+    }
+
+    @Test
+    void anUndecodableHitEndsAnOtherwiseSuccessfulGetManyAtOnce() throws Exception {
+        withCompressedValues((client, node, decompressions) -> {
+            node.store.put(MockNode.keyOf(KEYS.get(0).getBytes(StandardCharsets.UTF_8)), new byte[] {'?'});
+            assertThrows(NanocachedException.DecompressionFailed.class, () -> client.getMany(KEYS));
+            assertEquals(0, decompressions.get());
+        });
+    }
+
+    private interface CompressedBatch {
+        void run(NanocachedClient client, MockNode node, AtomicInteger decompressions) throws Exception;
+    }
+
+    private static void withCompressedValues(CompressedBatch batch) throws Exception {
+        long savedBudget = Compression.maxMultiGetDecompressedBytes;
+        AtomicInteger decompressions = new AtomicInteger();
+        try (MockNode node = new MockNode();
+                NanocachedClient client = NanocachedClient.connect(NanocachedClient.builder()
+                        .addresses(List.of(new Address("127.0.0.1", node.port())))
+                        .compress(true))) {
+            Map<String, String> values = new LinkedHashMap<>();
+            for (String key : KEYS) values.put(key, "v".repeat(1000));
+            client.setMany(values);
+            Compression.maxMultiGetDecompressedBytes = 1500;
+            Compression.inflateTestHook = phase -> {
+                if (phase.equals("start")) decompressions.incrementAndGet();
+            };
+            batch.run(client, node, decompressions);
+        } finally {
+            Compression.inflateTestHook = null;
+            Compression.maxMultiGetDecompressedBytes = savedBudget;
+        }
+    }
+
+    private static void assertReportsTheUndecodableHitAsUnresolved(boolean cluster, Consumer<NanocachedClient> batch)
+            throws Exception {
         AtomicBoolean answered = new AtomicBoolean();
         Function<String, String> firstHitUndecodable = header -> {
             if (!answered.compareAndSet(false, true)) return "R\n";
             int count = Integer.parseInt(header.split(" ")[2]);
             return "M " + count + " 2".repeat(count) + "\n" + "?v" + "\0v".repeat(count - 1);
         };
-        try (Target target = new Target(false, firstHitUndecodable, true)) {
+        try (Target target = new Target(cluster, firstHitUndecodable, true)) {
             var failure =
                     assertThrows(NanocachedException.PartialConnectionLostRaw.class, () -> batch.accept(target.client));
             assertInstanceOf(NanocachedException.RetryableError.class, failure.getCause());
