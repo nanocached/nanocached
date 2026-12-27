@@ -370,6 +370,15 @@ with its language's adapters.
   again under a new membership token, and refuses those writes. It
   also withdraws its old registration from the standby discoveries, and
   registers there again once it is promoted. (#2598)
+- `nanocached-node`: a node evicted after it had completed its handoff to a
+  joining node, but before that join was confirmed, could lose copies it was
+  given when it joined again. It kept the handoff, and with it the ring of its
+  old membership: copies of keys that ring gave to the other node were marked
+  dead as they arrived, and deleted once the node saw the other one listed.
+  When a member had also left meanwhile, those keys were left with one copy,
+  and reads of the ones the node was primary for missed (30 of its 195 keys,
+  in a simulated run). It now drops the handoff when it starts over, and stops
+  forwarding to the nodes that had joined shortly before the eviction. (#2599)
 
 - Container images: a build of `main` waiting to be published is no longer
   dropped when another CI run finishes, and `:main` now goes to the newest

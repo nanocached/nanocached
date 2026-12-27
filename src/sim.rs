@@ -6634,3 +6634,123 @@ async fn writes_queued_for_an_owner_that_stays_a_member_reach_it_once_it_answers
     let out = queued_writes_outcome(WindowQueue::TargetCutOffButNeverEvicted).await;
     assert_eq!(out.old_on_target, out.keys, "{out:?}");
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_that_rejoins_keeps_the_copies_a_handoff_it_had_completed_took_from_it() {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let _spin = spin();
+    let keys: Vec<String> = (0..300).map(|i| format!("ss{i}")).collect();
+    let (mut dp, mut pa, mut pb, mut pc, mut pj) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let c = pc.number;
+    let mut trio = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+
+    trio.nodes[0].gates.transfer.hold();
+    let nj = start_node(&mut pj, trio.dport, Some("node-j"));
+    run_for(Duration::from_secs(3)).await;
+    trio.nodes[2].gates.heartbeat.hold();
+    run_until_members(trio.dport, 2).await;
+    trio.nodes[0].gates.transfer.release();
+    run_until_members(trio.dport, 3).await;
+
+    trio.nodes[1].leave.notify_one();
+    run_until_gone(&trio.nodes[1], "B").await;
+
+    trio.nodes[2].gates.heartbeat.release();
+    run_until_members(trio.dport, 3).await;
+    run_for(Duration::from_secs(20)).await;
+
+    let members = roster(trio.dport).await;
+    let ring = HashRing::new(members.into_iter().map(|(name, _)| name).collect());
+    let (mut checked, mut missing) = (0, 0);
+    for key in &keys {
+        if ring.is_owner(&Key::unnamespaced(Bytes::from(key.clone())), "node-c", 2) {
+            checked += 1;
+            missing += usize::from(!trio.client.holds(c, key).await);
+        }
+    }
+
+    trio.disc.abort();
+    for node in trio.nodes.iter().chain([&nj]) {
+        node.abort();
+    }
+    assert!(checked > 0, "nothing to check");
+    assert_eq!(missing, 0, "missing on C, of the {checked} keys it owns");
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_that_rejoins_does_not_rewind_counters_on_a_node_that_joined_before_it_left()
+ {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let _spin = spin();
+    let (mut dp, mut pa, mut pb, mut pc) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let (dport, a, b) = (dp.number, pa.number, pb.number);
+    let disc = start_discovery(&mut dp, Duration::from_secs(15));
+    settle().await;
+    let mut client = Client::new();
+    let na = start_node(&mut pa, dport, Some("node-a"));
+    run_for(Duration::from_secs(20)).await;
+    let nb = start_node(&mut pb, dport, Some("node-b"));
+    run_until_members(dport, 2).await;
+    let b_joined = tokio::time::Instant::now();
+    let nc = start_node(&mut pc, dport, Some("node-c"));
+    run_until_members(dport, 3).await;
+
+    na.gates.heartbeat.hold();
+    run_until_members(dport, 2).await;
+    na.gates.heartbeat.release();
+    run_until_members(dport, 3).await;
+    run_for(Duration::from_secs(6)).await;
+
+    let ring = HashRing::new(["node-a", "node-b", "node-c"].map(String::from).to_vec());
+    let counters: Vec<String> = (0..200)
+        .map(|i| format!("n{i}"))
+        .filter(|key| {
+            ring.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2) == ["node-b", "node-a"]
+        })
+        .collect();
+    for key in &counters {
+        for port in [b, a] {
+            assert_eq!(client.set(port, key, "1").await, "S", "{key}");
+        }
+    }
+    run_for(Duration::from_secs(1)).await;
+
+    na.gates.forward.hold();
+    for key in &counters {
+        let first = incr_until_accepted(&mut client, b, key).await;
+        assert_eq!(client.set(a, key, &first.to_string()).await, "S", "{key}");
+        incr_until_accepted(&mut client, b, key).await;
+    }
+    na.gates.forward.release();
+    run_for(Duration::from_secs(1)).await;
+    assert!(
+        b_joined.elapsed() < Duration::from_secs(60),
+        "A's forwarding window for B had closed by itself"
+    );
+
+    let mut rewound = 0;
+    for key in &counters {
+        rewound += usize::from(client.value(b, key).await.as_deref() != Some("3"));
+    }
+    disc.abort();
+    for node in [na, nb, nc] {
+        node.abort();
+    }
+    assert!(!counters.is_empty(), "nothing to check");
+    assert_eq!(rewound, 0, "rewound on B, of {} counters", counters.len());
+}
