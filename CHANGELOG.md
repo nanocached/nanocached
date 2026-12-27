@@ -191,6 +191,17 @@ with its language's adapters.
   goes on forwarding for as long as discovery lists the joiner it handed its
   keys to, or does not answer. (#2596)
 
+- `nanocached-node`: a member no longer stops reporting its finished handoff
+  to discovery while the join is still pending. It retried a failed report
+  for 60 s (plus 5 ms for each entry it had sent) after its own handoff, but
+  discovery's timeout for the join can end later, since it counts from the
+  last member's acceptance of the handoff and from the largest member. If
+  discovery took no report for that long, for example at its connection
+  limit, and then accepted the other members' reports, the join was abandoned
+  after the timeout although every member had handed its keys over, and the
+  joiner had to join again. The member now retries for as long as it forwards
+  writes to the joiner. (#2625)
+
 - `nanocached-node`: `/readyz` no longer answers `200` while an evicted node
   is joining again. It did if the node had been handing keys to a joiner when
   it learnt of its eviction: that handoff went on, and its node list counted as
