@@ -92,6 +92,10 @@ with its language's adapters.
   so a rollout gated on readiness moves on only once the new node takes
   writes. `docs/deployment-operations.html` (Upgrading a cluster) describes a
   rolling replacement gated on `/readyz`. (#2289)
+- Container images: `:main` and `:sha-<commit>` are now published once a
+  night, for the newest commit of `main` with a green CI run, instead of
+  after every merge. A commit merged between two nightly runs gets no
+  `:sha-<commit>` image unless it is the newest one that night.
 
 ### Fixed
 

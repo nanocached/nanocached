@@ -1,20 +1,48 @@
 name: Publish container image
 
+# Once a night, not after every merge: a day of merges is one build.
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
+  schedule:
+    # UTC; 02:07 in Japan.
+    - cron: "7 17 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
 
 jobs:
+  # The newest commit of main whose CI run passed, or nothing when its images
+  # are already published. The proxy's image is the last one the publish job
+  # tags, so its tag says that all three are there.
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+
+    steps:
+      - name: Find the commit to publish
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ghcr.io/${{ github.repository }}-proxy
+        run: |
+          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yaml --branch main \
+            --event push --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
+          if [ -z "$sha" ]; then
+            echo "::notice::no CI run on main has passed; nothing to publish"
+          elif docker buildx imagetools inspect "$IMAGE:sha-${sha:0:12}" > /dev/null 2>&1; then
+            echo "::notice::sha-${sha:0:12} is already published"
+            sha=
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push'
+    needs: pick
+    if: needs.pick.outputs.sha != ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 
@@ -34,7 +62,7 @@ jobs:
       - name: Check out tested commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.pick.outputs.sha }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -56,7 +84,7 @@ jobs:
           outputs: type=image,name=ghcr.io/${{ github.repository }}-${{ matrix.component }},push-by-digest=true,name-canonical=true,push=true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.event.workflow_run.head_sha }}
+            org.opencontainers.image.revision=${{ needs.pick.outputs.sha }}
           cache-from: type=gha,scope=${{ matrix.component }}-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-${{ matrix.arch }}
 
@@ -77,10 +105,9 @@ jobs:
 
   # The only job that writes tags, one run at a time, so nothing else can move
   # `:main` between the question "is this commit older than `:main`?" and the
-  # tagging. CI runs finish in their own order, and a re-run of an older
-  # commit's CI finishes last of all (#1165).
+  # tagging. A run started by hand can overlap the nightly one (#1165).
   publish:
-    needs: build
+    needs: [pick, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -111,7 +138,7 @@ jobs:
       - name: Tag the multi-platform images
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_SHA: ${{ needs.pick.outputs.sha }}
           REPO: ghcr.io/${{ github.repository }}
         run: |
           for component in node discovery proxy; do
