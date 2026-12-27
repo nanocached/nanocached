@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.management.ManagementFactory;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -22,7 +23,14 @@ import java.util.concurrent.TimeUnit;
 import javax.cache.CacheException;
 import javax.cache.CacheManager;
 import javax.cache.Caching;
+import javax.cache.configuration.MutableConfiguration;
 import javax.cache.spi.CachingProvider;
+import javax.management.MBeanServer;
+import javax.management.MBeanServerDelegate;
+import javax.management.MBeanServerNotification;
+import javax.management.NotificationFilter;
+import javax.management.NotificationListener;
+import javax.management.ObjectName;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -154,6 +162,45 @@ class NanocachedCachingProviderTest {
         provider.close();
 
         assertTrue(manager.isClosed());
+    }
+
+    @Test
+    void aManagerCreatedWhileTheProviderClosesStaysKnownToTheProvider() throws Exception {
+        CachingProvider provider = Caching.getCachingProvider();
+        URI uri = URI.create("test:created-during-close");
+        Properties properties = propertiesFor(node);
+        provider.getCacheManager(uri, null, properties)
+                .createCache("stats", new MutableConfiguration<String, String>().setStatisticsEnabled(true));
+
+        ObjectName statisticsOfTheManager = new ObjectName(
+                "javax.cache:type=CacheStatistics,CacheManager=" + ObjectName.quote(uri.toString()) + ",*");
+        NotificationFilter unregistrationOfTheStatistics =
+                notification -> MBeanServerNotification.UNREGISTRATION_NOTIFICATION.equals(notification.getType())
+                        && statisticsOfTheManager.apply(((MBeanServerNotification) notification).getMBeanName());
+        List<CacheManager> createdDuringClose = new ArrayList<>();
+        NotificationListener askForTheManagerAgain =
+                (notification, handback) -> createdDuringClose.add(provider.getCacheManager(uri, null, properties));
+        MBeanServer server = ManagementFactory.getPlatformMBeanServer();
+        server.addNotificationListener(
+                MBeanServerDelegate.DELEGATE_NAME, askForTheManagerAgain, unregistrationOfTheStatistics, null);
+        try {
+            provider.close();
+        } finally {
+            server.removeNotificationListener(MBeanServerDelegate.DELEGATE_NAME, askForTheManagerAgain);
+        }
+
+        assertEquals(1, createdDuringClose.size());
+        CacheManager created = createdDuringClose.get(0);
+        try {
+            assertTrue(
+                    created.isClosed() || provider.getCacheManager(uri, null, properties) == created,
+                    "a manager that close() left open must still be the one the provider returns");
+            provider.close();
+            assertTrue(created.isClosed(), "the next close() must close a manager that the first one left open");
+        } finally {
+            created.close();
+            provider.close();
+        }
     }
 
     @Test
