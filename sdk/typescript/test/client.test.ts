@@ -10664,6 +10664,7 @@ describe("a listed address that does not complete the A handshake", () => {
   // to refresh and reroute, even a non-idempotent one.
   const goodName = "5f8a9c2e-1b3d-4e6f-8a90-c1d2e3f4a5b6";
   const otherName = "0d47b1a9-7e2c-4f58-9b31-6a8d0c9e2f47";
+  const replacementName = "c3b0a6d4-92e1-4f7a-8d55-1e0b7f6a9c28";
 
   type ListenerMode = "garbage" | "closeAtOnce" | "closeAfterA";
 
@@ -10711,6 +10712,7 @@ describe("a listed address that does not complete the A handshake", () => {
   const writes: Operation[] = [
     ["set", (client, key) => client.set(key, "v"), (node, key) => node.store.has(key)],
     ["incr", (client, key) => client.incr(key), (node) => node.incrCount() === 1],
+    ["delete", (client, key) => client.delete(key), (node) => node.deleteCount() > 0],
   ];
   // A ttl-0 batch touch sends to the primaries only, and must treat the
   // chunk whose dial failed as never sent: it reroutes instead of failing.
@@ -10808,6 +10810,54 @@ describe("a listed address that does not complete the A handshake", () => {
         }
       });
     }
+
+    for (const [label, operation, reached] of operations) {
+      it(`${label} refreshes and reroutes within the cooldown when an address listed at connect() ${what}`, async () => {
+        const [good, replacement] = await Promise.all([startMockNode(), startMockNode()]);
+        const broken = await startBrokenHandshakeListener(mode);
+        const discovery = await startMockDiscovery([
+          { name: goodName, address: good.address },
+          { name: otherName, address: broken.address },
+        ]);
+        try {
+          const client = await NanocachedClient.connect({
+            addresses: [{ host: "127.0.0.1", port: discovery.port }],
+            reconnectCooldownMs: 60_000,
+          });
+          try {
+            assert.equal((client as any).target.members.get(otherName).connection, null);
+            discovery.setNodes([
+              { name: goodName, address: good.address },
+              { name: replacementName, address: replacement.address },
+            ]);
+
+            const key = keyOwnedBy(otherName, [goodName, otherName]);
+            const listsBefore = discovery.listCount();
+            await operation(client, key);
+            assert.ok(discovery.listCount() > listsBefore, "the failure must trigger a node-list refresh");
+            assert.ok(reached(good, key) || reached(replacement, key), "the operation must have been rerouted");
+          } finally {
+            await client.close();
+          }
+        } finally {
+          await Promise.all([good.close(), replacement.close(), broken.close(), discovery.close()]);
+        }
+      });
+    }
+
+    it(`connect() still rejects with the plain error when the only listed node ${what}`, async () => {
+      const broken = await startBrokenHandshakeListener(mode);
+      const discovery = await startMockDiscovery([{ name: otherName, address: broken.address }]);
+      try {
+        await assert.rejects(
+          NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: discovery.port }] }),
+          (error: unknown) =>
+            error instanceof NanocachedError && !(error instanceof ConnectionLostError) && message.test(error.message),
+        );
+      } finally {
+        await Promise.all([broken.close(), discovery.close()]);
+      }
+    });
 
     it(`the error a redial raises when the address ${what} is a never-sent ConnectionLostError`, async () => {
       const [nodeA, nodeB] = await Promise.all([startMockNode(), startMockNode()]);
