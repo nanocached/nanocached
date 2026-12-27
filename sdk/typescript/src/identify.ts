@@ -115,6 +115,7 @@ function readFrame<T>(
   parser: FrameParser<T>,
   deadlineMs: number,
   maxBufferLength?: number,
+  describeSocketError: (error: Error) => unknown = (error) => error,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     // Chunks are accumulated in an array and only concatenated when the
@@ -194,7 +195,7 @@ function readFrame<T>(
     };
     const onError = (error: Error) => {
       cleanup();
-      reject(error);
+      reject(describeSocketError(error));
     };
     const onClose = () => {
       cleanup();
@@ -551,8 +552,8 @@ function isLegacyServerSignal(error: unknown): boolean {
   if (error instanceof Error && error.message === "nanocached: connection closed before the expected response arrived") {
     return true;
   }
-  // The system error itself, or the one `authenticate` wrapped as the
-  // `cause` of its `ConnectionLostError`.
+  // The system error itself, or the one wrapped as the `cause` of a
+  // `ConnectionLostError`.
   const code = (error as NodeJS.ErrnoException)?.code ?? ((error as Error)?.cause as NodeJS.ErrnoException)?.code;
   return code === "ECONNRESET" || code === "EPIPE";
 }
@@ -569,6 +570,15 @@ function isLegacyServerSignal(error: unknown): boolean {
 // could add up to ~2x the intended per-attempt deadline).
 export function remainingDeadline(budgetMs: number, startedAt: number, nowMs = performance.now()): number {
   return Math.max(0, budgetMs - (nowMs - startedAt));
+}
+
+function neverSentConnectionLoss(options: IdentifyOptions, phase: string, error: unknown): unknown {
+  if (error instanceof NanocachedError) return error;
+  const message = error instanceof Error ? error.message : String(error);
+  return new ConnectionLostError(`nanocached: ${options.host}:${options.port} closed the connection ${phase}: ${message}`, {
+    requestWasSent: false,
+    cause: error,
+  });
 }
 
 interface Authenticated {
@@ -612,7 +622,6 @@ async function authenticate(
     identity = await readFrame(socket, restartingParser(tryParseIdentity), remainingDeadline(deadlineMs, startedAt));
   } catch (error) {
     socket.destroy();
-    if (error instanceof NanocachedError) throw error;
     // The socket's own error between the dial and the identity — a
     // reset or a broken pipe while `A` was answered — is this SDK's
     // `ConnectionLostError` like a failed dial (`connectSocket`), with
@@ -620,11 +629,7 @@ async function authenticate(
     // failure of a connect that `error instanceof NanocachedError` did
     // not catch. `requestWasSent` is false as for a dial: no request of
     // the caller's was written, only the handshake.
-    const message = error instanceof Error ? error.message : String(error);
-    throw new ConnectionLostError(
-      `nanocached: ${options.host}:${options.port} closed the connection during the handshake: ${message}`,
-      { requestWasSent: false, cause: error },
-    );
+    throw neverSentConnectionLoss(options, "during the handshake", error);
   }
 
   if (!identity.accepted) {
@@ -656,6 +661,7 @@ async function identifyOnce(options: IdentifyOptions, requestTags: boolean, requ
       entryListParser(readNodeListHeader),
       remainingDeadline(deadlineMs, startedAt),
       MAX_NODE_LIST_RESPONSE_LENGTH,
+      (error) => neverSentConnectionLoss(options, "while the node list was read", error),
     );
     return { kind: "cluster", nodes, replication };
   } finally {
@@ -719,6 +725,7 @@ async function listProxiesOnce(
       // Same aggregate cap as `L` (issue #122) — see readProxyListHeader's
       // doc comment on why the count/field caps are shared too.
       MAX_NODE_LIST_RESPONSE_LENGTH,
+      (error) => neverSentConnectionLoss(options, "while the proxy list was read", error),
     );
     return { kind: "cluster", proxies };
   } finally {

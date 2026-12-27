@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Connection, ConnectionLostError, wasRejectedByServer } from "../src/connection.js";
 import { connectAndIdentify, connectAndListProxies } from "../src/identify.js";
+import { NanocachedClient } from "../src/client.js";
 
 // Regression tests for the O(n^2) re-copying of a large response while it
 // trickles in (audit finding): every new fragment used to concatenate the
@@ -206,6 +207,67 @@ describe("identify reads a large roster in one pass", () => {
       assert.match(error.message, /during the handshake/);
       const cause = error.cause as NodeJS.ErrnoException;
       assert.ok(typeof cause?.code === "string", `cause ${String(cause)} should be the system error`);
+      return true;
+    });
+  });
+
+  async function discoveryResettingAfterIdentity(): Promise<number> {
+    return listen((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => {
+        socket.write("OdT\n");
+        socket.once("data", () => socket.resetAndDestroy());
+      });
+    });
+  }
+
+  function assertNeverSentConnectionLoss(error: unknown, message: RegExp): true {
+    assert.ok(error instanceof ConnectionLostError, `got ${String(error)}`);
+    assert.equal(error.requestWasSent, false);
+    assert.match(error.message, message);
+    assert.equal((error.cause as NodeJS.ErrnoException)?.code, "ECONNRESET");
+    return true;
+  }
+
+  it("a reset while the node list is answered is a ConnectionLostError, not the raw system error", async () => {
+    const port = await discoveryResettingAfterIdentity();
+    await assert.rejects(connectAndIdentify({ host: "127.0.0.1", port }), (error: unknown) =>
+      assertNeverSentConnectionLoss(error, /while the node list was read/),
+    );
+  });
+
+  it("a reset while the proxy list is answered is a ConnectionLostError, not the raw system error", async () => {
+    const port = await discoveryResettingAfterIdentity();
+    await assert.rejects(connectAndListProxies({ host: "127.0.0.1", port }), (error: unknown) =>
+      assertNeverSentConnectionLoss(error, /while the proxy list was read/),
+    );
+  });
+
+  for (const viaProxy of [false, true]) {
+    it(`connect(${viaProxy ? "viaProxy" : "cluster"}) rejects with a ConnectionLostError when discovery resets while it answers the list`, async () => {
+      const port = await discoveryResettingAfterIdentity();
+      await assert.rejects(NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port }], viaProxy }), (error: unknown) =>
+        assertNeverSentConnectionLoss(error, /list was read/),
+      );
+    });
+  }
+
+  it("a programming error thrown while the node list is parsed is not reported as a lost connection", async () => {
+    const port = await listen((socket) => {
+      socket.once("data", () => {
+        socket.write("OdT\n");
+        socket.once("data", () => {
+          mock.method(Buffer.prototype, "indexOf", () => {
+            throw new TypeError("parser bug");
+          });
+          socket.write("N 0 2\n");
+        });
+      });
+    });
+    await assert.rejects(connectAndIdentify({ host: "127.0.0.1", port }), (error: unknown) => {
+      mock.restoreAll();
+      assert.ok(error instanceof TypeError, `got ${String(error)}`);
+      assert.equal(error.message, "parser bug");
       return true;
     });
   });
