@@ -8,6 +8,7 @@ import ssl
 import time
 import traceback
 import unittest
+import zlib
 from typing import cast
 from unittest import mock
 
@@ -3341,6 +3342,85 @@ class MultiTouchTests(unittest.IsolatedAsyncioTestCase):
                 await client.get_many_and_touch(keys, 30)
             self.assertEqual(await client.get_many_and_touch(keys, 0), {"a": "one", "b": "two"})
             self.assertEqual(await client.get_many_bytes(keys), {})
+        finally:
+            await client.close()
+
+    async def touched_with_sizes(self, client, sizes):
+        await client.set_many({key: "v" * size for key, size in sizes.items()})
+        return list(await client.get_many_and_touch(list(sizes), 0))
+
+    @staticmethod
+    def touch_limits(returned, inflated):
+        stack = contextlib.ExitStack()
+        stack.enter_context(
+            mock.patch("nanocached._client._MAX_MULTIGET_DECOMPRESSED_BYTES", returned)
+        )
+        stack.enter_context(
+            mock.patch("nanocached._client._MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES", inflated)
+        )
+        return stack
+
+    async def test_expiring_get_many_and_touch_returns_the_values_that_fit_after_one_that_does_not(
+        self,
+    ):
+        client = await self.connect(compress=True)
+        try:
+            with self.touch_limits(1000, 100_000):
+                self.assertEqual(
+                    await self.touched_with_sizes(
+                        client, {"a": 600, "b": 600, "c": 300, "d": 200, "e": 100, "f": 0}
+                    ),
+                    ["a", "c", "e", "f"],
+                )
+            self.assertEqual(self.node.store, {})
+        finally:
+            await client.close()
+
+    async def test_expiring_get_many_and_touch_inflates_nothing_more_past_its_limit(self):
+        client = await self.connect(compress=True)
+        try:
+            with self.touch_limits(1000, 1500):
+                self.assertEqual(
+                    await self.touched_with_sizes(
+                        client, {"a": 600, "b": 600, "c": 300, "d": 1, "e": 0}
+                    ),
+                    ["a", "c"],
+                )
+                self.assertEqual(
+                    await self.touched_with_sizes(client, {"a": 600, "b": 600, "c": 600, "d": 1}),
+                    ["a"],
+                )
+                self.assertEqual(
+                    await self.touched_with_sizes(client, {"a": 600, "b": 600, "c": 299, "d": 1}),
+                    ["a", "c", "d"],
+                )
+        finally:
+            await client.close()
+
+    async def test_expiring_get_many_and_touch_counts_a_failed_decompression_as_inflated_only(self):
+        compressor = zlib.compressobj(6, zlib.DEFLATED, -15)
+        cut_short = b"\x01" + (compressor.compress(b"v" * 200_000) + compressor.flush())[:-1]
+        client = await self.connect(compress=True)
+        try:
+            await client.set_many({"first": "v", "last": "v"})
+            self.node.store[b"first"] = cut_short
+            with self.touch_limits(100_000, 300_000):
+                self.assertEqual(
+                    await client.get_many_and_touch(["first", "last"], 0), {"last": "v"}
+                )
+            await client.set_many({"first": "v", "last": "v"})
+            self.node.store[b"first"] = cut_short
+            with self.touch_limits(100_000, 100_000):
+                self.assertEqual(await client.get_many_and_touch(["first", "last"], 0), {})
+        finally:
+            await client.close()
+
+    async def test_get_many_and_touch_with_another_ttl_keeps_the_single_budget(self):
+        client = await self.connect(compress=True)
+        try:
+            await client.set_many({"a": "v" * 600, "b": "v" * 600, "c": "v"})
+            with self.touch_limits(1000, 100_000), self.assertRaises(DecompressionError):
+                await client.get_many_and_touch(["a", "b", "c"], 30)
         finally:
             await client.close()
 

@@ -39,6 +39,8 @@ final class Compression {
     // other five SDKs.
     static volatile long maxMultiGetDecompressedBytes = 256L * 1024 * 1024;
 
+    static volatile long maxGetManyAndTouchInflatedBytes = 512L * 1024 * 1024;
+
     // What one DEFLATE decompression reserves from the budget below: the
     // per-value cap plus the one byte decompressValue's buffer may grow
     // past it to tell an output of exactly the cap from a bomb.

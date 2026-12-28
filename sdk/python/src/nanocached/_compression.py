@@ -36,6 +36,12 @@ _MAX_DECOMPRESSED_LENGTH = 64 * 1024 * 1024
 # real bound.
 _MAX_MULTIGET_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 
+_MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES = 512 * 1024 * 1024
+
+_MAX_DEFLATE_RATIO = 1032
+
+_EARLY_REJECTION_LENGTH = 16 * 1024 - 1
+
 
 class DecompressionError(NanocachedError):
     """Raised by get/get_bytes when a value with ``compress`` enabled
@@ -62,6 +68,20 @@ def compress_value(value: bytes, threshold: int) -> bytes:
     if len(compressed) < len(value):
         return bytes([_MARKER_DEFLATE]) + compressed
     return bytes([_MARKER_RAW]) + value
+
+
+def inflated_before_failing(value: bytes) -> int:
+    if not value or value[0] != _MARKER_DEFLATE:
+        return 0
+    body = value[1:]
+    at_most = min(_MAX_DECOMPRESSED_LENGTH, len(body) * _MAX_DEFLATE_RATIO)
+    if at_most <= _EARLY_REJECTION_LENGTH:
+        return at_most
+    try:
+        zlib.decompressobj(_WBITS_RAW_DEFLATE).decompress(body, _EARLY_REJECTION_LENGTH)
+    except zlib.error:
+        return _EARLY_REJECTION_LENGTH
+    return at_most
 
 
 def decompress_value(value: bytes) -> bytes:

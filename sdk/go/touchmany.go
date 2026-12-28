@@ -107,7 +107,11 @@ func (c *Client) GetManyAndTouch(keys []string, ttlSeconds int64) (map[string]st
 // GetManyBytes — except with ttlSeconds == 0, which has already expired
 // every hit on all its owners: such a hit is left out and the other values
 // are returned, with the error the batch would otherwise return (issue
-// #1943). GetManyAndTouch decodes the same way.
+// #1943). The values returned then decompress to at most 256 MiB in total;
+// one that does not fit is left out and a later one that fits is returned,
+// until the call has decompressed 512 MiB, left-out values included, after
+// which the remaining values are left out. GetManyAndTouch decodes the same
+// way.
 func (c *Client) GetManyAndTouchBytes(keys []string, ttlSeconds int64) (map[string][]byte, error) {
 	return c.getManyAndTouchNS(nil, keys, ttlSeconds)
 }
@@ -173,9 +177,16 @@ func (c *Client) getManyAndTouchNS(namespace []byte, keys []string, ttlSeconds i
 	// than failing the call: the error would lose every other value it
 	// consumed, and err with them (issue #1943).
 	consumed := ttlSeconds == 0
+	var touched touchedDecompressionBudget
 	for _, idx := range indices {
 		entry := results[idx]
 		if !entry.ok {
+			continue
+		}
+		if consumed && c.compress {
+			if value, fits := touched.inflate(entry.value, c.inflate); fits {
+				values[keys[idx]] = value
+			}
 			continue
 		}
 		value, decErr := c.maybeDecompress(entry.value)
@@ -190,14 +201,29 @@ func (c *Client) getManyAndTouchNS(namespace []byte, keys []string, ttlSeconds i
 			}
 		}
 		if decErr != nil {
-			if consumed {
-				continue
-			}
 			return values, decErr
 		}
 		values[keys[idx]] = value
 	}
 	return values, err
+}
+
+type touchedDecompressionBudget struct {
+	inflated int64
+	returned int64
+}
+
+func (b *touchedDecompressionBudget) inflate(raw []byte, inflight *inflateBudget) ([]byte, bool) {
+	if b.inflated >= maxGetManyAndTouchInflatedBytes {
+		return nil, false
+	}
+	value, inflated, err := inflateValue(raw, inflight)
+	b.inflated += int64(inflated)
+	if err != nil || b.returned+int64(len(value)) > maxMultiGetDecompressedBytes {
+		return nil, false
+	}
+	b.returned += int64(len(value))
+	return value, true
 }
 
 // touchManyRejected turns the node's `En` into ErrServerTooOldBatch (issue

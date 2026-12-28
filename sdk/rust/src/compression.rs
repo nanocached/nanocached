@@ -110,6 +110,7 @@ mod deflate {
     #[derive(Default)]
     pub(crate) struct Decompressor {
         state: Option<Decompress>,
+        inflated: u64,
     }
 
     impl Decompressor {
@@ -120,7 +121,12 @@ mod deflate {
             self.state.get_or_insert_with(|| Decompress::new(false))
         }
 
+        pub(crate) fn inflated_by_last_decompress(&self) -> u64 {
+            self.inflated
+        }
+
         pub(crate) fn decompress(&mut self, value: &[u8]) -> Result<Vec<u8>> {
+            self.inflated = 0;
             let Some((&marker, body)) = value.split_first() else {
                 return Err(Error::Decompression(
                     "nanocached: compress is enabled but this value has no marker byte (it's \
@@ -130,8 +136,16 @@ mod deflate {
             };
 
             match marker {
-                MARKER_RAW => Ok(body.to_vec()),
-                MARKER_DEFLATE => inflate_bounded(self.clean_state(), body),
+                MARKER_RAW => {
+                    self.inflated = body.len() as u64;
+                    Ok(body.to_vec())
+                }
+                MARKER_DEFLATE => {
+                    let state = self.clean_state();
+                    let inflated = inflate_bounded(state, body);
+                    self.inflated = state.total_out();
+                    inflated
+                }
                 other => Err(Error::Decompression(format!(
                     "nanocached: unrecognized compression marker byte {other} — was this value \
                      written by a client with compress disabled (value compression)?"
@@ -224,6 +238,12 @@ pub(crate) struct Decompressor;
 impl Decompressor {
     pub(crate) fn decompress(&mut self, _value: &[u8]) -> Result<Vec<u8>> {
         unreachable!("Decompressor::decompress called without the `compression` feature")
+    }
+
+    pub(crate) fn inflated_by_last_decompress(&self) -> u64 {
+        unreachable!(
+            "Decompressor::inflated_by_last_decompress called without the `compression` feature"
+        )
     }
 }
 

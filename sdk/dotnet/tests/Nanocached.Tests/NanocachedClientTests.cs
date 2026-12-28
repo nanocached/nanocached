@@ -4781,6 +4781,102 @@ public class NanocachedClientTests
         await Assert.ThrowsAsync<DecompressionException>(() => client.GetManyAndTouchAsync(new[] { "a" }, 30));
     }
 
+    private static async Task WithTouchLimits(long returned, long inflated, Func<Task> run)
+    {
+        long savedReturned = Compression.MaxMultiGetDecompressedBytes;
+        long savedInflated = Compression.MaxGetManyAndTouchInflatedBytes;
+        Compression.MaxMultiGetDecompressedBytes = returned;
+        Compression.MaxGetManyAndTouchInflatedBytes = inflated;
+        try
+        {
+            await run();
+        }
+        finally
+        {
+            Compression.MaxMultiGetDecompressedBytes = savedReturned;
+            Compression.MaxGetManyAndTouchInflatedBytes = savedInflated;
+        }
+    }
+
+    private static async Task<string[]> TouchedWithSizes(NanocachedClient client, params (string Key, int Size)[] sizes)
+    {
+        var values = sizes.ToDictionary(sized => sized.Key, sized => new string('v', sized.Size));
+        await client.SetManyAsync(values);
+        string[] keys = sizes.Select(sized => sized.Key).ToArray();
+        Dictionary<string, string> touched = await client.GetManyAndTouchAsync(keys, 0);
+        foreach ((string key, string value) in touched) Assert.Equal(values[key], value);
+        return keys.Where(touched.ContainsKey).ToArray();
+    }
+
+    [Fact]
+    public async Task GetManyAndTouchWithTtlZeroReturnsTheValuesThatFitAfterOneThatDoesNot()
+    {
+        using var node = new MockNode();
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(CompressingOptions(node.Port));
+        await WithTouchLimits(1000, 100_000, async () =>
+        {
+            Assert.Equal(
+                new[] { "a", "c", "e", "f" },
+                await TouchedWithSizes(client, ("a", 600), ("b", 600), ("c", 300), ("d", 200), ("e", 100), ("f", 0)));
+            Assert.Empty(node.Store);
+        });
+    }
+
+    [Fact]
+    public async Task GetManyAndTouchWithTtlZeroInflatesNothingMoreOnceItHasInflatedItsLimit()
+    {
+        using var node = new MockNode();
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(CompressingOptions(node.Port));
+        await WithTouchLimits(1000, 1500, async () =>
+        {
+            Assert.Equal(
+                new[] { "a", "c" },
+                await TouchedWithSizes(client, ("a", 600), ("b", 600), ("c", 300), ("d", 1), ("e", 0)));
+            Assert.Equal(
+                new[] { "a" },
+                await TouchedWithSizes(client, ("a", 600), ("b", 600), ("c", 600), ("d", 1)));
+            Assert.Equal(
+                new[] { "a", "c", "d" },
+                await TouchedWithSizes(client, ("a", 600), ("b", 600), ("c", 299), ("d", 1)));
+        });
+    }
+
+    [Fact]
+    public async Task GetManyAndTouchWithTtlZeroCountsAFailedDecompressionAsInflatedOnly()
+    {
+        byte[] cutShort = Compression.CompressValue(Bytes(new string('v', 200_000)), 0)[..^1];
+        using var node = new MockNode();
+        using NanocachedClient plain = await NanocachedClient.ConnectAsync(SingleAddress("127.0.0.1", node.Port));
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(CompressingOptions(node.Port));
+        var last = new Dictionary<string, string> { ["last"] = "v" };
+
+        await client.SetAsync("last", "v");
+        await plain.SetAsync(Bytes("first"), cutShort);
+        await WithTouchLimits(100_000, 300_000, async () =>
+            Assert.Equal(last, await client.GetManyAndTouchAsync(new[] { "first", "last" }, 0)));
+
+        await client.SetAsync("last", "v");
+        await plain.SetAsync(Bytes("first"), cutShort);
+        await WithTouchLimits(100_000, 100_000, async () =>
+            Assert.Empty(await client.GetManyAndTouchAsync(new[] { "first", "last" }, 0)));
+    }
+
+    [Fact]
+    public async Task GetManyAndTouchWithAnotherTtlKeepsTheSingleBudget()
+    {
+        using var node = new MockNode();
+        using NanocachedClient client = await NanocachedClient.ConnectAsync(CompressingOptions(node.Port));
+        await client.SetManyAsync(new Dictionary<string, string>
+        {
+            ["a"] = new string('v', 600),
+            ["b"] = new string('v', 600),
+            ["c"] = "v",
+        });
+        await WithTouchLimits(1000, 100_000, async () =>
+            await Assert.ThrowsAsync<DecompressionException>(
+                () => client.GetManyAndTouchAsync(new[] { "a", "b", "c" }, 30)));
+    }
+
     [Fact]
     public async Task GetManyAndTouchWithTtlZeroLeavesOutANonUtf8Hit()
     {

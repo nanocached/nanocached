@@ -1756,6 +1756,33 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
     }
 
+    private sealed class TouchedDecompressionBudget
+    {
+        public long Inflated { get; set; }
+
+        public long Returned { get; set; }
+    }
+
+    private byte[]? DecompressTouchedOrLeaveOut(byte[] raw, TouchedDecompressionBudget budget)
+    {
+        if (!_compress) return raw;
+        if (budget.Inflated >= Compression.MaxGetManyAndTouchInflatedBytes) return null;
+        byte[] value;
+        try
+        {
+            value = Compression.DecompressValue(raw, _inflateBudget);
+        }
+        catch (DecompressionException leftOut)
+        {
+            budget.Inflated += leftOut.InflatedBytes;
+            return null;
+        }
+        budget.Inflated += value.Length;
+        if (budget.Returned + value.Length > Compression.MaxMultiGetDecompressedBytes) return null;
+        budget.Returned += value.Length;
+        return value;
+    }
+
     /// <summary>
     /// issue #411 — internal signal only, never seen outside this file.
     /// Thrown by <see cref="MultiGetChunkedAsync"/>/
@@ -2549,7 +2576,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// decoding. Transparently decompresses when <c>Compress</c> is
     /// enabled. Failures are <see cref="PartialWrongNodeException{T}"/> and
     /// <see cref="PartialConnectionLostException{T}"/>, as for
-    /// <see cref="GetManyBytesAsync(IReadOnlyList{string}, CancellationToken)"/>.</summary>
+    /// <see cref="GetManyBytesAsync(IReadOnlyList{string}, CancellationToken)"/>.
+    /// With a TTL of 0 the values returned decompress to at most 256 MiB
+    /// in total; one that does not fit is left out and a later one that
+    /// fits is returned, until the call has decompressed 512 MiB, left-out
+    /// values included, after which the remaining values are left out.</summary>
     public Task<Dictionary<string, byte[]>> GetManyAndTouchBytesAsync(IReadOnlyList<string> keys, long? ttlSeconds, CancellationToken cancellationToken = default) =>
         cancellationToken.IsCancellationRequested
         ? Task.FromCanceled<Dictionary<string, byte[]>>(cancellationToken)
@@ -2568,6 +2599,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         // One decompression budget for the whole response — see
         // DecompressForBatch.
         long[] budget = { 0 };
+        var touched = new TouchedDecompressionBudget();
         var values = new Dictionary<string, byte[]>(distinct.Count);
         for (int i = 0; i < distinct.Count; i++)
         {
@@ -2582,13 +2614,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // issue #1947: a TTL of 0 has already expired every hit on
                 // all owners, so one that fails to decompress (or exceeds
                 // the budget) is left out and the rest still returned.
-                try
-                {
-                    values[distinct[i]] = DecompressForBatch(answer.Value.Value!, budget);
-                }
-                catch (DecompressionException)
-                {
-                }
+                byte[]? value = DecompressTouchedOrLeaveOut(answer.Value.Value!, touched);
+                if (value is not null) values[distinct[i]] = value;
             }
         }
         if (outcome.Unresolved.Count == 0) return values;

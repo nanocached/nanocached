@@ -65,6 +65,8 @@ internal static class Compression
     // cap as the other five SDKs.
     internal static long MaxMultiGetDecompressedBytes = 256L * 1024 * 1024;
 
+    internal static long MaxGetManyAndTouchInflatedBytes = 512L * 1024 * 1024;
+
     private const long InflateReservation = MaxDecompressedLength + 1L;
     private const int DefaultConcurrentInflates = 4;
 
@@ -184,6 +186,7 @@ internal static class Compression
             // tests (no budget) run in parallel with the client's.
             Action<string>? hook = budget is null ? null : InflateTestHook;
             hook?.Invoke("start");
+            long total = 0;
             try
             {
                 using var input = new MemoryStream(value, 1, value.Length - 1);
@@ -193,7 +196,6 @@ internal static class Compression
                 // is checked as it grows — an over-cap value stops here
                 // rather than expanding fully into memory.
                 byte[] chunk = new byte[64 * 1024];
-                long total = 0;
                 int read;
                 while ((read = deflate.Read(chunk, 0, chunk.Length)) > 0)
                 {
@@ -202,7 +204,8 @@ internal static class Compression
                     {
                         throw new DecompressionException(
                             "nanocached: decompressed value exceeds the maximum size — "
-                            + "possible decompression bomb");
+                            + "possible decompression bomb")
+                        { InflatedBytes = total };
                     }
                     output.Write(chunk, 0, read);
                 }
@@ -213,7 +216,8 @@ internal static class Compression
                 throw new DecompressionException(
                     "nanocached: failed to decompress a value marked as compressed — did every "
                     + $"client sharing this key enable compress (value compression)? ({error.Message})",
-                    error);
+                    error)
+                { InflatedBytes = total };
             }
             finally
             {
