@@ -911,11 +911,22 @@ after one refresh — see [Batched get and set](#batched-get-and-set)),
 extends the exported `NanocachedError` base class, so `error instanceof
 NanocachedError` distinguishes an expected nanocached failure from
 everything else. A dial that fails — `ECONNREFUSED`, `ENOTFOUND`, a reset
-or close during the handshake, a TLS handshake that does not complete,
+during the handshake or while a discovery server answers its node or
+proxy list, a TLS handshake that does not complete,
 the 5 s connect deadline, or a node that answers `B` because it is at
 its connection limit — throws `ConnectionLostError` with
 `requestWasSent` `false` and, where there is one, the Node system error
 as `cause`; so does a socket that dies under an established connection.
+One dial failure is reported differently by `connect()`: an address that
+accepts the connection and closes it without a reset before the
+handshake reply (or, for a discovery server, before its list) has
+arrived, or that answers the handshake with something that is no
+handshake reply (a web server's `400 Bad Request`). When `connect()`
+fails on such an address it rejects with a plain `NanocachedError` that
+is not a `ConnectionLostError` and has no `requestWasSent`, so code that
+retries `connect()` on `ConnectionLostError` has to match this error
+separately. Once the client is connected, an operation whose redial
+meets such an address throws the `ConnectionLostError` above.
 When a write was sent, its connection was lost and the resend cannot
 connect, the call throws the first attempt's error, with `requestWasSent`
 `true`: the server may have applied it.

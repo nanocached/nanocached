@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { connect, createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { Connection, ConnectionLostError, wasRejectedByServer } from "../src/connection.js";
 import { connectAndIdentify, connectAndListProxies } from "../src/identify.js";
-import { NanocachedClient } from "../src/client.js";
+import { NanocachedClient, NanocachedError } from "../src/client.js";
 
 // Regression tests for the O(n^2) re-copying of a large response while it
 // trickles in (audit finding): every new fragment used to concatenate the
@@ -249,6 +249,22 @@ describe("identify reads a large roster in one pass", () => {
       await assert.rejects(NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port }], viaProxy }), (error: unknown) =>
         assertNeverSentConnectionLoss(error, /list was read/),
       );
+    });
+
+    it(`connect(${viaProxy ? "viaProxy" : "cluster"}) rejects with the plain error when discovery closes without a reset before its list`, async () => {
+      const port = await listen((socket) => {
+        socket.on("error", () => {});
+        socket.once("data", () => {
+          socket.write("OdT\n");
+          socket.once("data", () => socket.end());
+        });
+      });
+      await assert.rejects(NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port }], viaProxy }), (error: unknown) => {
+        assert.ok(error instanceof NanocachedError, `got ${String(error)}`);
+        assert.ok(!(error instanceof ConnectionLostError), `got ${String(error)}`);
+        assert.match(error.message, /connection closed before the expected response arrived/);
+        return true;
+      });
     });
   }
 
