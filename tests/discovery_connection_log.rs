@@ -131,10 +131,60 @@ fn lines_and_summarised(log: &str, individual: &str, what: &str) -> (usize, usiz
     (individually, summarised)
 }
 
+const TIME_TO_HANDLE_THE_BURST: Duration = Duration::from_millis(300);
+const REST_OF_THE_QUIET_SECOND: Duration = Duration::from_millis(900);
+
+const WINDOW_ALREADY_RUNNING: usize = 1;
+
+fn windows_begun_since(started: Instant) -> usize {
+    started.elapsed().as_secs() as usize + 1
+}
+
+struct Seen {
+    log: String,
+    windows: usize,
+}
+
+fn seen_since_before_the_limiter_was_used(started: Instant, log: &Mutex<String>) -> Seen {
+    let log = log.lock().unwrap().clone();
+    Seen {
+        log,
+        windows: windows_begun_since(started),
+    }
+}
+
+fn seen_since(started: Instant, log: &Mutex<String>, already_read: usize) -> Seen {
+    let log = log.lock().unwrap()[already_read..].to_string();
+    Seen {
+        log,
+        windows: WINDOW_ALREADY_RUNNING + windows_begun_since(started),
+    }
+}
+
+struct Flooded {
+    after_the_burst: Seen,
+    at_the_end: Seen,
+}
+
+impl Flooded {
+    fn assert_within_budget(&self, individual: &str) {
+        for Seen { log, windows } in [&self.after_the_burst, &self.at_the_end] {
+            let individually = log
+                .lines()
+                .filter(|line| line.starts_with(individual))
+                .count();
+            assert!(
+                individually <= windows * BUDGET,
+                "{individually} lines of \"{individual}\" logged individually in {windows} windows; log:\n{log}"
+            );
+        }
+    }
+}
+
 /// Floods `request` `BURST` times, waits out the window, sends one more so
 /// that its line carries the summary of everything dropped, and returns the
-/// log.
-fn flood(request: &[u8]) -> String {
+/// log as it was after the burst and at the end.
+fn flood(request: &[u8]) -> Flooded {
     let port = free_port();
     let discovery = start_discovery(port);
     wait_until_listening(port);
@@ -144,32 +194,35 @@ fn flood(request: &[u8]) -> String {
     let before = discovery.stderr.lock().unwrap().clone();
     assert!(before.is_empty(), "nothing is logged yet; log:\n{before}");
 
+    let started = Instant::now();
     for _ in 0..BURST {
         send_and_close(port, request);
     }
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
+    let after_the_burst = seen_since(started, &discovery.stderr, 0);
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     send_and_close(port, request);
     thread::sleep(Duration::from_millis(500));
 
-    discovery.stderr.lock().unwrap().clone()
+    Flooded {
+        after_the_burst,
+        at_the_end: seen_since(started, &discovery.stderr, 0),
+    }
 }
 
 #[test]
 fn a_flood_of_failing_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_up() {
     let _serial = serial();
-    let log = flood(b"X\n");
+    let flooded = flood(b"X\n");
+    let log = &flooded.at_the_end.log;
 
     let (individually, summarised) =
-        lines_and_summarised(&log, "WARN connection error from ", "connection log lines");
+        lines_and_summarised(log, "WARN connection error from ", "connection log lines");
     assert!(
         summarised > 0,
         "the burst must exceed the budget and be summarised; log:\n{log}"
     );
-    // Two one-second windows at most for a burst this short, plus the flush line.
-    assert!(
-        individually <= 2 * BUDGET + 1,
-        "{individually} lines logged individually; log:\n{log}"
-    );
+    flooded.assert_within_budget("WARN connection error from ");
     assert_eq!(
         individually + summarised,
         BURST + 1,
@@ -182,17 +235,15 @@ fn a_flood_of_rejected_requests_is_logged_in_a_bounded_number_of_lines_that_stil
     let _serial = serial();
     // `T` from a name nobody registered: one rejection line and one
     // connection-error line each.
-    let log = flood(b"T 1 1\nab");
+    let flooded = flood(b"T 1 1\nab");
+    let log = &flooded.at_the_end.log;
 
-    let (rejected, rejections) = lines_and_summarised(&log, "WARN rejected T from ", "rejections");
+    let (rejected, rejections) = lines_and_summarised(log, "WARN rejected T from ", "rejections");
     assert!(
         rejections > 0,
         "the burst must exceed the budget and be summarised; log:\n{log}"
     );
-    assert!(
-        rejected <= 2 * BUDGET + 1,
-        "{rejected} rejections logged individually; log:\n{log}"
-    );
+    flooded.assert_within_budget("WARN rejected T from ");
     assert_eq!(
         rejected + rejections,
         BURST + 1,
@@ -200,11 +251,8 @@ fn a_flood_of_rejected_requests_is_logged_in_a_bounded_number_of_lines_that_stil
     );
 
     let (errors, errors_summarised) =
-        lines_and_summarised(&log, "WARN connection error from ", "connection log lines");
-    assert!(
-        errors <= 2 * BUDGET + 1,
-        "{errors} connection errors logged individually; log:\n{log}"
-    );
+        lines_and_summarised(log, "WARN connection error from ", "connection log lines");
+    flooded.assert_within_budget("WARN connection error from ");
     assert_eq!(
         errors + errors_summarised,
         BURST + 1,
@@ -216,7 +264,7 @@ fn a_flood_of_rejected_requests_is_logged_in_a_bounded_number_of_lines_that_stil
 //
 // Each is driven `UNAUTHENTICATED` times by a peer that has nothing but the
 // address, and the lines it costs must stay within the limiter's budget
-// (two windows' worth, plus the line that flushes the summary) with every
+// (that of the one-second windows the flood can have touched) with every
 // request accounted for in a line or the summary. Before they went through
 // the limiter each request wrote its own line: 3,000 wrong-token announces
 // wrote 3,000 lines, 20,000 pipelined invalid `C`s wrote 20,000.
@@ -250,16 +298,14 @@ fn drain_in_background(mut stream: TcpStream) {
 
 /// Every request is a line or part of a summary, and the lines fit the
 /// budget of the windows the flood spanned.
-fn assert_bounded(log: &str, individual: &str, what: &str, requests: usize) {
+fn assert_bounded(flooded: &Flooded, individual: &str, what: &str, requests: usize) {
+    let log = &flooded.at_the_end.log;
     let (individually, summarised) = lines_and_summarised(log, individual, what);
     assert!(
         summarised > 0,
         "the flood must exceed the budget and be summarised; log:\n{log}"
     );
-    assert!(
-        individually <= 2 * BUDGET + 1,
-        "{individually} lines of \"{individual}\" logged individually; log:\n{log}"
-    );
+    flooded.assert_within_budget(individual);
     assert_eq!(
         individually + summarised,
         requests,
@@ -276,16 +322,22 @@ fn a_flood_of_announces_with_the_wrong_token_is_logged_in_a_bounded_number_of_li
     register_node_a(port, 9);
     thread::sleep(Duration::from_millis(1_200));
 
+    let started = Instant::now();
     for _ in 0..UNAUTHENTICATED {
         send_and_close(port, b"P 1 9 1\nax");
     }
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
+    let after_the_burst = seen_since(started, &discovery.stderr, 0);
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     send_and_close(port, b"P 1 9 1\nax");
     thread::sleep(Duration::from_millis(500));
 
-    let log = discovery.stderr.lock().unwrap().clone();
+    let flooded = Flooded {
+        after_the_burst,
+        at_the_end: seen_since(started, &discovery.stderr, 0),
+    };
     assert_bounded(
-        &log,
+        &flooded,
         "WARN rejected announce for ",
         "rejections",
         UNAUTHENTICATED + 1,
@@ -314,14 +366,20 @@ fn a_flood_of_heartbeats_with_a_wrong_replication_factor_is_logged_in_a_bounded_
             b"H 1 4 1\nab"
         });
     }
+    let started = Instant::now();
     writer.write_all(&burst).unwrap();
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
+    let after_the_burst = seen_since(started, &discovery.stderr, 0);
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     writer.write_all(b"H 1 3 1\nab").unwrap();
     thread::sleep(Duration::from_millis(500));
 
-    let log = discovery.stderr.lock().unwrap().clone();
+    let flooded = Flooded {
+        after_the_burst,
+        at_the_end: seen_since(started, &discovery.stderr, 0),
+    };
     assert_bounded(
-        &log,
+        &flooded,
         "WARN node a reports replication factor ",
         "rejections",
         UNAUTHENTICATED + 1,
@@ -383,22 +441,29 @@ fn a_flood_of_invalid_handoff_reports_on_one_connection_is_logged_in_a_bounded_n
         for _ in 0..UNAUTHENTICATED {
             burst.extend_from_slice(request);
         }
+        let started = Instant::now();
         writer.write_all(&burst).unwrap();
-        thread::sleep(Duration::from_millis(1_200));
+        thread::sleep(TIME_TO_HANDLE_THE_BURST);
+        let after_the_burst = seen_since(started, &discovery.stderr, before.len());
+        thread::sleep(REST_OF_THE_QUIET_SECOND);
         writer.write_all(request).unwrap();
         thread::sleep(Duration::from_millis(500));
 
-        let log = discovery.stderr.lock().unwrap().clone();
-        let log = log[before.len()..].to_string();
+        let flooded = Flooded {
+            after_the_burst,
+            at_the_end: seen_since(started, &discovery.stderr, before.len()),
+        };
+        let log = &flooded.at_the_end.log;
         let (individually, summarised) = lines_and_summarised(
-            &log,
+            log,
             "WARN ignored handoff-complete report from ",
             "rejections",
         );
         assert!(
-            summarised > 0 && individually <= 2 * BUDGET + 1,
+            summarised > 0,
             "{flood}: {individually} lines, {summarised} summarised; log:\n{log}"
         );
+        flooded.assert_within_budget("WARN ignored handoff-complete report from ");
         assert_eq!(
             individually + summarised,
             UNAUTHENTICATED + 1,
@@ -482,16 +547,22 @@ fn a_flood_of_retried_joins_is_logged_in_a_bounded_number_of_lines() {
     wait_until_listening(port);
 
     let retry_of_an_unknown_name = b"J 1 9 1 G\nxk";
+    let started = Instant::now();
     for _ in 0..UNAUTHENTICATED {
         assert_eq!(request_and_read(port, retry_of_an_unknown_name), b"G\n");
     }
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
+    let after_the_burst = seen_since(started, &discovery.stdout, 0);
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     assert_eq!(request_and_read(port, retry_of_an_unknown_name), b"G\n");
     thread::sleep(Duration::from_millis(500));
 
-    let log = discovery.stdout.lock().unwrap().clone();
+    let flooded = Flooded {
+        after_the_burst,
+        at_the_end: seen_since(started, &discovery.stdout, 0),
+    };
     assert_bounded(
-        &log,
+        &flooded,
         "INFO x asked to join again ",
         "node registrations",
         UNAUTHENTICATED + 1,
@@ -536,14 +607,21 @@ fn a_flood_of_announces_from_an_evicted_node_is_logged_in_a_bounded_number_of_li
     thread::sleep(Duration::from_millis(1_200));
 
     let announce = b"P 1 9 1 G\ncd";
+    let started = Instant::now();
     for _ in 0..UNAUTHENTICATED {
         assert_eq!(request_and_read(port, announce), b"G\n");
     }
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
+    let after_the_burst = seen_since(started, &discovery.stdout, 0);
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     assert_eq!(request_and_read(port, announce), b"G\n");
     thread::sleep(Duration::from_millis(500));
 
-    let log = discovery.stdout.lock().unwrap().clone();
+    let flooded = Flooded {
+        after_the_burst,
+        at_the_end: seen_since(started, &discovery.stdout, 0),
+    };
+    let log = &flooded.at_the_end.log;
     let individually = log
         .lines()
         .filter(|line| line.starts_with("INFO node announced after its eviction: "))
@@ -558,9 +636,10 @@ fn a_flood_of_announces_from_an_evicted_node_is_logged_in_a_bounded_number_of_li
         })
         .sum();
     assert!(
-        counted > 0 && individually <= 2 * BUDGET + 1,
+        counted > 0,
         "{individually} lines logged individually, {counted} counted; log:\n{log}"
     );
+    flooded.assert_within_budget("INFO node announced after its eviction: ");
     assert_eq!(
         individually + counted,
         UNAUTHENTICATED + 1,
@@ -610,25 +689,34 @@ fn a_flood_of_joins_and_leaves_is_logged_in_a_bounded_number_of_lines_that_still
 
     let join_and_be_promoted =
         |index| assert_eq!(request_and_read(port, join_frame(index).as_bytes()), b"R\n");
+    let before_any_join = Instant::now();
     for index in 0..JOINS_OVER_BUDGET {
         join_and_be_promoted(index);
         leave(port, index);
     }
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
+    let after_the_burst =
+        seen_since_before_the_limiter_was_used(before_any_join, &discovery.stdout);
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     join_and_be_promoted(JOINS_OVER_BUDGET);
     leave(port, JOINS_OVER_BUDGET);
     thread::sleep(Duration::from_millis(500));
 
-    let log = discovery.stdout.lock().unwrap().clone();
+    let flooded = Flooded {
+        after_the_burst,
+        at_the_end: seen_since_before_the_limiter_was_used(before_any_join, &discovery.stdout),
+    };
+    let log = &flooded.at_the_end.log;
     for (line, what) in [
         ("INFO join promoted: ", "join steps"),
         ("INFO node left the cluster: ", "node leaves"),
     ] {
-        let (individually, summarised) = lines_and_summarised(&log, line, what);
+        let (individually, summarised) = lines_and_summarised(log, line, what);
         assert!(
-            summarised > 0 && individually <= BUDGET + 1,
+            summarised > 0,
             "{line}{individually} lines, {summarised} summarised; log:\n{log}"
         );
+        flooded.assert_within_budget(line);
         assert_eq!(
             individually + summarised,
             JOINS_OVER_BUDGET + 1,
@@ -696,17 +784,18 @@ fn a_member_repeating_its_handoff_report_is_logged_in_a_bounded_number_of_lines(
     for _ in 0..UNAUTHENTICATED {
         reports.extend_from_slice(b"C 1 1 1\naxb");
     }
+    let started = Instant::now();
     member.write_all(&reports).unwrap();
     thread::sleep(Duration::from_millis(700));
 
-    let log = discovery.stdout.lock().unwrap().clone();
+    let Seen { log, windows } = seen_since(started, &discovery.stdout, 0);
     let individually = log
         .lines()
         .filter(|line| line.starts_with("INFO handoff completed: a -> x"))
         .count();
     assert!(
-        (1..=2 * BUDGET).contains(&individually),
-        "{individually} reports logged individually; log:\n{log}"
+        (1..=windows * BUDGET).contains(&individually),
+        "{individually} reports logged individually in {windows} windows; log:\n{log}"
     );
 }
 
@@ -717,18 +806,20 @@ fn a_flood_of_joins_at_a_members_address_is_logged_in_a_bounded_number_of_lines(
     let discovery = start_discovery(port);
     wait_until_listening(port);
     register_node_a(port, 9);
+    let before_any_join = Instant::now();
     for index in 0..JOINS_OVER_BUDGET {
         join_and_leave(port, index);
     }
     thread::sleep(Duration::from_millis(300));
 
-    let log = discovery.stderr.lock().unwrap().clone();
+    let Seen { log, windows } =
+        seen_since_before_the_limiter_was_used(before_any_join, &discovery.stderr);
     let individually = log
         .lines()
         .filter(|line| line.contains(" registered at the address of a, "))
         .count();
     assert!(
-        (1..=BUDGET).contains(&individually),
-        "{individually} address collisions logged individually; log:\n{log}"
+        (1..=windows * BUDGET).contains(&individually),
+        "{individually} address collisions logged individually in {windows} windows; log:\n{log}"
     );
 }
