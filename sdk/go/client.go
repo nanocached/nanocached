@@ -1032,6 +1032,9 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 	var lastError error
 	var lastDialed string
 	for _, i := range rand.Perm(len(proxies)) {
+		if c.IsClosed() {
+			return nil, "", ErrClosed
+		}
 		candidate := proxies[i].Address
 		result, dialErr := connectAndIdentify(candidate, c.authSecret, c.tlsConfig)
 		if dialErr != nil {
@@ -1049,6 +1052,9 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 			continue
 		}
 		return c.trackedConnection(result.conn, result.tagged), candidate, nil
+	}
+	if c.IsClosed() {
+		return nil, "", ErrClosed
 	}
 	if lastError == nil {
 		lastError = protocolError("nanocached: no proxies registered with discovery")
