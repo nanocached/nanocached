@@ -788,6 +788,38 @@ async fn a_member_registered_during_an_abandoned_join_conforms_to_the_membership
     assert_explained("late-source-abandoned", &tla_trace(&recording));
 }
 
+async fn join_into_an_emptied_cluster() -> Recording {
+    let mut c = Cluster::new(&["node-a", "node-b", "node-j"], "e", |_| true).await;
+    c.start("node-a");
+    run_for(Duration::from_secs(20)).await;
+    c.start("node-b");
+    run_for(Duration::from_secs(25)).await;
+    run_until_members(c.dport, 2).await;
+    c.set_untraced("v1", &["node-a", "node-b"]).await;
+    run_for(Duration::from_secs(70)).await;
+    c.events.step(Step::Start);
+    c.silence("node-a");
+    c.silence("node-b");
+    run_until_members(c.dport, 0).await;
+    c.start("node-j");
+    run_until_members(c.dport, 1).await;
+    run_for(Duration::from_secs(10)).await;
+    c.hear("node-a");
+    c.hear("node-b");
+    run_until_members(c.dport, 3).await;
+    run_for(Duration::from_secs(30)).await;
+    c.stop()
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+async fn a_join_into_an_emptied_cluster_conforms_to_the_membership_model() {
+    let spin = spin();
+    let recording = join_into_an_emptied_cluster().await;
+    drop(spin);
+    assert_explained("join-into-emptied", &tla_trace(&recording));
+}
+
 async fn pass_after_eviction() -> Recording {
     let mut c = Cluster::new(&["node-a", "node-b", "node-c"], "p", |owners| {
         owners.contains(&"node-a".to_string()) && owners.contains(&"node-c".to_string())

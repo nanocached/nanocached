@@ -580,7 +580,9 @@ struct MembershipSchedule {
     overlap: bool,
     steps: Vec<Step2>,
     /// Gates held on members, by index into the names, `at` ms past the
-    /// start.
+    /// start. A forward gate is let go once discovery promotes a joiner:
+    /// `Membership.tla` leaves out the joiner's fence, which gives up on a
+    /// forward held past its 2 s (`copy_accepted_fence_gives_up`).
     holds: Vec<(usize, Gate, u64, u64)>,
     /// Writes, `delay` ms apart; `fresh` refreshes the client's list from
     /// discovery first, otherwise it keeps the list it last wrote by.
@@ -740,6 +742,26 @@ async fn send_by_list(
     }
 }
 
+fn promotions(events: &Events) -> usize {
+    let promoted = |event: &&Event| {
+        matches!(
+            event,
+            Event::Discovery(discovery::Observed::Published {
+                cause: "promoted",
+                ..
+            })
+        )
+    };
+    events.0.lock().unwrap().iter().filter(promoted).count()
+}
+
+async fn next_promotion(events: &Events) {
+    let before = promotions(events);
+    while promotions(events) == before {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn run_membership(schedule: &MembershipSchedule) -> Recording {
     let mut c = Cluster::new(&ALL, &schedule.prefix, |_| true).await;
     for name in &ALL[..FIRST] {
@@ -759,10 +781,19 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
             continue;
         };
         let gates = Arc::clone(&node.gates);
+        let events = c.events.clone();
         holders.push(tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(at)).await;
             gate.of(&gates).hold();
-            tokio::time::sleep(Duration::from_millis(millis)).await;
+            let span = tokio::time::sleep(Duration::from_millis(millis));
+            if gate == Gate::Forward {
+                tokio::select! {
+                    () = span => {}
+                    () = next_promotion(&events) => {}
+                }
+            } else {
+                span.await;
+            }
             gate.of(&gates).release();
         }));
     }
@@ -785,6 +816,7 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
     let mut settled_since: Option<tokio::time::Instant> = None;
     loop {
         let now = tokio::time::Instant::now();
+        let silent = silences.len();
         silences.retain(|(name, until)| {
             if now >= *until {
                 c.hear(name);
@@ -793,6 +825,10 @@ async fn run_membership(schedule: &MembershipSchedule) -> Recording {
                 true
             }
         });
+        let heartbeats_let_through = silences.len() < silent;
+        if heartbeats_let_through {
+            settle().await;
+        }
         if let Some((name, _, millis)) = next_silence.take_if(|(_, at, _)| now >= *at) {
             c.silence(name);
             silences.push((name, now + millis));
@@ -940,7 +976,7 @@ fn membership_trace(seed: u64) -> TlaTrace {
     })
 }
 
-fn check_membership(seeds: std::ops::Range<u64>) {
+fn check_membership(seeds: impl IntoIterator<Item = u64>) {
     let mut diverged = Vec::new();
     let mut total = std::collections::BTreeMap::<String, usize>::new();
     for seed in seeds {
@@ -983,6 +1019,12 @@ fn check_membership(seeds: std::ops::Range<u64>) {
 #[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
 fn random_memberships_conform_to_the_membership_model() {
     check_membership(1..17);
+}
+
+#[test]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+fn memberships_the_nightly_left_unexplained_conform_to_the_membership_model() {
+    check_membership([52_171_413_260_001_678, 51_851_779_204_001_080]);
 }
 
 #[test]
