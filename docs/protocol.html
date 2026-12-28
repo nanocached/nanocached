@@ -967,7 +967,7 @@ there, and exit membership; see
 <a href="deployment.html">Deployment</a>), <code>K</code> (a joiner
 asking a member to close its forwarding window for it once discovery has
 promoted it; see <a href="architecture.html">Architecture</a>), <code>I</code>
-(<code>I &lt;name-len&gt;</code>, a node giving its own name once on a
+(<code>I &lt;name-len&gt;</code>, a node giving its own name, of at most 128 bytes, once on a
 connection it opens to forward writes to another node, answered
 <code>A\n</code>; the receiver does not relay a <code>U</code>,
 <code>u</code> or <code>f</code> that arrives on that connection back to

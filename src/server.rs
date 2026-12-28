@@ -6497,10 +6497,12 @@ async fn serve_connection(
                     )
                     .await;
                 }
-                if let ClearRoute::Forward(target) | ClearRoute::Queued(target) =
-                    route_clear(&node_context, &scope)
-                    && !target.is_node(&handoff_sender)
-                {
+                let join_target = match route_clear(&node_context, &scope) {
+                    ClearRoute::Forward(target) if target.is_node(&handoff_sender) => None,
+                    ClearRoute::Forward(target) | ClearRoute::Queued(target) => Some(target),
+                    ClearRoute::None => None,
+                };
+                if let Some(target) = join_target {
                     spawn_forward(
                         &config,
                         node_context.clone(),

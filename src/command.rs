@@ -161,6 +161,9 @@ impl SweepOwnership {
     }
 }
 
+/// The longest name discovery registers a node under.
+pub const MAX_NODE_NAME_LENGTH: usize = 128;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Auth {
@@ -1833,6 +1836,9 @@ fn parse_with_mode(
 
             if name_length == 0 {
                 return Err(ParseError::EmptyField);
+            }
+            if name_length > MAX_NODE_NAME_LENGTH {
+                return Err(ParseError::InvalidLength);
             }
 
             let name_start = header_end + 1;
@@ -4915,6 +4921,19 @@ mod tests {
         assert_eq!(
             parse(&mut buf(b"I 2\n\xff\xfe")),
             Err(ParseError::InvalidUtf8)
+        );
+        assert_eq!(
+            parse(&mut buf(
+                format!("I {}\n", MAX_NODE_NAME_LENGTH + 1).as_bytes()
+            )),
+            Err(ParseError::InvalidLength)
+        );
+        let longest = "n".repeat(MAX_NODE_NAME_LENGTH);
+        assert_eq!(
+            parse(&mut buf(
+                format!("I {MAX_NODE_NAME_LENGTH}\n{longest}").as_bytes()
+            )),
+            Ok(Command::NameHandoffSender { name: longest })
         );
         let original = b"I 6\nnod".to_vec();
         let mut input = buf(&original);
