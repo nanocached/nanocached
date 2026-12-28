@@ -32,7 +32,9 @@ async def wait_until(condition: Callable[[], bool], what: str) -> None:
 
 
 class TwoNodes(unittest.IsolatedAsyncioTestCase):
-    async def start(self, fire_and_forget_replicas: bool = False) -> None:
+    async def start(
+        self, fire_and_forget_replicas: bool = False, read_hedge_after: float | None = None
+    ) -> None:
         self.primary = await MockNode().start()
         self.replica = await MockNode().start()
         self.discovery = await MockDiscovery(
@@ -41,6 +43,7 @@ class TwoNodes(unittest.IsolatedAsyncioTestCase):
         self.client = await NanocachedClient.connect(
             [("127.0.0.1", self.discovery.port)],
             fire_and_forget_replicas=fire_and_forget_replicas,
+            read_hedge_after=read_hedge_after,
         )
 
     async def stop(self) -> None:
@@ -152,6 +155,72 @@ class CancelledCloseTests(TwoNodes):
         get.cancel()
         await asyncio.wait({get, close}, timeout=1)
         self.assertTrue(get.cancelled())
+        await self.stop()
+
+
+class HedgedReadAtCloseTests(TwoNodes):
+    async def get_a_key_only_the_primary_holds_after_the_replica_missed(
+        self, redial_seconds: float
+    ) -> "asyncio.Future[str | None]":
+        await self.start(read_hedge_after=0.02)
+        self.primary.store[KEYS[0].encode()] = b"v"
+        await self.redial_slowly(PRIMARY, self.primary, redial_seconds)
+        gets_before = self.replica.get_count
+        get = asyncio.ensure_future(self.client.get(KEYS[0]))
+        await wait_until(lambda: self.replica.get_count > gets_before, "the hedge leg")
+        await asyncio.sleep(0.05)
+        self.assertFalse(get.done(), "the get did not wait for the primary")
+        return get
+
+    async def assert_fails_as_closed(self, get: "asyncio.Future[str | None]") -> None:
+        done, _ = await asyncio.wait({get}, timeout=1)
+        self.assertEqual(done, {get}, "the get is still waiting")
+        self.assertFalse(get.cancelled())
+        self.assertIsInstance(
+            get.exception(), AlreadyClosedError, "the replica's miss was taken for the answer"
+        )
+
+    async def test_a_get_waiting_for_its_primary_fails_as_closed(self) -> None:
+        get = await self.get_a_key_only_the_primary_holds_after_the_replica_missed(0.3)
+        await asyncio.wait_for(self.client.close(), 5)
+        await self.assert_fails_as_closed(get)
+        await self.stop()
+
+    async def test_a_get_waiting_for_its_primary_fails_as_closed_when_the_close_is_cancelled(
+        self,
+    ) -> None:
+        get = await self.get_a_key_only_the_primary_holds_after_the_replica_missed(1.5)
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(self.client.close(), 0.2)
+        await self.assert_fails_as_closed(get)
+        await self.stop()
+
+    async def test_a_get_whose_resent_primary_read_a_cancelled_close_ends_fails_as_closed(
+        self,
+    ) -> None:
+        await self.start(read_hedge_after=0.02)
+        self.primary.store[KEYS[0].encode()] = b"v"
+        self.primary.drop_next_get()
+        self.primary.delay_gets(1.5)
+        get = asyncio.ensure_future(self.client.get(KEYS[0]))
+        await wait_until(lambda: self.primary.get_count == 2, "the resent read")
+        await wait_until(lambda: self.replica.get_count == 1, "the hedge leg")
+        await asyncio.sleep(0.05)
+        self.assertFalse(get.done(), "the get did not wait for the primary")
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(self.client.close(), 0.2)
+        await self.assert_fails_as_closed(get)
+        await self.stop()
+
+    async def test_a_hit_that_arrives_while_close_waits_is_still_returned(self) -> None:
+        await self.start(read_hedge_after=0.02)
+        self.replica.store[KEYS[0].encode()] = b"v"
+        await self.redial_slowly(PRIMARY, self.primary, 0.3)
+        self.replica.delay_next_get(0.3)
+        get = asyncio.ensure_future(self.client.get(KEYS[0]))
+        await wait_until(lambda: len(self.client._hedged_reads) == 2, "the hedge leg")
+        await asyncio.wait_for(self.client.close(), 5)
+        self.assertEqual(await asyncio.wait_for(get, 1), "v")
         await self.stop()
 
 
