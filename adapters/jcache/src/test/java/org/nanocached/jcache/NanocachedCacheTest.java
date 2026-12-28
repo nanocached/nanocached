@@ -26,6 +26,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.cache.Cache;
+import javax.cache.CacheException;
 import javax.cache.CacheManager;
 import javax.cache.configuration.CacheEntryListenerConfiguration;
 import javax.cache.configuration.Factory;
@@ -2519,5 +2520,174 @@ class NanocachedCacheTest {
         assertEquals(1, closes.get());
         cache.put("a", "1");
         assertEquals("1", cache.get("a"));
+    }
+
+    @Test
+    void aCreateCacheForAnExistingNameLeavesNoExpiryPolicyOrListenerOpen() {
+        AtomicInteger policiesCreated = new AtomicInteger();
+        AtomicInteger listenersCreated = new AtomicInteger();
+        CloseCounts counts = new CloseCounts();
+        MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    policiesCreated.incrementAndGet();
+                    return new CloseablePolicy(counts.policy);
+                })
+                .addCacheEntryListenerConfiguration(listenerConfiguration(() -> {
+                    listenersCreated.incrementAndGet();
+                    return new CloseableListener(counts.listener);
+                }));
+        Cache<String, String> existing = manager.createCache("taken", config);
+
+        CacheException refused = assertThrows(CacheException.class, () -> manager.createCache("taken", config));
+
+        assertTrue(refused.getMessage().contains("already exists"), refused.getMessage());
+        assertEquals(1, policiesCreated.get() - counts.policy.get());
+        assertEquals(1, listenersCreated.get() - counts.listener.get());
+        assertFalse(existing.isClosed());
+        assertEquals(existing, manager.getCache("taken"));
+
+        manager.close();
+
+        assertEquals(policiesCreated.get(), counts.policy.get());
+        assertEquals(listenersCreated.get(), counts.listener.get());
+    }
+
+    private List<Object> createTheSameCacheFromTwoThreadsAtOnce(
+            String name, Factory<ExpiryPolicy> policyFactory, CacheEntryListenerConfiguration<String, String> listener)
+            throws Exception {
+        CountDownLatch bothCreating = new CountDownLatch(2);
+        MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    awaitAfterCountingDown(bothCreating);
+                    return policyFactory.create();
+                })
+                .addCacheEntryListenerConfiguration(listener);
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            List<Future<Object>> attempts = List.of(
+                    executor.submit(() -> createOrFailure(name, config)),
+                    executor.submit(() -> createOrFailure(name, config)));
+            return List.of(
+                    attempts.get(0).get(10, TimeUnit.SECONDS), attempts.get(1).get(10, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private Object createOrFailure(String name, MutableConfiguration<String, String> config) {
+        try {
+            return manager.createCache(name, config);
+        } catch (CacheException refused) {
+            return refused;
+        }
+    }
+
+    @Test
+    void aCreateCacheThatLosesTheNameToAConcurrentOneClosesWhatItCreatedAndLeavesTheWinnerOpen() throws Exception {
+        CloseCounts counts = new CloseCounts();
+
+        List<Object> outcomes = createTheSameCacheFromTwoThreadsAtOnce(
+                "contested",
+                () -> new CloseablePolicy(counts.policy),
+                listenerConfiguration(() -> new CloseableListener(counts.listener)));
+
+        Cache<String, String> winner = manager.getCache("contested");
+        assertFalse(winner.isClosed());
+        assertEquals(1, outcomes.stream().filter(winner::equals).count());
+        assertEquals(
+                1,
+                outcomes.stream()
+                        .filter(outcome -> outcome instanceof CacheException refused
+                                && refused.getMessage().contains("already exists"))
+                        .count());
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+
+        manager.close();
+
+        assertEquals(2, counts.policy.get());
+        assertEquals(2, counts.listener.get());
+    }
+
+    @Test
+    void aCreateCacheThatLosesTheNameLeavesOpenWhatItSharesWithTheWinner() throws Exception {
+        CloseCounts counts = new CloseCounts();
+        CloseablePolicy sharedPolicy = new CloseablePolicy(counts.policy);
+        CloseableListener sharedListener = new CloseableListener(counts.listener);
+
+        createTheSameCacheFromTwoThreadsAtOnce(
+                "contested", () -> sharedPolicy, listenerConfiguration(() -> sharedListener));
+
+        assertFalse(manager.getCache("contested").isClosed());
+        assertEquals(0, counts.policy.get());
+        assertEquals(0, counts.listener.get());
+
+        manager.close();
+
+        assertEquals(1, counts.policy.get());
+        assertEquals(1, counts.listener.get());
+    }
+
+    @Test
+    void aCreateCacheThatLosesTheNameLeavesOpenWhatItSharesWithACacheOfAnotherName() throws Exception {
+        CloseCounts shared = new CloseCounts();
+        CloseCounts own = new CloseCounts();
+        CloseablePolicy sharedPolicy = new CloseablePolicy(shared.policy);
+        CloseableListener sharedListener = new CloseableListener(shared.listener);
+        Cache<String, String> other = manager.createCache(
+                "other",
+                new MutableConfiguration<String, String>()
+                        .setTypes(String.class, String.class)
+                        .setExpiryPolicyFactory(() -> sharedPolicy)
+                        .addCacheEntryListenerConfiguration(listenerConfiguration(() -> sharedListener)));
+        CountDownLatch bothCreating = new CountDownLatch(2);
+        CountDownLatch nameTaken = new CountDownLatch(1);
+        MutableConfiguration<String, String> winning = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    awaitAfterCountingDown(bothCreating);
+                    return new CloseablePolicy(own.policy);
+                });
+        MutableConfiguration<String, String> losing = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    awaitAfterCountingDown(bothCreating);
+                    await(nameTaken);
+                    return sharedPolicy;
+                })
+                .addCacheEntryListenerConfiguration(listenerConfiguration(() -> sharedListener));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Object> lost = executor.submit(() -> createOrFailure("contested", losing));
+            Future<Object> won = executor.submit(() -> createOrFailure("contested", winning));
+            assertInstanceOf(Cache.class, won.get(10, TimeUnit.SECONDS));
+            nameTaken.countDown();
+            assertInstanceOf(CacheException.class, lost.get(10, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertFalse(other.isClosed());
+        assertEquals(0, shared.policy.get());
+        assertEquals(0, shared.listener.get());
+
+        manager.close();
+
+        assertEquals(List.of(1, 1, 1), List.of(shared.policy.get(), shared.listener.get(), own.policy.get()));
+    }
+
+    private static void awaitAfterCountingDown(CountDownLatch latch) {
+        latch.countDown();
+        await(latch);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

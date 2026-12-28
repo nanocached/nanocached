@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -1080,7 +1081,19 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         }
     }
 
+    void markClosedSparingResourcesOf(Collection<NanocachedCache<?, ?>> others) {
+        if (closed.compareAndSet(false, true)) {
+            Set<Object> ownOnly = resources();
+            others.forEach(other -> other.resources().forEach(ownOnly::remove));
+            ownOnly.forEach(this::closeIfCloseable);
+        }
+    }
+
     private void closeResources() {
+        resources().forEach(this::closeIfCloseable);
+    }
+
+    private Set<Object> resources() {
         List<RegisteredListener<K, V>> registered;
         synchronized (listeners) {
             registered = List.copyOf(listeners);
@@ -1088,7 +1101,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         Set<Object> resources = Collections.newSetFromMap(new IdentityHashMap<>());
         resources.add(expiryPolicy);
         registered.forEach(registration -> resources.add(registration.listener()));
-        resources.forEach(this::closeIfCloseable);
+        return resources;
     }
 
     private void closeIfCloseable(Object resource) {

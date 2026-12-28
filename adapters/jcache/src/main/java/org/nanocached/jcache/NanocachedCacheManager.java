@@ -107,11 +107,14 @@ public final class NanocachedCacheManager implements CacheManager {
         MutableConfiguration<K, V> complete = completeConfigurationOf(configuration);
         validateSupported(complete);
 
+        if (caches.containsKey(cacheName)) {
+            throw alreadyExists(cacheName);
+        }
         NanocachedCache<K, V> cache = new NanocachedCache<>(this, cacheName, client.namespace(cacheName), complete);
 
-        NanocachedCache<?, ?> raced = caches.putIfAbsent(cacheName, cache);
-        if (raced != null) {
-            throw new CacheException("nanocached-jcache: a cache named \"" + cacheName + "\" already exists");
+        if (caches.putIfAbsent(cacheName, cache) != null) {
+            cache.markClosedSparingResourcesOf(List.copyOf(caches.values()));
+            throw alreadyExists(cacheName);
         }
         if (closed.get()) {
             cache.close();
@@ -294,6 +297,10 @@ public final class NanocachedCacheManager implements CacheManager {
         if (closed.get()) {
             throw managerClosed();
         }
+    }
+
+    private static CacheException alreadyExists(String cacheName) {
+        return new CacheException("nanocached-jcache: a cache named \"" + cacheName + "\" already exists");
     }
 
     private static IllegalStateException managerClosed() {
