@@ -161,6 +161,9 @@ impl SweepOwnership {
     }
 }
 
+/// The longest name discovery registers a node under.
+pub const MAX_NODE_NAME_LENGTH: usize = 128;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Auth {
@@ -592,6 +595,14 @@ pub enum Command {
         token: String,
         joining_name: String,
     },
+    /// `I <name-len>\n<name>`, sent once by a node on a forwarding
+    /// connection it opens to another node, before any handoff frame:
+    /// `name` is the sender's own node name. The receiver answers `A` and
+    /// does not relay a handoff frame (`U`, `u`, `f`) that arrives on the
+    /// connection back to the node of that name.
+    NameHandoffSender {
+        name: String,
+    },
 }
 
 impl Command {
@@ -607,7 +618,8 @@ impl Command {
             Self::Auth { .. }
             | Self::Migrate { .. }
             | Self::CancelMigration { .. }
-            | Self::CloseJoinWindow { .. } => {
+            | Self::CloseJoinWindow { .. }
+            | Self::NameHandoffSender { .. } => {
                 unreachable!(
                     "Auth, Migrate, and CancelMigration are handled by the connection handler, \
                      not the cache actor"
@@ -1811,6 +1823,30 @@ fn parse_with_mode(
                 },
                 None,
             ))
+        }
+
+        b"I" => {
+            let name_length = parts.next().ok_or(ParseError::InvalidLength)?;
+
+            if parts.next().is_some() {
+                return Err(ParseError::InvalidLength);
+            }
+
+            let name_length = parse_length(name_length)?;
+
+            if name_length == 0 {
+                return Err(ParseError::EmptyField);
+            }
+            if name_length > MAX_NODE_NAME_LENGTH {
+                return Err(ParseError::InvalidLength);
+            }
+
+            let name_start = header_end + 1;
+            let [name_end] = field_ends(name_start, [name_length])?;
+            let frame = take_frame(input, name_end, progress)?;
+            let name = decode_field(&frame, name_start, name_length)?;
+
+            Ok((Command::NameHandoffSender { name }, None))
         }
 
         b"M" => {
@@ -4856,6 +4892,50 @@ mod tests {
             Err(ParseError::InvalidLength)
         );
         let original = b"K 6 5\ntok-cnod".to_vec();
+        let mut input = buf(&original);
+        assert_eq!(parse(&mut input), Err(ParseError::Incomplete));
+        assert_eq!(&input[..], &original[..]);
+    }
+
+    #[test]
+    fn parses_a_name_handoff_sender_command() {
+        let mut input = buf(b"I 6\nnode-cS 1\nk");
+
+        assert_eq!(
+            parse(&mut input),
+            Ok(Command::NameHandoffSender {
+                name: "node-c".to_string(),
+            })
+        );
+        assert_eq!(&input[..], b"S 1\nk");
+    }
+
+    #[test]
+    fn rejects_a_name_handoff_sender_command_with_an_empty_name_or_extra_fields() {
+        assert_eq!(parse(&mut buf(b"I 0\n")), Err(ParseError::EmptyField));
+        assert_eq!(parse(&mut buf(b"I\n")), Err(ParseError::InvalidLength));
+        assert_eq!(
+            parse(&mut buf(b"I 6 1\nnode-c")),
+            Err(ParseError::InvalidLength)
+        );
+        assert_eq!(
+            parse(&mut buf(b"I 2\n\xff\xfe")),
+            Err(ParseError::InvalidUtf8)
+        );
+        assert_eq!(
+            parse(&mut buf(
+                format!("I {}\n", MAX_NODE_NAME_LENGTH + 1).as_bytes()
+            )),
+            Err(ParseError::InvalidLength)
+        );
+        let longest = "n".repeat(MAX_NODE_NAME_LENGTH);
+        assert_eq!(
+            parse(&mut buf(
+                format!("I {MAX_NODE_NAME_LENGTH}\n{longest}").as_bytes()
+            )),
+            Ok(Command::NameHandoffSender { name: longest })
+        );
+        let original = b"I 6\nnod".to_vec();
         let mut input = buf(&original);
         assert_eq!(parse(&mut input), Err(ParseError::Incomplete));
         assert_eq!(&input[..], &original[..]);

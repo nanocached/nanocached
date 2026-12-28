@@ -376,7 +376,11 @@ replica, so for the keys a displaced or leaving node held as a replica its
 write misses the new owner. A join is fenced only against the members
 already on a version with the join fence. While a cluster is rolled out
 from 0.7.0, a node that joins one that is not upgraded yet gets that
-member&rsquo;s forwards as before.</p>
+member&rsquo;s forwards as before. Likewise, a node leaves the node it
+forwards to out of its own relays only when both are on a version with the
+<code>I</code> frame; until then two writes to one key in quick succession
+on a node that leaves before its own join is confirmed can end with the
+earlier one.</p>
 
 <p>Replace nodes one at a time and move on once the new node&rsquo;s
 <code>/readyz</code> answers <code>200</code>: stop a node with

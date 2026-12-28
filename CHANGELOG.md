@@ -130,6 +130,22 @@ with its language's adapters.
   TTL ran out on the way was relayed without end the same way, using CPU but
   losing nothing. (#2603)
 
+- `nanocached-node`: two writes to one key in quick succession no longer leave
+  the earlier one in place while a node leaves before its own join is
+  confirmed. The leaving node and the node taking its keys over each relayed
+  what the other forwarded back to it, so the first value returned after the
+  second had been written and replaced it on both nodes, and an expiry or a
+  clear returned and removed a write that followed it at once (both nodes
+  held the earlier value for 11 of 20 keys, and had lost the write after an
+  expiry for 11 of 20, in a test run). A node now sends its name once on each
+  forwarding connection it opens to another node (a new cluster-internal
+  frame, `I`), and the receiver does not relay a handoff, a forwarded delete
+  or a forwarded clear back to the node it came from. A node on an earlier
+  version rejects the frame and closes the connection; the sender then
+  connects again without it, so nothing fails during a rolling upgrade, and
+  between a node that is upgraded and one that is not the earlier behaviour
+  remains. (#2637)
+
 - `nanocached-node`: a delete forwarded to a leaving node now reaches the node
   taking its keys over also when the leaving node no longer holds the key, for
   example because it evicted it after handing it over. The leaving node passed

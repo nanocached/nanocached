@@ -1080,8 +1080,8 @@ async fn nodes_and_discovery_record_a_join_and_an_eviction_in_order() {
             Box::new(routed(Some("node-d"), vec![], vec![&promoted])),
         ),
         (
-            "mirrored copy",
-            Box::new(copy(&promoted, "HandoffSet", Some("v4"), false)),
+            "written to the promoted owner",
+            Box::new(copy(&promoted, "Set", Some("v4"), false)),
         ),
         (
             "rejoined",

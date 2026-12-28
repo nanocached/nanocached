@@ -24,6 +24,7 @@ fn carries_tag(command: &Command) -> bool {
         Command::Auth { .. }
             | Command::CancelMigration { .. }
             | Command::CloseJoinWindow { .. }
+            | Command::NameHandoffSender { .. }
             | Command::Migrate { .. }
     )
 }
@@ -258,6 +259,10 @@ fn encode(frame: &Frame, tagged: bool) -> Vec<u8> {
             body.extend_from_slice(token.as_bytes());
             body.extend_from_slice(joining_name.as_bytes());
         }
+        Command::NameHandoffSender { name } => {
+            fields = vec!["I".into(), len(name.as_bytes())];
+            body.extend_from_slice(name.as_bytes());
+        }
         Command::Migrate {
             token,
             joining_name,
@@ -414,6 +419,7 @@ fn command() -> impl Strategy<Value = Command> {
             token,
             joining_name,
         }),
+        text().prop_map(|name| Command::NameHandoffSender { name }),
         (
             (text(), text(), text(), text()),
             prop::collection::vec((text(), text()), 0..4),
@@ -583,7 +589,7 @@ fn mutate(mut bytes: Vec<u8>, edits: &[(usize, u8, u8)]) -> Vec<u8> {
 
 #[test]
 fn the_encoder_writes_the_frames_the_parser_tests_spell_out() {
-    let cases: [(Command, bool, Option<u32>, &[u8]); 6] = [
+    let cases: [(Command, bool, Option<u32>, &[u8]); 7] = [
         (
             Command::Auth {
                 secret: Bytes::from_static(b"secret"),
@@ -630,6 +636,14 @@ fn the_encoder_writes_the_frames_the_parser_tests_spell_out() {
             false,
             None,
             b"K 6 5\ntok-cnode-c",
+        ),
+        (
+            Command::NameHandoffSender {
+                name: "node-c".into(),
+            },
+            false,
+            None,
+            b"I 6\nnode-c",
         ),
         (
             Command::Migrate {
