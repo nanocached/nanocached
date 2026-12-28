@@ -147,10 +147,34 @@ fn lines_and_summarised(log: &str, individual: &str) -> (usize, usize) {
     (individually, summarised)
 }
 
+const WINDOW_ALREADY_RUNNING: usize = 1;
+
+fn windows_begun_since(started: Instant) -> usize {
+    started.elapsed().as_secs() as usize + 1
+}
+
+struct Seen {
+    log: String,
+    windows: usize,
+}
+
+fn seen_since(started: Instant, log: &Mutex<String>, already_read: usize) -> Seen {
+    let log = log.lock().unwrap()[already_read..].to_string();
+    Seen {
+        log,
+        windows: WINDOW_ALREADY_RUNNING + windows_begun_since(started),
+    }
+}
+
+struct Flooded {
+    after_the_burst: Seen,
+    at_the_end: Seen,
+}
+
 /// Floods the proxy with `BURST` connections, waits out the window, sends
 /// one more so that its line carries the summary of everything dropped,
-/// and returns the log.
-async fn flood<F: AsyncFn(u16)>(tls: bool, one_connection: F) -> String {
+/// and returns the log as it was after the burst and at the end.
+async fn flood<F: AsyncFn(u16)>(tls: bool, one_connection: F) -> Flooded {
     let port = free_port();
     let files = tls.then(|| write_tls_files(&format!("proxy-log-{port}")));
     let proxy = start_proxy(port, files);
@@ -160,32 +184,41 @@ async fn flood<F: AsyncFn(u16)>(tls: bool, one_connection: F) -> String {
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     let before = proxy.stderr.lock().unwrap().clone();
 
+    let started = Instant::now();
     for _ in 0..BURST {
         one_connection(port).await;
     }
+    // Only what the burst wrote: the readiness probe is itself a
+    // connection the proxy may log a line about.
+    let after_the_burst = seen_since(started, &proxy.stderr, before.len());
     tokio::time::sleep(Duration::from_millis(1_200)).await;
     one_connection(port).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Only what the burst wrote: the readiness probe is itself a
-    // connection the proxy may log a line about.
-    proxy.stderr.lock().unwrap()[before.len()..].to_string()
+    Flooded {
+        after_the_burst,
+        at_the_end: seen_since(started, &proxy.stderr, before.len()),
+    }
 }
 
 /// A flood of connections that each fail with `individual` is logged in at
-/// most two windows' budget of lines (a burst this short fits in two), one
+/// most the budget of the one-second windows it can have touched, one
 /// summary line accounts for the others, and nothing is lost: every
 /// failed connection is either logged or counted.
-fn assert_bounded_and_accounted(log: &str, individual: &str) {
+fn assert_bounded_and_accounted(flooded: &Flooded, individual: &str) {
+    let log = &flooded.at_the_end.log;
     let (individually, summarised) = lines_and_summarised(log, individual);
     assert!(
         summarised > 0,
         "the burst must exceed the budget and be summarised; log:\n{log}"
     );
-    assert!(
-        individually <= 2 * BUDGET + 1,
-        "{individually} lines logged individually; log:\n{log}"
-    );
+    for Seen { log, windows } in [&flooded.after_the_burst, &flooded.at_the_end] {
+        let (individually, _) = lines_and_summarised(log, individual);
+        assert!(
+            individually <= windows * BUDGET,
+            "{individually} lines logged individually in {windows} windows; log:\n{log}"
+        );
+    }
     assert_eq!(
         individually + summarised,
         BURST + 1,
@@ -197,16 +230,16 @@ fn assert_bounded_and_accounted(log: &str, individual: &str) {
 async fn a_flood_of_failed_tls_handshakes_is_logged_in_a_bounded_number_of_lines_that_still_add_up()
 {
     // A plaintext peer on the TLS port: its bytes are not a ClientHello.
-    let log = flood(true, async |port| {
+    let flooded = flood(true, async |port| {
         send_and_wait_for_close(port, b"GET / HTTP/1.0\r\n\r\n").await;
     })
     .await;
-    assert_bounded_and_accounted(&log, "WARN TLS handshake with ");
+    assert_bounded_and_accounted(&flooded, "WARN TLS handshake with ");
 }
 
 #[tokio::test]
 async fn a_flood_of_reset_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_up() {
     // Three bytes of a request, then RST: the read fails mid-frame.
-    let log = flood(false, async |port| send_and_reset(port, b"S 1").await).await;
-    assert_bounded_and_accounted(&log, "WARN connection error from ");
+    let flooded = flood(false, async |port| send_and_reset(port, b"S 1").await).await;
+    assert_bounded_and_accounted(&flooded, "WARN connection error from ");
 }

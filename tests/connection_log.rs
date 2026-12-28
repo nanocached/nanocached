@@ -89,16 +89,27 @@ fn connect_once(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).is_ok()
 }
 
+fn windows_begun_since(started: Instant) -> usize {
+    started.elapsed().as_secs() as usize + 1
+}
+
+fn accepted_individually(log: &str) -> usize {
+    log.matches("INFO accepted connection from ").count()
+}
+
 #[test]
 fn a_burst_of_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_up() {
     let port = free_port();
     let node = start_node(port);
+    let before_any_connection = Instant::now();
 
     // The first accepted connection doubles as the readiness check.
     connect_until_listening(port);
     for _ in 1..BURST {
         assert!(connect_once(port), "a connection in the burst was refused");
     }
+    let log_after_the_burst = node.stdout.lock().unwrap().clone();
+    let windows_after_the_burst = windows_begun_since(before_any_connection);
 
     // A quiet second, then one more connection: the line it is admitted on
     // carries the summary of everything the burst's window dropped.
@@ -107,7 +118,8 @@ fn a_burst_of_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_
     thread::sleep(Duration::from_millis(500));
 
     let log = node.stdout.lock().unwrap().clone();
-    let individually = log.matches("INFO accepted connection from ").count();
+    let windows = windows_begun_since(before_any_connection);
+    let individually = accepted_individually(&log);
     let summarised: usize = log
         .lines()
         .filter_map(|line| {
@@ -122,11 +134,16 @@ fn a_burst_of_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_
         summarised > 0,
         "the burst must exceed the budget and be summarised; log:\n{log}"
     );
-    // Two one-second windows at most for a burst this short, plus the flush line.
-    assert!(
-        individually <= 2 * 50 + 1,
-        "{individually} lines logged individually; log:\n{log}"
-    );
+    for (seen, windows) in [
+        (&log_after_the_burst, windows_after_the_burst),
+        (&log, windows),
+    ] {
+        let individually = accepted_individually(seen);
+        assert!(
+            individually <= windows * 50,
+            "{individually} lines logged individually in {windows} windows; log:\n{seen}"
+        );
+    }
     assert_eq!(
         individually + summarised,
         BURST + 1,
