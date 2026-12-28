@@ -9315,6 +9315,49 @@ class NanocachedClientTest {
     }
 
     @Test
+    void proxyFailoverDialsNoFurtherProxyOnceTheClientIsClosed() throws Exception {
+        ExecutorService caller = Executors.newSingleThreadExecutor();
+        try (MockNode proxyInUse = new MockNode();
+                MockNode otherA = new MockNode();
+                MockNode otherB = new MockNode();
+                MockNode otherC = new MockNode();
+                MockDiscovery discovery = new MockDiscovery(List.of(), 1)) {
+            List<MockNode> others = List.of(otherA, otherB, otherC);
+            java.util.function.IntSupplier failoverDials = () -> others.stream()
+                    .mapToInt(other -> other.connectionCount.get())
+                    .sum();
+            discovery.proxies = List.of(new DiscoveredNode("proxy-in-use", proxyInUse.address()));
+            NanocachedClient client = NanocachedClient.connect(viaProxyOptions(discovery.port()));
+            try {
+                List<DiscoveredNode> roster = new ArrayList<>();
+                for (MockNode other : others) {
+                    other.holdAuthReplies();
+                    roster.add(new DiscoveredNode("other-" + roster.size(), other.address()));
+                }
+                discovery.proxies = roster;
+                proxyInUse.close();
+                Thread.sleep(50);
+
+                Future<Optional<String>> pending = caller.submit(() -> client.get("k"));
+                waitFor(() -> failoverDials.getAsInt() == 1, "the failover to reach its first proxy");
+                client.close();
+                others.forEach(MockNode::releaseAuthReplies);
+
+                ExecutionException failure = assertThrows(
+                        ExecutionException.class, () -> pending.get(10, java.util.concurrent.TimeUnit.SECONDS));
+                assertTrue(
+                        failure.getCause() instanceof NanocachedException.AlreadyClosed,
+                        String.valueOf(failure.getCause()));
+                assertEquals(
+                        1, failoverDials.getAsInt(), "a closed client must not go on to the next proxy of the roster");
+            } finally {
+                others.forEach(MockNode::releaseAuthReplies);
+                caller.shutdownNow();
+            }
+        }
+    }
+
+    @Test
     void refreshKeepsANewNodeWithAHardDialFailureInTheRingHoldingItsError() throws Exception {
         // A newly listed node whose address cannot be dialed at all (an
         // unparseable one, or one that is not a cache node) was skipped, so
