@@ -7437,6 +7437,43 @@ class NanocachedClientTest {
         }
     }
 
+    @Test
+    void aNodeRestartedUnderANewNameIsRedialedOnceTheCooldownOfItsAddressHasPassed() throws Exception {
+        Duration cooldown = Duration.ofMillis(2000);
+        MockNode stopped = new MockNode();
+        int port = stopped.port();
+        String address = "127.0.0.1:" + port;
+        try (MockDiscovery discovery = new MockDiscovery(List.of(new DiscoveredNode("before-restart", address)), 1);
+                NanocachedClient client = NanocachedClient.connect(NanocachedClient.builder()
+                        .addresses(List.of(new Address("127.0.0.1", discovery.port())))
+                        .reconnectCooldown(cooldown))) {
+            client.set("k", "v");
+            stopped.close();
+            long beforeTheFailedDial = System.nanoTime();
+            assertThrows(NanocachedException.class, () -> client.set("k", "v"));
+            long afterTheFailedDial = System.nanoTime();
+
+            try (MockNode restarted = MockNode.onPort(port)) {
+                discovery.nodes = List.of(new DiscoveredNode("after-restart", address));
+
+                sleepUntil(beforeTheFailedDial + cooldown.toNanos() / 2);
+                assertThrows(NanocachedException.class, () -> client.set("k", "v"));
+                assertEquals(0, restarted.connectionCount.get());
+
+                sleepUntil(afterTheFailedDial + cooldown.plusMillis(300).toNanos());
+                client.set("k", "after the restart");
+                assertArrayEquals(
+                        "after the restart".getBytes(StandardCharsets.UTF_8),
+                        restarted.store.get(MockNode.keyOf("k".getBytes(StandardCharsets.UTF_8))));
+            }
+        }
+    }
+
+    private static void sleepUntil(long deadlineNanos) throws InterruptedException {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos > 0) Thread.sleep(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(remainingNanos) + 1);
+    }
+
     // A node over --max-connections answers a bare `B\n` and closes: two
     // bytes, not the three-byte identity. Seen for what it is on the
     // first probe — not retried with the lesser `A` forms the way a

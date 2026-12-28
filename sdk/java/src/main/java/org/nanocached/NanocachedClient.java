@@ -7852,7 +7852,11 @@ public final class NanocachedClient implements AutoCloseable {
         List<DiscoveredNode> discovered = dedupeDiscoveredNodes(cluster.nodes());
         List<DiscoveredNode> toOpen = new ArrayList<>();
         Map<String, DiscoveredNode> byName = new LinkedHashMap<>();
-        for (DiscoveredNode node : discovered) byName.put(node.name(), node);
+        Set<String> listedAddresses = new HashSet<>();
+        for (DiscoveredNode node : discovered) {
+            byName.put(node.name(), node);
+            listedAddresses.add(node.address());
+        }
         // Nodes that left the roster are NOT removed here but in the final
         // swap below, together with the ring (issue #1733): removing them
         // now, then dialing for up to CONNECT_TIMEOUT_MS, left the old ring
@@ -7896,12 +7900,12 @@ public final class NanocachedClient implements AutoCloseable {
                     // Node names are per-process UUIDs; a departed node's
                     // redial gate would otherwise leak forever (issue #12).
                     redialLocks.remove(entry.getKey());
-                    // Same leak, for the same reason, on the per-address
-                    // cooldown map: a departed node's address is never
-                    // reused, so its cooldown entry (if any) would
-                    // otherwise linger forever (audit finding,
-                    // unpruned reconnectCooldowns).
-                    reconnectCooldowns.remove(entry.getValue().address);
+                    // Same leak on the per-address cooldown map: the
+                    // cooldown entry (if any) of an address the list no
+                    // longer names would otherwise linger forever (audit
+                    // finding, unpruned reconnectCooldowns).
+                    String departedAddress = entry.getValue().address;
+                    if (!listedAddresses.contains(departedAddress)) reconnectCooldowns.remove(departedAddress);
                     return true;
                 }
                 return false;
