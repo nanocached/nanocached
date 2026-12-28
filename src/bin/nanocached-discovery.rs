@@ -2920,6 +2920,10 @@ async fn try_begin_next_join(
 
         if joined.is_empty() {
             drop(join_guard);
+            #[cfg(test)]
+            registry.observer.record(Observed::JoinStarted {
+                joiner: name.clone(),
+            });
             promote_to_joined(registry, &name);
             continue;
         }
