@@ -2610,6 +2610,7 @@ impl LeaveState {
         };
 
         Some(ForwardTarget {
+            name: name.to_string(),
             addr,
             connection,
             token,
@@ -2676,6 +2677,7 @@ impl RereplicationForward {
             )
         };
         Some(ForwardTarget {
+            name: name.to_string(),
             addr,
             connection,
             token,
@@ -4612,6 +4614,7 @@ fn route_clear(node_context: &NodeContext, scope: &ClearScope) -> ClearRoute {
     if active.completed_at.is_none() {
         active.pending_clears.push(scope.clone());
         return ClearRoute::Queued(ForwardTarget {
+            name: active.joining_name.clone(),
             addr: active.joining_addr.clone(),
             connection: Arc::clone(&active.forward_connection),
             token: active.joining_token.clone(),
@@ -4632,6 +4635,7 @@ fn route_clear(node_context: &NodeContext, scope: &ClearScope) -> ClearRoute {
     }
 
     ClearRoute::Forward(ForwardTarget {
+        name: active.joining_name.clone(),
         addr: active.joining_addr.clone(),
         connection: Arc::clone(&active.forward_connection),
         token: active.joining_token.clone(),
@@ -4721,6 +4725,8 @@ async fn serve_connection(
     // `G`/`S`/`D` response echoes it, so the client's read loop can
     // verify request/response alignment before dispatching.
     let mut tagged = false;
+
+    let mut handoff_sender: Option<String> = None;
 
     // See `command::parse_resumable`: reset by it on anything but
     // `Incomplete`, which is exactly when `received`'s front changes.
@@ -5270,6 +5276,12 @@ async fn serve_connection(
 
                 continue;
             }
+            Ok((Command::NameHandoffSender { name }, _)) => {
+                handoff_sender = Some(name);
+                write_response(&mut *stream, b"A\n").await?;
+
+                continue;
+            }
             Ok((Command::Get { key }, tag)) => {
                 if let Some(node_context) = &config.node_context
                     && {
@@ -5808,6 +5820,7 @@ async fn serve_connection(
                 if let Some(node_context) = &config.node_context
                     && (!if_absent || matches!(response, Response::Stored))
                     && let Some(target) = unconfirmed_join_target_for(node_context, &key)
+                    && !target.is_node(&handoff_sender)
                 {
                     let forward = if if_absent {
                         OwnedForwardedWrite::HandoffSet {
@@ -5849,7 +5862,10 @@ async fn serve_connection(
                 // the drain snapshot does; `StoredUnchanged` tells them
                 // apart (`Cache::handoff_set`).
                 if matches!(response, Response::Stored) {
-                    for target in handoff_targets_for(&node_context, &key) {
+                    for target in handoff_targets_for(&node_context, &key)
+                        .into_iter()
+                        .filter(|target| !target.is_node(&handoff_sender))
+                    {
                         spawn_forward(
                             &config,
                             node_context.clone(),
@@ -5917,6 +5933,7 @@ async fn serve_connection(
                 // `unconfirmed_join_target_for`.
                 if let Some(node_context) = &config.node_context
                     && let Some(target) = unconfirmed_join_target_for(node_context, &key)
+                    && !target.is_node(&handoff_sender)
                 {
                     spawn_forward(
                         &config,
@@ -5933,7 +5950,10 @@ async fn serve_connection(
                 // As for `U`: a delete that found the key gone and already
                 // tombstoned is an echo or a repeat.
                 if !matches!(response, Response::NotFoundRepeated) {
-                    for target in handoff_targets_for(&node_context, &key) {
+                    for target in handoff_targets_for(&node_context, &key)
+                        .into_iter()
+                        .filter(|target| !target.is_node(&handoff_sender))
+                    {
                         spawn_forward(
                             &config,
                             node_context.clone(),
@@ -6465,7 +6485,10 @@ async fn serve_connection(
                 // skips a mirror for a key this node had mirrored and then
                 // lost to a delete or expiry — that one write can come
                 // back on the entrant, bounded by the next write or TTL.)
-                for target in lingering_clear_targets(&node_context) {
+                for target in lingering_clear_targets(&node_context)
+                    .into_iter()
+                    .filter(|target| !target.is_node(&handoff_sender))
+                {
                     spawn_forward(
                         &config,
                         node_context.clone(),
@@ -6476,6 +6499,7 @@ async fn serve_connection(
                 }
                 if let ClearRoute::Forward(target) | ClearRoute::Queued(target) =
                     route_clear(&node_context, &scope)
+                    && !target.is_node(&handoff_sender)
                 {
                     spawn_forward(
                         &config,
@@ -6489,6 +6513,7 @@ async fn serve_connection(
                     for target in leave_clear_targets(&node_context)
                         .into_iter()
                         .chain(rereplication_clear_targets(&node_context))
+                        .filter(|target| !target.is_node(&handoff_sender))
                     {
                         spawn_forward(
                             &config,
@@ -9339,6 +9364,7 @@ impl LingeringForward {
 
     fn target(&self, sender_started_over: Arc<AtomicBool>) -> ForwardTarget {
         ForwardTarget {
+            name: self.joining_name.clone(),
             addr: self.joining_addr.clone(),
             connection: Arc::clone(&self.forward_connection),
             token: self.joining_token.clone(),
@@ -14262,6 +14288,50 @@ async fn connect_and_authenticate_noting(
     Ok(stream)
 }
 
+fn name_handoff_sender_message(name: &str) -> Vec<u8> {
+    let mut message = format!("I {}\n", name.len()).into_bytes();
+    message.extend_from_slice(name.as_bytes());
+    message
+}
+
+enum NameAnswer {
+    Acknowledged,
+    RejectedByAnEarlierVersion,
+}
+
+async fn name_this_node_on(stream: &mut ClientStream, name: &str) -> io::Result<NameAnswer> {
+    let answer = timeout(OUTBOUND_IO_TIMEOUT, async {
+        stream.write_all(&name_handoff_sender_message(name)).await?;
+        stream.flush().await?;
+        let mut answer = [0u8; 2];
+        stream.read_exact(&mut answer).await?;
+        io::Result::Ok(answer)
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "naming this node timed out"))??;
+    match &answer {
+        b"A\n" => Ok(NameAnswer::Acknowledged),
+        [b'E', _] => Ok(NameAnswer::RejectedByAnEarlierVersion),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "peer did not acknowledge this node's name",
+        )),
+    }
+}
+
+async fn connect_naming_this_node(
+    node_context: &NodeContext,
+    addr: &str,
+) -> io::Result<ClientStream> {
+    let mut named = connect_and_authenticate(node_context, addr, AuthPeer::Node).await?;
+    match name_this_node_on(&mut named, &node_context.name).await? {
+        NameAnswer::Acknowledged => Ok(named),
+        NameAnswer::RejectedByAnEarlierVersion => {
+            connect_and_authenticate(node_context, addr, AuthPeer::Node).await
+        }
+    }
+}
+
 async fn send_set(
     stream: &mut ClientStream,
     key: &Key,
@@ -14303,6 +14373,7 @@ async fn send_set(
 /// migration (`ActiveMigration::forward_connection`) rather than each
 /// dialing its own.
 struct ForwardTarget {
+    name: String,
     addr: String,
     connection: Arc<AsyncMutex<Option<ClientStream>>>,
     /// Issue #295: the target's own membership token — carried on any
@@ -14919,8 +14990,13 @@ fn coalescing_key(write: &OwnedForwardedWrite) -> Option<&Key> {
 }
 
 impl ForwardTarget {
+    fn is_node(&self, name: &Option<String>) -> bool {
+        name.as_deref() == Some(self.name.as_str())
+    }
+
     fn duplicate(&self) -> ForwardTarget {
         ForwardTarget {
+            name: self.name.clone(),
             addr: self.addr.clone(),
             connection: Arc::clone(&self.connection),
             token: self.token.clone(),
@@ -15406,7 +15482,7 @@ async fn forward_on_locked_connection(
 
     let result = tokio::time::timeout_at(deadline, async {
         if connection.is_none() {
-            *connection = Some(connect_and_authenticate(node_context, addr, AuthPeer::Node).await?);
+            *connection = Some(connect_naming_this_node(node_context, addr).await?);
         }
         // Just ensured `Some` above (and nothing else can steal the slot
         // back to `None` while this guard is held).
@@ -15966,6 +16042,7 @@ fn unconfirmed_join_target_for(node_context: &NodeContext, key: &Key) -> Option<
         return None;
     }
     Some(ForwardTarget {
+        name: active.joining_name.clone(),
         addr: active.joining_addr.clone(),
         connection: Arc::clone(&active.forward_connection),
         token: active.joining_token.clone(),
@@ -16111,6 +16188,7 @@ fn migration_targets_for_hashed(
             .is_owner_hashed(key_hash, &active.joining_name, active.replication)
     {
         targets.push(ForwardTarget {
+            name: active.joining_name.clone(),
             addr: active.joining_addr.clone(),
             connection: Arc::clone(&active.forward_connection),
             token: active.joining_token.clone(),
@@ -19660,6 +19738,7 @@ mod tests {
         let namespace = Bytes::from_static(b"ns");
         let connection = Arc::new(AsyncMutex::new(None));
         let target = || ForwardTarget {
+            name: "peer".to_string(),
             addr: "127.0.0.1:1".to_string(),
             connection: Arc::clone(&connection),
             token: String::new(),
@@ -19693,6 +19772,7 @@ mod tests {
         // overtake them.
         let target =
             |connection: &Arc<AsyncMutex<Option<ClientStream>>>, token: &str| ForwardTarget {
+                name: "peer".to_string(),
                 addr: "127.0.0.1:1".to_string(),
                 connection: Arc::clone(connection),
                 token: token.to_string(),
@@ -19981,6 +20061,7 @@ mod tests {
         };
 
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: joining_addr,
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
@@ -20033,6 +20114,7 @@ mod tests {
 
         let joining_task = tokio::spawn(async move {
             let (mut connection, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut connection, "ready-node").await;
 
             // Two SETs and a DELETE, all forwarded separately below, must
             // all land on this one accepted connection.
@@ -20085,6 +20167,7 @@ mod tests {
         // client write racing the same handoff: the same `addr` and the
         // same shared `connection`.
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: joining_addr,
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
@@ -20104,6 +20187,54 @@ mod tests {
             .unwrap();
 
         joining_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_forward_reaches_a_node_that_does_not_know_the_name_frame_on_a_second_unnamed_connection()
+     {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let earlier_version = tokio::spawn(async move {
+            let named = name_handoff_sender_message("ready-node");
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut frame = vec![0u8; named.len()];
+            first.read_exact(&mut frame).await.unwrap();
+            assert_eq!(frame, named);
+            first.write_all(b"En\n").await.unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let mut buffer = [0u8; 256];
+                let bytes_read = second.read(&mut buffer).await.unwrap();
+                received.push(buffer[..bytes_read].to_vec());
+                second.write_all(b"S\n").await.unwrap();
+            }
+            received
+        });
+        let node_context = test_node_context(
+            "ready-node",
+            "tk-ready-node",
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+        );
+        let target = test_forward_target(&addr);
+
+        set_on_joining_node(&node_context, &target, &key(b"name"), b"Alice", None)
+            .await
+            .unwrap();
+        set_on_joining_node(&node_context, &target, &key(b"age"), b"30", None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            earlier_version.await.unwrap(),
+            vec![
+                set_message(&key(b"name"), b"Alice", None),
+                set_message(&key(b"age"), b"30", None),
+            ]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -20127,6 +20258,7 @@ mod tests {
         let (frame_received_tx, frame_received_rx) = oneshot::channel::<()>();
         let joining_task = tokio::spawn(async move {
             let (mut first, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut first, "ready-node").await;
             let mut buffer = [0u8; 256];
             let bytes_read = first.read(&mut buffer).await.unwrap();
             assert!(bytes_read > 0);
@@ -20142,6 +20274,7 @@ mod tests {
                 .await
                 .expect("the forward after a timeout must dial a fresh connection")
                 .unwrap();
+            acknowledge_the_name(&mut second, "ready-node").await;
             let bytes_read = second.read(&mut buffer).await.unwrap();
             assert!(bytes_read > 0);
             second.write_all(b"S\n").await.unwrap();
@@ -20174,6 +20307,7 @@ mod tests {
             discovery_contact: Arc::default(),
         });
         let target = Arc::new(ForwardTarget {
+            name: "peer".to_string(),
             addr: joining_addr,
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
@@ -20264,6 +20398,7 @@ mod tests {
         };
 
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: joining_addr,
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),
@@ -20347,6 +20482,7 @@ mod tests {
         };
         let connection = Arc::new(AsyncMutex::new(None));
         let target = || ForwardTarget {
+            name: "peer".to_string(),
             addr: addr.clone(),
             connection: Arc::clone(&connection),
             token: "tok-target".to_string(),
@@ -20378,6 +20514,7 @@ mod tests {
         // its own process incarnation, not the one that just failed — so
         // it must not inherit the marker and gets the full budget.
         let restarted_target = ForwardTarget {
+            name: "peer".to_string(),
             addr: addr.clone(),
             connection: Arc::clone(&connection),
             token: "tok-target-restarted".to_string(),
@@ -20426,6 +20563,7 @@ mod tests {
                     return;
                 };
                 accepts_for_task.fetch_add(1, Ordering::SeqCst);
+                acknowledge_the_name(&mut connection, "ready-node").await;
                 let mut buffer = [0u8; 256];
                 let _ = connection.read(&mut buffer).await;
                 let _ = connection.write_all(b"R\n").await;
@@ -20459,6 +20597,7 @@ mod tests {
             discovery_contact: Arc::default(),
         };
         let target = |token: &str| ForwardTarget {
+            name: "peer".to_string(),
             addr: addr.clone(),
             connection: Arc::new(AsyncMutex::new(None)),
             token: token.to_string(),
@@ -20677,6 +20816,7 @@ mod tests {
         );
         let connection = Arc::new(AsyncMutex::new(None));
         let target = |token: &str| ForwardTarget {
+            name: "peer".to_string(),
             addr: addr.clone(),
             connection: Arc::clone(&connection),
             token: token.to_string(),
@@ -20767,6 +20907,7 @@ mod tests {
         let connection = Arc::new(AsyncMutex::new(None));
         let revoked = Arc::new(AtomicBool::new(false));
         let target = || ForwardTarget {
+            name: "peer".to_string(),
             addr: addr.clone(),
             connection: Arc::clone(&connection),
             token: "tok-target".to_string(),
@@ -20854,6 +20995,7 @@ mod tests {
             // so the test can't spawn forward B until forward A is
             // already mid-sequence (and holding the lock).
             let (mut first, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut first, "ready-node").await;
             let mut buffer = [0u8; 256];
             let bytes_read = first.read(&mut buffer).await.unwrap();
             recorder.lock().unwrap().push(buffer[..bytes_read].to_vec());
@@ -20868,6 +21010,7 @@ mod tests {
             // — arrives as a second frame on this same connection, not a
             // fresh one.
             let (mut second, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut second, "ready-node").await;
             for _ in 0..2 {
                 let bytes_read = second.read(&mut buffer).await.unwrap();
                 assert!(bytes_read > 0);
@@ -20907,6 +21050,7 @@ mod tests {
         let forward_a = tokio::spawn(forward_with_retries(
             node_context.clone(),
             ForwardTarget {
+                name: "peer".to_string(),
                 addr: joining_addr.clone(),
                 connection: Arc::clone(&connection),
                 token: "tok-target".to_string(),
@@ -20928,6 +21072,7 @@ mod tests {
         let forward_b = tokio::spawn(forward_with_retries(
             node_context,
             ForwardTarget {
+                name: "peer".to_string(),
                 addr: joining_addr,
                 connection: Arc::clone(&connection),
                 token: "tok-target".to_string(),
@@ -21075,6 +21220,7 @@ mod tests {
                 .try_send(Box::pin(forward_with_retries(
                     node_context.clone(),
                     ForwardTarget {
+                        name: "peer".to_string(),
                         addr: stalled_addr.clone(),
                         connection: Arc::new(AsyncMutex::new(None)),
                         token: "tok-target".to_string(),
@@ -21167,6 +21313,7 @@ mod tests {
         let joining_addr = joining_listener.local_addr().unwrap().to_string();
         let joining_task = tokio::spawn(async move {
             let (mut connection, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut connection, "ready-node").await;
             let mut buffer = [0u8; 256];
             let bytes_read = connection.read(&mut buffer).await.unwrap();
             assert!(bytes_read > 0);
@@ -25616,6 +25763,14 @@ mod tests {
     /// received.
     type JoinerFrames = Arc<std::sync::Mutex<Vec<(usize, Vec<u8>, Vec<u8>)>>>;
 
+    async fn acknowledge_the_name(connection: &mut TcpStream, name: &str) {
+        let expected = name_handoff_sender_message(name);
+        let mut frame = vec![0u8; expected.len()];
+        connection.read_exact(&mut frame).await.unwrap();
+        assert_eq!(frame, expected);
+        connection.write_all(b"A\n").await.unwrap();
+    }
+
     /// A fake joining node: accepts connections and, on each, reads
     /// namespaced `s` frames (`s <ns> <key> <value>\n<ns><key><value>`) or
     /// the `U` handoff frames a join's forwards are sent as
@@ -25648,6 +25803,12 @@ mod tests {
                             .skip(1)
                             .map(|field| field.parse().unwrap())
                             .collect();
+                        if header.starts_with("I ") {
+                            let mut name = vec![0u8; fields[0]];
+                            reader.read_exact(&mut name).await.unwrap();
+                            reader.get_mut().write_all(b"A\n").await.unwrap();
+                            continue;
+                        }
                         // `(body length, key start, value start)`: a `U`
                         // body leads with the token, then namespace, key,
                         // value (`handoff_message`).
@@ -25820,6 +25981,7 @@ mod tests {
 
     fn test_forward_target(addr: &str) -> ForwardTarget {
         ForwardTarget {
+            name: "peer".to_string(),
             addr: addr.to_string(),
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-joiner-0".to_string(),
@@ -25905,6 +26067,7 @@ mod tests {
         let queues = ForwardQueues::default();
 
         let lingering = ForwardTarget {
+            name: "peer".to_string(),
             as_handoff: true,
             ..test_forward_target("127.0.0.1:9")
         };
@@ -25961,6 +26124,7 @@ mod tests {
         let queues = ForwardQueues::default();
         let own = test_forward_target("127.0.0.1:9");
         let lingering = ForwardTarget {
+            name: "peer".to_string(),
             as_handoff: true,
             ..own.duplicate()
         };
@@ -26583,6 +26747,7 @@ mod tests {
         let joining_addr = joining_listener.local_addr().unwrap().to_string();
         let joining_task = tokio::spawn(async move {
             let (mut connection, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut connection, "ready-node").await;
             let mut received = Vec::new();
             // Two forwarded SETs, sequential on the one shared connection
             // (mirrors `forwarded_writes_to_a_joining_node_reuse_one_connection`).
@@ -26732,6 +26897,7 @@ mod tests {
         let joining_addr = joining_listener.local_addr().unwrap().to_string();
         let joining_task = tokio::spawn(async move {
             let (mut connection, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut connection, "ready-node").await;
             let mut received = Vec::new();
             let mut buffer = [0u8; 256];
             let bytes_read = connection.read(&mut buffer).await.unwrap();
@@ -29411,6 +29577,7 @@ mod tests {
     #[test]
     fn a_forward_batch_splits_into_runs_of_at_most_the_bound() {
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: "127.0.0.1:1".to_string(),
             connection: Arc::new(AsyncMutex::new(None)),
             token: String::new(),
@@ -30970,6 +31137,70 @@ mod tests {
         write_after_an_expiry_at_the_leaver(false).await;
     }
 
+    async fn send_in_one_write_and_settle(addr: &str, frames: &str, acks: &[u8]) {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(frames.as_bytes()).await.unwrap();
+        let mut answered = vec![0u8; acks.len()];
+        client.read_exact(&mut answered).await.unwrap();
+        assert_eq!(answered, acks);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    async fn two_quick_writes_of_each_key_at(addr_of: fn(&LeaverAndSurvivor) -> &str) {
+        let nodes = leaver_whose_join_the_survivor_still_forwards(false).await;
+        let names = names_the_leaver_owns(20);
+
+        for name in &names {
+            let frames = format!("S 4 1\n{name}aS 4 1\n{name}b");
+            send_in_one_write_and_settle(addr_of(&nodes), &frames, b"S\nS\n").await;
+        }
+
+        assert_both_hold(&nodes, &names, Response::Value(Bytes::from_static(b"b"))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_later_of_two_quick_writes_at_a_leaver_stays_on_it_and_on_an_entrant_yet_to_confirm_its_join()
+     {
+        two_quick_writes_of_each_key_at(|nodes| &nodes.leaver_addr).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_later_of_two_quick_writes_at_an_entrant_yet_to_confirm_a_leavers_join_stays_on_both()
+     {
+        two_quick_writes_of_each_key_at(|nodes| &nodes.survivor_addr).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_right_after_an_expiry_at_a_leaver_stays_on_it_and_on_an_entrant_yet_to_confirm_its_join()
+     {
+        let nodes = leaver_whose_join_the_survivor_still_forwards(false).await;
+        let names = names_the_leaver_owns(20);
+        let mut client = TcpStream::connect(&nodes.leaver_addr).await.unwrap();
+        let old = names.iter().map(|name| format!("S 4 3\n{name}old"));
+        send_and_settle(&mut client, old).await;
+
+        for name in &names {
+            let frames = format!("t 0 4 0\n{name}S 4 3\n{name}new");
+            send_in_one_write_and_settle(&nodes.leaver_addr, &frames, b"S\nS\n").await;
+        }
+
+        assert_both_hold(&nodes, &names, Response::Value(Bytes::from_static(b"new"))).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_write_right_after_a_clear_at_a_leaver_stays_on_it_and_on_an_entrant_yet_to_confirm_its_join()
+     {
+        let nodes = leaver_whose_join_the_survivor_still_forwards(false).await;
+        let names = names_the_leaver_owns(20);
+
+        for name in names {
+            let frames = format!("F\nS 4 3\n{name}new");
+            send_in_one_write_and_settle(&nodes.leaver_addr, &frames, b"C\nS\n").await;
+
+            assert_both_hold(&nodes, &[name], Response::Value(Bytes::from_static(b"new"))).await;
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn multi_set_forwards_when_a_join_migration_starts_between_the_snapshot_and_the_write() {
         // Tenth-pass audit (2026-09-02), issue #408 regression: `MultiSet`
@@ -30996,6 +31227,7 @@ mod tests {
         let joining_addr = joining_listener.local_addr().unwrap().to_string();
         let joining_task = tokio::spawn(async move {
             let (mut connection, _) = joining_listener.accept().await.unwrap();
+            acknowledge_the_name(&mut connection, "ready-node").await;
             let mut received = Vec::new();
             for _ in 0..2 {
                 let mut buffer = [0u8; 256];
@@ -33321,7 +33553,22 @@ mod tests {
                         let seen = Arc::clone(&seen);
                         tokio::spawn(async move {
                             let mut buffer = BytesMut::new();
+                            let named = name_handoff_sender_message("leaver");
                             loop {
+                                if buffer.starts_with(b"I") {
+                                    if buffer.len() < named.len() {
+                                        let mut chunk = [0u8; 1024];
+                                        let n = connection.read(&mut chunk).await.unwrap_or(0);
+                                        if n == 0 {
+                                            return;
+                                        }
+                                        buffer.extend_from_slice(&chunk[..n]);
+                                        continue;
+                                    }
+                                    assert_eq!(buffer.split_to(named.len())[..], named[..]);
+                                    connection.write_all(b"A\n").await.unwrap();
+                                    continue;
+                                }
                                 let frame_end = buffer.iter().position(|b| *b == b'\n').and_then(
                                     |header_end| {
                                         let header =
@@ -34464,6 +34711,22 @@ mod tests {
                             }
                             let _ = buf.split_to(frame_end);
                             let _ = connection.write_all(b"On\n").await;
+                            continue;
+                        }
+                        if header.starts_with("I ") {
+                            let frame_end = header_end + 1 + fields[0];
+                            while buf.len() < frame_end {
+                                let mut chunk = [0u8; 1024];
+                                let Ok(bytes_read) = connection.read(&mut chunk).await else {
+                                    return;
+                                };
+                                if bytes_read == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(&chunk[..bytes_read]);
+                            }
+                            let _ = buf.split_to(frame_end);
+                            let _ = connection.write_all(b"A\n").await;
                             continue;
                         }
                         // `U` carries `<ns-len> <key-len> <value-len>
@@ -36479,6 +36742,7 @@ mod tests {
         // A queue for it with no drainer never empties: not answered `A`.
         let queues = ForwardQueues::default();
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: "127.0.0.1:8".to_string(),
             connection: Arc::clone(&lingering_connection),
             token: "tok-joiner-prev".to_string(),
@@ -36525,6 +36789,7 @@ mod tests {
         };
         let queues = ForwardQueues::default();
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: "127.0.0.1:9".to_string(),
             connection: next_joiners_connection,
             token: "tok-joiner-0".to_string(),
@@ -47679,6 +47944,7 @@ mod tests {
     /// right now; `attempt` sends exactly what `frame` returns.
     fn frame_header(write: &OwnedForwardedWrite) -> String {
         let target = ForwardTarget {
+            name: "peer".to_string(),
             addr: "127.0.0.1:0".to_string(),
             connection: Arc::new(AsyncMutex::new(None)),
             token: "tok-target".to_string(),

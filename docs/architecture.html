@@ -419,7 +419,14 @@ circle; a TTL given, removed or set to zero counts as a change, while a TTL
 merely shorter than the one held (what an echo carries) or a repeated expiry
 of a key already gone does not. A forwarded delete goes on the same way, also
 when the node no longer holds the key, since the entrant may; only a delete
-that finds the key gone and its tombstone already there stops. Joins are
+that finds the key gone and its tombstone already there stops. No handoff,
+forwarded delete or forwarded clear is relayed back to the node it came
+from: a node gives its name on each forwarding connection it opens
+(<code>I</code>), and the receiver leaves that node out of its relays, so
+between a node that leaves before its own join is confirmed and the node
+taking its keys over an earlier write cannot return after a later one and
+replace it. A node on a version without <code>I</code> rejects it and is
+forwarded to without a name, as before. Joins are
 serialized — one handoff at a
 time, cluster-wide — so a fleet started at once simply queues; a source
 that has finished one handoff accepts the next join's request while it is
