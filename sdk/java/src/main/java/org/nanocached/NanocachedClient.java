@@ -1175,15 +1175,27 @@ public final class NanocachedClient implements AutoCloseable {
          */
         final String nonNodeAddress;
 
+        final boolean skippedForCooldown;
+
         private DialOutcome(Connection connection, RuntimeException error, boolean hard) {
             this(connection, error, hard, null);
         }
 
         private DialOutcome(Connection connection, RuntimeException error, boolean hard, String nonNodeAddress) {
+            this(connection, error, hard, nonNodeAddress, false);
+        }
+
+        private DialOutcome(
+                Connection connection,
+                RuntimeException error,
+                boolean hard,
+                String nonNodeAddress,
+                boolean skippedForCooldown) {
             this.connection = connection;
             this.error = error;
             this.hard = hard;
             this.nonNodeAddress = nonNodeAddress;
+            this.skippedForCooldown = skippedForCooldown;
         }
 
         static DialOutcome nonNode(RuntimeException error, String address) {
@@ -1200,6 +1212,10 @@ public final class NanocachedClient implements AutoCloseable {
 
         static DialOutcome hard(RuntimeException error) {
             return new DialOutcome(null, error, true);
+        }
+
+        static DialOutcome skippedForCooldown(RuntimeException cooldownError) {
+            return new DialOutcome(null, cooldownError, false, null, true);
         }
     }
 
@@ -1264,7 +1280,7 @@ public final class NanocachedClient implements AutoCloseable {
     private DialOutcome dialRefreshNode(DiscoveredNode node) {
         CooldownEntry cooldown = reconnectCooldowns.get(node.address());
         if (cooldown != null && System.nanoTime() < cooldown.untilNanos) {
-            return DialOutcome.tolerable(cooldown.error);
+            return DialOutcome.skippedForCooldown(cooldown.error);
         }
         return dialBootstrapNode(node);
     }
@@ -7852,7 +7868,11 @@ public final class NanocachedClient implements AutoCloseable {
         List<DiscoveredNode> discovered = dedupeDiscoveredNodes(cluster.nodes());
         List<DiscoveredNode> toOpen = new ArrayList<>();
         Map<String, DiscoveredNode> byName = new LinkedHashMap<>();
-        for (DiscoveredNode node : discovered) byName.put(node.name(), node);
+        Set<String> listedAddresses = new HashSet<>();
+        for (DiscoveredNode node : discovered) {
+            byName.put(node.name(), node);
+            listedAddresses.add(node.address());
+        }
         // Nodes that left the roster are NOT removed here but in the final
         // swap below, together with the ring (issue #1733): removing them
         // now, then dialing for up to CONNECT_TIMEOUT_MS, left the old ring
@@ -7896,21 +7916,21 @@ public final class NanocachedClient implements AutoCloseable {
                     // Node names are per-process UUIDs; a departed node's
                     // redial gate would otherwise leak forever (issue #12).
                     redialLocks.remove(entry.getKey());
-                    // Same leak, for the same reason, on the per-address
-                    // cooldown map: a departed node's address is never
-                    // reused, so its cooldown entry (if any) would
-                    // otherwise linger forever (audit finding,
-                    // unpruned reconnectCooldowns).
-                    reconnectCooldowns.remove(entry.getValue().address);
                     return true;
                 }
                 return false;
             });
+            // Same leak on the per-address cooldown map: the cooldown
+            // entry (if any) of an address the list no longer names would
+            // otherwise linger forever (audit finding, unpruned
+            // reconnectCooldowns).
+            reconnectCooldowns.keySet().retainAll(listedAddresses);
             for (int i = 0; i < toOpen.size(); i++) {
                 DiscoveredNode node = toOpen.get(i);
                 DialOutcome outcome = outcomes.get(i);
                 if (outcome.connection != null) {
                     members.put(node.name(), new Member(node.address(), outcome.connection));
+                    reconnectCooldowns.remove(node.address());
                     continue;
                 }
                 // Silent by design: the stderr narration this once had was
@@ -7933,13 +7953,7 @@ public final class NanocachedClient implements AutoCloseable {
                 // cooldown: every peer ranks the node whatever its address
                 // turns out to be, and discovery dropping it ends it.
                 members.put(node.name(), new Member(node.address(), null));
-                // A dial skipped by dialRefreshNode comes back carrying the
-                // error that armed the cooldown; re-arming it would only
-                // restart the same window.
-                CooldownEntry armed = reconnectCooldowns.get(node.address());
-                if (armed == null || armed.error != outcome.error) {
-                    armReconnectCooldown(node.address(), outcome.error);
-                }
+                if (!outcome.skippedForCooldown) armReconnectCooldown(node.address(), outcome.error);
             }
             ring = new HashRing(new ArrayList<>(members.keySet()));
             replication = cluster.replication();
