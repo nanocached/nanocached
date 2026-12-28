@@ -114,7 +114,7 @@ final class ValueCodec {
                     }
                 }
                 return Proxy.getProxyClass(proxyLoader, interfaces);
-            } catch (ClassNotFoundException | IllegalArgumentException notWithLoader) {
+            } catch (ClassNotFoundException | IllegalArgumentException | LinkageError notWithLoader) {
                 return super.resolveProxyClass(interfaceNames);
             }
         }

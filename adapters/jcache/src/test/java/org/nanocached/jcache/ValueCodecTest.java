@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -17,6 +18,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import javax.cache.CacheException;
 import javax.tools.ToolProvider;
 import org.junit.jupiter.api.Test;
 
@@ -176,5 +178,31 @@ class ValueCodecTest {
         PackagePrivateNamed roundTripped = ValueCodec.deserialize(ValueCodec.serialize(proxy), childFirst);
 
         assertEquals("fixed", roundTripped.name());
+    }
+
+    @Test
+    void aProxyWhoseInterfaceCannotBeLinkedInTheGivenLoaderIsACacheException() throws Exception {
+        Path dir = Files.createTempDirectory("nanocached-jcache-unlinkable");
+        Path greeter = dir.resolve("app").resolve("JcUnlinkable.java");
+        Path missing = dir.resolve("app").resolve("JcMissing.java");
+        Files.createDirectories(greeter.getParent());
+        Files.writeString(greeter, "package app; public interface JcUnlinkable { String greet(JcMissing missing); }");
+        Files.writeString(missing, "package app; public class JcMissing {}");
+        assertEquals(
+                0,
+                ToolProvider.getSystemJavaCompiler()
+                        .run(null, null, null, "-d", dir.toString(), greeter.toString(), missing.toString()));
+        URL[] classes = {dir.toUri().toURL()};
+        byte[] bytes;
+        try (URLClassLoader complete = new URLClassLoader(classes, ValueCodecTest.class.getClassLoader())) {
+            bytes = ValueCodec.serialize(Proxy.newProxyInstance(
+                    complete, new Class<?>[] {complete.loadClass("app.JcUnlinkable")}, new FixedName()));
+        }
+        Files.delete(dir.resolve("app").resolve("JcMissing.class"));
+        try (URLClassLoader incomplete = new URLClassLoader(classes, ValueCodecTest.class.getClassLoader())) {
+            CacheException error = assertThrows(CacheException.class, () -> ValueCodec.deserialize(bytes, incomplete));
+
+            assertTrue(error.getCause() instanceof ClassNotFoundException, "cause: " + error.getCause());
+        }
     }
 }
