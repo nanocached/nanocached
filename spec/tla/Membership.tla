@@ -490,7 +490,7 @@ StartJoin(j) ==
     /\ mirror' = Retoken(mirror, j)
     /\ due' = RetokenDue(j)
     /\ parked' = [parked EXCEPT ![j] = {}]
-    /\ fresh' = Stale(j)
+    /\ fresh' = IF STEPWISE THEN fresh ELSE Stale(j)
     /\ mq' = DropTarget(mq, j)
     /\ joiner' = j
     /\ ring' = members
@@ -1023,12 +1023,14 @@ Park(n, before) ==
                    changes, untimed, overlapped, sweep, mrecv, mq, stayed>>
 
 (* STEPWISE: node n fetches the roster, with the token of every node      *)
-(* discovery has registered, for a pass or a rerun                        *)
-(* (fetch_rereplication_roster).                                          *)
+(* discovery has registered, a joiner waiting for its join included, for  *)
+(* a pass or a rerun (fetch_rereplication_roster).                        *)
 Fetch(n) ==
     /\ STEPWISE
     /\ alive[n]
-    /\ fresh' = [fresh EXCEPT ![n] = members \cup ({joiner} \ {None})]
+    /\ fresh' = [fresh EXCEPT ![n] =
+                   members \cup {m \in Nodes :
+                                   status[m] \in {"out", "joining"}}]
     /\ UNCHANGED <<cancel, listed, waking, due, parked, broke, keep, members,
                    evicted, alive, contact, status, view, store, marked, fwd,
                    unsent, pass, mirror, joiner, ring, xfer, cview, ops, legs,

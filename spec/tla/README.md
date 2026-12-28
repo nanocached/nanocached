@@ -63,9 +63,10 @@ name, so a forward or mirror missing from the trace is explained by an early
 close; only one the model has already closed fails. A trace ends only once the
 model has played out too: no join in progress, every member on the published
 list, and no re-replication copy still to be sent, so a pass the code never
-runs for a new owner fails at the end of the trace. A pass the node parked
-owes nothing until a later run takes its change over, so a parked change that
-is never run again does not fail the trace. The model has no
+runs for a new owner fails at the end of the trace. A change the node parked
+is owed in the same way: a trace that ends with a member holding a parked
+change no run took over fails when the change promotes an owner the copy
+would still land on. The model has no
 tombstones, so the trace check allows one more step: a pass's copy refused by
 a node that a forwarded or mirrored delete reached earlier. It does not check
 that every owner ends with the last value, as a run can lose copies in ways

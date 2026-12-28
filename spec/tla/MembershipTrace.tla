@@ -43,7 +43,7 @@
 (*   end      the trace is over: every change the model made to a copy    *)
 (*            was observed, and the model has played out too (PlayedOut), *)
 (*            so a pass the model owes a new owner and the code never     *)
-(*            sent leaves the trace unexplained.                          *)
+(*            sent leaves the trace unexplained, a parked one included.   *)
 (*                                                                        *)
 (* Between events the model may take the steps the trace does not name    *)
 (* (a leg applied, a transfer or re-replication send, a refresh, a        *)
@@ -171,6 +171,7 @@ PlayedOut ==
     /\ \A n \in members :
          /\ alive[n] /\ contact[n] /\ view[n] = members
          /\ pass[n] = {} /\ due[n] = {} /\ ~sweep[n]
+         /\ \A t \in Owed(n, members) : ~PassLands(n, t)
          /\ \A t \in Nodes : mq[n][t] = <<>>
          /\ cancel[n] = None /\ Delivered(n)
 
