@@ -1,8 +1,13 @@
 package org.nanocached.jcache;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.ObjectInputFilter;
 import java.io.Serializable;
 import java.lang.reflect.InvocationHandler;
@@ -39,6 +44,40 @@ class ValueCodecTest {
 
     interface PackagePrivateNamed {
         String name();
+    }
+
+    public static final class Reply implements Serializable {}
+
+    public interface Service {
+        Reply call();
+    }
+
+    static final class OwnCopyLoader extends ClassLoader {
+        private final String ownCopyOf;
+
+        OwnCopyLoader(ClassLoader parent, Class<?> ownCopyOf) {
+            super(parent);
+            this.ownCopyOf = ownCopyOf.getName();
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (!name.equals(ownCopyOf)) {
+                return super.loadClass(name, resolve);
+            }
+            synchronized (getClassLoadingLock(name)) {
+                Class<?> loaded = findLoadedClass(name);
+                if (loaded != null) {
+                    return loaded;
+                }
+                try (InputStream in = getParent().getResourceAsStream(name.replace('.', '/') + ".class")) {
+                    byte[] bytes = in.readAllBytes();
+                    return defineClass(name, bytes, 0, bytes.length);
+                } catch (IOException e) {
+                    throw new ClassNotFoundException(name, e);
+                }
+            }
+        }
     }
 
     static final class FixedName implements InvocationHandler, Serializable {
@@ -112,5 +151,30 @@ class ValueCodecTest {
 
             assertEquals("fixed", roundTripped.name());
         }
+    }
+
+    @Test
+    void aProxyWhoseInterfaceSignatureTheGivenLoaderResolvesToItsOwnCopyIsStillReadBack() {
+        Object proxy =
+                Proxy.newProxyInstance(Service.class.getClassLoader(), new Class<?>[] {Service.class}, new FixedName());
+        ClassLoader childFirst = new OwnCopyLoader(ValueCodecTest.class.getClassLoader(), Reply.class);
+        assertNotSame(Reply.class, assertDoesNotThrow(() -> childFirst.loadClass(Reply.class.getName())));
+
+        Object roundTripped = ValueCodec.deserialize(ValueCodec.serialize(proxy), childFirst);
+
+        assertTrue(roundTripped instanceof Service, "read back as " + roundTripped.getClass());
+    }
+
+    @Test
+    void aProxyOfANonPublicInterfaceBesideOneTheGivenLoaderHasItsOwnCopyOfIsStillReadBack() {
+        Object proxy = Proxy.newProxyInstance(
+                PackagePrivateNamed.class.getClassLoader(),
+                new Class<?>[] {PackagePrivateNamed.class, Named.class},
+                new FixedName());
+        ClassLoader childFirst = new OwnCopyLoader(ValueCodecTest.class.getClassLoader(), Named.class);
+
+        PackagePrivateNamed roundTripped = ValueCodec.deserialize(ValueCodec.serialize(proxy), childFirst);
+
+        assertEquals("fixed", roundTripped.name());
     }
 }
