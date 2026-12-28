@@ -30,6 +30,13 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
 
+macro_rules! println_unless_stdout_is_closed {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(io::stdout(), $($line)*);
+    }};
+}
+
 const MAX_REQUEST_SIZE: usize = 1024 * 1024;
 /// Default for `--max-connections` (issue #126): previously a fixed
 /// constant with no way to tune it — small deployments couldn't lower
@@ -3243,9 +3250,6 @@ pub(crate) async fn run_with_hooks(
                 // never come) and fall straight into the same immediate
                 // shutdown path a non-clustered node's first signal takes.
                 if decommission_started {
-                    println!(
-                        "INFO second shutdown signal received — overriding decommission drain"
-                    );
                     // `run_decommission` clones `shutdown_rx` into its own
                     // `NodeContext`, so this is the same override signal
                     // it's watching for in its migration-wait, per-key
@@ -3259,6 +3263,9 @@ pub(crate) async fn run_with_hooks(
                     {
                         migration.abort_requested.store(true, Ordering::SeqCst);
                     }
+                    println_unless_stdout_is_closed!(
+                        "INFO second shutdown signal received — overriding decommission drain"
+                    );
 
                     // Tenth-pass audit (2026-09-02), issue #407 follow-up:
                     // give the task a brief window to notice the signal
@@ -3306,7 +3313,7 @@ pub(crate) async fn run_with_hooks(
                     (&node_context, &discovery_addrs_for_leave)
                     && !drain_timeout.is_zero()
                 {
-                    println!(
+                    println_unless_stdout_is_closed!(
                         "INFO shutdown signal received — decommissioning (budget {}s)",
                         drain_timeout.as_secs()
                     );
@@ -3357,7 +3364,6 @@ pub(crate) async fn run_with_hooks(
                     continue;
                 }
 
-                println!("INFO shutdown signal received");
                 heartbeat_stop_tx.send_replace(true);
                 shutdown_tx.send_replace(true);
 
@@ -3378,12 +3384,12 @@ pub(crate) async fn run_with_hooks(
                 {
                     migration.abort_requested.store(true, Ordering::SeqCst);
                 }
+                println_unless_stdout_is_closed!("INFO shutdown signal received");
 
                 break;
             }
 
             _ = decommission_done_rx.changed(), if decommission_started => {
-                println!("INFO decommission finished — shutting down");
                 heartbeat_stop_tx.send_replace(true);
                 shutdown_tx.send_replace(true);
                 if let Some(migration) = active_migration
@@ -3393,6 +3399,7 @@ pub(crate) async fn run_with_hooks(
                 {
                     migration.abort_requested.store(true, Ordering::SeqCst);
                 }
+                println_unless_stdout_is_closed!("INFO decommission finished — shutting down");
                 break;
             }
 
@@ -10831,7 +10838,7 @@ async fn run_decommission(
     }
 
     if overridden {
-        println!(
+        println_unless_stdout_is_closed!(
             "INFO decommission: second shutdown signal received during the join-migration \
              wait — leaving without a handoff"
         );
@@ -10887,7 +10894,7 @@ async fn run_decommission(
         .cloned()
         .collect();
     if survivors.is_empty() {
-        println!("INFO decommission: last member — nothing to hand off");
+        println_unless_stdout_is_closed!("INFO decommission: last member — nothing to hand off");
         leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
         return;
     }
@@ -10959,7 +10966,7 @@ async fn run_decommission(
     let mut hasher = KeyHasher::default();
     while let Some(key) = keys_iter.next() {
         if *shutdown_rx.borrow() {
-            println!(
+            println_unless_stdout_is_closed!(
                 "INFO decommission: second shutdown signal received during key transfer — \
                  stopping early"
             );
@@ -11249,7 +11256,7 @@ async fn run_decommission(
                 .drain_stopped_for_silence
                 .store(true, Ordering::SeqCst);
         }
-        Some(DrainContact::Overridden) => println!(
+        Some(DrainContact::Overridden) => println_unless_stdout_is_closed!(
             "INFO decommission: second shutdown signal received mid-handoff — stopping early"
         ),
         _ => {}
@@ -11265,7 +11272,7 @@ async fn run_decommission(
             drain_left_behind_warning(left_behind, left_behind_stopped, stopped_on, replication)
         );
     }
-    println!("INFO decommission: handed off {sent} entr(ies)");
+    println_unless_stdout_is_closed!("INFO decommission: handed off {sent} entr(ies)");
 
     // 4. Leave.
     #[cfg(test)]
@@ -11290,7 +11297,7 @@ async fn run_decommission(
     // on what a survivor's window sends it. The log line keeps its words:
     // tests/e2e/chaos.sh reads it.
     let grace = forwarding_grace(sent).min(deadline.saturating_duration_since(Instant::now()));
-    println!(
+    println_unless_stdout_is_closed!(
         "INFO decommission: forwarding window open for {}s",
         grace.as_secs()
     );
@@ -11304,7 +11311,7 @@ async fn run_decommission(
     tokio::select! {
         biased;
         _ = shutdown_requested(&mut shutdown_rx) => {
-            println!(
+            println_unless_stdout_is_closed!(
                 "INFO decommission: second shutdown signal received during the forwarding \
                  window — closing it early"
             );
@@ -11492,7 +11499,7 @@ async fn await_drain_contact(
             let Some(paused_at) = paused_at else {
                 return DrainContact::Clear;
             };
-            println!(
+            println_unless_stdout_is_closed!(
                 "INFO decommission: the primary discovery acknowledged a heartbeat again; the \
                  handoff goes on after a {:.1}s pause",
                 paused_at.elapsed().as_secs_f64()

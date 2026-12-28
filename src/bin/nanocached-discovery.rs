@@ -359,7 +359,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -4922,8 +4922,8 @@ pub(crate) async fn run_on_listener(
 
             result = &mut shutdown => {
                 result?;
-                println!("INFO shutdown signal received");
                 shutdown_tx.send_replace(true);
+                print_unless_stdout_is_closed("INFO shutdown signal received");
                 break;
             }
 
@@ -4991,6 +4991,10 @@ pub(crate) async fn run_on_listener(
     }
 
     Ok(())
+}
+
+fn print_unless_stdout_is_closed(line: &str) {
+    let _ = writeln!(io::stdout(), "{line}");
 }
 
 /// First pause before the sweep task is respawned after it exited.
