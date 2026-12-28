@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import java.io.IOException;
 import java.io.InvalidClassException;
 import java.io.ObjectInputFilter;
+import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
@@ -44,6 +45,23 @@ class JdkCacheValueSerializerTest {
         }
     }
 
+    static final class WritesAProxyItNeverReads implements Serializable {
+        private static final long serialVersionUID = 1L;
+
+        private final String kept;
+        private final transient Object neverReadBack;
+
+        WritesAProxyItNeverReads(String kept, Object neverReadBack) {
+            this.kept = kept;
+            this.neverReadBack = neverReadBack;
+        }
+
+        private void writeObject(ObjectOutputStream out) throws IOException {
+            out.defaultWriteObject();
+            out.writeObject(neverReadBack);
+        }
+    }
+
     private static Object proxyOf(Class<?>... interfaces) {
         return Proxy.newProxyInstance(JdkCacheValueSerializerTest.class.getClassLoader(), interfaces, new FixedName());
     }
@@ -72,6 +90,35 @@ class JdkCacheValueSerializerTest {
         try (URLClassLoader child = childOfTheTestLoader()) {
             JdkCacheValueSerializer serializer = new JdkCacheValueSerializer(rejectHidden, child);
             byte[] bytes = serializer.serialize(proxyOf(Hidden.class, Named.class));
+
+            IllegalStateException thrown =
+                    assertThrows(IllegalStateException.class, () -> serializer.deserialize(bytes));
+            assertInstanceOf(InvalidClassException.class, thrown.getCause());
+        }
+    }
+
+    @Test
+    void aValueThatDiscardsAProxyOfANonPublicInterfaceInAParentOfTheGivenLoaderIsReadBack() throws IOException {
+        try (URLClassLoader child = childOfTheTestLoader()) {
+            JdkCacheValueSerializer serializer = new JdkCacheValueSerializer(child);
+            byte[] bytes =
+                    serializer.serialize(new WritesAProxyItNeverReads("kept", proxyOf(Hidden.class, Named.class)));
+
+            Object readBack = serializer.deserialize(bytes);
+
+            assertEquals("kept", assertInstanceOf(WritesAProxyItNeverReads.class, readBack).kept);
+        }
+    }
+
+    @Test
+    void aFilterRejectingANonPublicInterfaceBlocksAValueThatDiscardsItsProxy() throws IOException {
+        ObjectInputFilter rejectHidden = filterInfo -> filterInfo.serialClass() == Hidden.class
+                ? ObjectInputFilter.Status.REJECTED
+                : ObjectInputFilter.Status.UNDECIDED;
+        try (URLClassLoader child = childOfTheTestLoader()) {
+            JdkCacheValueSerializer serializer = new JdkCacheValueSerializer(rejectHidden, child);
+            byte[] bytes =
+                    serializer.serialize(new WritesAProxyItNeverReads("kept", proxyOf(Hidden.class, Named.class)));
 
             IllegalStateException thrown =
                     assertThrows(IllegalStateException.class, () -> serializer.deserialize(bytes));
