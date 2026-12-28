@@ -8,6 +8,8 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
 import java.io.Serializable;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import javax.cache.CacheException;
 
 /**
@@ -96,6 +98,24 @@ final class ValueCodec {
                 return Class.forName(desc.getName(), false, loader);
             } catch (ClassNotFoundException notInLoader) {
                 return super.resolveClass(desc);
+            }
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        protected Class<?> resolveProxyClass(String[] interfaceNames) throws IOException, ClassNotFoundException {
+            Class<?>[] interfaces = new Class<?>[interfaceNames.length];
+            ClassLoader proxyLoader = loader;
+            try {
+                for (int i = 0; i < interfaceNames.length; i++) {
+                    interfaces[i] = Class.forName(interfaceNames[i], false, loader);
+                    if (!Modifier.isPublic(interfaces[i].getModifiers())) {
+                        proxyLoader = interfaces[i].getClassLoader();
+                    }
+                }
+                return Proxy.getProxyClass(proxyLoader, interfaces);
+            } catch (ClassNotFoundException | IllegalArgumentException | LinkageError notWithLoader) {
+                return super.resolveProxyClass(interfaceNames);
             }
         }
     }
