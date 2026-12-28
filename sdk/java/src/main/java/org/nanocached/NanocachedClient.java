@@ -7444,6 +7444,7 @@ public final class NanocachedClient implements AutoCloseable {
             java.util.Collections.shuffle(shuffled);
             RuntimeException lastError = sameProxyFailed;
             for (DiscoveredNode proxy : shuffled) {
+                if (closed) throw new NanocachedException.AlreadyClosed();
                 try {
                     Connection connection = dialWithCooldown(proxy.address());
                     singleAddress = proxy.address();
