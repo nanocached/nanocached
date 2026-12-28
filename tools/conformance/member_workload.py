@@ -9,7 +9,8 @@ control channel (the orchestrator writes a line when it changes the cluster):
 Sequence: preload -> READY on stdout -> workers run short serial sequences, one fresh key (or one
 preloaded key) per sequence, until 75 s after `go`. Every sequence is one JSON line in <out-file> with
 the time it started/finished and what the key must hold once everything has settled. A sequence that
-raised is recorded as status=err and is not judged. Clear tasks run at fixed offsets.
+raised is recorded as status=err and is not judged. A cas, casdel or casseq sequence whose first read misses
+its preloaded key records that the key must still hold the preloaded value, and a cas_bad for the read. Clear tasks run at fixed offsets.
 
     ops.jsonl   {cls, ns, key(b64), t0, t1, status, exp, results...}
     marks       {"mark": "go", "t": ...}
@@ -30,6 +31,7 @@ WORKERS = int(os.environ.get("WORKERS", "6"))
 PRE = int(os.environ.get("PRELOAD", "400"))
 NS = os.environ.get("NS_NAME", "nsA").encode()
 OP_LIMIT = 20.0
+PRELOAD_VALUE = b"v0"
 
 PRELOADED = {"set", "delete", "delset", "incr", "incrpar", "cas", "casdel", "casseq"}
 CLASSES = ["set", "settl", "expire", "multi", "delete", "setdel", "delset", "incr", "incrpar", "cas", "casdel", "pia", "casseq"]
@@ -54,6 +56,12 @@ def keyname(cls, ns, tag):
 
 async def ack(coro):
     return await asyncio.wait_for(coro, OP_LIMIT)
+
+
+def preloaded_key_missing(cls, key):
+    still_holds_the_preload = {"key": key, "k": "val", "v": b64(PRELOAD_VALUE)}
+    the_read_missed_it = {"key": key, "k": "cas_bad", "winners": 0, "preloaded": "missing"}
+    return [still_holds_the_preload, the_read_missed_it], {"note": f"preloaded key missing before {cls}"}
 
 
 async def run_seq(cls, ns, key, handle, pre):
@@ -97,7 +105,7 @@ async def run_seq(cls, ns, key, handle, pre):
     if cls == "cas":
         got = await ack(handle.get_with_token(key))
         if got is None:
-            return [], {"note": "preloaded key missing before cas"}
+            return preloaded_key_missing(cls, key)
         _, token = got
         outcomes = await asyncio.gather(*[ack(handle.replace(key, token, v(f"w{i}"))) for i in range(4)])
         winners = [i for i, o in enumerate(outcomes) if o]
@@ -107,7 +115,7 @@ async def run_seq(cls, ns, key, handle, pre):
     if cls == "casdel":
         got = await ack(handle.get_with_token(key))
         if got is None:
-            return [], {"note": "preloaded key missing before casdel"}
+            return preloaded_key_missing(cls, key)
         d = await ack(handle.delete_if_matches(key, got[1]))
         return ([{"key": key, "k": "absent"}] if d else [{"key": key, "k": "cas_bad", "winners": 0}]), {"deleted": d}
     if cls == "pia":
@@ -119,7 +127,7 @@ async def run_seq(cls, ns, key, handle, pre):
     if cls == "casseq":
         got = await ack(handle.get_with_token(key))
         if got is None:
-            return [], {"note": "preloaded key missing before casseq"}
+            return preloaded_key_missing(cls, key)
         r1 = await ack(handle.replace(key, got[1], v("v1")))
         got2 = await ack(handle.get_with_token(key))
         r2 = await ack(handle.replace(key, got2[1], v("v2"))) if got2 else False
@@ -140,7 +148,7 @@ def bucket_pool(client, nsh):
 async def preload(client, nsh, pools):
     for (cls, ns), keys in pools.items():
         h = nsh if ns else client
-        val = b"100" if cls in ("incr", "incrpar") else b"v0"
+        val = b"100" if cls in ("incr", "incrpar") else PRELOAD_VALUE
         for i in range(0, len(keys), 100):
             await h.set_many({k: val for k in keys[i:i + 100]})
 

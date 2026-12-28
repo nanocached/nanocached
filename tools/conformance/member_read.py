@@ -8,7 +8,8 @@ the verdicts by (command class, offset bucket). The offset is the start of the s
 Per key, one of: ok | lost (absent where a value was expected) | wrong (another value) |
 resurrected (present where absent was expected) | partial (owners disagree) | counter (wrong total) |
 ttl_extended | ttl_shortened | ttl_spread | ttl_unreadable (no owner reported a TTL; a replica's W on the
-increment-by-0 probe is expected, the primary alone answers it) | cas_bad | pia_bad.  Keys whose sequence raised are counted as
+increment-by-0 probe is expected, the primary alone answers it) | cas_bad | pia_bad | unjudged (a sequence
+recorded as done without saying what its key must hold).  Keys whose sequence raised are counted as
 `err` and not judged. `owners`: the nodes that claimed the key (answered anything but W) were not R.
 
 Exit status: 1 when any key is judged bad, apart from the accepted behaviour in ACCEPTED, or when too
@@ -163,10 +164,7 @@ for r in ops:
     if r["status"] != "ok":
         table[cell]["err"] += 1
         continue
-    if not r["exp"]:
-        table[cell]["skipped"] += 1
-        continue
-    bad = None
+    bad = None if r["exp"] else ("unjudged", {"note": r.get("note")})
     for e in r["exp"]:
         key = base64.b64decode(e["key"])
         ns = e.get("nsraw", r["ns"]).encode()
@@ -263,7 +261,7 @@ for c in classes:
         if not t:
             row += f"{'-':>14}"
             continue
-        n = sum(v for k, v in t.items() if k not in ("err", "skipped"))
+        n = sum(v for k, v in t.items() if k != "err")
         b = n - t.get("ok", 0)
         row += f"{(str(b) + '/' + str(n)) + (' e' + str(t['err']) if t.get('err') else ''):>14}"
     print(f"{c:12}{row}")
@@ -274,7 +272,7 @@ for (c, k), v in sorted(examples.items()):
 print("first/last bad offset (s after go):", {c: (report["first_bad_offset"][c], report["last_bad_offset"][c]) for c in report["last_bad_offset"]})
 print("client stats:", report["stats"])
 
-judged = sum(v for t in table.values() for k, v in t.items() if k not in ("err", "skipped"))
+judged = sum(v for t in table.values() for k, v in t.items() if k != "err")
 errs = sum(t.get("err", 0) for t in table.values())
 print()
 for (c, k), n in sorted(accepted_n.items()):

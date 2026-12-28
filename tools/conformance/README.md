@@ -130,7 +130,7 @@ acknowledged operations imply. The run fails when any key breaks one of these:
 | an acknowledged `set` (with or without a TTL, in the default namespace or another) is readable with its latest value from every owner | `lost` (absent where a value was expected), `wrong` (another value), `partial` (the owners disagree) |
 | an acknowledged `delete`, `clear` or expiry is never undone | `resurrected` |
 | the result of `incr` / `decr` is not lost across a membership change, and every owner holds the final total | `counter`, `lost` |
-| compare-and-set and put-if-absent give the answer their sequence implies | `cas_bad`, `pia_bad` |
+| compare-and-set and put-if-absent give the answer their sequence implies; the read that starts a compare-and-set sequence returns the key the workload preloaded | `cas_bad`, `pia_bad`; `lost` when the preloaded key is gone from every owner |
 | a key's remaining TTL is the same on every owner and neither extended nor shortened by the change | `ttl_extended`, `ttl_shortened`, `ttl_spread`, `ttl_unreadable` |
 | once the cluster is quiet, exactly R nodes claim each key (answer anything but `W`) and each holds it | `owners`, `partial` |
 
@@ -147,6 +147,12 @@ window is the guard for it, not this matrix.
 A sequence that raised while the cluster changed (a killed node's connections
 fail until it is evicted) is not judged. A run in which more than a quarter of
 the sequences raised, or none was judged, fails too: it proves nothing.
+So does a sequence recorded as done that says nothing about what its key
+must hold (`unjudged`): the reader has nothing to compare, and passing it
+would hide whatever kept the sequence from running. `member_selftest.py`
+runs the compare-and-set sequences against a client that misses the preloaded
+key and checks that the reader fails each of them; CI runs it on every change
+to these scripts.
 
 **Accepted behaviour is an explicit exception, so a failure means something
 new.** `ACCEPTED` in `member_read.py` lists what `docs/architecture.html`
