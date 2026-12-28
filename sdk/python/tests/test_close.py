@@ -340,6 +340,104 @@ class CancelledWriteTests(TwoNodes):
         await self.stop()
 
 
+class HeldHandshakes:
+    def __init__(self) -> None:
+        self.addresses: list[str] = []
+        self.dialed: set[str] = set()
+        self.fail_them = asyncio.Event()
+        self._servers: list[asyncio.Server] = []
+
+    async def start(self, count: int) -> "HeldHandshakes":
+        for _ in range(count):
+            server = await asyncio.start_server(self._hold, "127.0.0.1", 0)
+            self._servers.append(server)
+            self.addresses.append(f"127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        return self
+
+    async def _hold(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        host, port = writer.get_extra_info("sockname")[:2]
+        self.dialed.add(f"{host}:{port}")
+        await self.fail_them.wait()
+        writer.close()
+
+    async def close(self) -> None:
+        self.fail_them.set()
+        for server in self._servers:
+            server.close()
+            await server.wait_closed()
+
+
+class ProxyFailoverAtCloseTests(unittest.IsolatedAsyncioTestCase):
+    async def start(self, held_proxies: int, held_discoveries: int = 0) -> None:
+        self.proxy = await MockNode().start()
+        self.discovery = await MockDiscovery([], proxies=[("live", self.proxy.address)]).start()
+        self.held_proxies = await HeldHandshakes().start(held_proxies)
+        self.held_discoveries = await HeldHandshakes().start(held_discoveries)
+        self.addAsyncCleanup(self.stop)
+        self.client = await NanocachedClient.connect(
+            [
+                ("127.0.0.1", self.discovery.port),
+                *(
+                    ("127.0.0.1", int(address.rpartition(":")[2]))
+                    for address in self.held_discoveries.addresses
+                ),
+            ],
+            via_proxy=True,
+        )
+        self.discovery.set_proxies(
+            [(f"held-{address}", address) for address in self.held_proxies.addresses]
+        )
+        await self.proxy.close()
+        await wait_until(
+            lambda: cast(Connection, self.client._single).closed, "the proxy to disconnect"
+        )
+
+    async def stop(self) -> None:
+        await self.held_proxies.close()
+        await self.held_discoveries.close()
+        if not self.client.closed:
+            await asyncio.wait_for(self.client.close(), 5)
+        await self.discovery.close()
+        await self.proxy.close()
+
+    async def close_during_the_first_dial_of(self, held: HeldHandshakes) -> BaseException | None:
+        get = asyncio.ensure_future(self.client.get("k"))
+        await wait_until(lambda: len(held.dialed) == 1, "the failover to reach a held address")
+        close = asyncio.ensure_future(self.client.close())
+        await wait_until(lambda: self.client.closed, "close() to start")
+        held.fail_them.set()
+        await asyncio.wait_for(close, 5)
+        done, _ = await asyncio.wait({get}, timeout=5)
+        self.assertEqual(done, {get}, "the get is still waiting")
+        return get.exception()
+
+    async def test_a_get_closed_while_other_proxies_remain_dials_none_of_them(self) -> None:
+        await self.start(held_proxies=3)
+        error = await self.close_during_the_first_dial_of(self.held_proxies)
+        self.assertEqual(len(self.held_proxies.dialed), 1, self.held_proxies.dialed)
+        self.assertIsInstance(error, AlreadyClosedError)
+
+    async def test_a_get_closed_during_the_dial_of_the_last_proxy_fails_as_closed(self) -> None:
+        await self.start(held_proxies=1)
+        error = await self.close_during_the_first_dial_of(self.held_proxies)
+        self.assertIsInstance(error, AlreadyClosedError)
+
+    async def test_a_get_closed_while_it_asks_discovery_asks_no_further_address(self) -> None:
+        await self.start(held_proxies=1, held_discoveries=3)
+        await self.discovery.close()
+        error = await self.close_during_the_first_dial_of(self.held_discoveries)
+        self.assertEqual(len(self.held_discoveries.dialed), 1, self.held_discoveries.dialed)
+        self.assertIsInstance(error, AlreadyClosedError)
+        self.assertEqual(self.held_proxies.dialed, set())
+
+    async def test_a_get_closed_during_the_last_discovery_address_fails_as_closed(self) -> None:
+        await self.start(held_proxies=1, held_discoveries=1)
+        await self.discovery.close()
+        error = await self.close_during_the_first_dial_of(self.held_discoveries)
+        self.assertIsInstance(error, AlreadyClosedError)
+        self.assertEqual(self.held_proxies.dialed, set())
+
+
 class StalledTlsNode:
     def __init__(self, acknowledges: bool = True) -> None:
         self._acknowledges = acknowledges
