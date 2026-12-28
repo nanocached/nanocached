@@ -120,6 +120,14 @@ with its language's adapters.
   and never deregistered from discovery. It now drains, deregisters and exits
   with status 0 as it does with standard output open. (#2615)
 
+- `nanocached-node`, `nanocached-discovery`: SIGTERM or SIGINT no longer ends
+  either with a panic and exit status 101 when its standard output is a pipe
+  that nothing reads any more. Writing the line that announces the shutdown
+  failed before the shutdown was signalled, so the stop sequence did not run
+  and a node in a cluster exited without handing off its entries or leaving
+  the cluster. Both now stop as they do with standard output open, a node
+  after its decommission, and exit with status 0. (#2661)
+
 - `nanocached-node`: an expiry (a touch with a TTL of 0) of a key no longer
   goes on deleting values clients write to that key afterwards while a node
   leaves before its own join is confirmed. The leaving node and the node
