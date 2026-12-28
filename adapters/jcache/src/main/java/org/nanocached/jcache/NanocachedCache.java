@@ -1080,7 +1080,19 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         }
     }
 
+    void markClosedSparingResourcesOf(NanocachedCache<?, ?> winner) {
+        if (closed.compareAndSet(false, true)) {
+            Set<Object> ownOnly = resources();
+            winner.resources().forEach(ownOnly::remove);
+            ownOnly.forEach(this::closeIfCloseable);
+        }
+    }
+
     private void closeResources() {
+        resources().forEach(this::closeIfCloseable);
+    }
+
+    private Set<Object> resources() {
         List<RegisteredListener<K, V>> registered;
         synchronized (listeners) {
             registered = List.copyOf(listeners);
@@ -1088,7 +1100,7 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         Set<Object> resources = Collections.newSetFromMap(new IdentityHashMap<>());
         resources.add(expiryPolicy);
         registered.forEach(registration -> resources.add(registration.listener()));
-        resources.forEach(this::closeIfCloseable);
+        return resources;
     }
 
     private void closeIfCloseable(Object resource) {
