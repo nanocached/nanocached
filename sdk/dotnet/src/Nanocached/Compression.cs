@@ -67,6 +67,10 @@ internal static class Compression
 
     internal static long MaxGetManyAndTouchInflatedBytes = 512L * 1024 * 1024;
 
+    private const int InflateChunkLength = 64 * 1024;
+
+    private const int MaxDeflateRatio = 1032;
+
     private const long InflateReservation = MaxDecompressedLength + 1L;
     private const int DefaultConcurrentInflates = 4;
 
@@ -195,7 +199,7 @@ internal static class Compression
                 // Copy in counted chunks instead of CopyTo so the total
                 // is checked as it grows — an over-cap value stops here
                 // rather than expanding fully into memory.
-                byte[] chunk = new byte[64 * 1024];
+                byte[] chunk = new byte[InflateChunkLength];
                 int read;
                 while ((read = deflate.Read(chunk, 0, chunk.Length)) > 0)
                 {
@@ -217,7 +221,7 @@ internal static class Compression
                     "nanocached: failed to decompress a value marked as compressed — did every "
                     + $"client sharing this key enable compress (value compression)? ({error.Message})",
                     error)
-                { InflatedBytes = total };
+                { InflatedBytes = total + Math.Min(InflateChunkLength, (value.Length - 1L) * MaxDeflateRatio) };
             }
             finally
             {

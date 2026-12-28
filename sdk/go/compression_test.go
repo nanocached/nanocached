@@ -2,6 +2,7 @@ package nanocached
 
 import (
 	"bytes"
+	"compress/flate"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -197,4 +198,44 @@ func TestConcurrentRoundTripsKeepTheirOwnValues(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func corruptAfterStoredBlocks(blocks, blockLength int) []byte {
+	value := []byte{compressionMarkerDeflate}
+	for i := 0; i < blocks; i++ {
+		value = append(value, 0x00, byte(blockLength), byte(blockLength>>8), ^byte(blockLength), ^byte(blockLength>>8))
+		value = append(value, bytes.Repeat([]byte("v"), blockLength)...)
+	}
+	return append(value, 0x06)
+}
+
+func corruptAfterCompressedBytes(t *testing.T, length int) []byte {
+	t.Helper()
+	var deflated bytes.Buffer
+	writer, err := flate.NewWriter(&deflated, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write(compressibleValue(7, length)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	return append(append([]byte{compressionMarkerDeflate}, deflated.Bytes()...), 0x06)
+}
+
+func TestAFailedInflationReportsEveryByteItProduced(t *testing.T) {
+	for name, corrupt := range map[string][]byte{
+		"stored blocks":     corruptAfterStoredBlocks(4, 25_000),
+		"compressed blocks": corruptAfterCompressedBytes(t, 100_000),
+	} {
+		_, inflated, err := inflateValue(corrupt, nil)
+		if !errors.Is(err, ErrDecompression) {
+			t.Fatalf("%s: err = %v, want ErrDecompression", name, err)
+		}
+		if inflated != 100_000 {
+			t.Errorf("%s: counted %d bytes, want the 100000 produced before the corruption", name, inflated)
+		}
+	}
 }
