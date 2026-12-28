@@ -445,6 +445,17 @@ mode there is nothing to refresh from, so a request that loses its connection
 while it is in flight is not retried: it rejects with `ConnectionLostError`,
 and the next call redials. Against a server that predates response tags it falls back to an untagged connection, where replies are matched to requests by order alone — see [docs/protocol.html#untagged-desync](../../docs/protocol.html#untagged-desync) for what that cannot promise.
 
+A request that timed out (no reply within the 30-second request deadline)
+also rejects with `ConnectionLostError`, but the node or proxy was reachable
+and simply did not answer, so a second attempt would most likely wait out
+another deadline. In single-node and in proxy mode it is therefore not
+retried, idempotent or not. In cluster mode an idempotent call that fails
+because the key's primary timed out (for a read, every owner) is still
+retried once after the node-list refresh, because discovery may have dropped
+that node by then. If it has not, the call waits out the deadline again: a
+`set` whose primary has stopped answering can take two. `incr`/`decr` and
+the compare-and-set calls are not retried after a timeout.
+
 An address whose redial just failed is treated as still down for
 `reconnectCooldownMs` (default 1000; `0` also means the default): requests
 routed to it during that window fail immediately with the original dial error instead of each

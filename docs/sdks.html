@@ -63,6 +63,20 @@ request (<code>incr</code>/<code>decr</code>, the compare-and-set calls,
 delete-if-matches) is resent only when the SDK can show that nothing was
 sent.</p>
 
+<p>A request that timed out (no reply within the 30-second request
+deadline) fails with the same connection-lost error, but it is handled
+differently: the node or proxy was reachable and did not answer, so a
+second attempt would most likely wait out another deadline. The redial
+and resend described above do not apply to it in any SDK, so in
+single-node and proxy mode the call fails after one deadline. In cluster
+mode an idempotent call that fails because the key&rsquo;s primary timed
+out (for a read, every owner) is still retried once after the node-list
+refresh, because discovery may have dropped that node by then. If it has
+not, the call waits out the deadline again: a <code>set</code> whose
+primary has stopped answering can take two deadlines. A non-idempotent
+request that timed out is not sent again unless the SDK can show that
+nothing was sent.</p>
+
 <p>A TTL is whole seconds; <code>0</code> (or omitting it) means no
 expiry. The wire field is an unsigned 64-bit decimal, and the largest
 value an SDK accepts is set by its integer type: <code>2^64 − 1</code>
