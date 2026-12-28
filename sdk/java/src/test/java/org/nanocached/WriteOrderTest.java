@@ -12,8 +12,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
-import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -224,10 +224,11 @@ class WriteOrderTest {
                     byte[][].class,
                     Long.class,
                     WriteOrder.Admission.class,
-                    IntConsumer.class);
+                    BiConsumer.class);
             multiSetChunked.setAccessible(true);
             List<Integer> mayBeStored = new ArrayList<>();
-            IntConsumer note = mayBeStored::add;
+            BiConsumer<Integer, NanocachedException.ConnectionLost> note =
+                    (position, lost) -> mayBeStored.add(position);
             WriteOrder.Admission always = ignored -> null;
             List<?> entries = (List<?>) multiSetChunked.invoke(
                     client, connection, DEFAULT, new byte[][] {KEY}, new byte[][] {KEY}, null, always, note);

@@ -25,24 +25,32 @@ import org.nanocached.NanocachedClient.Address;
 
 @Timeout(30)
 class SingleKeyLossReportTest {
-    private static final class NodeReplacedAfterOneRequest implements AutoCloseable {
+    static final class NodeReplacedAfterOneRequest implements AutoCloseable {
         private final ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         final AtomicInteger requests = new AtomicInteger();
-        private final boolean answersTheResendWrongNode;
+        private final String answerToTheResend;
 
         NodeReplacedAfterOneRequest() throws IOException {
-            this(false);
+            this(null);
         }
 
         NodeReplacedAfterOneRequest(boolean answersTheResendWrongNode) throws IOException {
-            this.answersTheResendWrongNode = answersTheResendWrongNode;
+            this(answersTheResendWrongNode ? "W\n" : null);
+        }
+
+        NodeReplacedAfterOneRequest(String answerToTheResend) throws IOException {
+            this.answerToTheResend = answerToTheResend;
             Thread acceptor = new Thread(this::acceptLoop, "replaced-node-accept");
             acceptor.setDaemon(true);
             acceptor.start();
         }
 
+        int port() {
+            return server.getLocalPort();
+        }
+
         String address() {
-            return "127.0.0.1:" + server.getLocalPort();
+            return "127.0.0.1:" + port();
         }
 
         private void acceptLoop() {
@@ -50,10 +58,10 @@ class SingleKeyLossReportTest {
                 try (Socket socket = server.accept()) {
                     readOneRequest(socket);
                 }
-                if (answersTheResendWrongNode) {
+                if (answerToTheResend != null) {
                     try (Socket socket = server.accept()) {
                         readOneRequest(socket);
-                        write(socket.getOutputStream(), "W\n");
+                        write(socket.getOutputStream(), answerToTheResend);
                     }
                 }
                 while (true) {
@@ -173,7 +181,7 @@ class SingleKeyLossReportTest {
         }
     }
 
-    private static NodeReplacedAfterOneRequest webServer() throws IOException {
+    static NodeReplacedAfterOneRequest webServer() throws IOException {
         NodeReplacedAfterOneRequest server = new NodeReplacedAfterOneRequest();
         try (Socket first = new Socket(InetAddress.getLoopbackAddress(), server.server.getLocalPort())) {
             NodeReplacedAfterOneRequest.write(first.getOutputStream(), "A 1\nx");
