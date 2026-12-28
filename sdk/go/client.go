@@ -1032,6 +1032,9 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 	var lastError error
 	var lastDialed string
 	for _, i := range rand.Perm(len(proxies)) {
+		if c.IsClosed() {
+			return nil, "", ErrClosed
+		}
 		candidate := proxies[i].Address
 		result, dialErr := connectAndIdentify(candidate, c.authSecret, c.tlsConfig)
 		if dialErr != nil {
