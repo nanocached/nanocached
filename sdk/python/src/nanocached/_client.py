@@ -35,7 +35,7 @@ import ssl as ssl_module
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import TracebackType
@@ -149,7 +149,7 @@ class _MultiSetTracker:
         self.acknowledged: dict[int, set[str]] = {}
         self.primary_unreachable: set[int] = set()
         self.primary_acknowledged: set[int] = set()
-        self.primary_lost: set[int] = set()
+        self.primary_lost: dict[int, BaseException] = {}
         self.last_primary_failure: BaseException | None = None
         # Issue #2308: every owner each key was sent to (detached legs
         # included), and the keys an awaited replica leg answered `W`,
@@ -173,7 +173,7 @@ class _MultiSetTracker:
         return [idx for idx in refused if idx in self.primary_acknowledged]
 
     def written(self, keys: list[bytes]) -> set[bytes]:
-        return {keys[idx] for idx in self.primary_acknowledged | self.primary_lost}
+        return {keys[idx] for idx in self.primary_acknowledged | self.primary_lost.keys()}
 
 
 # Per key of a batched write, the owners it was sent to (issue #2308). A
@@ -249,6 +249,7 @@ class _MultiTouchState:
         "last_cause",
         "lost",
         "lost_cause",
+        "lost_reply",
         "passes_done",
         "rejected",
         "replica_refused",
@@ -265,6 +266,7 @@ class _MultiTouchState:
         self.wrong_node: set[int] = set()
         self.last_cause: BaseException | None = None
         self.lost_cause: BaseException | None = None
+        self.lost_reply: dict[int, BaseException] = {}
         self.rejected = False
         # Issue #2308, as on _MultiSetTracker.
         self.sent: dict[int, set[str]] = {}
@@ -791,6 +793,18 @@ def _reaching(call: WriteCall, node: str) -> Iterator[None]:
 
 def _may_have_written(error: BaseException) -> bool:
     return isinstance(error, ConnectionLostError) and not _rejected_by_server(error)
+
+
+def _lost_reply_behind(
+    failure: BaseException | None,
+    lost_replies: Mapping[int, BaseException],
+    unresolved: Iterable[int],
+) -> BaseException | None:
+    if not isinstance(failure, (ConnectionError, OSError)) or isinstance(
+        failure, ConnectionLostError
+    ):
+        return failure
+    return next((lost_replies[idx] for idx in unresolved if idx in lost_replies), failure)
 
 
 def _failed_as_written(error: BaseException) -> bool:
@@ -2541,7 +2555,7 @@ class NanocachedClient:
         # told the node answered.
         if any(idx not in tracker.primary_unreachable for idx in retry):
             raise WrongNodeError()
-        cause = tracker.last_primary_failure
+        cause = _lost_reply_behind(tracker.last_primary_failure, tracker.primary_lost, retry)
         if cause is None:
             cause = ConnectionError("nanocached: no owner is reachable for these keys")
         stored = {originals[idx] for idx in tracker.primary_acknowledged}
@@ -2750,7 +2764,7 @@ class NanocachedClient:
                 raise
             leg_retry: list[int] = []
             refused: list[int] = []
-            lost = error is not None and _may_have_written(error)
+            lost_reply = error if error is not None and _may_have_written(error) else None
             for pos, (idx, primary, entry) in enumerate(
                 zip(leg_indices, is_primary, entries, strict=False)
             ):
@@ -2777,8 +2791,8 @@ class NanocachedClient:
                     else:
                         tracker.primary_unreachable.add(idx)
                         tracker.last_primary_failure = error
-                        if lost and pos < sent_end:
-                            tracker.primary_lost.add(idx)
+                        if lost_reply is not None and pos < sent_end:
+                            tracker.primary_lost[idx] = lost_reply
                     leg_retry.append(idx)
             # Issue #2308: an awaited leg leaves its refused keys for
             # _set_many to follow up after both passes (a key whose primary
@@ -3111,7 +3125,11 @@ class NanocachedClient:
                 # (a dial that failed in the retry pass): only it says the request
                 # may have been applied, which is what the caller must know before
                 # retrying a ``ttl_seconds == 0`` touch.
-                cause = state.lost_cause if state.lost else state.last_cause
+                cause = (
+                    state.lost_cause
+                    if state.lost
+                    else _lost_reply_behind(state.last_cause, state.lost_reply, retry)
+                )
                 if cause is None:
                     cause = ConnectionError("nanocached: no owner is reachable for these keys")
                 if get and state.results:
@@ -3301,6 +3319,7 @@ class NanocachedClient:
             # have applied it, and a resend would report the keys as
             # missing — and, with ``get``, lose the values it consumed.
             lost_is_final = False
+            lost_reply = error if error is not None and _may_have_written(error) else None
             if error is not None and any(is_primary):
                 state.last_cause = error
                 if _rejected_by_server(error):
@@ -3329,6 +3348,8 @@ class NanocachedClient:
                         state.wrong_node.add(idx)
                     else:
                         state.wrong_node.discard(idx)
+                        if lost_reply is not None and pos < sent_end:
+                            state.lost_reply[idx] = lost_reply
                         # Only the chunk whose frame was written may have
                         # been applied (issue #1600): the chunks after it
                         # never left, so they are retried like any other
