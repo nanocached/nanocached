@@ -33,6 +33,12 @@ export function setMaxMultiGetDecompressedBytesForTest(bytes: number): void {
   maxMultiGetDecompressedBytes = bytes;
 }
 
+export let maxGetManyAndTouchInflatedBytes = 512 * 1024 * 1024;
+
+export function setMaxGetManyAndTouchInflatedBytesForTest(bytes: number): void {
+  maxGetManyAndTouchInflatedBytes = bytes;
+}
+
 /** Thrown by get/getBytes when a value with `compress` enabled can't be
  * interpreted — almost always a `compress` mismatch between clients
  * sharing this key (see value compression's compatibility caveat: every
