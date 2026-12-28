@@ -195,6 +195,23 @@ class HedgedReadAtCloseTests(TwoNodes):
         await self.assert_fails_as_closed(get)
         await self.stop()
 
+    async def test_a_get_whose_resent_primary_read_a_cancelled_close_ends_fails_as_closed(
+        self,
+    ) -> None:
+        await self.start(read_hedge_after=0.02)
+        self.primary.store[KEYS[0].encode()] = b"v"
+        self.primary.drop_next_get()
+        self.primary.delay_gets(1.5)
+        get = asyncio.ensure_future(self.client.get(KEYS[0]))
+        await wait_until(lambda: self.primary.get_count == 2, "the resent read")
+        await wait_until(lambda: self.replica.get_count == 1, "the hedge leg")
+        await asyncio.sleep(0.05)
+        self.assertFalse(get.done(), "the get did not wait for the primary")
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(self.client.close(), 0.2)
+        await self.assert_fails_as_closed(get)
+        await self.stop()
+
     async def test_a_hit_that_arrives_while_close_waits_is_still_returned(self) -> None:
         await self.start(read_hedge_after=0.02)
         self.replica.store[KEYS[0].encode()] = b"v"

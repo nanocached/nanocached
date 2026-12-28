@@ -4235,10 +4235,10 @@ class NanocachedClient:
         - a miss is final only from the primary — a replica's miss is
           provisional (it may simply lack a copy) and the primary is still
           waited for, so hedging never turns a hit into a miss; it is
-          accepted only once every owner has answered or failed. A leg
-          that close() ended (AlreadyClosedError) is neither: the read
-          then raises that error unless an owner answers a hit or the
-          primary a miss;
+          accepted only once every owner has answered or failed, and
+          never on a closed client: a leg that close() ended says nothing
+          about its owner, so the read then raises AlreadyClosedError,
+          as _read() does;
         - a failure (connection-level or a NanocachedError other than
           WrongNodeError) just hedges onward immediately: the next owner,
           if any, starts right away, even while other legs are still in
@@ -4337,7 +4337,6 @@ class NanocachedClient:
         pending: set[asyncio.Task[object]] = {start(0)}
         next_index = 1
         last_error: Exception | None = None
-        ended_by_close: AlreadyClosedError | None = None
         replica_missed = False
 
         try:
@@ -4395,9 +4394,6 @@ class NanocachedClient:
                         value = task.result()
                     except WrongNodeError as error:
                         wrong_node = error
-                    except AlreadyClosedError as error:
-                        ended_by_close = error
-                        failed += 1
                     except (NanocachedError, ConnectionError, OSError) as error:
                         last_error = error
                         failed += 1
@@ -4452,8 +4448,8 @@ class NanocachedClient:
             detach(pending)
             raise
 
-        if ended_by_close is not None:
-            raise ended_by_close
+        if self._closed:
+            raise AlreadyClosedError() from last_error
         if replica_missed:
             return None
         raise (
