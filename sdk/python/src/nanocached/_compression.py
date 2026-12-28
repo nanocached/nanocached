@@ -38,7 +38,9 @@ _MAX_MULTIGET_DECOMPRESSED_BYTES = 256 * 1024 * 1024
 
 _MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES = 512 * 1024 * 1024
 
-_INFLATED_COUNT_STEP = 64 * 1024
+_FIRST_INFLATE_STEP = 64 * 1024
+
+_MAX_DEFLATE_RATIO = 1032
 
 
 class DecompressionError(NanocachedError):
@@ -48,7 +50,7 @@ class DecompressionError(NanocachedError):
     every client touching a given keyspace must agree on ``compress``),
     not a transient failure."""
 
-    _inflated_bytes: int | None = None
+    _inflated_bytes = 0
 
 
 def _failed_after_inflating(message: str, inflated_bytes: int) -> DecompressionError:
@@ -76,21 +78,53 @@ def compress_value(value: bytes, threshold: int) -> bytes:
     return bytes([_MARKER_RAW]) + value
 
 
-def inflated_before_failing(value: bytes, failure: DecompressionError) -> int:
-    if failure._inflated_bytes is not None:
-        return failure._inflated_bytes
-    if not value or value[0] != _MARKER_DEFLATE:
-        return 0
+def inflated_before_failing(failure: DecompressionError) -> int:
+    return failure._inflated_bytes
+
+
+def _inflate(body: bytes) -> bytes:
     decompressor = zlib.decompressobj(_WBITS_RAW_DEFLATE)
-    pending = value[1:]
+    chunks: list[bytes] = []
     inflated = 0
+    pending = body
+    step = _FIRST_INFLATE_STEP
+    attempting = 0
     try:
-        while pending and inflated <= _MAX_DECOMPRESSED_LENGTH:
-            inflated += len(decompressor.decompress(pending, _INFLATED_COUNT_STEP))
+        while True:
+            attempting = min(step, _MAX_DECOMPRESSED_LENGTH + 1 - inflated)
+            chunk = decompressor.decompress(pending, attempting)
+            chunks.append(chunk)
+            inflated += len(chunk)
             pending = decompressor.unconsumed_tail
-    except zlib.error:
-        pass
-    return inflated
+            if not pending or inflated > _MAX_DECOMPRESSED_LENGTH:
+                break
+            step *= 2
+        if pending or inflated > _MAX_DECOMPRESSED_LENGTH:
+            raise _failed_after_inflating(
+                "nanocached: decompressed value exceeds the maximum size — "
+                "possible decompression bomb",
+                inflated,
+            )
+        attempting = 0
+        chunks.append(decompressor.flush())
+    except zlib.error as error:
+        raise _failed_after_inflating(
+            "nanocached: failed to decompress a value marked as compressed — "
+            f"did every client sharing this key enable compress (value compression)? ({error})",
+            inflated + min(attempting, len(pending) * _MAX_DEFLATE_RATIO),
+        ) from error
+    out = b"".join(chunks)
+    # zlib stops at the end of the input and reports what it has;
+    # only ``eof`` says the stream's final block was reached. A
+    # value cut short (a truncated or corrupt write) used to come
+    # back as its decodable prefix, silently.
+    if not decompressor.eof:
+        raise _failed_after_inflating(
+            "nanocached: a value marked as compressed ends before its DEFLATE stream "
+            "does (truncated or corrupt) — it was not written whole",
+            len(out),
+        )
+    return out
 
 
 def decompress_value(value: bytes) -> bytes:
@@ -108,35 +142,7 @@ def decompress_value(value: bytes) -> bytes:
         return body
 
     if marker == _MARKER_DEFLATE:
-        try:
-            decompressor = zlib.decompressobj(_WBITS_RAW_DEFLATE)
-            # max_length caps output; a non-empty unconsumed_tail (or an
-            # over-cap result) means more would follow — a bomb — so we stop
-            # rather than let flush() expand the rest into memory.
-            out = decompressor.decompress(body, _MAX_DECOMPRESSED_LENGTH + 1)
-            if decompressor.unconsumed_tail or len(out) > _MAX_DECOMPRESSED_LENGTH:
-                raise _failed_after_inflating(
-                    "nanocached: decompressed value exceeds the maximum size — "
-                    "possible decompression bomb",
-                    len(out),
-                )
-            out += decompressor.flush()
-            # zlib stops at the end of the input and reports what it has;
-            # only ``eof`` says the stream's final block was reached. A
-            # value cut short (a truncated or corrupt write) used to come
-            # back as its decodable prefix, silently.
-            if not decompressor.eof:
-                raise _failed_after_inflating(
-                    "nanocached: a value marked as compressed ends before its DEFLATE stream "
-                    "does (truncated or corrupt) — it was not written whole",
-                    len(out),
-                )
-            return out
-        except zlib.error as error:
-            raise DecompressionError(
-                "nanocached: failed to decompress a value marked as compressed — "
-                f"did every client sharing this key enable compress (value compression)? ({error})"
-            ) from error
+        return _inflate(body)
 
     raise DecompressionError(
         f"nanocached: unrecognized compression marker byte {marker} — was this value "

@@ -3435,6 +3435,29 @@ class MultiTouchTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_expiring_get_many_and_touch_inflates_a_corrupt_value_once(self):
+        stored_block = b"\x00" + (30_000).to_bytes(2, "little") + (35_535).to_bytes(2, "little")
+        invalid_block_type = b"\x06"
+        corrupt_after_600_000_bytes = (
+            b"\x01" + (stored_block + b"v" * 30_000) * 20 + invalid_block_type
+        )
+        inflations = mock.Mock(side_effect=zlib.decompressobj)
+        client = await self.connect(compress=True)
+        try:
+            await client.set_many({"last": "v"})
+            for key in (b"a", b"b", b"c", b"d", b"e", b"f"):
+                self.node.store[key] = corrupt_after_600_000_bytes
+            with (
+                self.touch_limits(100_000, 1_000_000),
+                mock.patch("nanocached._compression.zlib.decompressobj", inflations),
+            ):
+                self.assertEqual(
+                    await client.get_many_and_touch(["a", "b", "c", "d", "e", "f", "last"], 0), {}
+                )
+            self.assertEqual(inflations.call_count, 2)
+        finally:
+            await client.close()
+
     async def test_get_many_and_touch_with_another_ttl_keeps_the_single_budget(self):
         client = await self.connect(compress=True)
         try:
