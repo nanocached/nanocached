@@ -89,6 +89,9 @@ fn connect_once(port: u16) -> bool {
     TcpStream::connect(("127.0.0.1", port)).is_ok()
 }
 
+const TIME_TO_HANDLE_THE_BURST: Duration = Duration::from_millis(300);
+const REST_OF_THE_QUIET_SECOND: Duration = Duration::from_millis(900);
+
 fn windows_begun_since(started: Instant) -> usize {
     started.elapsed().as_secs() as usize + 1
 }
@@ -108,12 +111,13 @@ fn a_burst_of_connections_is_logged_in_a_bounded_number_of_lines_that_still_add_
     for _ in 1..BURST {
         assert!(connect_once(port), "a connection in the burst was refused");
     }
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let log_after_the_burst = node.stdout.lock().unwrap().clone();
     let windows_after_the_burst = windows_begun_since(before_any_connection);
 
     // A quiet second, then one more connection: the line it is admitted on
     // carries the summary of everything the burst's window dropped.
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     assert!(connect_once(port));
     thread::sleep(Duration::from_millis(500));
 

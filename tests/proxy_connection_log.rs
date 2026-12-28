@@ -147,6 +147,9 @@ fn lines_and_summarised(log: &str, individual: &str) -> (usize, usize) {
     (individually, summarised)
 }
 
+const TIME_TO_HANDLE_THE_BURST: Duration = Duration::from_millis(300);
+const REST_OF_THE_QUIET_SECOND: Duration = Duration::from_millis(900);
+
 const WINDOW_ALREADY_RUNNING: usize = 1;
 
 fn windows_begun_since(started: Instant) -> usize {
@@ -188,10 +191,11 @@ async fn flood<F: AsyncFn(u16)>(tls: bool, one_connection: F) -> Flooded {
     for _ in 0..BURST {
         one_connection(port).await;
     }
+    tokio::time::sleep(TIME_TO_HANDLE_THE_BURST).await;
     // Only what the burst wrote: the readiness probe is itself a
     // connection the proxy may log a line about.
     let after_the_burst = seen_since(started, &proxy.stderr, before.len());
-    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    tokio::time::sleep(REST_OF_THE_QUIET_SECOND).await;
     one_connection(port).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
 

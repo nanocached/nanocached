@@ -131,6 +131,9 @@ fn lines_and_summarised(log: &str, individual: &str, what: &str) -> (usize, usiz
     (individually, summarised)
 }
 
+const TIME_TO_HANDLE_THE_BURST: Duration = Duration::from_millis(300);
+const REST_OF_THE_QUIET_SECOND: Duration = Duration::from_millis(900);
+
 const WINDOW_ALREADY_RUNNING: usize = 1;
 
 fn windows_begun_since(started: Instant) -> usize {
@@ -195,8 +198,9 @@ fn flood(request: &[u8]) -> Flooded {
     for _ in 0..BURST {
         send_and_close(port, request);
     }
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let after_the_burst = seen_since(started, &discovery.stderr, 0);
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     send_and_close(port, request);
     thread::sleep(Duration::from_millis(500));
 
@@ -322,8 +326,9 @@ fn a_flood_of_announces_with_the_wrong_token_is_logged_in_a_bounded_number_of_li
     for _ in 0..UNAUTHENTICATED {
         send_and_close(port, b"P 1 9 1\nax");
     }
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let after_the_burst = seen_since(started, &discovery.stderr, 0);
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     send_and_close(port, b"P 1 9 1\nax");
     thread::sleep(Duration::from_millis(500));
 
@@ -363,8 +368,9 @@ fn a_flood_of_heartbeats_with_a_wrong_replication_factor_is_logged_in_a_bounded_
     }
     let started = Instant::now();
     writer.write_all(&burst).unwrap();
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let after_the_burst = seen_since(started, &discovery.stderr, 0);
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     writer.write_all(b"H 1 3 1\nab").unwrap();
     thread::sleep(Duration::from_millis(500));
 
@@ -437,8 +443,9 @@ fn a_flood_of_invalid_handoff_reports_on_one_connection_is_logged_in_a_bounded_n
         }
         let started = Instant::now();
         writer.write_all(&burst).unwrap();
+        thread::sleep(TIME_TO_HANDLE_THE_BURST);
         let after_the_burst = seen_since(started, &discovery.stderr, before.len());
-        thread::sleep(Duration::from_millis(1_200));
+        thread::sleep(REST_OF_THE_QUIET_SECOND);
         writer.write_all(request).unwrap();
         thread::sleep(Duration::from_millis(500));
 
@@ -544,8 +551,9 @@ fn a_flood_of_retried_joins_is_logged_in_a_bounded_number_of_lines() {
     for _ in 0..UNAUTHENTICATED {
         assert_eq!(request_and_read(port, retry_of_an_unknown_name), b"G\n");
     }
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let after_the_burst = seen_since(started, &discovery.stdout, 0);
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     assert_eq!(request_and_read(port, retry_of_an_unknown_name), b"G\n");
     thread::sleep(Duration::from_millis(500));
 
@@ -603,8 +611,9 @@ fn a_flood_of_announces_from_an_evicted_node_is_logged_in_a_bounded_number_of_li
     for _ in 0..UNAUTHENTICATED {
         assert_eq!(request_and_read(port, announce), b"G\n");
     }
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let after_the_burst = seen_since(started, &discovery.stdout, 0);
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     assert_eq!(request_and_read(port, announce), b"G\n");
     thread::sleep(Duration::from_millis(500));
 
@@ -685,9 +694,10 @@ fn a_flood_of_joins_and_leaves_is_logged_in_a_bounded_number_of_lines_that_still
         join_and_be_promoted(index);
         leave(port, index);
     }
+    thread::sleep(TIME_TO_HANDLE_THE_BURST);
     let after_the_burst =
         seen_since_before_the_limiter_was_used(before_any_join, &discovery.stdout);
-    thread::sleep(Duration::from_millis(1_200));
+    thread::sleep(REST_OF_THE_QUIET_SECOND);
     join_and_be_promoted(JOINS_OVER_BUDGET);
     leave(port, JOINS_OVER_BUDGET);
     thread::sleep(Duration::from_millis(500));
