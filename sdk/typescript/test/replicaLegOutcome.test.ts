@@ -84,7 +84,7 @@ describe("the outcome of a replica leg", { concurrency: 8 }, () => {
     for (const leg of legs) {
       const run = async (t: TestContext, fail: (scene: Awaited<ReturnType<typeof startScene>>) => Promise<never>) => {
         const scene = await startScene(t, fireAndForget);
-        if (leg.losesPrimary) await scene.primary.close();
+        if (leg.losesPrimary) scene.primary.refuseConnections();
         const { connection } = scene.internals.target.members.get(REPLICA)!;
         t.mock.method(connection, leg.sends, () => fail(scene));
         const written = leg.write(scene.client, scene.key);
@@ -131,9 +131,23 @@ describe("the outcome of a replica leg", { concurrency: 8 }, () => {
     }
   }
 
+  it("keeps the address of a lost primary from every other server", { timeout: 20_000 }, async (t) => {
+    const { client, key, primary } = await startScene(t, false);
+    primary.refuseConnections();
+    const bind = await startMockNode({ port: primary.port }).then(
+      async (node) => {
+        await node.close();
+        return "bound";
+      },
+      (error: NodeJS.ErrnoException) => error.code,
+    );
+    assert.equal(bind, "EADDRINUSE");
+    await assert.rejects(client.delete(key), ConnectionLostError);
+  });
+
   it("leaves out an awaited leg a later write of another caller overtook", { timeout: 20_000 }, async (t) => {
     const { client, key, primary, replica } = await startScene(t, true);
-    await primary.close();
+    primary.refuseConnections();
     replica.answerRetryableTimes(1);
     const deleted = client.delete(key).catch(() => {});
     while (client.stats().transientRetries === 0) await delay(1);
