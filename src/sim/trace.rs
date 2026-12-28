@@ -129,6 +129,20 @@ fn tla_trace(recording: &Recording) -> TlaTrace {
             Event::Node(node, Observed::Rejoined) => {
                 format!("[ev |-> \"rejoined\", node |-> {:?}]", model[node])
             }
+            Event::Node(node, Observed::PassParked { before }) => format!(
+                "[ev |-> \"parked\", node |-> {:?}, members |-> {}]",
+                model[node],
+                names(before)
+            ),
+            Event::Node(node, Observed::RosterFetched) => {
+                format!("[ev |-> \"fetched\", node |-> {:?}]", model[node])
+            }
+            Event::Node(node, Observed::PassOpened { before, after }) => format!(
+                "[ev |-> \"opened\", node |-> {:?}, before |-> {}, after |-> {}]",
+                model[node],
+                names(before),
+                names(after)
+            ),
             Event::Discovery(discovery::Observed::Published { members, .. }) => {
                 format!("[ev |-> \"published\", members |-> {}]", names(members))
             }
@@ -295,6 +309,9 @@ fn copy_trace(run: &CopyRun) -> TlaTrace {
                 | Observed::Routed { .. }
                 | Observed::GotList { .. }
                 | Observed::Rejoined
+                | Observed::PassParked { .. }
+                | Observed::RosterFetched
+                | Observed::PassOpened { .. }
                 | Observed::ConfirmedByFence
                 | Observed::WindowClosed { .. }
                 | Observed::Lingering { .. }
