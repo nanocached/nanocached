@@ -11,6 +11,10 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A cached value that is or contains a `java.lang.reflect.Proxy` with a non-public interface failed every hit with `IllegalStateException` caused by `ClassNotFoundException` when the serializer's class loader was a child of the loader that defines that interface (the Boot starter passes the application context's loader; with devtools, library classes are in its parent). `JdkCacheValueSerializer` defined the proxy class in its own class loader, and a proxy of a non-public interface can only be defined by that interface's loader. It now defines such a proxy there, as a plain `ObjectInputStream` does; the interfaces are still resolved with the serializer's class loader and checked by its `ObjectInputFilter`, and a proxy that was read back before is read back the same way. (#2679)
+
 ### Changed
 
 - `spring-context` is now requested at 7.0.12, the oldest supported line, instead of 7.1. A Gradle build resolves to the highest version requested, so an application on Spring Boot 4.0 or 4.1 was moved to Spring Framework 7.1. CI now tests Spring Framework 7.0 and 7.1, through Spring Boot 4.0, 4.1 and 4.2. (#1924)

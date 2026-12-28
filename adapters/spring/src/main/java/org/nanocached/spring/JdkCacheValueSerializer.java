@@ -7,7 +7,9 @@ import java.io.ObjectInputFilter;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serializable;
+import java.lang.reflect.Modifier;
 import org.springframework.core.ConfigurableObjectInputStream;
+import org.springframework.util.ClassUtils;
 
 /**
  * The default {@link CacheValueSerializer}: plain JDK serialization.
@@ -116,7 +118,7 @@ public final class JdkCacheValueSerializer implements CacheValueSerializer {
         if (loader == null) {
             loader = JdkCacheValueSerializer.class.getClassLoader();
         }
-        try (ObjectInputStream in = new ConfigurableObjectInputStream(new ByteArrayInputStream(bytes), loader)) {
+        try (ObjectInputStream in = new ValueObjectInputStream(new ByteArrayInputStream(bytes), loader)) {
             // Re-read the JVM-wide filter here rather than at construction
             // time (issue #365): setSerialFilter may run after this
             // serializer was built but before it is ever used, and a value
@@ -128,6 +130,44 @@ public final class JdkCacheValueSerializer implements CacheValueSerializer {
             return in.readObject();
         } catch (IOException | ClassNotFoundException e) {
             throw new IllegalStateException("nanocached-spring: failed to deserialize cache value", e);
+        }
+    }
+
+    private static final class ValueObjectInputStream extends ConfigurableObjectInputStream {
+        private final ClassLoader loader;
+
+        ValueObjectInputStream(ByteArrayInputStream in, ClassLoader loader) throws IOException {
+            super(in, loader);
+            this.loader = loader;
+        }
+
+        @Override
+        protected Class<?> resolveProxyClass(String[] interfaceNames) throws IOException, ClassNotFoundException {
+            try {
+                return super.resolveProxyClass(interfaceNames);
+            } catch (ClassNotFoundException notDefinableInLoader) {
+                return proxyClassInTheLoaderOfItsNonPublicInterface(interfaceNames, notDefinableInLoader);
+            }
+        }
+
+        private Class<?> proxyClassInTheLoaderOfItsNonPublicInterface(
+                String[] interfaceNames, ClassNotFoundException notDefinableInLoader) throws ClassNotFoundException {
+            Class<?>[] interfaces = new Class<?>[interfaceNames.length];
+            Class<?> nonPublicInterface = null;
+            try {
+                for (int i = 0; i < interfaceNames.length; i++) {
+                    interfaces[i] = ClassUtils.forName(interfaceNames[i], loader);
+                    if (!Modifier.isPublic(interfaces[i].getModifiers())) {
+                        nonPublicInterface = interfaces[i];
+                    }
+                }
+                if (nonPublicInterface == null) {
+                    throw notDefinableInLoader;
+                }
+                return ClassUtils.createCompositeInterface(interfaces, nonPublicInterface.getClassLoader());
+            } catch (ClassNotFoundException | IllegalArgumentException | LinkageError stillNotDefinable) {
+                throw notDefinableInLoader;
+            }
         }
     }
 }
