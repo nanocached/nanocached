@@ -8,6 +8,9 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
 import java.io.Serializable;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import javax.cache.CacheException;
 
 /**
@@ -83,6 +86,10 @@ final class ValueCodec {
     }
 
     private static final class LoaderObjectInputStream extends ObjectInputStream {
+        private static final InvocationHandler NEVER_INVOKED = (proxy, method, args) -> {
+            throw new UnsupportedOperationException();
+        };
+
         private final ClassLoader loader;
 
         LoaderObjectInputStream(ByteArrayInputStream in, ClassLoader loader) throws IOException {
@@ -96,6 +103,28 @@ final class ValueCodec {
                 return Class.forName(desc.getName(), false, loader);
             } catch (ClassNotFoundException notInLoader) {
                 return super.resolveClass(desc);
+            }
+        }
+
+        @Override
+        protected Class<?> resolveProxyClass(String[] interfaceNames) throws IOException, ClassNotFoundException {
+            Class<?>[] interfaces = new Class<?>[interfaceNames.length];
+            ClassLoader proxyLoader = loader;
+            try {
+                for (int i = 0; i < interfaceNames.length; i++) {
+                    interfaces[i] = Class.forName(interfaceNames[i], false, loader);
+                    if (!Modifier.isPublic(interfaces[i].getModifiers())) {
+                        proxyLoader = interfaces[i].getClassLoader();
+                    }
+                }
+            } catch (ClassNotFoundException notInLoader) {
+                return super.resolveProxyClass(interfaceNames);
+            }
+            try {
+                return Proxy.newProxyInstance(proxyLoader, interfaces, NEVER_INVOKED)
+                        .getClass();
+            } catch (IllegalArgumentException incompatibleInterfaces) {
+                throw new ClassNotFoundException(String.join(", ", interfaceNames), incompatibleInterfaces);
             }
         }
     }

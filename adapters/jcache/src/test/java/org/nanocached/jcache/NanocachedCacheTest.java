@@ -2116,6 +2116,48 @@ class NanocachedCacheTest {
         }
     }
 
+    @Test
+    void aValueHoldingADynamicProxyOfAnInterfaceInTheManagerClassLoaderIsReadBack() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("nanocached-jcache-proxy");
+        java.nio.file.Path greeter = dir.resolve("app").resolve("JcGreeter.java");
+        java.nio.file.Path handler = dir.resolve("app").resolve("JcGreeterHandler.java");
+        java.nio.file.Files.createDirectories(greeter.getParent());
+        java.nio.file.Files.writeString(greeter, "package app; public interface JcGreeter { String greet(); }");
+        java.nio.file.Files.writeString(
+                handler,
+                "package app; public class JcGreeterHandler"
+                        + " implements java.lang.reflect.InvocationHandler, java.io.Serializable {"
+                        + " public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {"
+                        + " return \"hello\"; } }");
+        assertEquals(
+                0,
+                javax.tools.ToolProvider.getSystemJavaCompiler()
+                        .run(null, null, null, "-d", dir.toString(), greeter.toString(), handler.toString()));
+        try (java.net.URLClassLoader child = new java.net.URLClassLoader(
+                new java.net.URL[] {dir.toUri().toURL()}, NanocachedCacheTest.class.getClassLoader())) {
+            Class<?> greeterType = child.loadClass("app.JcGreeter");
+            Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+                    child, new Class<?>[] {greeterType}, (java.lang.reflect.InvocationHandler)
+                            child.loadClass("app.JcGreeterHandler")
+                                    .getConstructor()
+                                    .newInstance());
+            Properties properties = new Properties();
+            properties.setProperty("nanocached.addresses", node.address());
+            CacheManager childManager = provider.getCacheManager(URI.create("test:child-proxy"), child, properties);
+            MutableConfiguration<String, Object> config = new MutableConfiguration<>();
+            config.setTypes(String.class, Object.class);
+            config.setExpiryPolicyFactory(EternalExpiryPolicy.factoryOf());
+            Cache<String, Object> greeters = childManager.createCache("child-greeters", config);
+            greeters.put("direct", proxy);
+            greeters.put("nested", new java.util.ArrayList<>(List.of(proxy)));
+
+            Object direct = greeters.get("direct");
+            assertEquals("hello", greeterType.getMethod("greet").invoke(direct));
+            Object nested = ((List<?>) greeters.get("nested")).get(0);
+            assertEquals("hello", greeterType.getMethod("greet").invoke(nested));
+        }
+    }
+
     // ── a String key with a lone surrogate is rejected ──────────────
 
     @Test
