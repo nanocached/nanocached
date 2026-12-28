@@ -194,6 +194,7 @@ class BatchPartialAnswerTest {
 
     private static void withCompressedValues(CompressedBatch batch) throws Exception {
         long savedBudget = Compression.maxMultiGetDecompressedBytes;
+        long savedInflated = Compression.maxGetManyAndTouchInflatedBytes;
         AtomicInteger decompressions = new AtomicInteger();
         try (MockNode node = new MockNode();
                 NanocachedClient client = NanocachedClient.connect(NanocachedClient.builder()
@@ -203,6 +204,7 @@ class BatchPartialAnswerTest {
             for (String key : KEYS) values.put(key, "v".repeat(1000));
             client.setMany(values);
             Compression.maxMultiGetDecompressedBytes = 1500;
+            Compression.maxGetManyAndTouchInflatedBytes = 1500;
             Compression.inflateTestHook = phase -> {
                 if (phase.equals("start")) decompressions.incrementAndGet();
             };
@@ -210,6 +212,7 @@ class BatchPartialAnswerTest {
         } finally {
             Compression.inflateTestHook = null;
             Compression.maxMultiGetDecompressedBytes = savedBudget;
+            Compression.maxGetManyAndTouchInflatedBytes = savedInflated;
         }
     }
 

@@ -2043,8 +2043,8 @@ class NanocachedClient:
             return None
         try:
             out = decompress_value(value)
-        except DecompressionError:
-            budget.inflated += inflated_before_failing(value)
+        except DecompressionError as failure:
+            budget.inflated += inflated_before_failing(value, failure)
             return None
         budget.inflated += len(out)
         if budget.returned + len(out) > _MAX_MULTIGET_DECOMPRESSED_BYTES:
