@@ -1024,7 +1024,11 @@ fn random_memberships_conform_to_the_membership_model() {
 #[test]
 #[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
 fn memberships_the_nightly_left_unexplained_conform_to_the_membership_model() {
-    check_membership([52_171_413_260_001_678, 51_851_779_204_001_080]);
+    check_membership([
+        52_171_413_260_001_678,
+        51_851_779_204_001_080,
+        51_851_779_204_001_282,
+    ]);
 }
 
 #[test]

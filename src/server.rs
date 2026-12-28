@@ -2858,6 +2858,14 @@ pub(crate) enum Observed {
         members: Vec<String>,
     },
     Rejoined,
+    PassParked {
+        before: Vec<String>,
+    },
+    RosterFetched,
+    PassOpened {
+        before: Vec<String>,
+        after: Vec<String>,
+    },
     ConfirmedByFence,
     WindowClosed {
         joiner: String,
@@ -2898,6 +2906,13 @@ impl NodeContext {
             members: self.view(),
         });
     }
+}
+
+#[cfg(test)]
+fn sorted_members(ring: &HashRing) -> Vec<String> {
+    let mut members = ring.nodes().to_vec();
+    members.sort_unstable();
+    members
 }
 
 #[cfg(test)]
@@ -12883,6 +12898,11 @@ async fn run_superseding_rereplication(
             state.done.store(true, Ordering::SeqCst);
             return;
         }
+        #[cfg(test)]
+        node_context.observer.record(Observed::PassOpened {
+            before: sorted_members(&before_ring),
+            after: sorted_members(&after_ring),
+        });
         *node_context
             .rereplication_forward
             .lock()
@@ -13031,6 +13051,10 @@ fn park_rereplication_baseline(
     if node_context.discovery_contact.resets() != generation {
         return false;
     }
+    #[cfg(test)]
+    node_context.observer.record(Observed::PassParked {
+        before: sorted_members(&before_ring),
+    });
     match slot.as_ref() {
         Some(current) => {
             let mut own = current
@@ -13192,7 +13216,6 @@ fn rerun_stopped_rereplication(
                     return;
                 }
             };
-
         turn.wait(&mut shutdown_rx).await;
         wait_for_migration_to_clear(&node_context).await;
 
@@ -13245,6 +13268,8 @@ async fn fetch_rereplication_roster(
                 .discovery_contact
                 .fetch_failure_logged
                 .store(false, Ordering::SeqCst);
+            #[cfg(test)]
+            node_context.observer.record(Observed::RosterFetched);
             Ok(members
                 .into_iter()
                 .map(|(name, addr, token)| ((name.clone(), addr), (name, token)))

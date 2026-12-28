@@ -52,8 +52,10 @@ threads.
 tests in `src/sim/trace.rs` run a scenario on the simulation, record one key's
 events as the nodes, discovery and the client see them (copies of the key
 changing, members published and adopted, joins started, confirmed and
-abandoned, a source acknowledging the cancel of an abandoned join, writes and
-where they were forwarded or mirrored, kills, silences), and ask TLC whether
+abandoned, a source acknowledging the cancel of an abandoned join, a
+re-replication pass parked because its roster fetch failed, a pass fetching
+its roster, a run of the pass starting, writes and where they were forwarded or mirrored, kills, silences),
+and ask TLC whether
 some behaviour of the model takes the same steps in the same order. A trace no
 behaviour explains fails the test with the first event left unexplained. The
 model closes a forwarding or mirroring window in a step the trace does not
@@ -61,7 +63,9 @@ name, so a forward or mirror missing from the trace is explained by an early
 close; only one the model has already closed fails. A trace ends only once the
 model has played out too: no join in progress, every member on the published
 list, and no re-replication copy still to be sent, so a pass the code never
-runs for a new owner fails at the end of the trace. The model has no
+runs for a new owner fails at the end of the trace. A pass the node parked
+owes nothing until a later run takes its change over, so a parked change that
+is never run again does not fail the trace. The model has no
 tombstones, so the trace check allows one more step: a pass's copy refused by
 a node that a forwarded or mirrored delete reached earlier. It does not check
 that every owner ends with the last value, as a run can lose copies in ways
@@ -72,7 +76,10 @@ and going on until the cancel of an abandoned join does, a forward to a joiner
 replaced by a newer one or lost when the join is cancelled or the joiner
 evicted, an abandoned joiner
 clearing its cache before it asks to join again, dead copies swept after the
-confirmation, a pass opening its mirror window when its run starts,
+confirmation, a pass opening its mirror window when its run starts, a pass
+whose roster fetch fails leaving its change to the next run on the node,
+which sends by the roster it fetched, to an owner that started over between
+the change and the fetch too,
 a node back from a silence in contact once its next heartbeat reaches
 discovery, an evicted node starting over once discovery's `G` reaches it, a
 node serving by the newest list it got from discovery even before it adopts

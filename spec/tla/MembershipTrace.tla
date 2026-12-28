@@ -32,6 +32,11 @@
 (*   rejoined node starts over as a new node, its cache cleared:          *)
 (*            DropAttempt, StartOver, or nothing for a node that has not  *)
 (*            joined since it last did.                                   *)
+(*   parked   the roster fetch of node's pass for the change that started *)
+(*            from members failed, and the pass did not run: Park.        *)
+(*   fetched  node fetched the roster for a pass or a rerun: Fetch.        *)
+(*   opened   a run started on node for a change from before to after,    *)
+(*            taking over the changes parked there: TakeOver.             *)
 (*   kill, silence, heard  the harness ended node's process, held its     *)
 (*            heartbeats, or let them through again: Kill, Silence,       *)
 (*            Resume.                                                     *)
@@ -134,11 +139,12 @@ RefusedPass ==
          /\ t \in pass[n] /\ alive[n] /\ n \in members
          /\ PassLands(n, t) /\ tomb[t]
          /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
-    /\ UNCHANGED <<pos, owed, cancel, listed, waking, due, broke, keep, sweep,
-                   mrecv, mq, stayed, members, evicted, alive, contact,
-                   status, view, store, marked, fwd, unsent, mirror, joiner,
-                   ring, xfer, cview, ops, legs, sent, cur, final, swallowed,
-                   orphaned, leftover, revived, changes, untimed, overlapped>>
+    /\ UNCHANGED <<pos, owed, cancel, listed, waking, due, parked, fresh,
+                   broke, keep, sweep, mrecv, mq, stayed, members, evicted,
+                   alive, contact, status, view, store, marked, fwd, unsent,
+                   mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
+                   final, swallowed, orphaned, leftover, revived, changes,
+                   untimed, overlapped>>
 
 DeleteRelayedTo(m) ==
     \/ \E n \in legs \ legs' :
@@ -231,6 +237,9 @@ Explain(e) ==
               /\ Owe
            \/ /\ StartOver(e.node)
               /\ Owe
+      [] e.ev = "parked" -> Park(e.node, e.members) /\ Owe
+      [] e.ev = "fetched" -> Fetch(e.node) /\ Owe
+      [] e.ev = "opened" -> TakeOver(e.node, e.before, e.after) /\ Owe
       [] e.ev = "kill" -> Kill(e.node) /\ Owe
       [] e.ev = "silence" -> Silence(e.node) /\ Owe
       [] e.ev = "heard" -> Resume(e.node) /\ Owe
