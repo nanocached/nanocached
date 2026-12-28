@@ -7471,8 +7471,8 @@ class NanocachedClientTest {
 
     @Test
     void aDialSkippedForACooldownThatEndsDuringTheRefreshStartsNoNewCooldown() throws Exception {
-        Duration cooldown = Duration.ofMillis(500);
-        Duration slowDial = Duration.ofMillis(800);
+        Duration cooldown = Duration.ofMillis(1500);
+        Duration slowDial = Duration.ofMillis(1800);
         List<String> afterTheRestart = List.of("slow-to-fail", "after-restart");
         String key = keyWithPrimaryAmong(afterTheRestart, "after-restart");
         java.util.concurrent.atomic.AtomicInteger slowDials = new java.util.concurrent.atomic.AtomicInteger();
@@ -7489,6 +7489,7 @@ class NanocachedClientTest {
                     try (java.net.Socket accepted = slowToFail.accept()) {
                         slowDials.incrementAndGet();
                         Thread.sleep(slowDial.toMillis());
+                        accepted.getOutputStream().write("B\n".getBytes(StandardCharsets.US_ASCII));
                     } catch (java.io.IOException | InterruptedException stoppedAccepting) {
                         return;
                     }

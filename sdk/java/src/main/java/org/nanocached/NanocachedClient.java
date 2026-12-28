@@ -7916,21 +7916,21 @@ public final class NanocachedClient implements AutoCloseable {
                     // Node names are per-process UUIDs; a departed node's
                     // redial gate would otherwise leak forever (issue #12).
                     redialLocks.remove(entry.getKey());
-                    // Same leak on the per-address cooldown map: the
-                    // cooldown entry (if any) of an address the list no
-                    // longer names would otherwise linger forever (audit
-                    // finding, unpruned reconnectCooldowns).
-                    String departedAddress = entry.getValue().address;
-                    if (!listedAddresses.contains(departedAddress)) reconnectCooldowns.remove(departedAddress);
                     return true;
                 }
                 return false;
             });
+            // Same leak on the per-address cooldown map: the cooldown
+            // entry (if any) of an address the list no longer names would
+            // otherwise linger forever (audit finding, unpruned
+            // reconnectCooldowns).
+            reconnectCooldowns.keySet().retainAll(listedAddresses);
             for (int i = 0; i < toOpen.size(); i++) {
                 DiscoveredNode node = toOpen.get(i);
                 DialOutcome outcome = outcomes.get(i);
                 if (outcome.connection != null) {
                     members.put(node.name(), new Member(node.address(), outcome.connection));
+                    reconnectCooldowns.remove(node.address());
                     continue;
                 }
                 // Silent by design: the stderr narration this once had was
