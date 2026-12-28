@@ -1309,6 +1309,8 @@ class NanocachedClient:
         random.shuffle(order)
         last_error: Exception | None = None
         for proxy in order:
+            if self._closed:
+                raise AlreadyClosedError()
             proxy_host, proxy_port = split_host_port(proxy.address)
             try:
                 target = await connect_and_identify(
@@ -1347,6 +1349,8 @@ class NanocachedClient:
                 if cooled_address != proxy.address:
                     del self._redial_cooldowns[cooled_address]
             return self._new_connection(target.reader, target.writer, target.tagged)
+        if self._closed:
+            raise AlreadyClosedError()
         raise (
             last_error
             if last_error is not None
@@ -1389,7 +1393,9 @@ class NanocachedClient:
         exactly like _fetch_node_list, returning the first non-empty proxy
         roster. A node-identifying address is skipped (closed) rather than
         erroring, and every failure is swallowed here: like
-        _fetch_node_list, this reconnect-time fetch never raises. It
+        _fetch_node_list, this reconnect-time fetch never raises for a
+        failed address. Once close() has started it dials no further
+        address and raises AlreadyClosedError. It
         returns ``[]`` when some discovery server answered but none listed
         a proxy, and ``None`` when no discovery server answered at all;
         the caller (_reconnect_via_new_proxy) raises "no proxies
@@ -1403,6 +1409,8 @@ class NanocachedClient:
         proxy-only one)."""
         answered = False
         for index, (address_host, address_port) in self._addresses_from_last_answered():
+            if self._closed:
+                raise AlreadyClosedError()
             try:
                 identified = await connect_and_identify_proxy(
                     address_host, address_port, self._auth_secret, self._ssl_context
@@ -1417,6 +1425,8 @@ class NanocachedClient:
                 continue
             self._preferred_address = index
             return identified
+        if self._closed:
+            raise AlreadyClosedError()
         self._refresh_failures += 1
         return [] if answered else None
 
