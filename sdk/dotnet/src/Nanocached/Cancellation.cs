@@ -63,7 +63,7 @@ internal static class Cancellation
         {
             return work;
         }
-        Observe(work);
+        ObserveFault(work);
         return work.WaitAsync(cancellationToken);
     }
 
@@ -73,13 +73,13 @@ internal static class Cancellation
         {
             return work;
         }
-        Observe(work);
+        ObserveFault(work);
         return work.WaitAsync(cancellationToken);
     }
 
     /// <summary>An abandoned task that later fails must not surface as an
     /// unobserved exception.</summary>
-    private static void Observe(Task work) =>
+    internal static void ObserveFault(Task work) =>
         work.ContinueWith(
             static finished => _ = finished.Exception,
             CancellationToken.None,

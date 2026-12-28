@@ -1960,7 +1960,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             var legs = new List<(string Owner, Task<MultiGetLegResult> Leg)>(groups.Count);
             foreach ((string owner, List<int> groupIndices) in groups)
             {
-                legs.Add((owner, RunMultiGetLegAsync(namespaceBytes, owner, groupIndices, keys, keyBytes, values, budget)));
+                Task<MultiGetLegResult> leg = RunMultiGetLegAsync(namespaceBytes, owner, groupIndices, keys, keyBytes, values, budget);
+                Cancellation.ObserveFault(leg);
+                legs.Add((owner, leg));
             }
             foreach ((string owner, Task<MultiGetLegResult> leg) in legs)
             {
