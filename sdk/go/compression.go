@@ -38,6 +38,8 @@ const maxDecompressedLength = 64 * 1024 * 1024
 // lower it without allocating the real bound.
 var maxMultiGetDecompressedBytes int64 = 256 * 1024 * 1024
 
+var maxGetManyAndTouchInflatedBytes int64 = 512 * 1024 * 1024
+
 const inflateReservation = maxDecompressedLength + 1
 const defaultConcurrentInflates = 4
 
@@ -133,8 +135,13 @@ func compressValue(value []byte, threshold int) []byte {
 // budget (maxInflightDecompressedBytes) for as long as it runs; a nil
 // budget skips the accounting (tests of the codec itself).
 func decompressValue(value []byte, budget *inflateBudget) ([]byte, error) {
+	out, _, err := inflateValue(value, budget)
+	return out, err
+}
+
+func inflateValue(value []byte, budget *inflateBudget) ([]byte, int, error) {
 	if len(value) == 0 {
-		return nil, decompressionFailed(
+		return nil, 0, decompressionFailed(
 			"compress is enabled but this value has no marker byte (it's empty) — was it " +
 				"written by a client with compress disabled?")
 	}
@@ -142,7 +149,8 @@ func decompressValue(value []byte, budget *inflateBudget) ([]byte, error) {
 	marker, body := value[0], value[1:]
 	switch marker {
 	case compressionMarkerRaw:
-		return append([]byte(nil), body...), nil
+		out := append([]byte(nil), body...)
+		return out, len(out), nil
 	case compressionMarkerDeflate:
 		if budget != nil {
 			reserved := budget.acquire(inflateReservation)
@@ -161,17 +169,17 @@ func decompressValue(value []byte, budget *inflateBudget) ([]byte, error) {
 		// that exceeds it be detected rather than silently truncated.
 		out, err := io.ReadAll(io.LimitReader(reader, maxDecompressedLength+1))
 		if err != nil {
-			return nil, decompressionFailed(
+			return nil, len(out), decompressionFailed(
 				"failed to decompress a value marked as compressed — did every client sharing " +
 					"this key enable compress (value compression)?: " + err.Error())
 		}
 		if len(out) > maxDecompressedLength {
-			return nil, decompressionFailed(
+			return nil, len(out), decompressionFailed(
 				"decompressed value exceeds the maximum size — possible decompression bomb")
 		}
-		return out, nil
+		return out, len(out), nil
 	default:
-		return nil, decompressionFailed(
+		return nil, 0, decompressionFailed(
 			"unrecognized compression marker byte — was this value written by a client with " +
 				"compress disabled (value compression)?")
 	}

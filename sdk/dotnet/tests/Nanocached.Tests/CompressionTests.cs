@@ -136,6 +136,48 @@ public class CompressionTests
         Assert.Equal(atCap, Compression.DecompressValue(stored));
     }
 
+    private static byte[] CorruptAfterStoredBlocks(int blocks, ushort blockLength)
+    {
+        var value = new List<byte> { 0x01 };
+        for (int i = 0; i < blocks; i++)
+        {
+            value.Add(0x00);
+            value.AddRange(BitConverter.GetBytes(blockLength));
+            value.AddRange(BitConverter.GetBytes((ushort)~blockLength));
+            value.AddRange(Enumerable.Repeat((byte)'v', blockLength));
+        }
+        value.Add(0x06);
+        return value.ToArray();
+    }
+
+    private static byte[] CorruptAfterCompressedBytes(int length)
+    {
+        byte[] plain = Enumerable.Range(0, length).Select(i => (byte)('a' + (i / 3) % 8)).ToArray();
+        using var deflated = new MemoryStream();
+        deflated.WriteByte(0x01);
+        using (var deflate = new System.IO.Compression.DeflateStream(
+            deflated, System.IO.Compression.CompressionLevel.Optimal, leaveOpen: true))
+        {
+            deflate.Write(plain);
+            deflate.Flush();
+            deflated.WriteByte(0x06);
+            return deflated.ToArray();
+        }
+    }
+
+    [Fact]
+    public void AFailedInflationReportsNoLessThanItProducedAndAtMostOneReadMore()
+    {
+        foreach (byte[] corrupt in new[] { CorruptAfterStoredBlocks(4, 25_000), CorruptAfterCompressedBytes(100_000) })
+        {
+            var error = Assert.Throws<DecompressionException>(() => Compression.DecompressValue(corrupt));
+            Assert.InRange(error.InflatedBytes, 100_000, 100_000 + 64 * 1024);
+        }
+        var rejectedAtOnce = Assert.Throws<DecompressionException>(
+            () => Compression.DecompressValue(new byte[] { 0x01, 0xFF, 0xFF, 0xFF, 0xFF }));
+        Assert.InRange(rejectedAtOnce.InflatedBytes, 0, 4 * 1032);
+    }
+
     [Fact]
     public void CorruptDeflateMarkedValueThrows()
     {

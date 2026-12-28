@@ -2,6 +2,7 @@ package nanocached
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"sort"
@@ -265,6 +266,129 @@ func TestExpiringGetManyAndTouchKeepsTheValuesAroundOneThatFailsToDecompress(t *
 	values, err := client.GetManyAndTouch([]string{"a", "b", "c"}, 0)
 	if err != nil || len(values) != 2 || values["b"] != "two" || values["c"] != "three" {
 		t.Fatalf("GetManyAndTouch(0) = %q, %v, want b and c", values, err)
+	}
+}
+
+func withTouchLimits(t *testing.T, returned, inflated int64) {
+	t.Helper()
+	savedReturned, savedInflated := maxMultiGetDecompressedBytes, maxGetManyAndTouchInflatedBytes
+	maxMultiGetDecompressedBytes, maxGetManyAndTouchInflatedBytes = returned, inflated
+	t.Cleanup(func() {
+		maxMultiGetDecompressedBytes, maxGetManyAndTouchInflatedBytes = savedReturned, savedInflated
+	})
+}
+
+type sizedValue struct {
+	key  string
+	size int
+}
+
+func touchedWithSizes(t *testing.T, client *Client, sizes ...sizedValue) string {
+	t.Helper()
+	values := make(map[string]string, len(sizes))
+	keys := make([]string, 0, len(sizes))
+	for _, sized := range sizes {
+		values[sized.key] = strings.Repeat("v", sized.size)
+		keys = append(keys, sized.key)
+	}
+	if _, err := client.SetMany(values, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.GetManyAndTouch(keys, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	returned := make([]string, 0, len(got))
+	for _, key := range keys {
+		if value, ok := got[key]; ok {
+			if value != values[key] {
+				t.Fatalf("got[%q] is not the value stored", key)
+			}
+			returned = append(returned, key)
+		}
+	}
+	return strings.Join(returned, " ")
+}
+
+func TestExpiringGetManyAndTouchReturnsTheValuesThatFitAfterOneThatDoesNot(t *testing.T) {
+	withTouchLimits(t, 1000, 100_000)
+	node := startMockNode(t, nil)
+	client := connectTo(t, node, Config{Compress: true})
+	got := touchedWithSizes(t, client,
+		sizedValue{"a", 600}, sizedValue{"b", 600}, sizedValue{"c", 300},
+		sizedValue{"d", 200}, sizedValue{"e", 100}, sizedValue{"f", 0})
+	if got != "a c e f" {
+		t.Fatalf("GetManyAndTouch(0) returned %q, want a c e f", got)
+	}
+	left, err := client.GetMany([]string{"a", "b", "c", "d", "e", "f"})
+	if err != nil || len(left) != 0 {
+		t.Fatalf("left on the node = %v, %v, want nothing", left, err)
+	}
+}
+
+func TestExpiringGetManyAndTouchInflatesNothingMoreOnceItHasInflatedItsLimit(t *testing.T) {
+	withTouchLimits(t, 1000, 1500)
+	node := startMockNode(t, nil)
+	client := connectTo(t, node, Config{Compress: true})
+	got := touchedWithSizes(t, client,
+		sizedValue{"a", 600}, sizedValue{"b", 600}, sizedValue{"c", 300}, sizedValue{"d", 1}, sizedValue{"e", 0})
+	if got != "a c" {
+		t.Fatalf("returned %q, want a c", got)
+	}
+	got = touchedWithSizes(t, client,
+		sizedValue{"a", 600}, sizedValue{"b", 600}, sizedValue{"c", 600}, sizedValue{"d", 1})
+	if got != "a" {
+		t.Fatalf("returned %q, want a", got)
+	}
+	got = touchedWithSizes(t, client,
+		sizedValue{"a", 600}, sizedValue{"b", 600}, sizedValue{"c", 299}, sizedValue{"d", 1})
+	if got != "a c d" {
+		t.Fatalf("returned %q, want a c d", got)
+	}
+}
+
+func TestExpiringGetManyAndTouchCountsAFailedDecompressionAsInflatedOnly(t *testing.T) {
+	whole := compressValue(bytes.Repeat([]byte("v"), 200_000), 0)
+	cutShort := whole[:len(whole)-1]
+	node := startMockNode(t, nil)
+	plain := connectTo(t, node, Config{})
+	client := connectTo(t, node, Config{Compress: true})
+	store := func() {
+		t.Helper()
+		if err := plain.SetBytes("first", cutShort, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Set("last", "v", 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store()
+	withTouchLimits(t, 100_000, 300_000)
+	values, err := client.GetManyAndTouch([]string{"first", "last"}, 0)
+	if err != nil || len(values) != 1 || values["last"] != "v" {
+		t.Fatalf("GetManyAndTouch(0) = %d keys, %v, want last alone", len(values), err)
+	}
+
+	store()
+	withTouchLimits(t, 100_000, 100_000)
+	values, err = client.GetManyAndTouch([]string{"first", "last"}, 0)
+	if err != nil || len(values) != 0 {
+		t.Fatalf("GetManyAndTouch(0) = %d keys, %v, want none", len(values), err)
+	}
+}
+
+func TestGetManyAndTouchWithAnotherTTLKeepsTheSingleBudget(t *testing.T) {
+	withTouchLimits(t, 1000, 100_000)
+	node := startMockNode(t, nil)
+	client := connectTo(t, node, Config{Compress: true})
+	if _, err := client.SetMany(map[string]string{
+		"a": strings.Repeat("v", 600), "b": strings.Repeat("v", 600), "c": "v",
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetManyAndTouch([]string{"a", "b", "c"}, 30); !errors.Is(err, ErrDecompression) {
+		t.Fatalf("GetManyAndTouch(30) err = %v, want ErrDecompression", err)
 	}
 }
 

@@ -418,6 +418,44 @@ const MAX_WAITING_FOLLOW_UPS: usize = 32;
 /// 256 MiB cap as the other five SDKs.
 const MAX_MULTIGET_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
 
+const MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES: u64 = 512 * 1024 * 1024;
+
+struct TouchedDecompressionBudget {
+    returned_cap: u64,
+    inflated_cap: u64,
+    returned: u64,
+    inflated: u64,
+}
+
+impl TouchedDecompressionBudget {
+    fn new(returned_cap: u64, inflated_cap: u64) -> Self {
+        Self {
+            returned_cap,
+            inflated_cap,
+            returned: 0,
+            inflated: 0,
+        }
+    }
+
+    fn decompress_or_leave_out(
+        &mut self,
+        decompressor: &mut Decompressor,
+        raw: &[u8],
+    ) -> Option<Vec<u8>> {
+        if self.inflated >= self.inflated_cap {
+            return None;
+        }
+        let decompressed = decompressor.decompress(raw);
+        self.inflated += decompressor.inflated_by_last_decompress();
+        let value = decompressed.ok()?;
+        if self.returned + value.len() as u64 > self.returned_cap {
+            return None;
+        }
+        self.returned += value.len() as u64;
+        Some(value)
+    }
+}
+
 /// Hedged reads (issue #64): an owner that has stopped answering is tried
 /// last. A hedge "fires" when the interval elapses with no answer; every leg
 /// still unanswered at that moment is a *late* leg of its node. A node with
@@ -3461,6 +3499,10 @@ impl NanocachedClient {
     /// [`Error::Decompression`], as for `get_many_bytes` — except with
     /// `Some(0)`, which has already consumed every hit: it is left out and
     /// the other values are returned, or carried by the `Partial*` error.
+    /// The values returned then decompress to at most 256 MiB in total;
+    /// one that does not fit is left out and a later one that fits is
+    /// returned, until the call has decompressed 512 MiB, left-out values
+    /// included, after which the remaining values are left out.
     pub async fn get_many_and_touch_bytes<K: AsRef<str>>(
         &self,
         keys: &[K],
@@ -3493,22 +3535,29 @@ impl NanocachedClient {
         let budget = AtomicU64::new(0);
         let mut decompressor = Decompressor::default();
         let mut values: HashMap<String, Vec<u8>> = HashMap::with_capacity(distinct.len());
+        let mut touched = TouchedDecompressionBudget::new(
+            MAX_MULTIGET_DECOMPRESSED_BYTES,
+            MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES,
+        );
         for (key, answer) in distinct.iter().zip(outcome.answers) {
-            if let Some(MultiEntry::Hit(value)) = answer {
-                match Self::decompress_for_batch(
+            let Some(MultiEntry::Hit(value)) = answer else {
+                continue;
+            };
+            let value = if consumed && self.inner.compress {
+                match touched.decompress_or_leave_out(&mut decompressor, &value) {
+                    Some(value) => value,
+                    None => continue,
+                }
+            } else {
+                Self::decompress_for_batch(
                     self.inner.compress,
                     &mut decompressor,
                     value,
                     &budget,
                     MAX_MULTIGET_DECOMPRESSED_BYTES,
-                ) {
-                    Ok(value) => {
-                        values.insert(key.clone(), value);
-                    }
-                    Err(_) if consumed => {}
-                    Err(error) => return Err(error),
-                }
-            }
+                )?
+            };
+            values.insert(key.clone(), value);
         }
         if outcome.unresolved.is_empty() {
             return Ok(values);
@@ -8284,6 +8333,73 @@ mod tests {
     ) -> Result<Vec<u8>> {
         let mut decompressor = Decompressor::default();
         NanocachedClient::decompress_for_batch(compress, &mut decompressor, value, budget, cap)
+    }
+
+    #[cfg(feature = "compression")]
+    fn touched_with_sizes(returned_cap: u64, inflated_cap: u64, sizes: &[usize]) -> Vec<usize> {
+        let mut budget = TouchedDecompressionBudget::new(returned_cap, inflated_cap);
+        let mut decompressor = Decompressor::default();
+        sizes
+            .iter()
+            .filter_map(|&size| {
+                let stored = crate::compression::compress_value(&vec![b'v'; size], 0);
+                let value = budget.decompress_or_leave_out(&mut decompressor, &stored)?;
+                assert_eq!(value, vec![b'v'; size]);
+                Some(size)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn an_expiring_get_many_and_touch_returns_the_values_that_fit_after_one_that_does_not() {
+        assert_eq!(
+            touched_with_sizes(1000, 100_000, &[600, 601, 300, 200, 100, 0]),
+            [600, 300, 100, 0]
+        );
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn an_expiring_get_many_and_touch_inflates_nothing_more_once_it_has_inflated_its_limit() {
+        assert_eq!(
+            touched_with_sizes(1000, 1500, &[600, 601, 300, 1, 0]),
+            [600, 300]
+        );
+        assert_eq!(touched_with_sizes(1000, 1500, &[600, 601, 602, 1]), [600]);
+        assert_eq!(
+            touched_with_sizes(1000, 1500, &[600, 601, 298, 1]),
+            [600, 298, 1]
+        );
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn an_expiring_get_many_and_touch_counts_a_failed_decompression_as_inflated_only() {
+        let mut cut_short = crate::compression::compress_value(&vec![b'v'; 200_000], 0);
+        cut_short.pop();
+        let last = crate::compression::compress_value(b"v", 0);
+        let mut decompressor = Decompressor::default();
+
+        let mut budget = TouchedDecompressionBudget::new(100_000, 300_000);
+        assert_eq!(
+            budget.decompress_or_leave_out(&mut decompressor, &cut_short),
+            None
+        );
+        assert_eq!(
+            budget.decompress_or_leave_out(&mut decompressor, &last),
+            Some(b"v".to_vec())
+        );
+
+        let mut budget = TouchedDecompressionBudget::new(100_000, 100_000);
+        assert_eq!(
+            budget.decompress_or_leave_out(&mut decompressor, &cut_short),
+            None
+        );
+        assert_eq!(
+            budget.decompress_or_leave_out(&mut decompressor, &last),
+            None
+        );
     }
 
     #[cfg(feature = "compression")]

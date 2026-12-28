@@ -2611,6 +2611,27 @@ public final class NanocachedClient implements AutoCloseable {
         }
     }
 
+    private static final class TouchedDecompressionBudget {
+        long inflated;
+        long returned;
+    }
+
+    private byte[] decompressTouchedOrLeaveOut(byte[] raw, TouchedDecompressionBudget budget) {
+        if (!compress) return raw;
+        if (budget.inflated >= Compression.maxGetManyAndTouchInflatedBytes) return null;
+        byte[] value;
+        try {
+            value = Compression.decompressValue(raw, inflateBudget);
+        } catch (NanocachedException.DecompressionFailed leftOut) {
+            budget.inflated += leftOut.inflatedBytes;
+            return null;
+        }
+        budget.inflated += value.length;
+        if (budget.returned + value.length > Compression.maxMultiGetDecompressedBytes) return null;
+        budget.returned += value.length;
+        return value;
+    }
+
     private static void requireWithinBatchBudget(long[] budget) {
         if (isSpent(budget)) {
             throw new NanocachedException.DecompressionFailed(
@@ -3330,7 +3351,10 @@ public final class NanocachedClient implements AutoCloseable {
      * <p>Also with {@code ttlSeconds == 0}, a hit that cannot be decompressed (or exceeds the
      * response's decompression budget) or is not valid UTF-8 is left out of the result, or of the
      * partial exception's, rather than throwing (issue #1946): the touch has already expired every
-     * hit, so an exception would lose all of them. Other TTLs throw as {@link #getMany(List)} does,
+     * hit, so an exception would lose all of them. The values returned then decompress to at most
+     * 256 MiB in total; one that does not fit is left out and a later one that fits is returned,
+     * until the call has decompressed 512 MiB, left-out values included, after which the remaining
+     * values are left out. Other TTLs throw as {@link #getMany(List)} does,
      * unless the call fails anyway: then a hit that cannot be decompressed counts as unresolved.
      * The same holds for {@link #getManyAndTouchBytes(List, long)} and {@link
      * #getManyAndTouchBytes(byte[][], long)}, minus the UTF-8 check.
@@ -3461,6 +3485,7 @@ public final class NanocachedClient implements AutoCloseable {
         // One decompression budget for the whole response — see
         // decompressForBatch.
         long[] budget = {0};
+        TouchedDecompressionBudget touched = new TouchedDecompressionBudget();
         byte[][] values = new byte[keys.length][];
         Map<Integer, NanocachedException.DecompressionFailed> undecodable = new HashMap<>();
         boolean anyHit = false;
@@ -3468,14 +3493,10 @@ public final class NanocachedClient implements AutoCloseable {
             Connection.MultiEntry answer = outcome.answers[i];
             if (answer == null || !answer.ok()) continue;
             if (ttlSeconds == 0) {
-                try {
-                    values[i] = decompressForBatch(answer.value(), budget);
-                } catch (NanocachedException.DecompressionFailed leftOut) {
-                    // With 0 the touch has already consumed every hit on
-                    // every owner (issue #1946): throwing would lose them
-                    // all, so this one is left out and the rest returned.
-                    continue;
-                }
+                // With 0 the touch has already consumed every hit on
+                // every owner (issue #1946): throwing would lose them
+                // all, so this one is left out and the rest returned.
+                values[i] = decompressTouchedOrLeaveOut(answer.value(), touched);
             } else if (outcome.unresolved.isEmpty()) {
                 values[i] = decompressForBatch(answer.value(), budget);
             } else {

@@ -43,10 +43,12 @@ from typing import Any, TypeVar, cast
 
 from . import _connection
 from ._compression import (
+    _MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES,
     _MAX_MULTIGET_DECOMPRESSED_BYTES,
     DecompressionError,
     compress_value,
     decompress_value,
+    inflated_before_failing,
 )
 from ._connection import (
     CAS_ABSENT,
@@ -224,6 +226,12 @@ class _ReplicaFanout:
     def settle(self, primary_ok: bool) -> None:
         self.primary_ok = primary_ok
         self.settled.set()
+
+
+@dataclass
+class _TouchedDecompressionBudget:
+    inflated: int = 0
+    returned: int = 0
 
 
 class _MultiTouchState:
@@ -2026,6 +2034,24 @@ class NanocachedClient:
                 )
         return out
 
+    def _decompress_touched_or_leave_out(
+        self, value: bytes, budget: _TouchedDecompressionBudget
+    ) -> bytes | None:
+        if not self._compress:
+            return value
+        if budget.inflated >= _MAX_GET_MANY_AND_TOUCH_INFLATED_BYTES:
+            return None
+        try:
+            out = decompress_value(value)
+        except DecompressionError as failure:
+            budget.inflated += inflated_before_failing(failure)
+            return None
+        budget.inflated += len(out)
+        if budget.returned + len(out) > _MAX_MULTIGET_DECOMPRESSED_BYTES:
+            return None
+        budget.returned += len(out)
+        return out
+
     async def get_many_bytes(self, keys: Sequence[str | bytes]) -> dict[str | bytes, bytes]:
         """The raw companion to get_many(): no UTF-8 decoding. See
         get_many()'s docstring for the batch contract."""
@@ -2907,7 +2933,11 @@ class NanocachedClient:
         budget of a response) raises DecompressionError, as for
         get_many_bytes() — except with ``ttl_seconds == 0``, which has
         already consumed every hit: it is left out and the other values
-        are returned, or carried by the partial error (issue #1945)."""
+        are returned, or carried by the partial error (issue #1945). The
+        values returned decompress to at most 256 MiB in total; one that
+        does not fit is left out and a later one that fits is returned,
+        until the call has decompressed 512 MiB, left-out values
+        included, after which the remaining values are left out."""
         return await self._get_many_and_touch_bytes(b"", keys, ttl_seconds)
 
     async def get_many_and_touch(
@@ -2990,6 +3020,7 @@ class NanocachedClient:
         # than failing the call: the error would lose every other value
         # it consumed, and any partial error being built (issue #1945).
         consumed = ttl_seconds == 0
+        touched_budget = _TouchedDecompressionBudget()
 
         def collect(
             results: dict[int, object], leave_out_undecodable: bool = consumed
@@ -2999,15 +3030,17 @@ class NanocachedClient:
                 entry = results[idx]
                 if not get:
                     value = entry
-                elif entry is not None:
-                    try:
-                        value = self._decompress_for_batch(entry, budget)  # type: ignore[arg-type]
-                    except DecompressionError:
-                        if not leave_out_undecodable:
-                            raise
+                elif entry is None:
+                    continue
+                elif leave_out_undecodable:
+                    value = self._decompress_touched_or_leave_out(
+                        entry,  # type: ignore[arg-type]
+                        touched_budget,
+                    )
+                    if value is None:
                         continue
                 else:
-                    continue
+                    value = self._decompress_for_batch(entry, budget)  # type: ignore[arg-type]
                 for spelling in originals[idx]:
                     out[spelling] = value
             return out

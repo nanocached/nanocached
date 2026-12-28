@@ -247,6 +247,8 @@ public sealed class DecompressionException : NanocachedException
     public DecompressionException(string message) : base(message) { }
 
     public DecompressionException(string message, Exception inner) : base(message, inner) { }
+
+    internal long InflatedBytes { get; init; }
 }
 
 /// <summary>

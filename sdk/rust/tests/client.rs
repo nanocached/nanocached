@@ -5476,6 +5476,58 @@ async fn get_many_and_touch_decompresses_when_compression_is_enabled() {
 
 #[cfg(feature = "compression")]
 #[tokio::test]
+async fn expiring_get_many_and_touch_returns_the_value_that_fits_after_one_past_256_mib() {
+    const SIXTY_MIB: usize = 60 * 1024 * 1024;
+    let node = MockNode::start().await;
+    let client = NanocachedClient::connect(options(node.port).compress(true))
+        .await
+        .unwrap();
+    let mut sixty_mib_deflated = Vec::with_capacity(1024 * 1024);
+    sixty_mib_deflated.push(1u8);
+    flate2::Compress::new(flate2::Compression::default(), false)
+        .compress_vec(
+            &vec![b'v'; SIXTY_MIB],
+            &mut sixty_mib_deflated,
+            flate2::FlushCompress::Finish,
+        )
+        .unwrap();
+    for key in ["a", "b", "c", "d", "e"] {
+        node.state
+            .store
+            .lock()
+            .unwrap()
+            .insert(key.as_bytes().to_vec(), sixty_mib_deflated.clone());
+    }
+    client.set("f", "last", 0).await.unwrap();
+
+    let touched = client
+        .get_many_and_touch_bytes(&["a", "b", "c", "d", "e", "f"], Some(0))
+        .await
+        .unwrap();
+
+    let mut sizes: Vec<(&str, usize)> = touched
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.len()))
+        .collect();
+    sizes.sort();
+    assert_eq!(
+        sizes,
+        [
+            ("a", SIXTY_MIB),
+            ("b", SIXTY_MIB),
+            ("c", SIXTY_MIB),
+            ("d", SIXTY_MIB),
+            ("f", 4)
+        ]
+    );
+    assert!(node.state.store.lock().unwrap().is_empty());
+
+    client.close().await;
+    node.stop();
+}
+
+#[cfg(feature = "compression")]
+#[tokio::test]
 async fn expiring_get_many_and_touch_keeps_the_values_around_one_that_fails_to_decompress() {
     let node = MockNode::start().await;
     let client = NanocachedClient::connect(options(node.port).compress(true))

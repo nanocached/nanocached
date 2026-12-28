@@ -110,6 +110,7 @@ mod deflate {
     #[derive(Default)]
     pub(crate) struct Decompressor {
         state: Option<Decompress>,
+        inflated: u64,
     }
 
     impl Decompressor {
@@ -120,7 +121,12 @@ mod deflate {
             self.state.get_or_insert_with(|| Decompress::new(false))
         }
 
+        pub(crate) fn inflated_by_last_decompress(&self) -> u64 {
+            self.inflated
+        }
+
         pub(crate) fn decompress(&mut self, value: &[u8]) -> Result<Vec<u8>> {
+            self.inflated = 0;
             let Some((&marker, body)) = value.split_first() else {
                 return Err(Error::Decompression(
                     "nanocached: compress is enabled but this value has no marker byte (it's \
@@ -130,8 +136,16 @@ mod deflate {
             };
 
             match marker {
-                MARKER_RAW => Ok(body.to_vec()),
-                MARKER_DEFLATE => inflate_bounded(self.clean_state(), body),
+                MARKER_RAW => {
+                    self.inflated = body.len() as u64;
+                    Ok(body.to_vec())
+                }
+                MARKER_DEFLATE => {
+                    let state = self.clean_state();
+                    let inflated = inflate_bounded(state, body);
+                    self.inflated = state.total_out();
+                    inflated
+                }
                 other => Err(Error::Decompression(format!(
                     "nanocached: unrecognized compression marker byte {other} — was this value \
                      written by a client with compress disabled (value compression)?"
@@ -225,6 +239,12 @@ impl Decompressor {
     pub(crate) fn decompress(&mut self, _value: &[u8]) -> Result<Vec<u8>> {
         unreachable!("Decompressor::decompress called without the `compression` feature")
     }
+
+    pub(crate) fn inflated_by_last_decompress(&self) -> u64 {
+        unreachable!(
+            "Decompressor::inflated_by_last_decompress called without the `compression` feature"
+        )
+    }
 }
 
 #[cfg(not(feature = "compression"))]
@@ -248,6 +268,44 @@ pub(crate) fn decompress_value(value: &[u8]) -> Result<Vec<u8>> {
 #[cfg(feature = "compression")]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "compression")]
+    fn corrupt_after_stored_blocks(blocks: usize, block_length: u16) -> Vec<u8> {
+        let mut value = vec![0x01];
+        for _ in 0..blocks {
+            value.push(0x00);
+            value.extend(block_length.to_le_bytes());
+            value.extend((!block_length).to_le_bytes());
+            value.extend(std::iter::repeat_n(b'v', block_length as usize));
+        }
+        value.push(0x06);
+        value
+    }
+
+    #[cfg(feature = "compression")]
+    fn corrupt_after_compressed_bytes(length: usize) -> Vec<u8> {
+        let plain: Vec<u8> = (0..length).map(|i| b"abcdefgh"[(i / 3) % 8]).collect();
+        let mut value = Vec::with_capacity(length + 16);
+        value.push(0x01);
+        flate2::Compress::new(flate2::Compression::default(), false)
+            .compress_vec(&plain, &mut value, flate2::FlushCompress::Sync)
+            .unwrap();
+        value.push(0x06);
+        value
+    }
+
+    #[cfg(feature = "compression")]
+    #[test]
+    fn a_failed_inflation_reports_every_byte_it_produced() {
+        for corrupt in [
+            corrupt_after_stored_blocks(4, 25_000),
+            corrupt_after_compressed_bytes(100_000),
+        ] {
+            let mut decompressor = Decompressor::default();
+            assert!(decompressor.decompress(&corrupt).is_err());
+            assert_eq!(decompressor.inflated_by_last_decompress(), 100_000);
+        }
+    }
 
     // Value compression: one canonical plaintext and its raw-DEFLATE
     // compressed bytes (produced once via Python's zlib, level 6,
