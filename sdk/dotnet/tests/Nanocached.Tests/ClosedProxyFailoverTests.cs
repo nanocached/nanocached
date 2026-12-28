@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Nanocached.Tests;
 
+[Collection(DialSettings.CollectionName)]
 public class ClosedProxyFailoverTests
 {
     private sealed class ProxyHoldingItsHandshake : IDisposable
