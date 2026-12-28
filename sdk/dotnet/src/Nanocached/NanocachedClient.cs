@@ -1045,13 +1045,16 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// call (<see cref="ShuffleProxies"/>), and returns the first that
     /// connects — the same <see cref="OpenNodeConnectionAsync"/> a
     /// cluster node dial uses, since a proxy identifies exactly like one.
-    /// Throws the last dial error when none connect.</summary>
+    /// Throws the last dial error when none connect, and
+    /// <see cref="AlreadyClosedException"/> instead of dialing a further
+    /// proxy once the client is closed.</summary>
     private async Task<(Connection Connection, string Address)> ConnectToAnyProxyAsync(
         IReadOnlyList<DiscoveredNode> proxies, bool throughCooldown = false)
     {
         Exception? lastError = null;
         foreach (DiscoveredNode proxy in ShuffleProxies(proxies))
         {
+            if (_closed) throw new AlreadyClosedException();
             try
             {
                 // A failover dials through the per-address cooldown (issue
@@ -1068,6 +1071,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 lastError = error;
             }
         }
+        if (_closed) throw new AlreadyClosedException();
         throw lastError ?? new ConnectionLostException("nanocached: no proxy is reachable");
     }
 
