@@ -14,7 +14,12 @@ import {
   RetryableError,
 } from "../src/index.js";
 import { MAX_BATCH_KEYS } from "../src/client.js";
-import { maxMultiGetDecompressedBytes, setMaxMultiGetDecompressedBytesForTest } from "../src/compression.js";
+import {
+  maxGetManyAndTouchInflatedBytes,
+  maxMultiGetDecompressedBytes,
+  setMaxGetManyAndTouchInflatedBytesForTest,
+  setMaxMultiGetDecompressedBytesForTest,
+} from "../src/compression.js";
 import { HashRing } from "../src/hashRing.js";
 import { startMockDiscovery, startMockNode, unreachablePort, type MockNode, type MultiTouchFailure } from "./mockServers.js";
 
@@ -472,8 +477,25 @@ describe("getMany and setMany keep the answers of the frames before a failing on
 
   const CUT_SHORT = Buffer.concat([Buffer.from([1]), deflateRawSync(Buffer.alloc(200_000, "v")).subarray(0, -1)]);
 
-  it("getManyAndTouch(keys, 0) counts a failed decompression towards the budget", async () => {
-    const saved = maxMultiGetDecompressedBytes;
+  async function withTouchLimits(returned: number, inflated: number, run: () => Promise<void>): Promise<void> {
+    const savedReturned = maxMultiGetDecompressedBytes;
+    const savedInflated = maxGetManyAndTouchInflatedBytes;
+    setMaxMultiGetDecompressedBytesForTest(returned);
+    setMaxGetManyAndTouchInflatedBytesForTest(inflated);
+    try {
+      await run();
+    } finally {
+      setMaxMultiGetDecompressedBytesForTest(savedReturned);
+      setMaxGetManyAndTouchInflatedBytesForTest(savedInflated);
+    }
+  }
+
+  async function touchedWithSizes(client: NanocachedClient, sizes: Record<string, number>): Promise<string[]> {
+    await client.setMany(Object.fromEntries(Object.entries(sizes).map(([key, size]) => [key, "v".repeat(size)])));
+    return [...(await client.getManyAndTouch(Object.keys(sizes), 0)).keys()];
+  }
+
+  it("getManyAndTouch(keys, 0) counts a failed decompression towards what it may inflate, not what it may return", async () => {
     await withServer(
       "a proxy",
       async (client, node) => {
@@ -481,12 +503,52 @@ describe("getMany and setMany keep the answers of the frames before a failing on
         assert.deepEqual([...(await client.getManyAndTouch(["first", "last"], 0)).keys()], ["first", "last"]);
         await client.setMany({ first: "v", last: "v" });
         node.store.set("first", CUT_SHORT);
-        setMaxMultiGetDecompressedBytesForTest(100_000);
-        assert.deepEqual(await client.getManyAndTouch(["first", "last"], 0), new Map());
+        await withTouchLimits(100_000, 300_000, async () => {
+          assert.deepEqual(await client.getManyAndTouch(["first", "last"], 0), new Map([["last", "v"]]));
+        });
+        await client.setMany({ last: "v" });
+        node.store.set("first", CUT_SHORT);
+        await withTouchLimits(100_000, 100_000, async () => {
+          assert.deepEqual(await client.getManyAndTouch(["first", "last"], 0), new Map());
+        });
       },
       { compress: true },
-    ).finally(() => setMaxMultiGetDecompressedBytesForTest(saved));
+    );
   });
+
+  for (const target of ["a proxy", "a cluster"] as const) {
+    it(`${target}: getManyAndTouch(keys, 0) returns the values that fit after one that does not`, async () => {
+      await withServer(
+        target,
+        async (client, node) => {
+          await withTouchLimits(1000, 100_000, async () => {
+            assert.deepEqual(await touchedWithSizes(client, { a: 600, b: 600, c: 300, d: 200, e: 100, f: 0 }), [
+              "a",
+              "c",
+              "e",
+              "f",
+            ]);
+            assert.equal(node.store.size, 0);
+          });
+        },
+        { compress: true },
+      );
+    });
+
+    it(`${target}: getManyAndTouch(keys, 0) inflates nothing more once it has inflated its limit`, async () => {
+      await withServer(
+        target,
+        async (client) => {
+          await withTouchLimits(1000, 1500, async () => {
+            assert.deepEqual(await touchedWithSizes(client, { a: 600, b: 600, c: 300, d: 1, e: 0 }), ["a", "c"]);
+            assert.deepEqual(await touchedWithSizes(client, { a: 600, b: 600, c: 600, d: 1 }), ["a"]);
+            assert.deepEqual(await touchedWithSizes(client, { a: 600, b: 600, c: 299, d: 1 }), ["a", "c", "d"]);
+          });
+        },
+        { compress: true },
+      );
+    });
+  }
 
   it("values rejected before they inflate do not spend the decompression budget", async () => {
     await withServer(

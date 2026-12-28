@@ -26,6 +26,7 @@ import {
   decompressValue,
   DecompressionError,
   inflatedBeforeFailing,
+  maxGetManyAndTouchInflatedBytes,
   maxMultiGetDecompressedBytes,
 } from "./compression.js";
 import { NanocachedError } from "./errors.js";
@@ -200,6 +201,10 @@ function wasNeverSent(error: unknown): boolean {
 interface DecompressionBudget {
   decompressed: number;
   leftOut?: DecompressionError;
+}
+
+interface TouchedDecompressionBudget extends DecompressionBudget {
+  returned: number;
 }
 
 function partialLoss<T>(answered: T, failure: unknown): PartialConnectionLostError<T> {
@@ -2115,7 +2120,10 @@ export class NanocachedClient {
    * `DecompressionError`, as for `getManyBytes` — except with
    * `ttlSeconds === 0`, which has already consumed every hit: it is left
    * out and the other values are returned, or carried by the `Partial*`
-   * error. */
+   * error. The values returned decompress to at most 256 MiB in total;
+   * one that does not fit is left out and a later one that fits is
+   * returned, until the call has decompressed 512 MiB, left-out values
+   * included, after which the remaining values are left out. */
   async getManyAndTouchBytes(keys: readonly string[], ttlSeconds: number | null): Promise<Map<string, Buffer>> {
     return this.getManyAndTouchBytesInNamespace(EMPTY_NAMESPACE, keys, ttlSeconds);
   }
@@ -2535,7 +2543,7 @@ export class NanocachedClient {
     // A `ttlSeconds === 0` call has already expired every hit on all its
     // owners, so a hit that fails to decompress is left out rather than
     // failing the call: the error would lose every other value it consumed.
-    const budget: DecompressionBudget = { decompressed: 0 };
+    const budget: TouchedDecompressionBudget = { decompressed: 0, returned: 0 };
     const collect: CollectTouched = (results, leaveOutUndecodable = ttlSeconds === 0) => {
       const out = new Map<string, boolean | Buffer>();
       for (const index of [...results.keys()].sort((a, b) => a - b)) {
@@ -2543,7 +2551,7 @@ export class NanocachedClient {
         if (!get) out.set(keys[index], answer.kind === "touched");
         else if (answer.kind === "hit") {
           const value = leaveOutUndecodable
-            ? this.decompressOrLeaveOut(answer.value, budget)
+            ? this.decompressTouchedOrLeaveOut(answer.value, budget)
             : this.decompressForBatch(answer.value, budget);
           if (value !== undefined) out.set(keys[index], value);
         }
@@ -3283,6 +3291,23 @@ export class NanocachedClient {
       if (budget.decompressed <= maxMultiGetDecompressedBytes) budget.decompressed += inflatedBeforeFailing(raw);
       return undefined;
     }
+  }
+
+  private decompressTouchedOrLeaveOut(raw: Buffer, budget: TouchedDecompressionBudget): Buffer | undefined {
+    if (!this.compress) return raw;
+    if (budget.decompressed >= maxGetManyAndTouchInflatedBytes) return undefined;
+    let value: Buffer;
+    try {
+      value = decompressValue(raw);
+    } catch (error) {
+      if (!(error instanceof DecompressionError)) throw error;
+      budget.decompressed += inflatedBeforeFailing(raw);
+      return undefined;
+    }
+    budget.decompressed += value.length;
+    if (budget.returned + value.length > maxMultiGetDecompressedBytes) return undefined;
+    budget.returned += value.length;
+    return value;
   }
 
   private decompressReadableAgain(raw: Buffer, budget: DecompressionBudget): Buffer | undefined {
