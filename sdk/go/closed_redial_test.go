@@ -92,14 +92,21 @@ func TestARequestRetriedAfterCloseFailsAsClosedInsteadOfRedialing(t *testing.T) 
 	}
 }
 
-type silentProxies struct {
-	roster []discoveredNode
-	dialed chan string
+type heldProxies struct {
+	roster             []discoveredNode
+	dialed             chan string
+	release            chan struct{}
+	failEveryHandshake func()
 }
 
-func startSilentProxies(t *testing.T, count int) *silentProxies {
+func startProxiesHoldingTheHandshake(t *testing.T, count int) *heldProxies {
 	t.Helper()
-	proxies := &silentProxies{dialed: make(chan string, 16*count)}
+	release := make(chan struct{})
+	proxies := &heldProxies{
+		dialed:             make(chan string, 16*count),
+		release:            release,
+		failEveryHandshake: sync.OnceFunc(func() { close(release) }),
+	}
 	for range count {
 		listener := listenLoopback(t)
 		t.Cleanup(func() { _ = listener.Close() })
@@ -112,9 +119,10 @@ func startSilentProxies(t *testing.T, count int) *silentProxies {
 					return
 				}
 				proxies.dialed <- address
+				go func() { _, _ = io.Copy(io.Discard, conn) }()
 				go func() {
-					defer conn.Close()
-					_, _ = io.Copy(io.Discard, conn)
+					<-proxies.release
+					_ = conn.Close()
 				}()
 			}
 		}()
@@ -122,7 +130,7 @@ func startSilentProxies(t *testing.T, count int) *silentProxies {
 	return proxies
 }
 
-func (p *silentProxies) addressesDialed() map[string]bool {
+func (p *heldProxies) addressesDialed() map[string]bool {
 	addresses := map[string]bool{}
 	for {
 		select {
@@ -134,55 +142,59 @@ func (p *silentProxies) addressesDialed() map[string]bool {
 	}
 }
 
-func shortenConnectDeadline(t *testing.T, deadline time.Duration) {
-	t.Helper()
-	original := connectDeadline
-	connectDeadline = deadline
-	t.Cleanup(func() { connectDeadline = original })
-}
+func TestAProxyFailoverEndsAsClosedWithoutDialingAFurtherProxyOnceTheClientIsClosed(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		rosterSize int
+	}{
+		{"closed while other proxies remain", 3},
+		{"closed during the dial of the last proxy", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			live := startMockNode(t, nil)
+			discovery := startMockDiscovery(t, nil, 1)
+			discovery.setProxies([]discoveredNode{{Name: "proxy-live", Address: live.address()}})
+			client, err := Connect(Config{Addresses: []Address{addr(discovery.address())}, ViaProxy: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if !client.IsClosed() {
+					client.Close()
+				}
+			})
+			held := startProxiesHoldingTheHandshake(t, test.rosterSize)
+			t.Cleanup(held.failEveryHandshake)
+			discovery.setProxies(held.roster)
+			live.close()
 
-func TestAProxyFailoverDialsNoFurtherProxyOnceTheClientIsClosed(t *testing.T) {
-	shortenConnectDeadline(t, 500*time.Millisecond)
-	live := startMockNode(t, nil)
-	discovery := startMockDiscovery(t, nil, 1)
-	discovery.setProxies([]discoveredNode{{Name: "proxy-live", Address: live.address()}})
-	client, err := Connect(Config{Addresses: []Address{addr(discovery.address())}, ViaProxy: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if !client.IsClosed() {
+			result := make(chan error, 1)
+			go func() {
+				_, _, err := client.Get("k")
+				result <- err
+			}()
+			var firstDialed string
+			select {
+			case firstDialed = <-held.dialed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the Get never failed over to a proxy of the new roster")
+			}
 			client.Close()
-		}
-	})
-	silent := startSilentProxies(t, 3)
-	discovery.setProxies(silent.roster)
-	live.close()
+			held.failEveryHandshake()
 
-	result := make(chan error, 1)
-	go func() {
-		_, _, err := client.Get("k")
-		result <- err
-	}()
-	var firstDialed string
-	select {
-	case firstDialed = <-silent.dialed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the Get never failed over to a proxy of the new roster")
-	}
-	client.Close()
-
-	select {
-	case err := <-result:
-		if !errors.Is(err, ErrClosed) {
-			t.Errorf("Get closed during its failover = %v, want ErrClosed", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Get still waiting 10 s after Close")
-	}
-	dialed := silent.addressesDialed()
-	delete(dialed, firstDialed)
-	if len(dialed) != 0 {
-		t.Errorf("a closed client went on to dial %d more proxies of the roster, want 0", len(dialed))
+			select {
+			case err := <-result:
+				if !errors.Is(err, ErrClosed) {
+					t.Errorf("Get closed during its failover = %v, want ErrClosed", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Get still waiting 10 s after Close and the failed handshake")
+			}
+			dialed := held.addressesDialed()
+			delete(dialed, firstDialed)
+			if len(dialed) != 0 {
+				t.Errorf("a closed client went on to dial %d more proxies of the roster, want 0", len(dialed))
+			}
+		})
 	}
 }

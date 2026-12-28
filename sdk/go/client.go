@@ -1053,6 +1053,9 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 		}
 		return c.trackedConnection(result.conn, result.tagged), candidate, nil
 	}
+	if c.IsClosed() {
+		return nil, "", ErrClosed
+	}
 	if lastError == nil {
 		lastError = protocolError("nanocached: no proxies registered with discovery")
 	}
