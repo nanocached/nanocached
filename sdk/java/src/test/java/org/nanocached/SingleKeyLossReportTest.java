@@ -25,7 +25,7 @@ import org.nanocached.NanocachedClient.Address;
 
 @Timeout(30)
 class SingleKeyLossReportTest {
-    private static final class NodeReplacedAfterOneRequest implements AutoCloseable {
+    static final class NodeReplacedAfterOneRequest implements AutoCloseable {
         private final ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
         final AtomicInteger requests = new AtomicInteger();
         private final boolean answersTheResendWrongNode;
@@ -41,8 +41,12 @@ class SingleKeyLossReportTest {
             acceptor.start();
         }
 
+        int port() {
+            return server.getLocalPort();
+        }
+
         String address() {
-            return "127.0.0.1:" + server.getLocalPort();
+            return "127.0.0.1:" + port();
         }
 
         private void acceptLoop() {

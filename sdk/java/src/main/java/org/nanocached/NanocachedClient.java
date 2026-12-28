@@ -3521,8 +3521,8 @@ public final class NanocachedClient implements AutoCloseable {
      * answers[i]} is the primary's answer for key {@code i}, {@code null} for an unresolved one;
      * {@code unresolved} the positions (ascending) that never got one; {@code wrongNode} whether
      * any of them last answered {@code W} rather than failing at the connection level; {@code
-     * cause} the last primary-leg connection failure; {@code rejected} whether a primary was a node
-     * that predates {@code y}.
+     * cause} the primary-leg connection failure to report; {@code rejected} whether a primary was a
+     * node that predates {@code y}.
      */
     private static final class MultiTouchOutcome {
         final Connection.MultiEntry[] answers;
@@ -3589,10 +3589,27 @@ public final class NanocachedClient implements AutoCloseable {
         final Map<Integer, Set<String>> sent = new ConcurrentHashMap<>();
         final Set<Integer> replicaRefused = ConcurrentHashMap.newKeySet();
         final CompletableFuture<Void> passesDone = new CompletableFuture<>();
+        final Map<Integer, NanocachedException> primaryLostReply = new ConcurrentHashMap<>();
         final WriteOrder.Call call;
 
         BatchFollowUp(WriteOrder.Call call) {
             this.call = call;
+        }
+
+        void notePrimaryFailure(int idx, NanocachedException failure) {
+            if (isLostReply(failure)) primaryLostReply.put(idx, failure);
+        }
+
+        NanocachedException lostReplyBehind(NanocachedException failed, Collection<Integer> unresolved) {
+            if (!(failed instanceof NanocachedException.ConnectionLost)
+                    || failed instanceof NanocachedException.ServerRejected) {
+                return failed;
+            }
+            for (int idx : unresolved) {
+                NanocachedException lost = primaryLostReply.get(idx);
+                if (lost != null) return lost;
+            }
+            return failed;
         }
 
         void markSent(int idx, String owner) {
@@ -3822,7 +3839,7 @@ public final class NanocachedClient implements AutoCloseable {
             // A sent-and-lost key's failure wins over a later not-sent one, so
             // the error's notSent() stays false when some keys may be expired.
             NanocachedException cause = state.lostCause.get();
-            if (cause == null || state.rejected) cause = state.lastCause.get();
+            if (cause == null || state.rejected) cause = state.lostReplyBehind(state.lastCause.get(), unresolved);
             return new MultiTouchOutcome(answers, unresolved, wrongNode, cause, state.rejected);
         }
     }
@@ -4100,6 +4117,7 @@ public final class NanocachedClient implements AutoCloseable {
             } else {
                 if (entry == null) {
                     state.wrongNode.remove(idx);
+                    state.notePrimaryFailure(idx, failure);
                     if (i < sentEnd) {
                         // Issue #901: sent, then the connection was lost.
                         state.lost.add(idx);
@@ -4393,7 +4411,7 @@ public final class NanocachedClient implements AutoCloseable {
         for (int idx : retry) {
             if (!tracker.primaryUnreachable.contains(idx)) throw new NanocachedException.WrongNode();
         }
-        NanocachedException cause = tracker.lastPrimaryFailure.get();
+        NanocachedException cause = tracker.lostReplyBehind(tracker.lastPrimaryFailure.get(), retry);
         if (cause == null) {
             cause = new NanocachedException.ConnectionLost("nanocached: no owner is reachable for these keys", null);
         }
@@ -4889,6 +4907,7 @@ public final class NanocachedClient implements AutoCloseable {
                     if (entry == null) {
                         tracker.primaryUnreachable.add(idx);
                         tracker.lastPrimaryFailure.set(failure);
+                        tracker.notePrimaryFailure(idx, failure);
                     } else {
                         tracker.primaryUnreachable.remove(idx);
                     }
@@ -5712,7 +5731,11 @@ public final class NanocachedClient implements AutoCloseable {
             // timeout) and would re-send a write the peer may still
             // apply. The timeout is surfaced as-is instead.
             if (retryable.timedOut()) throw retryable;
-            return op.apply(source.get());
+            try {
+                return op.apply(source.get());
+            } catch (NanocachedException.ConnectionLost resendFailed) {
+                throw isLostReply(retryable) && resendFailed.notSent() ? retryable : resendFailed;
+            }
         }
     }
 
