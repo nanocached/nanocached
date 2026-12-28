@@ -4,6 +4,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -1080,10 +1081,10 @@ final class NanocachedCache<K, V> implements Cache<K, V> {
         }
     }
 
-    void markClosedSparingResourcesOf(NanocachedCache<?, ?> winner) {
+    void markClosedSparingResourcesOf(Collection<NanocachedCache<?, ?>> others) {
         if (closed.compareAndSet(false, true)) {
             Set<Object> ownOnly = resources();
-            winner.resources().forEach(ownOnly::remove);
+            others.forEach(other -> other.resources().forEach(ownOnly::remove));
             ownOnly.forEach(this::closeIfCloseable);
         }
     }

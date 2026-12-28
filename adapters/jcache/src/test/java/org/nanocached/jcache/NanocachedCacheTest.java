@@ -2560,12 +2560,7 @@ class NanocachedCacheTest {
         MutableConfiguration<String, String> config = new MutableConfiguration<String, String>()
                 .setTypes(String.class, String.class)
                 .setExpiryPolicyFactory(() -> {
-                    bothCreating.countDown();
-                    try {
-                        bothCreating.await(5, TimeUnit.SECONDS);
-                    } catch (InterruptedException interrupted) {
-                        Thread.currentThread().interrupt();
-                    }
+                    awaitAfterCountingDown(bothCreating);
                     return policyFactory.create();
                 })
                 .addCacheEntryListenerConfiguration(listener);
@@ -2633,5 +2628,66 @@ class NanocachedCacheTest {
 
         assertEquals(1, counts.policy.get());
         assertEquals(1, counts.listener.get());
+    }
+
+    @Test
+    void aCreateCacheThatLosesTheNameLeavesOpenWhatItSharesWithACacheOfAnotherName() throws Exception {
+        CloseCounts shared = new CloseCounts();
+        CloseCounts own = new CloseCounts();
+        CloseablePolicy sharedPolicy = new CloseablePolicy(shared.policy);
+        CloseableListener sharedListener = new CloseableListener(shared.listener);
+        Cache<String, String> other = manager.createCache(
+                "other",
+                new MutableConfiguration<String, String>()
+                        .setTypes(String.class, String.class)
+                        .setExpiryPolicyFactory(() -> sharedPolicy)
+                        .addCacheEntryListenerConfiguration(listenerConfiguration(() -> sharedListener)));
+        CountDownLatch bothCreating = new CountDownLatch(2);
+        CountDownLatch nameTaken = new CountDownLatch(1);
+        MutableConfiguration<String, String> winning = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    awaitAfterCountingDown(bothCreating);
+                    return new CloseablePolicy(own.policy);
+                });
+        MutableConfiguration<String, String> losing = new MutableConfiguration<String, String>()
+                .setTypes(String.class, String.class)
+                .setExpiryPolicyFactory(() -> {
+                    awaitAfterCountingDown(bothCreating);
+                    await(nameTaken);
+                    return sharedPolicy;
+                })
+                .addCacheEntryListenerConfiguration(listenerConfiguration(() -> sharedListener));
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Object> lost = executor.submit(() -> createOrFailure("contested", losing));
+            Future<Object> won = executor.submit(() -> createOrFailure("contested", winning));
+            assertInstanceOf(Cache.class, won.get(10, TimeUnit.SECONDS));
+            nameTaken.countDown();
+            assertInstanceOf(CacheException.class, lost.get(10, TimeUnit.SECONDS));
+        } finally {
+            executor.shutdownNow();
+        }
+
+        assertFalse(other.isClosed());
+        assertEquals(0, shared.policy.get());
+        assertEquals(0, shared.listener.get());
+
+        manager.close();
+
+        assertEquals(List.of(1, 1, 1), List.of(shared.policy.get(), shared.listener.get(), own.policy.get()));
+    }
+
+    private static void awaitAfterCountingDown(CountDownLatch latch) {
+        latch.countDown();
+        await(latch);
+    }
+
+    private static void await(CountDownLatch latch) {
+        try {
+            latch.await(5, TimeUnit.SECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

@@ -112,9 +112,8 @@ public final class NanocachedCacheManager implements CacheManager {
         }
         NanocachedCache<K, V> cache = new NanocachedCache<>(this, cacheName, client.namespace(cacheName), complete);
 
-        NanocachedCache<?, ?> raced = caches.putIfAbsent(cacheName, cache);
-        if (raced != null) {
-            cache.markClosedSparingResourcesOf(raced);
+        if (caches.putIfAbsent(cacheName, cache) != null) {
+            cache.markClosedSparingResourcesOf(List.copyOf(caches.values()));
             throw alreadyExists(cacheName);
         }
         if (closed.get()) {
