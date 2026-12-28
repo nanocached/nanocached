@@ -229,6 +229,12 @@ export interface MockNode extends MockServerBase {
   /** Server-side close of every currently open connection (a FIN, like
    * nanocached-node's own idle timeout), leaving the server listening. */
   dropConnections(): void;
+  /** A node that died while discovery still lists it: destroys every open
+   * connection and every one accepted from now on. The port stays bound,
+   * so no other server can come up on this node's address, which a
+   * closed mock's port allows (`listen(0)` hands a released port out
+   * again). */
+  refuseConnections(): void;
   /** Makes every future `S` reply wait `ms` first — for tests proving a
    * caller isn't blocked on a slow replica leg (fire-and-forget replica writes). */
   delaySets(ms: number): void;
@@ -1480,6 +1486,10 @@ export async function startMockNode(
   });
 
   const { sockets, close } = trackAndClose(server);
+  let refusing = false;
+  server.on("connection", (socket) => {
+    if (refusing) socket.destroy();
+  });
   const port = await listen(server, options.port ?? 0, options.host);
 
   return {
@@ -1598,6 +1608,10 @@ export async function startMockNode(
     lastSetTtl: () => lastSetTtl,
     dropConnections: () => {
       for (const socket of sockets) socket.end();
+    },
+    refuseConnections: () => {
+      refusing = true;
+      for (const socket of sockets) socket.destroy();
     },
     delaySets: (ms) => {
       setDelayMs = ms;
