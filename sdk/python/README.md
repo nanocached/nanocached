@@ -645,6 +645,17 @@ refresh from, so a request that loses its connection while it is in flight is
 not retried: it raises `ConnectionLostError` (or `ConnectFailedError` when
 the redial fails), and the next call redials.
 
+A request that timed out (no reply within the 30-second request deadline)
+also raises `ConnectionLostError`, but the node or proxy was reachable and
+simply did not answer, so a second attempt would most likely wait out
+another deadline. In single-node and `via_proxy` mode it is therefore not
+retried, idempotent or not. In cluster mode an idempotent call that fails
+because the key's primary timed out (for a read, every owner) is still
+retried once after the node-list refresh, because discovery may have dropped
+that node by then. If it has not, the call waits out the deadline again: a
+`set` whose primary has stopped answering can take two. `incr`/`decr` and
+the compare-and-set calls are not retried after a timeout.
+
 `connect()` itself tolerates a node that discovery still lists but that
 can't be reached — typically one that just died and hasn't been evicted
 yet (a window of seconds): the node is kept in the ring without a
