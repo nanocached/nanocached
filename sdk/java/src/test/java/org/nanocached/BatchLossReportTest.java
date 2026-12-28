@@ -26,6 +26,17 @@ class BatchLossReportTest {
                 Named.of("getManyAndTouch", client -> client.getManyAndTouch(List.of("k"), 30)));
     }
 
+    private record RefusedBatch(String wrongNodeAnswer, Consumer<NanocachedClient> call) {}
+
+    private static Stream<Named<RefusedBatch>> batchWritesWithTheirWrongNodeAnswer() {
+        return Stream.of(
+                Named.of("setMany", new RefusedBatch("O 1 W\n", client -> client.setMany(Map.of("k", "v")))),
+                Named.of("touchMany", new RefusedBatch("Y 1 W\n", client -> client.touchMany(List.of("k"), 30))),
+                Named.of(
+                        "getManyAndTouch",
+                        new RefusedBatch("M 1 W\n", client -> client.getManyAndTouch(List.of("k"), 30))));
+    }
+
     private static Stream<Named<Consumer<NanocachedClient>>> singleNodeRequests() {
         return Stream.concat(
                 batchWrites(),
@@ -65,6 +76,41 @@ class BatchLossReportTest {
                 MockDiscovery discovery = new MockDiscovery(List.of(new DiscoveredNode("n1", node.address())), 1);
                 NanocachedClient client = connect(discovery.port())) {
             assertThrows(NanocachedException.ConnectionLost.class, () -> client.incr("counter", 1));
+            NanocachedException.ConnectionLost lost =
+                    assertThrows(NanocachedException.ConnectionLost.class, () -> batch.accept(client));
+            assertEquals(1, node.requests.get());
+            assertTrue(reportedAsNeverSent(lost), "nothing reached a node: " + lost + ", " + lost.getCause());
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("batchWritesWithTheirWrongNodeAnswer")
+    void aBatchLostBeforeAWrongNodeAnswerIsNotReportedAsNeverSent(RefusedBatch batch) throws Exception {
+        try (NodeReplacedAfterOneRequest node = new NodeReplacedAfterOneRequest(batch.wrongNodeAnswer());
+                NodeReplacedAfterOneRequest webServer = SingleKeyLossReportTest.webServer();
+                MockDiscovery discovery = new MockDiscovery(List.of(new DiscoveredNode("n1", node.address())), 1);
+                NanocachedClient client = connect(discovery.port())) {
+            discovery.nodes = List.of(new DiscoveredNode("n2", webServer.address()));
+            Thread.sleep(NanocachedClient.FORCED_REFRESH_MIN_INTERVAL.toMillis() + 50);
+            NanocachedException.ConnectionLost lost = assertThrows(
+                    NanocachedException.ConnectionLost.class, () -> batch.call().accept(client));
+            assertEquals(2, node.requests.get());
+            assertFalse(reportedAsNeverSent(lost), "the node received the batch: " + lost + ", " + lost.getCause());
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("batchWrites")
+    void aBatchRefusedByADeadNodeThenAWebServerIsReportedAsNeverSent(Consumer<NanocachedClient> batch)
+            throws Exception {
+        try (NodeReplacedAfterOneRequest node = new NodeReplacedAfterOneRequest();
+                NodeReplacedAfterOneRequest webServer = SingleKeyLossReportTest.webServer();
+                MockDiscovery discovery = new MockDiscovery(List.of(new DiscoveredNode("n1", node.address())), 1);
+                NanocachedClient client = connect(discovery.port())) {
+            node.close();
+            assertThrows(NanocachedException.ConnectionLost.class, () -> client.incr("counter", 1));
+            discovery.nodes = List.of(new DiscoveredNode("n2", webServer.address()));
+            Thread.sleep(NanocachedClient.FORCED_REFRESH_MIN_INTERVAL.toMillis() + 50);
             NanocachedException.ConnectionLost lost =
                     assertThrows(NanocachedException.ConnectionLost.class, () -> batch.accept(client));
             assertEquals(1, node.requests.get());

@@ -44,10 +44,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.IntConsumer;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
@@ -3589,15 +3589,11 @@ public final class NanocachedClient implements AutoCloseable {
         final Map<Integer, Set<String>> sent = new ConcurrentHashMap<>();
         final Set<Integer> replicaRefused = ConcurrentHashMap.newKeySet();
         final CompletableFuture<Void> passesDone = new CompletableFuture<>();
-        final Map<Integer, NanocachedException> primaryLostReply = new ConcurrentHashMap<>();
+        final Map<Integer, NanocachedException.ConnectionLost> primaryLostReply = new ConcurrentHashMap<>();
         final WriteOrder.Call call;
 
         BatchFollowUp(WriteOrder.Call call) {
             this.call = call;
-        }
-
-        void notePrimaryFailure(int idx, NanocachedException failure) {
-            if (isLostReply(failure)) primaryLostReply.put(idx, failure);
         }
 
         NanocachedException lostReplyBehind(NanocachedException failed, Collection<Integer> unresolved) {
@@ -3606,7 +3602,7 @@ public final class NanocachedClient implements AutoCloseable {
                 return failed;
             }
             for (int idx : unresolved) {
-                NanocachedException lost = primaryLostReply.get(idx);
+                NanocachedException.ConnectionLost lost = primaryLostReply.get(idx);
                 if (lost != null) return lost;
             }
             return failed;
@@ -3745,7 +3741,8 @@ public final class NanocachedClient implements AutoCloseable {
             List<Connection.MultiEntry> entries;
             NanocachedException failure = null;
             try {
-                entries = multiTouchChunked(this::singleConnection, namespace, keys, wireTtl, get, ignored -> null);
+                entries = multiTouchChunked(
+                        this::singleConnection, namespace, keys, wireTtl, get, ignored -> null, (position, lost) -> {});
             } catch (ChunkedFailure partial) {
                 entries = partial.partialEntries;
                 failure = partial.cause;
@@ -3857,7 +3854,8 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] keys,
             Long wireTtl,
             boolean get,
-            WriteOrder.Admission admission)
+            WriteOrder.Admission admission,
+            BiConsumer<Integer, NanocachedException.ConnectionLost> onLostReply)
             throws ChunkedFailure {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         boolean expiring = expiresAtOnce(wireTtl);
@@ -3871,9 +3869,11 @@ public final class NanocachedClient implements AutoCloseable {
             }
             byte[][] chunk = pick(keys, positions);
             List<Connection.MultiEntry> chunkEntries;
-            ConnectionOp<List<Connection.MultiEntry>> chunkOp = connection -> get
-                    ? connection.multiGetAndTouch(namespace, chunk, wireTtl, admission.check(chunk))
-                    : connection.multiTouch(namespace, chunk, wireTtl, admission.check(chunk));
+            ConnectionOp<List<Connection.MultiEntry>> chunkOp = notingLostReply(
+                    connection -> get
+                            ? connection.multiGetAndTouch(namespace, chunk, wireTtl, admission.check(chunk))
+                            : connection.multiTouch(namespace, chunk, wireTtl, admission.check(chunk)),
+                    lost -> positions.forEach(position -> onLostReply.accept(position, lost)));
             try {
                 chunkEntries = expiring
                         ? applyReconnectingUnlessSent(connectionFor, chunkOp)
@@ -4088,7 +4088,10 @@ public final class NanocachedClient implements AutoCloseable {
                     groupKeys,
                     wireTtl,
                     leg.get,
-                    state.call.batchLegTo(leg.owner));
+                    state.call.batchLegTo(leg.owner),
+                    (position, lost) -> {
+                        if (leg.isPrimary.get(position)) state.primaryLostReply.put(leg.indices.get(position), lost);
+                    });
         } catch (ChunkedFailure partial) {
             entries = partial.partialEntries;
             failure = partial.cause;
@@ -4117,7 +4120,6 @@ public final class NanocachedClient implements AutoCloseable {
             } else {
                 if (entry == null) {
                     state.wrongNode.remove(idx);
-                    state.notePrimaryFailure(idx, failure);
                     if (i < sentEnd) {
                         // Issue #901: sent, then the connection was lost.
                         state.lost.add(idx);
@@ -4350,7 +4352,7 @@ public final class NanocachedClient implements AutoCloseable {
                         valueBytes,
                         wireTtlSeconds,
                         ignored -> null,
-                        position -> {});
+                        (position, lost) -> {});
             } catch (ChunkedFailure partial) {
                 if (partial.nothingAnswered()) throw partial.cause;
                 throw partialConnectionLostSetRaw(partial);
@@ -4439,7 +4441,6 @@ public final class NanocachedClient implements AutoCloseable {
         final Map<Integer, Set<String>> acknowledged = new ConcurrentHashMap<>();
         final Set<Integer> primaryUnreachable = ConcurrentHashMap.newKeySet();
         final Set<Integer> primaryAcknowledged = ConcurrentHashMap.newKeySet();
-        final Set<Integer> primaryLost = ConcurrentHashMap.newKeySet();
         final AtomicReference<NanocachedException> lastPrimaryFailure = new AtomicReference<>();
 
         boolean isAcknowledged(int idx, String owner) {
@@ -4461,7 +4462,7 @@ public final class NanocachedClient implements AutoCloseable {
 
         @Override
         boolean mayHaveWritten(int idx) {
-            return primaryAnswered(idx) || primaryLost.contains(idx);
+            return primaryAnswered(idx) || primaryLostReply.containsKey(idx);
         }
     }
 
@@ -4497,7 +4498,7 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] values,
             Long ttlSeconds,
             WriteOrder.Admission admission,
-            IntConsumer mayBeStored)
+            BiConsumer<Integer, NanocachedException.ConnectionLost> onLostReply)
             throws ChunkedFailure {
         List<Connection.MultiEntry> entries = new ArrayList<>(Collections.nCopies(keys.length, null));
         int start = 0;
@@ -4517,7 +4518,7 @@ public final class NanocachedClient implements AutoCloseable {
                         notingLostReply(
                                 connection -> connection.multiSet(
                                         namespace, keyChunk, valueChunk, ttlSeconds, admission.check(keyChunk)),
-                                lost -> positions.forEach(mayBeStored::accept)));
+                                lost -> positions.forEach(position -> onLostReply.accept(position, lost))));
             } catch (NanocachedException failure) {
                 throw new ChunkedFailure(entries, failure, 0);
             } catch (WriteOrder.NotAdmitted refused) {
@@ -4853,9 +4854,9 @@ public final class NanocachedClient implements AutoCloseable {
                     groupValues,
                     ttlSeconds,
                     call.batchLegTo(name),
-                    position -> {
+                    (position, lost) -> {
                         if (tracker != null && batch.isPrimary.get(position)) {
-                            tracker.primaryLost.add(batch.indices.get(position));
+                            tracker.primaryLostReply.put(batch.indices.get(position), lost);
                         }
                     });
         } catch (ChunkedFailure partial) {
@@ -4907,7 +4908,6 @@ public final class NanocachedClient implements AutoCloseable {
                     if (entry == null) {
                         tracker.primaryUnreachable.add(idx);
                         tracker.lastPrimaryFailure.set(failure);
-                        tracker.notePrimaryFailure(idx, failure);
                     } else {
                         tracker.primaryUnreachable.remove(idx);
                     }
@@ -5714,8 +5714,9 @@ public final class NanocachedClient implements AutoCloseable {
      * refuse it again.
      */
     private <T> T applyReconnecting(java.util.function.Supplier<Connection> source, ConnectionOp<T> op) {
+        AtomicReference<NanocachedException.ConnectionLost> lostReply = new AtomicReference<>();
         try {
-            return op.apply(source.get());
+            return notingLostReply(op, lostReply::set).apply(source.get());
         } catch (NanocachedException.ConnectionLost retryable) {
             // An `En` is the node refusing this request itself (issue
             // #2182, as in Go and Rust): the same frame on a fresh
@@ -5734,7 +5735,7 @@ public final class NanocachedClient implements AutoCloseable {
             try {
                 return op.apply(source.get());
             } catch (NanocachedException.ConnectionLost resendFailed) {
-                throw isLostReply(retryable) && resendFailed.notSent() ? retryable : resendFailed;
+                throw lostReply.get() != null && resendFailed.notSent() ? lostReply.get() : resendFailed;
             }
         }
     }
@@ -6883,7 +6884,7 @@ public final class NanocachedClient implements AutoCloseable {
                                 groupValues,
                                 ttlSeconds,
                                 ignored -> admit,
-                                position -> {});
+                                (position, lost) -> {});
                         failed = false;
                     } catch (ChunkedFailure partial) {
                         entries = partial.partialEntries;
@@ -6932,7 +6933,13 @@ public final class NanocachedClient implements AutoCloseable {
                     boolean failed = true;
                     try {
                         entries = multiTouchChunked(
-                                () -> memberConnection(owner), namespace, groupKeys, wireTtl, false, ignored -> admit);
+                                () -> memberConnection(owner),
+                                namespace,
+                                groupKeys,
+                                wireTtl,
+                                false,
+                                ignored -> admit,
+                                (position, lost) -> {});
                         failed = false;
                     } catch (ChunkedFailure partial) {
                         entries = partial.partialEntries;
