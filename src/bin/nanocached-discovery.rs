@@ -355,11 +355,12 @@ use nanocached::infra::{
     per_ip_key, read_http_request_path, reject_over_limit, should_backoff_after_accept_error,
     shutdown_signal, try_acquire_per_ip, write_http_response,
 };
+use nanocached::{eprintln_unless_stderr_is_closed, println_unless_stdout_is_closed};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::io::{self, Write as _};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1818,7 +1819,7 @@ fn note_contact(info: &mut NodeInfo, name: &str, now: Instant) {
             info.contact_breaks.remove(0);
         }
         info.contact_breaks.push((previous, now));
-        println!(
+        println_unless_stdout_is_closed!(
             "INFO node heard from again after {}s without a heartbeat: {name}",
             gap.as_secs()
         );
@@ -2563,7 +2564,7 @@ async fn run_metrics_server(
 
             result = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN metrics connection task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN metrics connection task failed: {error}");
                 }
                 continue;
             }
@@ -3063,7 +3064,9 @@ async fn try_begin_next_join(
             // Issue #1870: the join completed before a retry went out —
             // nothing failed.
             Ok((_, Ok(None))) => {}
-            Err(error) => eprintln!("WARN a task sending M panicked: {error}"),
+            Err(error) => {
+                eprintln_unless_stderr_is_closed!("WARN a task sending M panicked: {error}")
+            }
         }
     }
 }
@@ -4625,7 +4628,9 @@ async fn abandon_current_join(
             }),
             #[cfg(not(test))]
             Ok((_, Ok(()))) => {}
-            Err(error) => eprintln!("WARN a task sending X panicked: {error}"),
+            Err(error) => {
+                eprintln_unless_stderr_is_closed!("WARN a task sending X panicked: {error}")
+            }
         }
     }
     drop(_abandoning);
@@ -4870,7 +4875,7 @@ pub(crate) async fn run_on_listener(
         announce_limiter: announce_limiter.clone(),
     };
 
-    println!(
+    println_unless_stdout_is_closed!(
         "INFO startup grace: refusing list queries for {}s",
         startup_grace.as_secs()
     );
@@ -4883,7 +4888,7 @@ pub(crate) async fn run_on_listener(
     if let Some(metrics_address) = &metrics_address {
         let metrics_listener = TcpListener::bind(metrics_address.as_str()).await?;
         // The bound address, so `--metrics-port 0` logs the port taken.
-        println!(
+        println_unless_stdout_is_closed!(
             "INFO metrics endpoint listening on {}",
             metrics_listener.local_addr()?
         );
@@ -4927,13 +4932,13 @@ pub(crate) async fn run_on_listener(
             result = &mut shutdown => {
                 result?;
                 shutdown_tx.send_replace(true);
-                print_unless_stdout_is_closed("INFO shutdown signal received");
+                println_unless_stdout_is_closed!("INFO shutdown signal received");
                 break;
             }
 
             result = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN connection task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN connection task failed: {error}");
                 }
             }
 
@@ -4974,14 +4979,14 @@ pub(crate) async fn run_on_listener(
     let connections_finished = timeout(SHUTDOWN_TIMEOUT, async {
         while let Some(result) = connection_tasks.join_next().await {
             if let Err(error) = result {
-                eprintln!("WARN connection task failed: {error}");
+                eprintln_unless_stderr_is_closed!("WARN connection task failed: {error}");
             }
         }
     })
     .await;
 
     if connections_finished.is_err() {
-        eprintln!("WARN shutdown timeout reached");
+        eprintln_unless_stderr_is_closed!("WARN shutdown timeout reached");
         connection_tasks.abort_all();
 
         while connection_tasks.join_next().await.is_some() {}
@@ -4991,14 +4996,12 @@ pub(crate) async fn run_on_listener(
     // sweep pass wedged on an unresponsive node must not hold up process
     // exit.
     if timeout(SHUTDOWN_TIMEOUT, sweep_task).await.is_err() {
-        eprintln!("WARN sweep task did not finish before the shutdown timeout");
+        eprintln_unless_stderr_is_closed!(
+            "WARN sweep task did not finish before the shutdown timeout"
+        );
     }
 
     Ok(())
-}
-
-fn print_unless_stdout_is_closed(line: &str) {
-    let _ = writeln!(io::stdout(), "{line}");
 }
 
 /// First pause before the sweep task is respawned after it exited.
@@ -5573,13 +5576,15 @@ fn log_dissent(log: &DissentLog, snapshot: &RosterSnapshot, replication: usize) 
         return false;
     };
     if suppressed > 0 {
-        eprintln!("WARN {suppressed} more replication dissent warnings (not logged individually)");
+        eprintln_unless_stderr_is_closed!(
+            "WARN {suppressed} more replication dissent warnings (not logged individually)"
+        );
     }
     let dissenting = snapshot.dissenting.len();
     let voting = dissenting + snapshot.agreeing;
     let names = dissenter_names(&snapshot.dissenting);
     if snapshot.refuse() {
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN refusing L: {dissenting} of {voting} voting Joined nodes report a \
              replication factor different from this replica's own \
              --replication-factor {replication} (a strict majority) — dissenting: {names} — \
@@ -5588,7 +5593,7 @@ fn log_dissent(log: &DissentLog, snapshot: &RosterSnapshot, replication: usize) 
              Discovery HA)"
         );
     } else {
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN L served despite {dissenting} of {voting} voting Joined nodes reporting a \
              replication factor different from this replica's own \
              --replication-factor {replication} — not yet a strict majority, so still \
@@ -5814,7 +5819,7 @@ async fn sweep_expired(
                 // panic the way the old inline call's would have (loudly).
                 while let Some(finished) = fanouts.try_join_next() {
                     if let Err(error) = finished {
-                        eprintln!("WARN a join fan-out task failed: {error}");
+                        eprintln_unless_stderr_is_closed!("WARN a join fan-out task failed: {error}");
                     }
                 }
                 // Joined nodes are reaped on missed heartbeats. Joining
@@ -5846,7 +5851,7 @@ async fn sweep_expired(
                         }
                         let keep = now.duration_since(info.last_seen) < liveness_timeout;
                         if !keep {
-                            println!("INFO proxy dropped after missed announces: {name}");
+                            println_unless_stdout_is_closed!("INFO proxy dropped after missed announces: {name}");
                             proxies_dropped = true;
                         }
                         keep
@@ -5896,7 +5901,7 @@ async fn sweep_expired(
                     }
                 }
                 if stalled {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN discovery was not running for {}s before this sweep: every \
                          node and proxy gets a fresh {}s liveness window instead of being \
                          judged by heartbeats it could not read",
@@ -5908,12 +5913,12 @@ async fn sweep_expired(
                 // below only as a second guard: should a node be evicted
                 // here all the same, it is not sent back through a join.
                 for name in &heartbeat_evicted {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN node evicted: {name} (no heartbeat within {}s)",
                         liveness_timeout.as_secs()
                     );
                     if stalled {
-                        eprintln!(
+                        eprintln_unless_stderr_is_closed!(
                             "WARN discovery was not running for {}s before this sweep: {name} \
                              may be healthy and is not sent back through a join if it announces \
                              itself again",
@@ -5960,7 +5965,7 @@ async fn sweep_expired(
 
                 for (name, promoted) in waiting_evicted {
                     record_departed(&registry, &name);
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN node evicted: {name} (never promoted; waiting-to-join timeout \
                          elapsed — see MAX_WAITING_PER_SOURCE_IP/waiting_timeout_for)"
                     );
@@ -7195,11 +7200,11 @@ async fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
         Err(ArgsError::Help(message)) => {
-            println!("{message}");
+            println_unless_stdout_is_closed!("{message}");
             return ExitCode::SUCCESS;
         }
         Err(ArgsError::Invalid(message)) => {
-            eprintln!("{message}");
+            eprintln_unless_stderr_is_closed!("{message}");
             return ExitCode::FAILURE;
         }
     };
@@ -7208,7 +7213,7 @@ async fn main() -> ExitCode {
         (Some(cert), Some(key)) => match load_tls_acceptor(cert, key) {
             Ok(acceptor) => Some(acceptor),
             Err(err) => {
-                eprintln!("discovery: {err}");
+                eprintln_unless_stderr_is_closed!("discovery: {err}");
                 return ExitCode::FAILURE;
             }
         },
@@ -7219,7 +7224,7 @@ async fn main() -> ExitCode {
         Some(ca) => match load_tls_connector(ca) {
             Ok(connector) => Some(connector),
             Err(err) => {
-                eprintln!("discovery: {err}");
+                eprintln_unless_stderr_is_closed!("discovery: {err}");
                 return ExitCode::FAILURE;
             }
         },
@@ -7231,11 +7236,11 @@ async fn main() -> ExitCode {
     // carry the recipient's membership token). Half-configuring it is
     // easy to do and otherwise silent.
     match (&tls_acceptor, &tls_connector) {
-        (Some(_), None) => eprintln!(
+        (Some(_), None) => eprintln_unless_stderr_is_closed!(
             "discovery: WARN TLS is enabled for inbound connections only (no --tls-ca): \
              outbound M/X to nodes — and the membership tokens they carry — go out in plaintext"
         ),
-        (None, Some(_)) => eprintln!(
+        (None, Some(_)) => eprintln_unless_stderr_is_closed!(
             "discovery: WARN TLS is enabled for outbound connections only (no --tls-cert/--tls-key): \
              inbound J/P/H/L — and the tokens and secrets they carry — arrive in plaintext"
         ),
@@ -7246,7 +7251,7 @@ async fn main() -> ExitCode {
     let auth_secret = match read_auth_secret() {
         Ok(secret) => secret,
         Err(message) => {
-            eprintln!("discovery: {message}");
+            eprintln_unless_stderr_is_closed!("discovery: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -7267,7 +7272,7 @@ async fn main() -> ExitCode {
     )
     .await
     {
-        eprintln!("discovery: {err}");
+        eprintln_unless_stderr_is_closed!("discovery: {err}");
         return ExitCode::FAILURE;
     }
 

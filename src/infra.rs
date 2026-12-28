@@ -28,6 +28,26 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+/// Writes one line to standard output like `println!`, except that a line
+/// standard output does not take (a pipe whose reader is gone) is dropped
+/// where `println!` panics.
+#[macro_export]
+macro_rules! println_unless_stdout_is_closed {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = writeln!(::std::io::stdout(), $($line)*);
+    }};
+}
+
+/// The standard-error counterpart of `println_unless_stdout_is_closed!`.
+#[macro_export]
+macro_rules! eprintln_unless_stderr_is_closed {
+    ($($line:tt)*) => {{
+        use ::std::io::Write as _;
+        let _ = writeln!(::std::io::stderr(), $($line)*);
+    }};
+}
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,
 };
@@ -670,7 +690,7 @@ pub fn exposed_without_secret(local: SocketAddr, has_secret: bool) -> bool {
 /// legitimate way to restrict who connects.
 pub fn warn_if_exposed_without_secret(who: &str, local: SocketAddr, has_secret: bool) {
     if exposed_without_secret(local, has_secret) {
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "{who}: WARN listening on {local} with no auth secret: anyone who can reach this \
              port can read and write every entry; set NANOCACHED_AUTH_SECRET, or make sure the \
              network (security group, NetworkPolicy, firewall) restricts who can connect"
@@ -781,9 +801,11 @@ pub fn log_limited(limiter: &LogLimiter, what: &str, line: std::fmt::Arguments<'
         return;
     };
     if suppressed > 0 {
-        eprintln!("WARN {suppressed} more {what} (not logged individually)");
+        eprintln_unless_stderr_is_closed!(
+            "WARN {suppressed} more {what} (not logged individually)"
+        );
     }
-    eprintln!("{line}");
+    eprintln_unless_stderr_is_closed!("{line}");
 }
 
 /// The standard-output counterpart of `log_limited`.
@@ -792,9 +814,9 @@ pub fn log_info_limited(limiter: &LogLimiter, what: &str, line: std::fmt::Argume
         return;
     };
     if suppressed > 0 {
-        println!("INFO {suppressed} more {what} (not logged individually)");
+        println_unless_stdout_is_closed!("INFO {suppressed} more {what} (not logged individually)");
     }
-    println!("{line}");
+    println_unless_stdout_is_closed!("{line}");
 }
 
 // ─── constant-time comparison ───────────────────────────────────────────

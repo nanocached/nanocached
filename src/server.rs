@@ -12,6 +12,7 @@ use nanocached::infra::{
     log_info_limited, log_limited, read_http_request_path, reject_over_limit,
     should_backoff_after_accept_error, shutdown_signal, try_acquire_per_ip, write_http_response,
 };
+use nanocached::{eprintln_unless_stderr_is_closed, println_unless_stdout_is_closed};
 use std::collections::HashSet;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -29,13 +30,6 @@ use tokio::time::Instant;
 use tokio::time::{sleep, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
-
-macro_rules! println_unless_stdout_is_closed {
-    ($($line:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(io::stdout(), $($line)*);
-    }};
-}
 
 const MAX_REQUEST_SIZE: usize = 1024 * 1024;
 /// Default for `--max-connections` (issue #126): previously a fixed
@@ -1477,7 +1471,7 @@ thread_local! {
 fn write_failure_line(line: String) {
     #[cfg(test)]
     LOGGED_FAILURES.with(|lines| lines.borrow_mut().push(line.clone()));
-    eprintln!("{line}");
+    eprintln_unless_stderr_is_closed!("{line}");
 }
 
 /// Writes `line`. `repeat` marks a failure against a target that has
@@ -1656,7 +1650,7 @@ async fn enqueue_forwards(
                     // out; say so rather than lose the writes silently.
                     if forward_tx.send(drainer).await.is_err() {
                         queues.deactivate(id);
-                        eprintln!(
+                        eprintln_unless_stderr_is_closed!(
                             "WARN dropped queued write forwards: the node shut down before \
                              forward_tx was drained"
                         );
@@ -1668,7 +1662,7 @@ async fn enqueue_forwards(
                 // Nothing will drain this queue until the next forward to
                 // the same target hands in a fresh drainer.
                 config.forward_queues.deactivate(id);
-                eprintln!(
+                eprintln_unless_stderr_is_closed!(
                     "WARN could not hand a forward drainer to run: forward_tx is full and \
                      {MAX_PENDING_FORWARD_WAITERS} waiters are already queued behind it; the \
                      queued writes wait for the next forward to that target"
@@ -1719,7 +1713,7 @@ async fn drain_connection_tasks(
         tokio::select! {
             result = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN connection task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN connection task failed: {error}");
                 }
             }
             Some(task) = migration_rx.recv() => {
@@ -3150,7 +3144,7 @@ pub(crate) async fn run_with_hooks(
         Some(metrics_address) => {
             let metrics_listener = TcpListener::bind(metrics_address.as_str()).await?;
             // The bound address, so `--metrics-port 0` logs the port taken.
-            println!(
+            println_unless_stdout_is_closed!(
                 "INFO metrics endpoint listening on {}",
                 metrics_listener.local_addr()?
             );
@@ -3303,7 +3297,7 @@ pub(crate) async fn run_with_hooks(
                             .await
                             .is_err()
                     {
-                        eprintln!(
+                        eprintln_unless_stderr_is_closed!(
                             "WARN decommission task did not stop within the override grace \
                              period — aborting it"
                         );
@@ -3420,7 +3414,7 @@ pub(crate) async fn run_with_hooks(
 
             result = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN connection task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN connection task failed: {error}");
                 }
             }
 
@@ -3442,7 +3436,7 @@ pub(crate) async fn run_with_hooks(
                         // connection it was already serving — down over
                         // what is usually a transient, per-attempt
                         // condition. Log and keep the loop running instead.
-                        eprintln!("WARN accept failed: {error}");
+                        eprintln_unless_stderr_is_closed!("WARN accept failed: {error}");
 
                         // EMFILE/ENFILE (Unix) mean this process (or the
                         // system) is out of file descriptors; looping
@@ -3493,7 +3487,7 @@ pub(crate) async fn run_with_hooks(
     .await;
 
     if connections_finished.is_err() {
-        eprintln!("WARN shutdown timeout reached");
+        eprintln_unless_stderr_is_closed!("WARN shutdown timeout reached");
         connection_tasks.abort_all();
 
         while connection_tasks.join_next().await.is_some() {}
@@ -3558,7 +3552,7 @@ async fn join_heartbeat_task(
             result.map_err(|error| io::Error::other(format!("heartbeat task failed: {error}")))
         }
         Err(_) => {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN heartbeat task still running {}s after shutdown (an unresponsive peer?) — \
                  aborting it",
                 wait.as_secs()
@@ -4141,7 +4135,7 @@ async fn run_metrics_server(
 
             result = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN metrics connection task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN metrics connection task failed: {error}");
                 }
                 continue;
             }
@@ -5226,7 +5220,7 @@ async fn serve_connection(
                 // whether to actually stop.
                 match abandon_migration(&node_context, &joining_name) {
                     AbandonOutcome::Completed(restore) => {
-                        eprintln!(
+                        eprintln_unless_stderr_is_closed!(
                             "WARN join of {joining_name} abandoned by discovery after this \
                              node's handoff completed; restoring {} dead copies",
                             restore.len()
@@ -7263,7 +7257,7 @@ async fn abandon_departed_joiner(
     discovery_addr: &str,
 ) -> Option<Arc<HashRing>> {
     let (restore, after_ring) = abandon_departed_slot(node_context, identity)?;
-    eprintln!(
+    eprintln_unless_stderr_is_closed!(
         "WARN joiner {joining_name} left the cluster before this node saw it in a roster from \
          discovery at {discovery_addr}; closing its forwarding window and restoring {} dead \
          copies",
@@ -7317,7 +7311,9 @@ async fn connect_discovery_stream(
         infra::MaybeTls::Tls(tls) => tls.get_ref().0,
     };
     if let Err(error) = infra::enable_tcp_keepalive(socket) {
-        eprintln!("WARN enabling TCP keepalive for discovery server at {addr} failed: {error}");
+        eprintln_unless_stderr_is_closed!(
+            "WARN enabling TCP keepalive for discovery server at {addr} failed: {error}"
+        );
     }
     Ok(stream)
 }
@@ -7410,7 +7406,7 @@ async fn send_heartbeats(
 
             result = tasks.join_next(), if !tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN heartbeat task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN heartbeat task failed: {error}");
                 }
             }
 
@@ -7452,7 +7448,7 @@ async fn discard_state_to_rejoin(node_context: &NodeContext, discovery_addr: &st
     let already_evicted = node_context.drain.evicted();
     if node_context.drain.note_evicted() {
         if !already_evicted {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN discovery at {discovery_addr} evicted this node earlier; it is draining, \
                  so it keeps its cache, does not join again, and hands off nothing more"
             );
@@ -7462,7 +7458,7 @@ async fn discard_state_to_rejoin(node_context: &NodeContext, discovery_addr: &st
     if leaving {
         return false;
     }
-    eprintln!(
+    eprintln_unless_stderr_is_closed!(
         "WARN discovery at {discovery_addr} evicted this node earlier and the cluster has moved \
          on without it: dropping the cache and joining again"
     );
@@ -7505,7 +7501,7 @@ async fn discard_unfinished_join(node_context: &NodeContext, discovery_addr: &st
     if leaving || node_context.drain.begun() {
         return false;
     }
-    eprintln!(
+    eprintln_unless_stderr_is_closed!(
         "WARN discovery at {discovery_addr} ended this node's earlier join attempt: dropping \
          what that attempt handed it and joining again"
     );
@@ -7581,7 +7577,9 @@ async fn drop_membership_and_cache(node_context: &NodeContext) {
     }
     if let Err(error) = execute_command(&node_context.request_tx, Command::ClearAll).await {
         // The cache task is gone, which only happens while shutting down.
-        eprintln!("WARN could not clear the cache before joining again: {error}");
+        eprintln_unless_stderr_is_closed!(
+            "WARN could not clear the cache before joining again: {error}"
+        );
     }
 }
 
@@ -7640,7 +7638,7 @@ async fn register_with_discovery(
                     ) => result,
                 };
                 if let Err(error) = left {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN could not withdraw this node's earlier registration from standby \
                          discovery at {discovery_addr}: {error}"
                     );
@@ -7707,14 +7705,14 @@ async fn register_with_discovery(
                         match exchange {
                             Ok(Ok(ack)) if &ack == b"Od\n" => true,
                             Ok(Ok(ack)) if &ack == b"Ed\n" => {
-                                eprintln!(
+                                eprintln_unless_stderr_is_closed!(
                                     "WARN discovery server at {discovery_addr} rejected the auth \
                                      secret"
                                 );
                                 false
                             }
                             Ok(Ok(ack)) => {
-                                eprintln!(
+                                eprintln_unless_stderr_is_closed!(
                                     "WARN discovery server at {discovery_addr} answered the auth \
                                      handshake with {:?} instead of Od/Ed — if it requires TLS, \
                                      this node needs --tls-ca",
@@ -7723,14 +7721,14 @@ async fn register_with_discovery(
                                 false
                             }
                             Ok(Err(error)) => {
-                                eprintln!(
+                                eprintln_unless_stderr_is_closed!(
                                     "WARN auth handshake with discovery server at {discovery_addr} \
                                      failed: {error} — if it requires TLS, this node needs --tls-ca"
                                 );
                                 false
                             }
                             Err(_) => {
-                                eprintln!(
+                                eprintln_unless_stderr_is_closed!(
                                     "WARN auth handshake with discovery server at {discovery_addr} \
                                      timed out"
                                 );
@@ -7836,7 +7834,7 @@ async fn register_with_discovery(
                             continue;
                         }
                     } else if retrying_join && read_promoted.is_ok() && &promoted == b"Ed" {
-                        eprintln!(
+                        eprintln_unless_stderr_is_closed!(
                             "WARN discovery at {discovery_addr} does not take the G of a retried \
                              J (an earlier version); joining with a plain J, keeping what the \
                              earlier attempt handed this node"
@@ -7845,9 +7843,13 @@ async fn register_with_discovery(
                     } else if read_promoted.is_ok() && &promoted == b"R\n" {
                         if sending_join {
                             unfinished_join = false;
-                            println!("INFO joined the cluster via discovery at {discovery_addr}");
+                            println_unless_stdout_is_closed!(
+                                "INFO joined the cluster via discovery at {discovery_addr}"
+                            );
                         } else {
-                            println!("INFO re-registered with discovery at {discovery_addr}");
+                            println_unless_stdout_is_closed!(
+                                "INFO re-registered with discovery at {discovery_addr}"
+                            );
                         }
                         if matches!(role, DiscoveryRole::Standby(_)) {
                             standby_registration = Some(token);
@@ -8149,7 +8151,7 @@ async fn register_with_discovery(
                                         ));
                                     queued_pass = true;
                                     if node_context.rereplication_tx.send(task).await.is_err() {
-                                        eprintln!(
+                                        eprintln_unless_stderr_is_closed!(
                                             "WARN re-replication: could not queue the task for a \
                                              ring change (shutting down); a later ring change \
                                              will retrigger it if the cluster is still \
@@ -8184,13 +8186,13 @@ async fn register_with_discovery(
                                             ));
                                         queued_pass = true;
                                         if node_context.rereplication_tx.send(task).await.is_err() {
-                                            eprintln!(
+                                            eprintln_unless_stderr_is_closed!(
                                                 "WARN re-replication: could not queue the task \
                                                  for a departed joiner (shutting down)"
                                             );
                                         }
                                     }
-                                    None => eprintln!(
+                                    None => eprintln_unless_stderr_is_closed!(
                                         "WARN re-replication for a departed joiner skipped: no \
                                          membership view yet; the next ring change picks up \
                                          any key it left under-replicated"
@@ -8213,7 +8215,7 @@ async fn register_with_discovery(
                                             shutdown_rx.clone(),
                                         ));
                                     if node_context.rereplication_tx.send(task).await.is_err() {
-                                        eprintln!(
+                                        eprintln_unless_stderr_is_closed!(
                                             "WARN re-replication: could not queue the rerun of a \
                                              pass stopped for a silence from discovery (shutting \
                                              down)"
@@ -8257,7 +8259,7 @@ async fn register_with_discovery(
                 }
             }
             Err(error) => {
-                eprintln!(
+                eprintln_unless_stderr_is_closed!(
                     "WARN failed to connect to discovery server at {discovery_addr}: {error}"
                 );
             }
@@ -8505,7 +8507,7 @@ fn adopt_membership(
                 let stale_after_fence = active.confirmed_by_fence && !joiner_listed;
                 active.confirmed_by_fence = false;
                 if stale_after_fence {
-                    println!(
+                    println_unless_stdout_is_closed!(
                         "INFO a roster without joiner {} arrived after its fence confirmed the \
                          join; passed over as older than the promotion",
                         active.joining_name
@@ -8569,13 +8571,13 @@ fn adopt_membership(
     };
 
     if let Some((joining_name, marked_len)) = confirmed_msg {
-        println!(
+        println_unless_stdout_is_closed!(
             "INFO join of {joining_name} confirmed by discovery at {discovery_addr}; \
              {marked_len} dead copies released to the sweep"
         );
     }
     for joining_name in evicted_msg.into_iter().chain(evicted_lingering) {
-        println!(
+        println_unless_stdout_is_closed!(
             "INFO joiner {joining_name} evicted by discovery at {discovery_addr}; closing its \
              forwarding window early"
         );
@@ -8607,7 +8609,7 @@ fn adopt_membership(
     *guard = Some(Arc::clone(&after));
     drop(guard);
 
-    println!(
+    println_unless_stdout_is_closed!(
         "INFO membership updated from discovery at {discovery_addr}: {member_count} member(s), \
          replication factor {replication}"
     );
@@ -9665,7 +9667,7 @@ impl MigrationGuard {
             if same_name && older_generation && !existing.remnant {
                 let existing_generation = existing.generation;
                 drop(guard);
-                eprintln!(
+                eprintln_unless_stderr_is_closed!(
                     "WARN ignoring M for {joining_name} at generation {generation:?}: the \
                      handoff here is for its newer generation {existing_generation:?}"
                 );
@@ -9700,14 +9702,14 @@ impl MigrationGuard {
                 // — a backpressured stderr shouldn't stall the hot path.
                 drop(guard);
                 if same_name {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN M for {joining_name} (generation {generation:?}) supersedes a \
                          still-transferring handoff for the same name at generation \
                          {conflicting_generation:?}; requesting it stop and rejecting this M \
                          until the slot clears"
                     );
                 } else {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN ignoring M for {joining_name}: a migration to \
                          {conflicting_joining_name} is already active"
                     );
@@ -9817,7 +9819,7 @@ impl MigrationGuard {
         drop(guard);
 
         if let Some((abandoned_joining_name, restored_count, joining_name)) = abandoned_msg {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN previous handoff to {abandoned_joining_name} was abandoned (not in the \
                  roster M for {joining_name} carries); restoring {restored_count} dead copies"
             );
@@ -10160,11 +10162,15 @@ async fn run_migration(
     migration_guard: MigrationGuard,
     keys: Option<Vec<Key>>,
 ) {
-    println!("INFO migration started: handoff to {joining_name} at {joining_addr}");
+    println_unless_stdout_is_closed!(
+        "INFO migration started: handoff to {joining_name} at {joining_addr}"
+    );
     let keys = match keys {
         Some(keys) => keys,
         None => {
-            eprintln!("WARN migration to {joining_name} aborted: cache task is unavailable");
+            eprintln_unless_stderr_is_closed!(
+                "WARN migration to {joining_name} aborted: cache task is unavailable"
+            );
             return;
         }
     };
@@ -10293,7 +10299,7 @@ async fn run_migration(
     if migration_guard.abort_requested.load(Ordering::SeqCst) {
         roll_back_join(&node_context, &migration_guard, marked_this_run).await;
 
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN migration to {joining_addr} cancelled (by discovery, or this node is joining \
              again itself); rolled back its marks"
         );
@@ -10352,7 +10358,7 @@ async fn run_migration(
     #[cfg(test)]
     node_context.observe_view("handoff");
 
-    println!(
+    println_unless_stdout_is_closed!(
         "INFO migration completed: {joining_name} (sent {sent_count} keys, marked {} dead \
          copies, kept until discovery confirms the join; forwarding writes for {}s)",
         marked_this_run.len(),
@@ -10377,7 +10383,7 @@ async fn run_migration(
         if let Some(task) = rereplication
             && node_context.rereplication_tx.send(task).await.is_err()
         {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN re-replication: could not queue the join-flip task (shutting down); a \
                  later ring change will retrigger it if the cluster is still under-replicated"
             );
@@ -10391,7 +10397,7 @@ async fn run_migration(
         // Too late to abandon the join here (it is already completed on this
         // node); a permanent failure is logged like a failed forward.
         if !drain_pending_clears(&node_context, &joining_addr, &mut stream).await {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN migration to {joining_addr} completed but a clear that raced its completion \
                  could not be replayed on the joining node"
             );
@@ -10431,7 +10437,7 @@ async fn transfer_with_retries(
             match connect_and_authenticate(node_context, joining_addr, AuthPeer::Node).await {
                 Ok(connected) => *stream = Some(connected),
                 Err(error) => {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN migration to {joining_addr} failed to connect \
                          (attempt {attempt}/{KEY_TRANSFER_ATTEMPTS}): {error}"
                     );
@@ -10518,7 +10524,7 @@ async fn transfer_with_retries(
         match result {
             Ok(()) => return true,
             Err(error) => {
-                eprintln!(
+                eprintln_unless_stderr_is_closed!(
                     "WARN migration to {joining_addr} failed to transfer {what} \
                      (attempt {attempt}/{KEY_TRANSFER_ATTEMPTS}): {error}"
                 );
@@ -10532,7 +10538,7 @@ async fn transfer_with_retries(
         }
     }
 
-    eprintln!(
+    eprintln_unless_stderr_is_closed!(
         "WARN migration to {joining_addr} permanently failed to transfer {what} after \
          {KEY_TRANSFER_ATTEMPTS} attempts; abandoning the join for discovery's \
          migration-timeout to reap"
@@ -10705,7 +10711,7 @@ impl HeartbeatStop {
             .await
             .is_err()
         {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: heartbeat tasks still running {}s after the stop signal \
                  — leaving anyway",
                 HEARTBEAT_QUIESCE_WAIT.as_secs()
@@ -10832,7 +10838,7 @@ async fn run_decommission(
             break;
         }
         if Instant::now() >= migration_wait_deadline {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: an in-flight join migration was still active after the \
                  capped wait ({}s, out of a {}s drain budget) elapsed; proceeding with the \
                  handoff anyway",
@@ -10878,7 +10884,7 @@ async fn run_decommission(
     };
     let roster = match fetched {
         None => {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: shutdown override while fetching the roster; leaving \
                  without a handoff"
             );
@@ -10887,7 +10893,7 @@ async fn run_decommission(
         }
         Some(Ok(roster)) => roster,
         Some(Err(error)) => {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: fetching the roster failed ({error}); leaving without a \
                  handoff"
             );
@@ -10945,7 +10951,9 @@ async fn run_decommission(
 
     // 3. Transfer.
     let Some(keys) = list_keys(&node_context.request_tx).await else {
-        eprintln!("WARN decommission: cache task unavailable; leaving without a handoff");
+        eprintln_unless_stderr_is_closed!(
+            "WARN decommission: cache task unavailable; leaving without a handoff"
+        );
         leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
         return;
     };
@@ -11109,7 +11117,9 @@ async fn run_decommission(
                     }
                     Some(Err(error)) => {
                         failed_attempts += 1;
-                        eprintln!("WARN decommission: connecting to {addr} failed: {error}");
+                        eprintln_unless_stderr_is_closed!(
+                            "WARN decommission: connecting to {addr} failed: {error}"
+                        );
                     }
                 }
             }
@@ -11182,7 +11192,9 @@ async fn run_decommission(
                             HandoffFailure::AddressRefused => refused_by_address = true,
                             HandoffFailure::EntryRefused => {}
                         }
-                        eprintln!("WARN decommission: transfer to {addr} failed: {error}");
+                        eprintln_unless_stderr_is_closed!(
+                            "WARN decommission: transfer to {addr} failed: {error}"
+                        );
                         streams.remove(addr);
                     }
                 }
@@ -11235,7 +11247,7 @@ async fn run_decommission(
             // answered and refused just this key.
             if refused_by_address || failed_attempts == KEY_TRANSFER_ATTEMPTS {
                 failed_targets.insert(addr.clone(), Instant::now());
-                eprintln!(
+                eprintln_unless_stderr_is_closed!(
                     "WARN decommission: giving up on {addr} for {}s; its remaining keys are \
                      left behind without further attempts",
                     FORWARD_FAIL_FAST_WINDOW.as_secs()
@@ -11246,7 +11258,7 @@ async fn run_decommission(
 
     match stopped_on {
         Some(DrainContact::Evicted) => {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: discovery evicted this node during the handoff — stopped \
                  it; the cluster has taken writes and deletes for these keys without this \
                  node, and its copies would overwrite them"
@@ -11258,7 +11270,7 @@ async fn run_decommission(
                 .store(true, Ordering::SeqCst);
         }
         Some(DrainContact::Silenced) => {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: the primary discovery went {}s (its shortest liveness \
                  timeout) without acknowledging a heartbeat, so it may have evicted this node \
                  — stopped the handoff; its copies could overwrite writes and deletes the \
@@ -11282,7 +11294,7 @@ async fn run_decommission(
         .drain_left_behind
         .store(left_behind, Ordering::SeqCst);
     if left_behind > 0 {
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "{}",
             drain_left_behind_warning(left_behind, left_behind_stopped, stopped_on, replication)
         );
@@ -11531,7 +11543,7 @@ async fn await_drain_contact(
                 .gates
                 .drain_pauses_for_silence
                 .fetch_add(1, Ordering::SeqCst);
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: the primary discovery has acknowledged no heartbeat for \
                  over {}s, so it may be about to evict this node: pausing the handoff until it \
                  acknowledges one (stopping it at {}s)",
@@ -11680,7 +11692,7 @@ async fn close_join_window(
     if let Some(marked_len) = confirmed {
         #[cfg(test)]
         node_context.observer.record(Observed::ConfirmedByFence);
-        println!(
+        println_unless_stdout_is_closed!(
             "INFO join of {joining_name} confirmed by discovery at {} (asked by the joiner's \
              fence); {marked_len} dead copies released to the sweep",
             node_context.discovery_addr
@@ -11768,14 +11780,14 @@ async fn hold_writes_until_old_owners_close(
         }));
     match outcome {
         Ok((closed, asked)) if closed == asked => {}
-        Ok((closed, asked)) => eprintln!(
+        Ok((closed, asked)) => eprintln_unless_stderr_is_closed!(
             "WARN join: {} of {asked} member(s) did not close their forwarding window (a \
              version without the join fence); taking writes anyway, and a forward from them \
              may still replace a newer write",
             asked - closed
         ),
         Err(_) => {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN join: the members did not all close their forwarding windows within {}s; \
                  taking writes anyway, and a forward still queued may replace a newer write",
                 JOIN_FENCE_HOLD.as_secs()
@@ -11786,7 +11798,7 @@ async fn hold_writes_until_old_owners_close(
                 answered = tokio::time::timeout_at(give_up_at, all_answered) => answered.is_err(),
             };
             if gave_up {
-                eprintln!(
+                eprintln_unless_stderr_is_closed!(
                     "WARN join: the members did not all close their forwarding windows within \
                      {}s; taking part in the next join anyway, and it may be handed a value \
                      older than a forward still queued",
@@ -11877,7 +11889,7 @@ async fn fence_and_leave(
         node_context
             .observer
             .record(Observed::LeaveFence("gave_up"));
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN decommission: the forwards to the entrants were not drained (hold bound, \
              drain budget or a second shutdown signal); leaving with them still queued, and \
              forwarding the writes taken until the leave is out"
@@ -11918,10 +11930,11 @@ async fn fence_and_leave(
         fence.set(LEAVE_FENCE_OPEN);
         #[cfg(test)]
         node_context.observer.record(Observed::LeaveFence("listed"));
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN decommission: {} discovery replica(s) acknowledged the leave and {} took \
              it without acknowledging; serving and forwarding writes for the rest of the budget",
-            taken.acknowledged, taken.unacknowledged
+            taken.acknowledged,
+            taken.unacknowledged
         );
     }
 }
@@ -11976,7 +11989,9 @@ async fn send_leave(
             match result {
                 Ok(()) => acknowledged[index] = true,
                 Err(error) => {
-                    eprintln!("WARN decommission: leave notification to {addr} failed: {error}");
+                    eprintln_unless_stderr_is_closed!(
+                        "WARN decommission: leave notification to {addr} failed: {error}"
+                    );
                 }
             }
         }
@@ -11984,7 +11999,7 @@ async fn send_leave(
     .await;
     // Dropping `leaves` aborts whatever is still waiting.
     if all_answered.is_err() {
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN decommission: the leave notification was not delivered to {} within {}s — \
              those discovery replicas serve this node until their liveness timeout",
             unanswered.join(", "),
@@ -12229,7 +12244,7 @@ async fn fetch_roster_for_leave(
         }
         if !logged {
             logged = true;
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN decommission: fetching the roster failed ({error}); retrying every {}s \
                  until the drain deadline",
                 ROSTER_RETRY_INTERVAL.as_secs()
@@ -12428,7 +12443,7 @@ async fn wait_for_rereplication_to_clear(node_context: &NodeContext, abort_reque
             return;
         }
         if Instant::now() >= deadline {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN migration: a re-replication was still in flight after {}s; proceeding \
                  anyway",
                 RING_CHANGE_HANDOFF_WAIT.as_secs()
@@ -12492,7 +12507,7 @@ async fn wait_for_migration_to_clear(node_context: &NodeContext) {
             return;
         }
         if Instant::now() >= deadline {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN re-replication: a join migration was still in flight after {}s; \
                  proceeding with the ring as adopted",
                 RING_CHANGE_HANDOFF_WAIT.as_secs()
@@ -13329,7 +13344,7 @@ async fn run_rereplication(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> PassEnd {
     let Some(keys) = list_keys(&node_context.request_tx).await else {
-        eprintln!("WARN re-replication: cache task is unavailable");
+        eprintln_unless_stderr_is_closed!("WARN re-replication: cache task is unavailable");
         return PassEnd::Unfinished;
     };
     // Issue #970: dead copies stay out of this handoff unless their marks are still held.
@@ -13664,7 +13679,7 @@ async fn run_rereplication(
         .map(|(_, targets)| targets.len())
         .sum::<usize>();
 
-    println!(
+    println_unless_stdout_is_closed!(
         "INFO re-replication after membership change: sent {sent} entries to {} owner(s) ({} \
          skipped)",
         owners_reached.len(),
@@ -13883,7 +13898,7 @@ async fn wait_for_migration_slot_to_clear(node_context: &NodeContext, joining_na
             return;
         }
         if Instant::now() >= deadline {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN abandon of {joining_name}: the handoff was still unwinding after {}s; \
                  acking the cancel anyway",
                 MIGRATION_ABANDON_DRAIN_WAIT.as_secs()
@@ -13930,7 +13945,7 @@ async fn run_reclaim(node_context: NodeContext, mut shutdown_rx: watch::Receiver
         if let Some(removed) = reclaim_pass(&node_context, &shutdown_rx, &mut settled).await
             && removed > 0
         {
-            println!(
+            println_unless_stdout_is_closed!(
                 "INFO reclaimed {removed} entr(ies) this node has owned under no membership \
                  of the last {}s",
                 RECLAIM_GRACE.as_secs()
@@ -16511,7 +16526,7 @@ async fn report_complete_while_current(
         let error = match report_complete(node_context, joining_name, generation).await {
             Ok(()) => {
                 if attempt > 1 {
-                    println!(
+                    println_unless_stdout_is_closed!(
                         "INFO reported the completed handoff to {joining_name} to discovery at {} \
                          (attempt {attempt})",
                         node_context.discovery_addr
@@ -16522,14 +16537,14 @@ async fn report_complete_while_current(
             Err(error) => error,
         };
         if let Some(reason) = completion_report_is_over(node_context, identity) {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN reporting the completed handoff to {joining_name} to discovery at {} \
                  failed: {error}; not retried after {attempt} attempts, {reason}",
                 node_context.discovery_addr
             );
             return;
         }
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "WARN reporting the completed handoff to {joining_name} to discovery at {} failed: \
              {error}; retrying in {}ms",
             node_context.discovery_addr,
@@ -16539,7 +16554,7 @@ async fn report_complete_while_current(
             return;
         }
         if let Some(reason) = completion_report_is_over(node_context, identity) {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN reporting the completed handoff to {joining_name} to discovery at {}: not \
                  retried after {attempt} attempts, {reason}",
                 node_context.discovery_addr

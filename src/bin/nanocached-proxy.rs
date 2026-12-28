@@ -199,10 +199,11 @@ use nanocached::infra::{
     read_http_request_path, reject_over_limit, should_backoff_after_accept_error, shutdown_signal,
     try_acquire_per_ip, write_http_response,
 };
+use nanocached::{eprintln_unless_stderr_is_closed, println_unless_stdout_is_closed};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::io::{self, Write as _};
+use std::io;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::{Arc, Weak};
@@ -643,7 +644,7 @@ fn read_auth_secret_from(var: impl Fn(&str) -> Option<String>) -> Result<Option<
         .is_some();
     if let Some(secret) = var(AUTH_SECRET_ENV_VAR).and_then(non_empty) {
         if legacy_set {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN {LEGACY_AUTH_SECRET_ENV_VAR} is set and ignored; {AUTH_SECRET_ENV_VAR} is used"
             );
         }
@@ -1599,7 +1600,7 @@ async fn run_refresher(
                         batch_read_share_warning(ring.distinct_addresses(), ip_in_flight_share)
                 {
                     warned_about_batch_share = true;
-                    eprintln!("{warning}");
+                    eprintln_unless_stderr_is_closed!("{warning}");
                 }
                 // An identical roster is not republished: `send` would
                 // wake every `ring` subscriber for nothing.
@@ -1622,7 +1623,10 @@ async fn run_refresher(
                 }
             }
             Err(error) => {
-                eprintln!("{}", roster_refresh_warning(&tls_connector, &error));
+                eprintln_unless_stderr_is_closed!(
+                    "{}",
+                    roster_refresh_warning(&tls_connector, &error)
+                );
                 waiters.retain(|waiter| !waiter.is_closed());
             }
         }
@@ -1664,7 +1668,7 @@ async fn run_refresher(
                         if let Err(error) =
                             announce_to(addr, secret_ref, tls_ref, identity, port_val).await
                         {
-                            eprintln!(
+                            eprintln_unless_stderr_is_closed!(
                                 "WARN proxy announce to {addr} failed: {error}{}",
                                 plaintext_hint(tls_ref, &error)
                             );
@@ -1765,7 +1769,7 @@ async fn deregister_from_all(
         .map(|addr| {
             Box::pin(async move {
                 if let Err(error) = deregister_from(addr, secret, tls_connector, identity).await {
-                    eprintln!(
+                    eprintln_unless_stderr_is_closed!(
                         "WARN proxy deregister to {addr} failed: {error}{}",
                         plaintext_hint(tls_connector, &error)
                     );
@@ -3643,7 +3647,7 @@ fn backend_dial_failure_lines(
 
 fn log_backend_exit(log: &BackendExitLog, addr: &str, line: String, poison: bool) {
     for line in backend_exit_lines(log, addr, line, poison, tokio::time::Instant::now()) {
-        eprintln!("{line}");
+        eprintln_unless_stderr_is_closed!("{line}");
     }
 }
 
@@ -4508,7 +4512,7 @@ impl SharedBackends {
             failures.retain(|addr, _| live.contains(addr));
         }
         for line in self.prune_exit_logs(&live, tokio::time::Instant::now()) {
-            eprintln!("{line}");
+            eprintln_unless_stderr_is_closed!("{line}");
         }
     }
 
@@ -4636,7 +4640,7 @@ impl SharedBackends {
                                     &error,
                                     tokio::time::Instant::now(),
                                 ) {
-                                    eprintln!("{line}");
+                                    eprintln_unless_stderr_is_closed!("{line}");
                                 }
                                 return PendingReply::failed(not_sent(error));
                             }
@@ -5887,7 +5891,7 @@ thread_local! {
 fn write_replica_warning(line: std::fmt::Arguments<'_>) {
     #[cfg(test)]
     REPLICA_WARN_LINES_WRITTEN.with(|written| written.set(written.get() + 1));
-    eprintln!("{line}");
+    eprintln_unless_stderr_is_closed!("{line}");
 }
 
 /// Writes one replica-leg warning through `REPLICA_WARN_LOG`: when the
@@ -10059,11 +10063,11 @@ fn main() -> ExitCode {
     {
         Ok(args) => args,
         Err(ArgsError::Help(message)) => {
-            println!("{message}");
+            println_unless_stdout_is_closed!("{message}");
             return ExitCode::SUCCESS;
         }
         Err(ArgsError::Invalid(message)) => {
-            eprintln!("{message}");
+            eprintln_unless_stderr_is_closed!("{message}");
             return ExitCode::FAILURE;
         }
     };
@@ -10072,7 +10076,7 @@ fn main() -> ExitCode {
         (Some(cert), Some(key)) => match load_tls_acceptor(cert, key) {
             Ok(acceptor) => Some(acceptor),
             Err(error) => {
-                eprintln!("failed to load TLS certificate/key: {error}");
+                eprintln_unless_stderr_is_closed!("failed to load TLS certificate/key: {error}");
                 return ExitCode::FAILURE;
             }
         },
@@ -10082,7 +10086,7 @@ fn main() -> ExitCode {
         Some(ca) => match load_tls_connector(ca) {
             Ok(connector) => Some(connector),
             Err(error) => {
-                eprintln!("failed to load TLS CA: {error}");
+                eprintln_unless_stderr_is_closed!("failed to load TLS CA: {error}");
                 return ExitCode::FAILURE;
             }
         },
@@ -10096,7 +10100,7 @@ fn main() -> ExitCode {
     // a TLS-only cluster looks fine to its clients and never obtains a
     // roster. Same check as the node and discovery binaries.
     if let Some(warning) = half_tls_warning(tls_acceptor.is_some(), tls_connector.is_some()) {
-        eprintln!("{warning}");
+        eprintln_unless_stderr_is_closed!("{warning}");
     }
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -10105,7 +10109,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("failed to start the async runtime: {error}");
+            eprintln_unless_stderr_is_closed!("failed to start the async runtime: {error}");
             return ExitCode::FAILURE;
         }
     };
@@ -10113,7 +10117,7 @@ fn main() -> ExitCode {
     match runtime.block_on(run(args, tls_acceptor, tls_connector)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fatal: {error}");
+            eprintln_unless_stderr_is_closed!("fatal: {error}");
             ExitCode::FAILURE
         }
     }
@@ -10130,7 +10134,7 @@ async fn run(
     let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
     let (drain_tx, drain_rx) = watch::channel(false);
     let identity = ProxyIdentity::generate();
-    println!("INFO proxy identity: {}", identity.name);
+    println_unless_stdout_is_closed!("INFO proxy identity: {}", identity.name);
     let backends = Arc::new(SharedBackends::new());
 
     // Issue #124: SIGTERM/SIGINT begin the drain — the orchestrator's
@@ -10138,7 +10142,7 @@ async fn run(
     tokio::spawn(async move {
         let _ = shutdown_signal().await;
         let _ = drain_tx.send(true);
-        print_unless_stdout_is_closed(
+        println_unless_stdout_is_closed!(
             "INFO drain: stop signal received — deregistering and finishing in-flight work",
         );
     });
@@ -10157,7 +10161,7 @@ async fn run(
 
     let listener = TcpListener::bind((args.host.as_str(), args.port)).await?;
     let local = listener.local_addr()?;
-    println!(
+    println_unless_stdout_is_closed!(
         "INFO nanocached-proxy listening on {local} (discovery: {})",
         args.discovery.join(",")
     );
@@ -10178,7 +10182,7 @@ async fn run(
     if let Some(port) = args.metrics_port {
         let metrics_listener = TcpListener::bind((args.host.as_str(), port)).await?;
         let metrics_local = metrics_listener.local_addr()?;
-        println!("INFO metrics endpoint listening on {metrics_local}");
+        println_unless_stdout_is_closed!("INFO metrics endpoint listening on {metrics_local}");
         let metrics_permits = Arc::new(Semaphore::new(METRICS_MAX_CONNECTIONS));
         tokio::spawn(run_metrics_server(
             metrics_listener,
@@ -10229,12 +10233,8 @@ async fn run(
     // Give the deregistration its moment so `Z` reliably reaches discovery
     // before the process ends.
     let _ = timeout(UPSTREAM_IO_TIMEOUT, deregistered_rx).await;
-    print_unless_stdout_is_closed("INFO drain complete");
+    println_unless_stdout_is_closed!("INFO drain complete");
     Ok(())
-}
-
-fn print_unless_stdout_is_closed(line: &str) {
-    let _ = writeln!(io::stdout(), "{line}");
 }
 
 /// Resolves when the drain flag is (or becomes) `true`. A dropped
@@ -10283,7 +10283,7 @@ async fn run_metrics_server(
 
             result = connection_tasks.join_next(), if !connection_tasks.is_empty() => {
                 if let Some(Err(error)) = result {
-                    eprintln!("WARN metrics connection task failed: {error}");
+                    eprintln_unless_stderr_is_closed!("WARN metrics connection task failed: {error}");
                 }
                 continue;
             }
@@ -10566,7 +10566,7 @@ async fn serve(
             .await
             .is_err()
         {
-            eprintln!(
+            eprintln_unless_stderr_is_closed!(
                 "WARN drain window elapsed with {} connection(s) still open; closing them",
                 connections.len()
             );
