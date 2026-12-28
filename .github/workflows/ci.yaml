@@ -863,3 +863,7 @@ jobs:
         run: |
           python incrtrace_selftest.py
           python incrload_selftest.py
+
+      - name: Membership checker self-test
+        working-directory: tools/conformance
+        run: python member_selftest.py
