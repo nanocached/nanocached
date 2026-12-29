@@ -171,11 +171,17 @@ unreachable.</p>
   silent and nobody moved on without them. A join in progress gets the
   same: the pause is not counted against its migration timeout. Nor are nodes sent back when every one
   of them was evicted together, as when the path between discovery and the
-  whole fleet was cut: discovery answers <code>G</code> only while some
-  node has been a member in unbroken contact since before that node was
-  evicted, since only such a node was served a roster without it and can
-  have taken its keys over, and otherwise registers the node as it
-  announces. A member whose contact was broken across the eviction does
+  whole fleet was cut: discovery answers <code>G</code> only if some node
+  that was a member before the eviction was in contact across it, since
+  only such a node was served a roster without the evicted one and can have
+  taken its keys over, and otherwise registers the node as it announces.
+  That member need not be there any more when the node announces: if it has
+  left, been evicted or been restarted under a new name since, discovery
+  remembers that it went on without the evicted node, because the keys it
+  took over may be with members that joined later, along with the writes
+  and deletes made since. If no other node is left either, the node starts
+  over all the same: what it holds is no less out of date. A member whose
+  contact was broken across the eviction does
   not count: discovery keeps the gaps of nine seconds or more between a
   member&rsquo;s five-second heartbeats (at least one did not arrive), and
   a gap that began before the eviction and ended after it means the member

@@ -357,6 +357,7 @@ use nanocached::infra::{
 };
 use nanocached::{eprintln_unless_stderr_is_closed, println_unless_stdout_is_closed};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -523,7 +524,7 @@ const NODE_HEARTBEAT_INTERVAL_SECS: u64 = 5;
 /// after sending it and redials at once) counts, above one and a half so
 /// that one heartbeat that is
 /// late by a few seconds does not. `note_contact` records such a gap in the
-/// node's `NodeInfo::contact_breaks`, which is what `announce_needs_rejoin`
+/// node's `NodeInfo::contact_breaks`, which is what `unbroken_contact`
 /// reads.
 const CONTACT_BREAK: Duration = Duration::from_millis(NODE_HEARTBEAT_INTERVAL_SECS * 1800);
 /// Most contact breaks kept per node. They are also dropped once older than
@@ -869,7 +870,7 @@ struct NodeInfo {
     owner_connection_id: u64,
     /// When this entry became a member: set at creation and again by
     /// `promote_to_joined`. A `Joined` node never leaves that state without
-    /// leaving the registry. `announce_needs_rejoin` compares this with the
+    /// leaving the registry. `unbroken_contact` compares this with the
     /// moment another node was evicted, to tell a node that was a member
     /// then from one that registered after (issue #1311); whether the node
     /// was in contact across that moment is `contact_breaks`.
@@ -879,7 +880,7 @@ struct NodeInfo {
     /// oldest first: at least one heartbeat did not arrive in between and the
     /// node was out of contact. A node cut off across another node's
     /// eviction saw no roster without it and took nothing over, so it does
-    /// not count, in `announce_needs_rejoin`, as one the cluster moved on
+    /// not count, in `unbroken_contact`, as one the cluster moved on
     /// with (issue #1479); one whose gap began after the eviction was already
     /// served that roster, and a later gap does not undo it (issue #1523).
     /// Recorded by `note_contact` only (the stall guard moves
@@ -890,7 +891,7 @@ struct NodeInfo {
     /// promotion, and by `note_contact` on every heartbeat or announce.
     /// `last_heartbeat` is the liveness clock and the stall guard moves it
     /// for every node after a pause of discovery, which says nothing about
-    /// the node; this one the guard never touches. `announce_needs_rejoin`
+    /// the node; this one the guard never touches. `unbroken_contact`
     /// reads it to tell a member that has been silent since before an
     /// eviction (and may still be cut off, with no break recorded until it
     /// is heard from again) from one that is in contact (issue #1532).
@@ -1148,6 +1149,7 @@ struct Departed {
     /// not processing heartbeats, so the silence says nothing about the
     /// node. Such a node may re-register at once (`earns_rejoin`).
     unreliable: FxHashSet<String>,
+    without_witness: BTreeSet<(Instant, String)>,
 }
 
 impl Departed {
@@ -1158,15 +1160,16 @@ impl Departed {
     fn record(&mut self, name: &str, now: Instant) {
         // Age prune: only the front can be expired, since `order` is in
         // time order.
-        while let Some((at, front)) = self.order.front() {
-            if now.duration_since(*at) < DEPARTED_RETENTION {
-                break;
+        while self
+            .order
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= DEPARTED_RETENTION)
+        {
+            if let Some((at, front)) = self.order.pop_front()
+                && self.is_current(at, &front)
+            {
+                self.forget(&front);
             }
-            if self.is_current(*at, front) {
-                self.at.remove(front);
-                self.unreliable.remove(front);
-            }
-            self.order.pop_front();
         }
         // Over the cap and not merely refreshing a known name: the oldest
         // current record goes (stale entries in front of it are dropped on
@@ -1174,14 +1177,14 @@ impl Departed {
         if self.at.len() >= MAX_DEPARTED && !self.at.contains_key(name) {
             while let Some((at, front)) = self.order.pop_front() {
                 if self.is_current(at, &front) {
-                    self.at.remove(&front);
-                    self.unreliable.remove(&front);
+                    self.forget(&front);
                     break;
                 }
             }
         }
-        self.unreliable.remove(name);
+        self.forget(name);
         self.at.insert(name.to_string(), now);
+        self.without_witness.insert((now, name.to_string()));
         self.order.push_back((now, name.to_string()));
         if self.order.len() > 2 * MAX_DEPARTED {
             let at = &self.at;
@@ -1196,8 +1199,29 @@ impl Departed {
     }
 
     fn forget(&mut self, name: &str) {
-        self.at.remove(name);
+        if let Some(at) = self.at.remove(name) {
+            self.without_witness.remove(&(at, name.to_string()));
+        }
         self.unreliable.remove(name);
+    }
+
+    fn mark_witnessed(&mut self, contact: ContactSpan) {
+        let witnessed: Vec<(Instant, String)> = self
+            .without_witness
+            .range((contact.after, String::new())..)
+            .take_while(|(at, _)| *at <= contact.until)
+            .filter(|(at, _)| contact.covers(*at))
+            .cloned()
+            .collect();
+        for record in &witnessed {
+            self.without_witness.remove(record);
+        }
+    }
+
+    fn was_witnessed(&self, name: &str) -> bool {
+        self.at
+            .get(name)
+            .is_some_and(|at| !self.without_witness.contains(&(*at, name.to_string())))
     }
 
     /// Whether a node announcing itself under `name` has to start over: it
@@ -1828,27 +1852,47 @@ fn note_contact(info: &mut NodeInfo, name: &str, now: Instant) {
     info.last_contact = now;
 }
 
-/// Whether `info` was out of contact across `at`: one of its contact breaks
-/// began before it and ended at or after it, so the node saw no roster
-/// without whatever departed then.
-fn contact_broken_across(info: &NodeInfo, at: Instant) -> bool {
-    info.contact_breaks
-        .iter()
-        .any(|(start, end)| *start < at && at <= *end)
+/// A stretch of time, `after` excluded and `until` included, through which a
+/// member was in contact with discovery.
+#[derive(Clone, Copy)]
+struct ContactSpan {
+    after: Instant,
+    until: Instant,
 }
 
-/// Whether `info` has not been heard from since `departed_at` and is out of
-/// contact now: its last contact is before the departure and `CONTACT_BREAK`
-/// or more ago. The heartbeat that ends such a silence records a break that
-/// spans the departure (`note_contact`), so the node never took part in the
-/// cluster going on without the departed one, and until that heartbeat
-/// arrives it must not count as one that did. A member that has spoken since
-/// the departure, or whose silence is shorter than the break, is in contact
-/// and is served the roster without the departed node at its next
-/// heartbeat. Reads `last_contact`, not `last_heartbeat`: the stall guard
-/// moves the latter for nodes that said nothing.
-fn cut_off_since(info: &NodeInfo, departed_at: Instant, now: Instant) -> bool {
-    info.last_contact < departed_at && now.duration_since(info.last_contact) >= CONTACT_BREAK
+impl ContactSpan {
+    fn covers(&self, at: Instant) -> bool {
+        self.after < at && at <= self.until
+    }
+}
+
+/// The stretches through which `info` has been a `Joined` member in contact,
+/// up to `now`: its membership, less its contact breaks. A name that departed
+/// inside one left while this member went on, and the member is served the
+/// roster without it. One that departed inside a break did not: the member
+/// saw no roster without it. The last stretch ends at the member's last
+/// contact when that is `CONTACT_BREAK` or more ago: the heartbeat that ends
+/// such a silence records a break (`note_contact`), and until it arrives the
+/// silence must not count as contact. Reads `last_contact`, not
+/// `last_heartbeat`: the stall guard moves the latter for nodes that said
+/// nothing.
+fn unbroken_contact(info: &NodeInfo, now: Instant) -> impl Iterator<Item = ContactSpan> + '_ {
+    let heard_until = if now.duration_since(info.last_contact) < CONTACT_BREAK {
+        now
+    } else {
+        info.last_contact
+    };
+    let starts =
+        std::iter::once(info.joined_at).chain(info.contact_breaks.iter().map(|(_, end)| *end));
+    let ends = info
+        .contact_breaks
+        .iter()
+        .map(|(start, _)| *start)
+        .chain(std::iter::once(heard_until));
+    starts
+        .zip(ends)
+        .map(|(after, until)| ContactSpan { after, until })
+        .filter(|_| info.state == NodeState::Joined)
 }
 
 struct Args {
@@ -2685,6 +2729,19 @@ fn record_departed(registry: &Registry, name: &str) {
         .record(name, Instant::now());
 }
 
+/// Keeps what a member leaving the registry proves about the departures
+/// before its own: each one inside its `contact` was one the cluster went on
+/// without, and stays so with that member gone (`announce_needs_rejoin`).
+fn keep_testimony(registry: &Registry, contact: impl IntoIterator<Item = ContactSpan>) {
+    let mut departed = registry
+        .departed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for span in contact {
+        departed.mark_witnessed(span);
+    }
+}
+
 /// `record_departed` for a node evicted by a sweep that had not run for
 /// a long while (`sweep_was_stalled`): the node is on record as gone for
 /// the pending-joiner question, but is not sent back through a join when it
@@ -2736,13 +2793,15 @@ fn pending_joiner_verdict(registry: &Registry, joiner: &str) -> &'static [u8] {
 
 /// Whether a node announcing itself (`P`) under `name` has to start over:
 /// `name` is on record as departed within `DEPARTED_RETENTION`, is not
-/// registered, and the cluster went on without it. The last needs a `Joined`
-/// node that was already a member when `name` was evicted and was in contact
-/// across it (issue #1311, `joined_at`, `contact_breaks`): only such a node
+/// registered, and the cluster went on without it. The last needs a witness:
+/// a `Joined` node that was already a member when `name` was evicted and was
+/// in contact across it (issue #1311, `unbroken_contact`), since such a node
 /// was served a roster without `name`, took over its keys and was written
-/// to. When every node was evicted together, as when the path between
-/// discovery and all of them was cut, nobody was left to move on, and
-/// sending each back through a join would empty every cache for nothing;
+/// to. A witness that has left the registry since still counts
+/// (`keep_testimony`): what it took over may be with members that joined
+/// after the eviction. When every node was evicted together, as when the
+/// path between discovery and all of them was cut, nobody was left to move
+/// on, and sending each back through a join would empty every cache for nothing;
 /// each registers as it announces. The same holds for the nodes evicted
 /// first when that path heals before the last of them is evicted: the ones
 /// still listed were cut off just the same, a contact break spans the
@@ -2752,8 +2811,8 @@ fn pending_joiner_verdict(registry: &Registry, joiner: &str) -> &'static [u8] {
 /// only recorded when the node is heard from again, so that this does not
 /// depend on which of them reaches discovery first when the path heals, a
 /// member not heard from since the eviction and silent for `CONTACT_BREAK`
-/// or more already counts as cut off (`cut_off_since`, issue #1532). Takes
-/// the two locks one after the other, never nested.
+/// or more already counts as cut off (issue #1532). Takes the two locks one
+/// after the other, never nested.
 fn announce_needs_rejoin(registry: &Registry, name: &str) -> bool {
     announce_needs_rejoin_at(registry, name, Instant::now())
 }
@@ -2771,17 +2830,17 @@ fn announce_needs_rejoin_at(registry: &Registry, name: &str, now: Instant) -> bo
         if !departed.earns_rejoin(name) {
             return false;
         }
+        if departed.was_witnessed(name) {
+            return true;
+        }
         departed.departed_at(name)
     };
     let Some(departed_at) = departed_at else {
         return false;
     };
-    lock(registry).values().any(|info| {
-        info.state == NodeState::Joined
-            && info.joined_at < departed_at
-            && !contact_broken_across(info, departed_at)
-            && !cut_off_since(info, departed_at, now)
-    })
+    lock(registry)
+        .values()
+        .any(|info| unbroken_contact(info, now).any(|contact| contact.covers(departed_at)))
 }
 
 fn lock(registry: &Registry) -> std::sync::MutexGuard<'_, FxHashMap<String, NodeInfo>> {
@@ -3949,7 +4008,9 @@ async fn start_join(
             (Vec::new(), Vec::new())
         };
         for old in &replaced {
-            guard.remove(old);
+            if let Some(info) = guard.remove(old) {
+                keep_testimony(registry, unbroken_contact(&info, now));
+            }
             record_departed(registry, old);
             log_join_warning(format_args!(
                 "WARN node replaced: {old} (the new node {name} registered at its address \
@@ -4091,7 +4152,9 @@ fn settle_address_holds(registry: &Registry, now: Instant) -> HoldOutcome {
             }
         }
         for old in &to_replace {
-            guard.remove(old);
+            if let Some(info) = guard.remove(old) {
+                keep_testimony(registry, unbroken_contact(&info, now));
+            }
             record_departed(registry, old);
             log_join_warning(format_args!(
                 "WARN node replaced: {old} (the new node {name} registered at its address and \
@@ -5884,7 +5947,10 @@ async fn sweep_expired(
                         };
                         if !keep {
                             match info.state {
-                                NodeState::Joined => heartbeat_evicted.push(name.clone()),
+                                NodeState::Joined => {
+                                    keep_testimony(&registry, unbroken_contact(info, now));
+                                    heartbeat_evicted.push(name.clone());
+                                }
                                 NodeState::Waiting => {
                                     registry.note_if_held_entry_removed(info);
                                     waiting_evicted
@@ -6482,6 +6548,7 @@ async fn handle_connection(
                             // Issue #279: bumped here, still under `reg`,
                             // rather than after it drops below.
                             bump_roster(&registry, &reg, "left");
+                            keep_testimony(&registry, unbroken_contact(&removed, Instant::now()));
                             record_departed(&registry, &name);
                             Ok(Some(removed.state))
                         }
@@ -10091,6 +10158,131 @@ mod tests {
             !announce_needs_rejoin_at(&registry, "node-a", now),
             "node-c alone is out of contact"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_evicted_node_starts_over_after_the_member_that_went_on_without_it_leaves() {
+        let fx = HoldFixture::new().await;
+        lock(&fx.registry).remove("node-old");
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        record_departed(&fx.registry, "node-a");
+        advance_in_steps(Duration::from_secs(1), Duration::from_millis(100)).await;
+        heartbeat_at(&fx.registry, "node-b", Instant::now());
+        fx.leave("node-b").await;
+        insert_survivor(&fx.registry, "node-c", NodeState::Joined, None);
+        assert!(announce_needs_rejoin(&fx.registry, "node-a"));
+        assert!(!announce_needs_rejoin(&fx.registry, "node-b"));
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_evicted_node_keeps_its_cache_after_a_member_that_was_cut_off_too_leaves() {
+        let fx = HoldFixture::new().await;
+        lock(&fx.registry).remove("node-old");
+        advance_in_steps(Duration::from_secs(2), Duration::from_millis(100)).await;
+        record_departed(&fx.registry, "node-a");
+        advance_in_steps(CONTACT_BREAK, Duration::from_millis(100)).await;
+        fx.leave("node-b").await;
+        assert!(!announce_needs_rejoin(&fx.registry, "node-a"));
+        fx.finish().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn an_evicted_node_starts_over_after_the_member_that_went_on_without_it_restarts() {
+        let registry: Registry = Arc::new(RegistryState::default());
+        let joined_at = Instant::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        record_departed(&registry, "node-a");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut old = NodeInfo::new(
+            "127.0.0.1:4444".to_string(),
+            NodeState::Joined,
+            "tk-node-old".to_string(),
+        );
+        old.joined_at = joined_at;
+        lock(&registry).insert("node-old".to_string(), old);
+        tokio::time::advance(CONTACT_BREAK).await;
+        start_join(
+            &registry,
+            &Arc::new(Mutex::new(None)),
+            &None,
+            &None,
+            2,
+            Instant::now(),
+            "node-new",
+            "127.0.0.1:4444".to_string(),
+            "tk-node-new".to_string(),
+            1,
+            || true,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the restarted node is accepted"));
+        assert!(!lock(&registry).contains_key("node-old"));
+        assert!(announce_needs_rejoin(&registry, "node-a"));
+    }
+
+    #[test]
+    fn an_evicted_node_starts_over_after_a_held_restart_replaces_the_member_that_went_on() {
+        let evicted = Instant::now();
+        let since = evicted + Duration::from_secs(1);
+        let registry = held_registry(NodeState::Joined, since, since);
+        lock(&registry).get_mut("node-old").unwrap().joined_at = evicted - Duration::from_millis(1);
+        depart_at(&registry, "node-a", evicted);
+        let outcome = settle_address_holds(&registry, since + CONTACT_BREAK);
+        assert_eq!(outcome.replaced, ["node-old"]);
+        assert!(announce_needs_rejoin(&registry, "node-a"));
+    }
+
+    #[test]
+    fn a_departed_member_testifies_only_to_departures_during_its_unbroken_contact() {
+        let joined = Instant::now();
+        let at = |secs: u64| joined + Duration::from_secs(secs);
+        let departures = [0, 1, 20, 21, 40, 41, 60, 61];
+        let testified = |now: Instant, state: NodeState| -> Vec<u64> {
+            let registry: Registry = Arc::new(RegistryState::default());
+            for secs in departures {
+                depart_at(&registry, &format!("n{secs}"), at(secs));
+            }
+            let mut member = NodeInfo::new("127.0.0.1:3333".to_string(), state, "tk".to_string());
+            member.joined_at = joined;
+            member.contact_breaks = vec![(at(20), at(40))];
+            member.last_contact = at(60);
+            keep_testimony(&registry, unbroken_contact(&member, now));
+            departures
+                .into_iter()
+                .filter(|secs| announce_needs_rejoin(&registry, &format!("n{secs}")))
+                .collect()
+        };
+        assert_eq!(
+            testified(at(60) + CONTACT_BREAK, NodeState::Joined),
+            [1, 20, 41, 60]
+        );
+        assert_eq!(testified(at(61), NodeState::Joined), [1, 20, 41, 60, 61]);
+        assert!(testified(at(61), NodeState::Joining).is_empty());
+    }
+
+    #[test]
+    fn testimony_goes_with_the_departure_it_is_about() {
+        let start = Instant::now();
+        let contact = ContactSpan {
+            after: start,
+            until: start + Duration::from_secs(2),
+        };
+        let departure = start + Duration::from_secs(1);
+        let mut departed = Departed::default();
+        departed.record("node-a", departure);
+        departed.mark_witnessed(contact);
+        assert!(departed.was_witnessed("node-a"));
+
+        departed.record("node-a", start + Duration::from_secs(3));
+        assert!(!departed.was_witnessed("node-a"));
+        departed.forget("node-a");
+        assert!(!departed.was_witnessed("node-a"));
+        assert!(departed.without_witness.is_empty());
+
+        departed.record("expired", start + Duration::from_secs(4));
+        departed.record("fresh", start + Duration::from_secs(4) + DEPARTED_RETENTION);
+        assert_eq!(departed.without_witness.len(), 1);
     }
 
     #[test]

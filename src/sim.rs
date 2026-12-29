@@ -2415,6 +2415,116 @@ async fn a_node_that_comes_back_after_its_eviction_does_not_serve_what_it_held_b
     );
 }
 
+#[derive(Debug)]
+struct WitnessesGoneOutcome {
+    deleted: usize,
+    a_stale: usize,
+    a_resurrected: usize,
+    d_wrong: usize,
+}
+
+async fn scenario_every_witness_of_an_eviction_gone(killed: bool) -> WitnessesGoneOutcome {
+    let mut dp = Port::reserve();
+    let (mut pa, mut pb, mut pc, mut pd) = (
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+        Port::reserve(),
+    );
+    let (c, d) = (pc.number, pd.number);
+    let keys: Vec<String> = (0..40).map(|i| format!("w{i}")).collect();
+    let Trio {
+        dport,
+        disc,
+        a,
+        b,
+        nodes: [na, nb, nc],
+        mut client,
+        ..
+    } = trio(&mut dp, &mut pa, &mut pb, &mut pc, &keys).await;
+
+    na.gates.heartbeat.hold();
+    run_until_members_below(dport, 3).await;
+    let nd = start_node(&mut pd, dport, Some("node-d"));
+    run_until_members(dport, 3).await;
+    run_for(Duration::from_secs(25)).await;
+
+    for (index, key) in keys.iter().enumerate() {
+        for port in [b, c, d] {
+            if index % 2 == 0 {
+                client.set(port, key, "v2").await;
+            } else {
+                client.delete(port, key).await;
+            }
+        }
+    }
+
+    for (left, witness) in [&nb, &nc].into_iter().enumerate() {
+        if killed {
+            witness.abort();
+        } else {
+            witness.leave.notify_one();
+        }
+        run_until_members_below(dport, 3 - left).await;
+        run_for(Duration::from_secs(10)).await;
+    }
+    for key in keys.iter().step_by(2) {
+        assert_eq!(client.set(d, key, "v2").await, "S", "{key} on D");
+    }
+
+    na.gates.heartbeat.release();
+    run_until_members(dport, 2).await;
+    run_for(Duration::from_secs(60)).await;
+
+    let mut out = WitnessesGoneOutcome {
+        deleted: 0,
+        a_stale: 0,
+        a_resurrected: 0,
+        d_wrong: 0,
+    };
+    for (index, key) in keys.iter().enumerate() {
+        let on_a = client.value(a, key).await;
+        let on_d = client.value(d, key).await;
+        if index % 2 == 0 {
+            out.a_stale += usize::from(on_a.as_deref() == Some("v1"));
+            out.d_wrong += usize::from(on_d.as_deref() != Some("v2"));
+        } else {
+            out.deleted += 1;
+            out.a_resurrected += usize::from(on_a.is_some());
+            out.d_wrong += usize::from(on_d.is_some());
+        }
+    }
+    disc.abort();
+    for node in [na, nb, nc, nd] {
+        node.abort();
+    }
+    out
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_does_not_serve_its_old_cache_once_every_witness_has_left() {
+    let _spin = spin();
+    let out = scenario_every_witness_of_an_eviction_gone(false).await;
+    assert!(out.deleted > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.a_stale, out.a_resurrected, out.d_wrong),
+        (0, 0, 0),
+        "{out:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn an_evicted_node_does_not_serve_its_old_cache_once_every_witness_was_evicted_too() {
+    let _spin = spin();
+    let out = scenario_every_witness_of_an_eviction_gone(true).await;
+    assert!(out.deleted > 0, "nothing to check: {out:?}");
+    assert_eq!(
+        (out.a_stale, out.a_resurrected, out.d_wrong),
+        (0, 0, 0),
+        "{out:?}"
+    );
+}
+
 /// What one run of the discovery-stall scenario saw.
 #[derive(Debug)]
 struct StallOutcome {

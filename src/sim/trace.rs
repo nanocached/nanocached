@@ -837,6 +837,41 @@ async fn a_join_into_an_emptied_cluster_conforms_to_the_membership_model() {
     assert_explained("join-into-emptied", &tla_trace(&recording));
 }
 
+async fn return_after_the_witness_is_gone() -> Recording {
+    let mut c = Cluster::new(&["node-a", "node-b", "node-c"], "w", |_| true).await;
+    c.start("node-a");
+    run_for(Duration::from_secs(20)).await;
+    c.start("node-b");
+    run_for(Duration::from_secs(25)).await;
+    run_until_members(c.dport, 2).await;
+    c.set_untraced("v1", &["node-a", "node-b"]).await;
+    run_for(Duration::from_secs(70)).await;
+    c.events.step(Step::Start);
+    c.silence("node-a");
+    run_until_members(c.dport, 1).await;
+    run_for(Duration::from_secs(70)).await;
+    c.start("node-c");
+    run_until_listed(&c, 2).await;
+    run_for(Duration::from_secs(70)).await;
+    c.write(false, "v2", &["node-b", "node-c"]).await;
+    c.kill("node-b");
+    run_until_members(c.dport, 1).await;
+    run_for(Duration::from_secs(70)).await;
+    c.hear("node-a");
+    run_until_listed(&c, 2).await;
+    run_for(Duration::from_secs(70)).await;
+    c.stop()
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[ignore = "needs TLA2TOOLS; run by the tla-traces CI job"]
+async fn a_return_after_the_witness_is_gone_conforms_to_the_membership_model() {
+    let spin = spin();
+    let recording = return_after_the_witness_is_gone().await;
+    drop(spin);
+    assert_explained("witness-gone", &tla_trace(&recording));
+}
+
 async fn pass_after_eviction() -> Recording {
     let mut c = Cluster::new(&["node-a", "node-b", "node-c"], "p", |owners| {
         owners.contains(&"node-a".to_string()) && owners.contains(&"node-c".to_string())
