@@ -7157,6 +7157,13 @@ async fn a_leave_counts_the_entries_of_a_pass_that_outlasts_the_drain_budget() {
     scenario.leaver().leave.notify_one();
     let gates = Arc::clone(&scenario.leaver().gates);
     let owed = scenario.only_on_the_leaver;
+    run_for(Duration::from_secs(22)).await;
+    assert_eq!(
+        roster(scenario.trio.dport).await.len(),
+        1,
+        "the wait left no budget for the leave"
+    );
+    assert!(!scenario.leaver().handle.is_finished());
     assert_eq!(scenario.missing_on_b_once_the_leaver_is_gone().await, owed);
     assert_eq!(
         gates.drain_rereplication_unfinished.load(Ordering::SeqCst),
