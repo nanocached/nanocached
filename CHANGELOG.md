@@ -111,6 +111,15 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-discovery`: a node that comes back within an hour of its
+  eviction now drops its cache and joins again also when every member that
+  went on without it has left, been evicted or been restarted since, for
+  example after a rolling replacement. It used to be registered with its old
+  cache, because only members still registered counted, so it served values
+  overwritten and keys deleted while it was away, although the nodes that
+  joined meanwhile held the newer state. Nodes that were all cut off from
+  discovery together still keep their caches. (#2707)
+
 - `nanocached-proxy`: requests that nodes answer `W` at the same time, as after
   a ring change, no longer wait up to 5 s for a node list the proxy already
   has. The proxy took only about 17 of them into each forced refresh, one

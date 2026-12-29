@@ -140,11 +140,11 @@ RefusedPass ==
          /\ PassLands(n, t) /\ tomb[t]
          /\ pass' = [pass EXCEPT ![n] = @ \ {t}]
     /\ UNCHANGED <<pos, owed, cancel, listed, waking, due, parked, fresh,
-                   broke, keep, sweep, mrecv, mq, stayed, members, evicted,
-                   alive, contact, status, view, store, marked, fwd, unsent,
-                   mirror, joiner, ring, xfer, cview, ops, legs, sent, cur,
-                   final, swallowed, orphaned, leftover, revived, changes,
-                   untimed, overlapped>>
+                   broke, heard, keep, sweep, mrecv, mq, stayed, members,
+                   evicted, alive, contact, status, view, store, marked, fwd,
+                   unsent, mirror, joiner, ring, xfer, cview, ops, legs,
+                   sent, cur, final, swallowed, orphaned, leftover, revived,
+                   changes, untimed, overlapped>>
 
 DeleteRelayedTo(m) ==
     \/ \E n \in legs \ legs' :
