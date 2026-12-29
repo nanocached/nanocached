@@ -202,13 +202,13 @@ refreshed its node list.</p>
   that ended the gap. An evicted node that announces later than that is
   sent back; one that announces sooner keeps its cache, and may bring back
   an older value for a key that was written or deleted on the member in
-  those seconds. A node whose announce came in time but was turned away for
-  the moment (more than 64 new registrations from one source address at
-  once, a full registry, a join in progress that takes no more late
-  members) keeps its cache too when it gets through, as long as it has
-  retried within the liveness timeout. After a cut that hit the whole fleet
-  the evicted nodes first announce within about two heartbeat intervals of
-  the path healing. A member that has
+  those seconds. What counts is the announce that discovery accepts: a
+  node whose earlier attempts were turned away (more than 64 new
+  registrations from one source address at once, then one every two
+  seconds; a full registry; a join in progress that takes no more late
+  members) and that gets through later than that is sent back as well.
+  After a cut that hit the whole fleet the evicted nodes first announce
+  within about two heartbeat intervals of the path healing. A member that has
   not been heard from since the eviction and has been silent for nine
   seconds or more already counts as cut off when the evicted node
   announces, before its own heartbeat arrives, so the outcome does not
