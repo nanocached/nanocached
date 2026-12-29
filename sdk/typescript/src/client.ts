@@ -13,7 +13,6 @@ import {
 import { NotAdmittedError, WriteCall, WriteOrder, type Admission, type BatchLeg } from "./writeOrder.js";
 import { ServerTooOldError } from "./connection.js";
 import {
-  AuthenticationError,
   connectAndIdentify,
   connectAndListProxies,
   DiscoveryBusyError,
@@ -5987,7 +5986,7 @@ export class NanocachedClient {
     try {
       connection = await this.ensureConnected("", this.target.address);
     } catch (error) {
-      if (!isConnectionError(error) && !(error instanceof AuthenticationError)) throw error;
+      if (!isConnectionError(error)) throw error;
       await this.maybeRefreshNodeList({ force: true });
       if (this.closed) throw new AlreadyClosedError();
       if (this.target.kind === "proxy" && !this.target.connection.isClosed()) return this.target.connection;

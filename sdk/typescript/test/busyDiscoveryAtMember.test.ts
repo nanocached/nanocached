@@ -156,27 +156,6 @@ describe("a member whose address now belongs to a busy discovery server", () => 
   });
 });
 
-describe("a proxy-mode client pinned to an address that now belongs to a node with another secret", () => {
-  it("moves to another registered proxy", async () => {
-    const [pinned, other] = [await startNode(), await startNode()];
-    const guarded = await startMockNode({ requiredSecret: "another" });
-    cleanups.push(() => guarded.close());
-    const discovery = await startDiscovery([]);
-    discovery.setProxies([{ name: "proxy-pinned", address: pinned.address }]);
-    const client = await connect(discovery.port, true);
-    const target = (client as any).target;
-    discovery.setProxies([{ name: "proxy-other", address: other.address }]);
-    pinned.dropConnections();
-    await closed(() => target.connection.isClosed());
-    target.address = guarded.address;
-
-    await client.set("k", "v");
-
-    assert.equal(await client.get("k"), "v");
-    assert.ok(other.store.has("k"));
-  });
-});
-
 describe("connect() when the only listed node is a busy discovery server", () => {
   it("reports busy", async () => {
     const reused = await startBusyDiscovery();
