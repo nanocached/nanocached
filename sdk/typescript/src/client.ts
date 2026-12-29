@@ -1297,6 +1297,7 @@ export class NanocachedClient {
     private readonly readHedgeAfterMs: number | undefined,
   ) {
     this.nodeUrlList = nodeUrls;
+    Object.defineProperty(this, "authSecret", { enumerable: false });
     this.preferredAddress = Math.max(
       0,
       addresses.findIndex((address) => targetKey(address) === url),
