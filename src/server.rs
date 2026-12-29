@@ -11684,26 +11684,22 @@ impl OwedRereplication<'_> {
 }
 
 fn adopted_ring(node_context: &NodeContext) -> Option<Arc<HashRing>> {
-    let unconfirmed_joiner = node_context
+    let before_unconfirmed_join = node_context
         .active_migration
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .filter(|active| !active.confirmed)
-        .map(|active| active.joining_name.clone());
-    let known = node_context
-        .known_ring
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()?;
-    let members = known
-        .ring
-        .nodes()
-        .iter()
-        .filter(|name| Some(*name) != unconfirmed_joiner.as_ref())
-        .cloned()
-        .collect();
-    Some(Arc::new(HashRing::new(members)))
+        .and_then(|active| active.pre_completion_ring.clone());
+    before_unconfirmed_join
+        .or_else(|| {
+            node_context
+                .known_ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+        .map(|membership| Arc::clone(&membership.ring))
 }
 
 fn rereplication_under_way(node_context: &NodeContext) -> bool {
@@ -34475,11 +34471,12 @@ mod tests {
                         .unwrap() = Some(Instant::now() + Duration::from_millis(500));
                 }
                 "unconfirmed join" => {
-                    let after = ring_of(&["leaver", "gone", "peer", "joiner"]);
+                    let after = ring_of(&["leaver", "peer", "joiner"]);
                     let grace = Duration::from_secs(60);
-                    let slot = completed_slot_for("joiner", "127.0.0.1:1", after, grace, false);
+                    let mut slot = completed_slot_for("joiner", "127.0.0.1:1", after, grace, false);
+                    slot.pre_completion_ring = Some(membership_of(&["leaver", "gone", "peer"], 2));
                     *drain.node_context.active_migration.lock().unwrap() = Some(slot);
-                    drain.adopt(&["leaver", "gone", "peer", "joiner"]);
+                    drain.adopt(&["leaver", "peer", "joiner"]);
                 }
                 "standby" => drain.node_context.discovery_addr = "127.0.0.1:1".to_string(),
                 _ => {
