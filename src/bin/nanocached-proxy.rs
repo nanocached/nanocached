@@ -5601,7 +5601,7 @@ async fn dispatch_request(
 /// one refresh-and-reroute, an unreachable owner falls through to the
 /// next (the key's replicas hold live copies — the SDKs' dead-primary
 /// stance). When no owner answered, one refresh follows, and the owners
-/// are asked once more if it names other ones (issue #2710).
+/// it adds are asked (issue #2710).
 async fn finish_get(
     context: &ProxyContext,
     namespace: &[u8],
@@ -5647,11 +5647,15 @@ async fn finish_get(
     let Some(ring) = current_ring(context) else {
         return answered;
     };
-    let refreshed_owners = ring.owners(namespace, key);
-    if refreshed_owners == owners {
+    let added_owners: Vec<String> = ring
+        .owners(namespace, key)
+        .into_iter()
+        .filter(|addr| !owners.contains(addr))
+        .collect();
+    if added_owners.is_empty() {
         return answered;
     }
-    retry_get_on(context, namespace, key, refreshed_owners, tag).await
+    retry_get_on(context, namespace, key, added_owners, tag).await
 }
 
 async fn retry_get_on(
@@ -6977,8 +6981,9 @@ fn write_answer(reply: &NodeReply, tag: Option<u32>) -> Option<Vec<u8>> {
 /// A write/delete's completion: the primary's ack answers the client,
 /// replica failures are logged and swallowed (the SDKs' replica-leg
 /// stance) — but awaited before answering, so a client that reads its
-/// own write through a replica isn't racing the leg. A primary `W` or
-/// transport failure forces one refresh-and-refan.
+/// own write through a replica isn't racing the leg. A primary `W`
+/// forces one refresh-and-refan, and so does a primary that cannot be
+/// dialed (`retry_can_reach_a_primary`).
 ///
 /// A delete's other owners were not enqueued with the primary (see
 /// `enqueue_write`): `delete_on_other_owners` sends them theirs here, once
@@ -7038,11 +7043,17 @@ async fn finish_write(
         // A transport failure on the ordered attempt: the shared
         // connection may simply have been idle-closed by the node
         // (issue #110 — long-lived shared connections make that the
-        // common case), or the node is gone and discovery has dropped it
-        // (issue #2710). Refresh, then re-fan once via `call`, whose
-        // transparent redial recovers the first; a second failure is real.
+        // common case). Re-fan once via `call`, whose transparent
+        // redial recovers it; a second failure is real.
         Err(_) => {
-            force_refresh(context).await;
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first()).await {
+                if write.is_none()
+                    && let Some(primary) = owners.first()
+                {
+                    delete_on_other_owners(context, namespace, key, primary, signal).await;
+                }
+                return Err(Fatal::Transient);
+            }
             refan_write(
                 context,
                 namespace,
@@ -7076,6 +7087,26 @@ async fn finish_write(
             Ok(answer)
         }
     }
+}
+
+/// Issue #2710.
+async fn retry_can_reach_a_primary(
+    context: &ProxyContext,
+    namespace: &[u8],
+    key: &[u8],
+    primary: Option<&String>,
+) -> bool {
+    let Some(primary) = primary else {
+        return true;
+    };
+    let redial_would_fail_fast = context.backends.dial_recently_failed(primary);
+    if !redial_would_fail_fast {
+        return true;
+    }
+    force_refresh(context).await;
+    let refreshed_primary_is_another = current_ring(context)
+        .is_none_or(|ring| ring.owners(namespace, key).first() != Some(primary));
+    refreshed_primary_is_another
 }
 
 /// One whole write fan-out over the *current* ring via `call` (redials
@@ -7395,7 +7426,9 @@ async fn finish_touch(
             Err(Fatal::OutcomeUnknown)
         }
         Err(_) => {
-            force_refresh(context).await;
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first()).await {
+                return Err(Fatal::Transient);
+            }
             refan_touch(
                 context,
                 namespace,
@@ -7769,7 +7802,9 @@ async fn finish_primary_evaluated(
         },
         Err(error) if request_not_sent(&error) => {
             drop(enqueued);
-            force_refresh(context).await;
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first()).await {
+                return Err(Fatal::Transient);
+            }
             refan_primary_evaluated(context, command, address, tag, retry_capable).await
         }
         Err(_) => Err(Fatal::OutcomeUnknown),
@@ -21196,6 +21231,49 @@ mod tests {
             }
             assert_eq!(live.entry(b"", key.as_bytes()).as_deref(), left, "{name}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_to_a_dead_primary_discovery_still_lists_is_not_fanned_out_again() {
+        let (live, proxy, key) = live_replica_dead_primary_cluster().await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+
+        stream
+            .write_all(format!("S {} 1 1\n{key}v", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 1");
+        assert_eq!(live.set_ttls().len(), 1);
+
+        stream
+            .write_all(format!("t 0 {} 30 2\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 2");
+        assert_eq!(live.touches(), vec![(Some(30), false)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_whose_connection_broke_is_re_sent_without_a_roster_fetch() {
+        let (mut live, proxy, _dead_addr, discovery) = cluster_with_a_dead_node(1).await;
+        let live = live.remove(0);
+        let ring = RingView::new(discovery.roster.lock().unwrap().clone(), 2);
+        let key = (0..64u8)
+            .map(|index| format!("k{index}"))
+            .find(|key| ring.owners(b"", key.as_bytes())[0] == live.addr)
+            .expect("some key routes to the live node first");
+        store_on(&live, b"", key.as_bytes());
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        let touch = |tag: u32| format!("t 0 {} 30 {tag}\n{key}", key.len());
+        stream.write_all(touch(1).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S 1");
+        let fetches = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        live.close_after_touch_apply_once
+            .store(true, Ordering::SeqCst);
+        stream.write_all(touch(2).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S 2");
+        assert_eq!(discovery.roster_fetches.load(Ordering::SeqCst), fetches);
     }
 
     #[tokio::test(flavor = "current_thread")]
