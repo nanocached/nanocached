@@ -17,6 +17,7 @@ import {
   connectAndListProxies,
   DiscoveryBusyError,
   HandshakeError,
+  InvalidListError,
   type DiscoveredNode,
   type IdentifyOptions,
   type IdentifyResult,
@@ -257,16 +258,20 @@ function isReadResendable(error: unknown): boolean {
  * Only the handshake's own error is re-tagged — a protocol error on an
  * established connection never comes through here — and the first
  * `connect()` does not use this, keeping its documented plain error. An
- * address where a discovery server answers `L` with `B` is a non-node too,
- * and fails the same way. */
+ * address where a discovery server answers `L` with `B`, or with something
+ * that is no node list, is a non-node too, and fails the same way. */
 async function dialMember(address: string, options: IdentifyOptions): Promise<IdentifyResult> {
   try {
     return await connectAndIdentify(options);
   } catch (error) {
-    if (error instanceof DiscoveryBusyError) throw noLongerACacheNode(address);
+    if (isFailedDiscoveryReply(error)) throw noLongerACacheNode(address);
     if (!(error instanceof HandshakeError)) throw error;
     throw neverSentConnectionLoss(error);
   }
+}
+
+function isFailedDiscoveryReply(error: unknown): boolean {
+  return error instanceof DiscoveryBusyError || error instanceof InvalidListError;
 }
 
 function noLongerACacheNode(address: string): ConnectionLostError {
@@ -954,8 +959,8 @@ async function dialClusterNode(
     if (error instanceof HandshakeError) {
       return { node, kind: "unreachable", error, cooldownError: neverSentConnectionLoss(error) };
     }
-    if (error instanceof DiscoveryBusyError) {
-      return { node, kind: "unreachable", error, cooldownError: notACacheNode(node.address) };
+    if (isFailedDiscoveryReply(error)) {
+      return { node, kind: "unreachable", error: error as Error, cooldownError: notACacheNode(node.address) };
     }
     // Connection-level failure (issue #67): typically a node that just
     // died and discovery hasn't evicted yet — its liveness window is

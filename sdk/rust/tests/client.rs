@@ -1330,6 +1330,7 @@ struct MockDiscovery {
     /// deriving one roster from the other.
     proxies: Arc<Mutex<Vec<(String, String)>>>,
     warming: Arc<Mutex<bool>>,
+    answers_l_with_an_invalid_list: Arc<Mutex<bool>>,
     /// How many `L` (node-list) requests this discovery server has ever
     /// received — for the single-flight coalescing regression (Fix 2):
     /// without coalescing, a burst of concurrent callers that all observe
@@ -1358,6 +1359,7 @@ struct DiscoveryHandles {
     nodes: Arc<Mutex<Vec<(String, String)>>>,
     proxies: Arc<Mutex<Vec<(String, String)>>>,
     warming: Arc<Mutex<bool>>,
+    answers_l_with_an_invalid_list: Arc<Mutex<bool>>,
     replication: usize,
     l_requests: Arc<AtomicUsize>,
     q_requests: Arc<AtomicUsize>,
@@ -1393,6 +1395,7 @@ impl MockDiscovery {
             nodes: Arc::new(Mutex::new(nodes)),
             proxies: Arc::new(Mutex::new(proxies)),
             warming: Arc::new(Mutex::new(false)),
+            answers_l_with_an_invalid_list: Arc::new(Mutex::new(false)),
             replication,
             l_requests: Arc::new(AtomicUsize::new(0)),
             q_requests: Arc::new(AtomicUsize::new(0)),
@@ -1419,6 +1422,7 @@ impl MockDiscovery {
             nodes: handles.nodes,
             proxies: handles.proxies,
             warming: handles.warming,
+            answers_l_with_an_invalid_list: handles.answers_l_with_an_invalid_list,
             l_requests: handles.l_requests,
             q_requests: handles.q_requests,
             l_delay_ms: handles.l_delay_ms,
@@ -1461,6 +1465,10 @@ async fn serve_discovery(socket: TcpStream, handles: DiscoveryHandles) {
                 }
                 if *handles.warming.lock().unwrap() {
                     let _ = stream.get_mut().write_all(b"B\n").await;
+                    return;
+                }
+                if *handles.answers_l_with_an_invalid_list.lock().unwrap() {
+                    let _ = stream.get_mut().write_all(b"N x 1\n").await;
                     return;
                 }
                 let snapshot = handles.nodes.lock().unwrap().clone();
@@ -4884,10 +4892,10 @@ async fn get_many_bytes_batch_over_the_byte_cap_splits_into_multiple_m_subframes
     node.stop();
 }
 
-// ── an unrelated Protocol error from the dial is not a connection loss ──
+// ── which Protocol errors of a redial are a connection loss ──────────
 
 #[tokio::test]
-async fn a_protocol_error_that_is_not_the_handshake_reply_is_not_turned_into_connection_lost() {
+async fn an_invalid_node_list_at_the_address_of_a_single_node_client_is_a_connection_loss() {
     let node = MockNode::start().await;
     let port = node.port;
     let client = NanocachedClient::connect(options(port).disable_reconnect_cooldown())
@@ -4896,30 +4904,51 @@ async fn a_protocol_error_that_is_not_the_handshake_reply_is_not_turned_into_con
     client.set("k", "v", 0).await.unwrap();
     node.stop();
     tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // The address now answers `A` as a discovery server and then sends a
-    // node list that is no node list: a `Protocol` error that is not the
-    // handshake reply, so it must not be reported as a reroutable loss.
-    let listener = bind_listener(port).await;
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                return;
-            };
-            let _ = socket.write_all(b"Od\nXXX\n").await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    });
+    let reused = start_discovery_answering("an invalid list", port).await;
 
     let result = tokio::time::timeout(Duration::from_secs(10), client.get("k"))
         .await
         .expect("get must not hang");
+
+    match result {
+        Err(Error::ConnectionLost(message)) => {
+            assert!(
+                message.contains("no longer identifies as a cache node"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Error::ConnectionLost, got {other:?}"),
+    }
+    client.close().await;
+    reused.stop();
+}
+
+#[tokio::test]
+async fn a_redial_of_a_member_address_that_cannot_be_parsed_stays_a_protocol_error() {
+    let remaining = MockNode::start().await;
+    let discovery = MockDiscovery::start(
+        vec![
+            (NAMES[0].to_string(), "no-port".to_string()),
+            (NAMES[1].to_string(), remaining.address()),
+        ],
+        1,
+    )
+    .await;
+    let client = NanocachedClient::connect(options(discovery.port).disable_reconnect_cooldown())
+        .await
+        .unwrap();
+
+    let result = client.set(&key_with_primary(NAMES[0]), "v", 0).await;
+
     match result {
         Err(Error::Protocol(message)) => {
-            assert!(message.contains("discovery server"), "{message}");
+            assert!(message.contains("invalid node address"), "{message}");
         }
         other => panic!("expected Error::Protocol, got {other:?}"),
     }
+    client.close().await;
+    discovery.stop();
+    remaining.stop();
 }
 
 // ── `B` on an established connection ────────────────────────────────
@@ -15491,10 +15520,16 @@ async fn get_many_fails_as_wrong_node_when_no_owner_answers_after_a_refusal() {
     }
 }
 
-async fn start_busy_discovery_on_port(port: u16) -> MockDiscovery {
-    let busy = MockDiscovery::start_on_port(port, Vec::new(), 2, Vec::new()).await;
-    *busy.warming.lock().unwrap() = true;
-    busy
+const FAILED_LIST_REPLIES: [&str; 2] = ["B", "an invalid list"];
+
+async fn start_discovery_answering(reply: &str, port: u16) -> MockDiscovery {
+    let failing = MockDiscovery::start_on_port(port, Vec::new(), 2, Vec::new()).await;
+    match reply {
+        "B" => *failing.warming.lock().unwrap() = true,
+        "an invalid list" => *failing.answers_l_with_an_invalid_list.lock().unwrap() = true,
+        other => panic!("unknown reply {other}"),
+    }
+    failing
 }
 
 async fn write_to(client: &NanocachedClient, write: &str, key: &str) -> Result<(), Error> {
@@ -15509,66 +15544,83 @@ async fn write_to(client: &NanocachedClient, write: &str, key: &str) -> Result<(
 }
 
 #[tokio::test]
-async fn a_write_to_a_member_whose_address_now_belongs_to_a_busy_discovery_server_is_rerouted() {
-    for with_reconnect_cooldown in [true, false] {
-        for write in ["set", "delete", "incr", "touch", "put_if_absent"] {
-            let busy = start_busy_discovery_on_port(0).await;
-            let remaining = MockNode::start().await;
-            let discovery = MockDiscovery::start(
-                vec![
-                    (NAMES[0].to_string(), format!("127.0.0.1:{}", busy.port)),
-                    (NAMES[1].to_string(), remaining.address()),
-                ],
-                2,
-            )
-            .await;
-            let options = if with_reconnect_cooldown {
-                options(discovery.port)
-            } else {
-                options(discovery.port).disable_reconnect_cooldown()
-            };
-            let client = NanocachedClient::connect(options).await.unwrap();
-            *discovery.nodes.lock().unwrap() = vec![(NAMES[1].to_string(), remaining.address())];
-            let refreshes = discovery.l_requests.load(Ordering::SeqCst);
+async fn a_write_to_a_member_whose_address_now_belongs_to_a_discovery_server_without_a_list_is_rerouted(
+) {
+    for reply in FAILED_LIST_REPLIES {
+        for with_reconnect_cooldown in [true, false] {
+            for write in ["set", "delete", "incr", "touch", "put_if_absent"] {
+                let reused = start_discovery_answering(reply, 0).await;
+                let remaining = MockNode::start().await;
+                let discovery = MockDiscovery::start(
+                    vec![
+                        (NAMES[0].to_string(), format!("127.0.0.1:{}", reused.port)),
+                        (NAMES[1].to_string(), remaining.address()),
+                    ],
+                    2,
+                )
+                .await;
+                let options = if with_reconnect_cooldown {
+                    options(discovery.port)
+                } else {
+                    options(discovery.port).disable_reconnect_cooldown()
+                };
+                let client = NanocachedClient::connect(options).await.unwrap();
+                *discovery.nodes.lock().unwrap() =
+                    vec![(NAMES[1].to_string(), remaining.address())];
+                let refreshes = discovery.l_requests.load(Ordering::SeqCst);
 
-            let outcome = write_to(&client, write, &key_with_primary(NAMES[0])).await;
+                let outcome = write_to(&client, write, &key_with_primary(NAMES[0])).await;
 
-            assert!(
-                outcome.is_ok(),
-                "cooldown {with_reconnect_cooldown}, {write}: {outcome:?}"
-            );
-            assert_eq!(
-                discovery.l_requests.load(Ordering::SeqCst) - refreshes,
-                1,
-                "cooldown {with_reconnect_cooldown}, {write}"
-            );
-            client.close().await;
-            discovery.stop();
-            remaining.stop();
-            busy.stop();
+                assert!(
+                    outcome.is_ok(),
+                    "{reply}, cooldown {with_reconnect_cooldown}, {write}: {outcome:?}"
+                );
+                assert_eq!(
+                    discovery.l_requests.load(Ordering::SeqCst) - refreshes,
+                    1,
+                    "{reply}, cooldown {with_reconnect_cooldown}, {write}"
+                );
+                client.close().await;
+                discovery.stop();
+                remaining.stop();
+                reused.stop();
+            }
         }
     }
 }
 
 #[tokio::test]
-async fn connect_reports_busy_when_the_only_listed_node_is_a_busy_discovery_server() {
-    let busy = start_busy_discovery_on_port(0).await;
-    let discovery = MockDiscovery::start(
-        vec![(NAMES[0].to_string(), format!("127.0.0.1:{}", busy.port))],
-        1,
-    )
-    .await;
+async fn connect_reports_the_reply_of_a_discovery_server_without_a_list_that_is_the_only_listed_node(
+) {
+    for reply in FAILED_LIST_REPLIES {
+        let reused = start_discovery_answering(reply, 0).await;
+        let discovery = MockDiscovery::start(
+            vec![(NAMES[0].to_string(), format!("127.0.0.1:{}", reused.port))],
+            1,
+        )
+        .await;
 
-    let result = NanocachedClient::connect(options(discovery.port)).await;
+        let result = NanocachedClient::connect(options(discovery.port)).await;
 
-    assert!(matches!(result, Err(Error::DiscoveryBusy)));
-    discovery.stop();
-    busy.stop();
+        match (reply, result) {
+            ("B", Err(Error::DiscoveryBusy)) => {}
+            ("an invalid list", Err(Error::Protocol(message))) => {
+                assert_eq!(
+                    message,
+                    "nanocached: invalid node-list frame in discovery response"
+                );
+            }
+            (_, Ok(_)) => panic!("{reply}: connect() succeeded"),
+            (_, Err(other)) => panic!("{reply}: {other:?}"),
+        }
+        discovery.stop();
+        reused.stop();
+    }
 }
 
 #[tokio::test]
 async fn a_proxy_mode_client_moves_to_another_proxy_when_the_pinned_address_no_longer_serves_it() {
-    for reused_by in ["a busy discovery server", "a node with another secret"] {
+    for reused_by in ["B", "an invalid list", "a node with another secret"] {
         let pinned = MockNode::start().await;
         let other = MockNode::start().await;
         let discovery = MockDiscovery::start_with_proxies(
@@ -15585,11 +15637,9 @@ async fn a_proxy_mode_client_moves_to_another_proxy_when_the_pinned_address_no_l
         let port = pinned.port;
         pinned.stop();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut busy = None;
+        let mut failing = None;
         let mut guarded = None;
-        if reused_by == "a busy discovery server" {
-            busy = Some(start_busy_discovery_on_port(port).await);
-        } else {
+        if reused_by == "a node with another secret" {
             guarded = Some(
                 MockNode::start_on(
                     NodeState {
@@ -15600,6 +15650,8 @@ async fn a_proxy_mode_client_moves_to_another_proxy_when_the_pinned_address_no_l
                 )
                 .await,
             );
+        } else {
+            failing = Some(start_discovery_answering(reused_by, port).await);
         }
 
         let written = client.set("k", "2", 0).await;
@@ -15608,7 +15660,7 @@ async fn a_proxy_mode_client_moves_to_another_proxy_when_the_pinned_address_no_l
         assert!(written.is_ok(), "{reused_by}: {written:?}");
         assert_eq!(read.unwrap(), Some("2".to_string()), "{reused_by}");
         client.close().await;
-        if let Some(discovery) = busy {
+        if let Some(discovery) = failing {
             discovery.stop();
         }
         if let Some(node) = guarded {

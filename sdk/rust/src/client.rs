@@ -29,8 +29,8 @@ use crate::connection::{
 use crate::error::{Error, Result};
 use crate::hash_ring::HashRing;
 use crate::identify::{
-    connect_and_identify, resolve_tls, split_host_port, DiscoveredNode, DiscoveryQuery, Identified,
-    Stream, TlsConfig, CONNECT_DEADLINE,
+    connect_and_identify, connect_and_identify_node, resolve_tls, split_host_port, DiscoveredNode,
+    DiscoveryQuery, Identified, NodeDialFailure, Stream, TlsConfig, CONNECT_DEADLINE,
 };
 use crate::open_targets;
 use crate::write_order::{BatchAdmission, RunningCall, WriteCall, WriteOrder};
@@ -2229,14 +2229,14 @@ impl NanocachedClient {
                         use futures_util::StreamExt;
                         let outcomes = futures_util::stream::iter(nodes.iter())
                             .map(|node| async {
-                                let (node_host, node_port) = split_host_port(&node.address)?;
-                                connect_and_identify(
+                                let (node_host, node_port) = split_host_port(&node.address)
+                                    .map_err(NodeDialFailure::Other)?;
+                                connect_and_identify_node(
                                     &node_host,
                                     node_port,
                                     auth_secret,
                                     tls.as_ref(),
                                     CONNECT_DEADLINE,
-                                    DiscoveryQuery::Nodes,
                                 )
                                 .await
                             })
@@ -2281,20 +2281,23 @@ impl NanocachedClient {
                                 // lost connection `open_node_stream` makes of
                                 // it on a redial; `connect()` still returns the
                                 // protocol error if nothing is reachable.
-                                Err(Error::Protocol(message))
+                                Err(NodeDialFailure::Other(Error::Protocol(message)))
                                     if message == crate::identify::UNEXPECTED_A_REPLY =>
                                 {
                                     connect_error = Some(Error::Protocol(message.clone()));
                                     Err(Error::ConnectionLost(message))
                                 }
-                                Err(Error::DiscoveryBusy) => {
-                                    connect_error = Some(Error::DiscoveryBusy);
+                                Err(
+                                    NodeDialFailure::InvalidList(error)
+                                    | NodeDialFailure::Other(error @ Error::DiscoveryBusy),
+                                ) => {
+                                    connect_error = Some(error);
                                     Err(Error::ConnectionLost(format!(
                                         "nanocached: {} does not identify as a cache node",
                                         node.address
                                     )))
                                 }
-                                Err(error) => Err(error),
+                                Err(NodeDialFailure::Other(error)) => Err(error),
                             };
                             match outcome {
                                 Ok((stream, tagged)) => {
@@ -7594,33 +7597,37 @@ impl NanocachedClient {
 
     async fn open_node_stream(&self, address: &str) -> Result<(crate::identify::Stream, bool)> {
         let (host, port) = split_host_port(address)?;
-        let identified = connect_and_identify(
+        let identified = connect_and_identify_node(
             &host,
             port,
             self.inner.auth_secret_bytes(),
             self.inner.tls.as_ref(),
             CONNECT_DEADLINE,
-            DiscoveryQuery::Nodes,
         )
         .await
         // The dial's `Protocol` error for an `A` reply that is no handshake
         // reply (an address that answers with an HTTP server's `400 Bad
-        // Request`, say); any other `Protocol` error (a panicked TLS setup
-        // task, say) is not the handshake's and passes through. Raised before
+        // Request`, say), or for a discovery server's reply to `L` that is
+        // no node list; any other `Protocol` error is neither and passes
+        // through. Raised before
         // any frame of the caller's request exists, so it is the dial's failure like a
         // refused connection, not a protocol violation of an established
         // one. `ConnectionLost` lets `with_cluster_retry` refresh the node
         // list and reroute, and the reconnect-cooldown entry made from it
         // fails the next operation the same way. The first `connect()`
         // does not come through here and keeps `Protocol`.
-        .map_err(|error| match error {
-            Error::Protocol(message) if message == crate::identify::UNEXPECTED_A_REPLY => {
+        .map_err(|failure| match failure {
+            NodeDialFailure::Other(Error::Protocol(message))
+                if message == crate::identify::UNEXPECTED_A_REPLY =>
+            {
                 Error::ConnectionLost(message)
             }
-            Error::DiscoveryBusy => Error::ConnectionLost(format!(
-                "nanocached: {address} no longer identifies as a cache node"
-            )),
-            other => other,
+            NodeDialFailure::InvalidList(_) | NodeDialFailure::Other(Error::DiscoveryBusy) => {
+                Error::ConnectionLost(format!(
+                    "nanocached: {address} no longer identifies as a cache node"
+                ))
+            }
+            NodeDialFailure::Other(other) => other,
         })?;
         match identified {
             Identified::Node { stream, tagged } => {

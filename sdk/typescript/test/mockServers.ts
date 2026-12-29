@@ -276,6 +276,7 @@ export interface MockDiscovery extends MockServerBase {
    * for `Q`) of the next list reply with `header`, verbatim; the entries
    * still follow. */
   answerListHeaderOnce(header: string | Buffer): void;
+  answerEveryListHeaderWith(header: string): void;
   /** SDK proxy mode (issue #122): sets the roster `Q` serves — entirely
    * separate from `setNodes`' node list, mirroring the real server's
    * separate `proxies`/`nodes` registries. Callable mid-test to simulate
@@ -1645,6 +1646,7 @@ export async function startMockDiscovery(
   let listCalls = 0;
   let listProxiesCalls = 0;
   let listHeaderOnce: string | Buffer | undefined;
+  let everyListHeader: string | undefined;
   let listDelayMs = 0;
   // Default 1 (no replication) so single-placement assertions in tests
   // stay exact; replication tests opt in explicitly. The real server
@@ -1704,7 +1706,7 @@ export async function startMockDiscovery(
             }
 
             const answerList = (): void => {
-              const nodeHeader = listHeaderOnce ?? `N ${nodes.length} ${replication}\n`;
+              const nodeHeader = listHeaderOnce ?? everyListHeader ?? `N ${nodes.length} ${replication}\n`;
               listHeaderOnce = undefined;
               socket.write(Buffer.concat([Buffer.from(nodeHeader), ...encodeEntries(nodes)]));
             };
@@ -1726,7 +1728,7 @@ export async function startMockDiscovery(
               return;
             }
 
-            const proxyHeader = listHeaderOnce ?? `N ${proxies.length}\n`;
+            const proxyHeader = listHeaderOnce ?? everyListHeader ?? `N ${proxies.length}\n`;
             listHeaderOnce = undefined;
             socket.write(Buffer.concat([Buffer.from(proxyHeader), ...encodeEntries(proxies)]));
             break;
@@ -1754,6 +1756,9 @@ export async function startMockDiscovery(
     },
     answerListHeaderOnce: (header) => {
       listHeaderOnce = header;
+    },
+    answerEveryListHeaderWith: (header) => {
+      everyListHeader = header;
     },
     answerUnterminatedListOnce: () => {
       unterminatedListReplies++;
