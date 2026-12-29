@@ -5600,7 +5600,8 @@ async fn dispatch_request(
 /// A read's completion: the primary's ordered reply first; a `W` forces
 /// one refresh-and-reroute, an unreachable owner falls through to the
 /// next (the key's replicas hold live copies — the SDKs' dead-primary
-/// stance).
+/// stance). When no owner answered, one refresh follows, and the owners
+/// are asked once more if it names other ones (issue #2710).
 async fn finish_get(
     context: &ProxyContext,
     namespace: &[u8],
@@ -5632,12 +5633,25 @@ async fn finish_get(
     // rare one); by the time it's retried it also falls within
     // `enqueue`'s dial backoff window, so a genuinely dead primary fails
     // that last attempt fast instead of costing a second full timeout.
-    let mut retry_owners = owners;
+    let mut retry_owners = owners.clone();
     if !retry_owners.is_empty() {
         let failed_primary = retry_owners.remove(0);
         retry_owners.push(failed_primary);
     }
-    retry_get_on(context, namespace, key, retry_owners, tag).await
+    let answered = retry_get_on(context, namespace, key, retry_owners, tag).await;
+    if answered.is_ok() {
+        return answered;
+    }
+
+    force_refresh(context).await;
+    let Some(ring) = current_ring(context) else {
+        return answered;
+    };
+    let refreshed_owners = ring.owners(namespace, key);
+    if refreshed_owners == owners {
+        return answered;
+    }
+    retry_get_on(context, namespace, key, refreshed_owners, tag).await
 }
 
 async fn retry_get_on(
@@ -21182,6 +21196,36 @@ mod tests {
             }
             assert_eq!(live.entry(b"", key.as_bytes()).as_deref(), left, "{name}");
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_get_is_rerouted_once_discovery_dropped_its_only_owner() {
+        let live = MockNode::start().await;
+        let roster = vec![
+            ("node-live".to_string(), live.addr.clone()),
+            ("node-dead".to_string(), DEAD_NODE_ADDR.to_string()),
+        ];
+        let key = (0..64u8)
+            .map(|index| format!("k{index}"))
+            .find(|key| {
+                RingView::new(roster.clone(), 1).owners(b"", key.as_bytes())[0] != live.addr
+            })
+            .expect("some key is owned by the dead node");
+        let discovery = start_mock_discovery_handle(roster, 1).await;
+        let proxy = start_proxy(&discovery.addr, None, 64).await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        let get = |tag: u32| format!("G {} {tag}\n{key}", key.len());
+
+        stream.write_all(get(1).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 1");
+
+        discovery
+            .roster
+            .lock()
+            .unwrap()
+            .retain(|(_, addr)| *addr == live.addr);
+        stream.write_all(get(2).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "N 2");
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -118,7 +118,8 @@ with its language's adapters.
   `R` (or `E` and a closed connection for a client without the retryable-error
   capability) until the proxy's next periodic refresh, up to 5 s later. While
   discovery still lists the node the write fails as before, after that fetch.
-  (#2710)
+  A single-key read (`G`) none of whose owners could be reached does the same
+  and asks the owners the fetched list names, if they are other ones. (#2710)
 
 - `nanocached-discovery`: a node that comes back within an hour of its
   eviction now drops its cache and joins again also when every member that
