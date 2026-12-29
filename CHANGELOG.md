@@ -118,9 +118,10 @@ with its language's adapters.
   writes were answered `R` (or `E` and a closed connection for a client
   without the retryable-error capability) until the proxy's next periodic
   refresh, up to 5 s later. While discovery still lists the node the write
-  fails as before, but only once that fetch has answered, which can take a
-  second. A single-key read (`G`) none of whose owners could be reached does
-  the same and asks the owners the fetched list adds. (#2710)
+  fails as before, but only once that fetch has answered: usually within a
+  second, after 5 s when discovery does not answer. A single-key read (`G`)
+  none of whose owners could be reached fetches the list too, and asks the
+  owners it names if none of the unreachable ones is among them. (#2710)
 
 - `nanocached-discovery`: a node that comes back within an hour of its
   eviction now drops its cache and joins again also when every member that

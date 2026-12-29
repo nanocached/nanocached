@@ -4353,23 +4353,43 @@ fn frame_clear_all() -> Bytes {
 /// "definitely not sent" vs. "possibly sent" split, applied here instead
 /// of at the SDK layer.
 #[derive(Debug)]
-struct RequestNotSent(io::Error);
+struct RequestNotSent {
+    cause: io::Error,
+    backend_not_dialed: bool,
+}
 
 impl std::fmt::Display for RequestNotSent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
+        self.cause.fmt(formatter)
     }
 }
 
 impl std::error::Error for RequestNotSent {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.cause)
     }
 }
 
 /// Wraps `error` with the `RequestNotSent` marker (see its doc comment).
 fn not_sent(error: io::Error) -> io::Error {
-    io::Error::other(RequestNotSent(error))
+    io::Error::other(RequestNotSent {
+        cause: error,
+        backend_not_dialed: false,
+    })
+}
+
+fn not_dialed(error: io::Error) -> io::Error {
+    io::Error::other(RequestNotSent {
+        cause: error,
+        backend_not_dialed: true,
+    })
+}
+
+fn backend_not_dialed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<RequestNotSent>())
+        .is_some_and(|marker| marker.backend_not_dialed)
 }
 
 /// Whether `error` (from `SharedBackends::enqueue`) was wrapped by
@@ -4579,7 +4599,7 @@ impl SharedBackends {
         // failed shouldn't make every concurrent caller queue up behind
         // the lock only to hit the same backoff once they get it.
         if self.dial_recently_failed(addr) {
-            return PendingReply::failed(not_sent(dial_backoff_error(addr)));
+            return PendingReply::failed(not_dialed(dial_backoff_error(addr)));
         }
 
         let slot = self.slot(addr);
@@ -4603,7 +4623,7 @@ impl SharedBackends {
                         // fail fast on the recheck instead of each
                         // paying their own `UPSTREAM_IO_TIMEOUT`.
                         if self.dial_recently_failed(addr) {
-                            return PendingReply::failed(not_sent(dial_backoff_error(addr)));
+                            return PendingReply::failed(not_dialed(dial_backoff_error(addr)));
                         }
                         let exit_log = self.exit_log(addr);
                         match BackendHandle::connect(
@@ -4642,7 +4662,7 @@ impl SharedBackends {
                                 ) {
                                     eprintln_unless_stderr_is_closed!("{line}");
                                 }
-                                return PendingReply::failed(not_sent(error));
+                                return PendingReply::failed(not_dialed(error));
                             }
                         }
                     }
@@ -5600,8 +5620,8 @@ async fn dispatch_request(
 /// A read's completion: the primary's ordered reply first; a `W` forces
 /// one refresh-and-reroute, an unreachable owner falls through to the
 /// next (the key's replicas hold live copies — the SDKs' dead-primary
-/// stance). When no owner answered, one refresh follows, and the owners
-/// it adds are asked (issue #2710).
+/// stance). When no owner answered, one refresh follows, and if it
+/// names none of them any more its owners are asked (issue #2710).
 async fn finish_get(
     context: &ProxyContext,
     namespace: &[u8],
@@ -5647,15 +5667,13 @@ async fn finish_get(
     let Some(ring) = current_ring(context) else {
         return answered;
     };
-    let added_owners: Vec<String> = ring
-        .owners(namespace, key)
-        .into_iter()
-        .filter(|addr| !owners.contains(addr))
-        .collect();
-    if added_owners.is_empty() {
+    let refreshed_owners = ring.owners(namespace, key);
+    let an_unanswered_owner_may_hold_the_key =
+        refreshed_owners.iter().any(|addr| owners.contains(addr));
+    if an_unanswered_owner_may_hold_the_key {
         return answered;
     }
-    retry_get_on(context, namespace, key, added_owners, tag).await
+    retry_get_on(context, namespace, key, refreshed_owners, tag).await
 }
 
 async fn retry_get_on(
@@ -6982,7 +7000,7 @@ fn write_answer(reply: &NodeReply, tag: Option<u32>) -> Option<Vec<u8>> {
 /// replica failures are logged and swallowed (the SDKs' replica-leg
 /// stance) — but awaited before answering, so a client that reads its
 /// own write through a replica isn't racing the leg. A primary `W`
-/// forces one refresh-and-refan, and so does a primary that cannot be
+/// forces one refresh-and-refan, and so does a primary that could not be
 /// dialed (`retry_can_reach_a_primary`).
 ///
 /// A delete's other owners were not enqueued with the primary (see
@@ -7045,8 +7063,8 @@ async fn finish_write(
         // (issue #110 — long-lived shared connections make that the
         // common case). Re-fan once via `call`, whose transparent
         // redial recovers it; a second failure is real.
-        Err(_) => {
-            if !retry_can_reach_a_primary(context, namespace, key, owners.first()).await {
+        Err(error) => {
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first(), error).await {
                 if write.is_none()
                     && let Some(primary) = owners.first()
                 {
@@ -7095,18 +7113,16 @@ async fn retry_can_reach_a_primary(
     namespace: &[u8],
     key: &[u8],
     primary: Option<&String>,
+    failure: &io::Error,
 ) -> bool {
     let Some(primary) = primary else {
         return true;
     };
-    let redial_would_fail_fast = context.backends.dial_recently_failed(primary);
-    if !redial_would_fail_fast {
+    if !backend_not_dialed(failure) {
         return true;
     }
     force_refresh(context).await;
-    let refreshed_primary_is_another = current_ring(context)
-        .is_none_or(|ring| ring.owners(namespace, key).first() != Some(primary));
-    refreshed_primary_is_another
+    current_ring(context).is_none_or(|ring| ring.owners(namespace, key).first() != Some(primary))
 }
 
 /// One whole write fan-out over the *current* ring via `call` (redials
@@ -7425,8 +7441,8 @@ async fn finish_touch(
             }
             Err(Fatal::OutcomeUnknown)
         }
-        Err(_) => {
-            if !retry_can_reach_a_primary(context, namespace, key, owners.first()).await {
+        Err(error) => {
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first(), error).await {
                 return Err(Fatal::Transient);
             }
             refan_touch(
@@ -7802,7 +7818,7 @@ async fn finish_primary_evaluated(
         },
         Err(error) if request_not_sent(&error) => {
             drop(enqueued);
-            if !retry_can_reach_a_primary(context, namespace, key, owners.first()).await {
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first(), &error).await {
                 return Err(Fatal::Transient);
             }
             refan_primary_evaluated(context, command, address, tag, retry_capable).await
