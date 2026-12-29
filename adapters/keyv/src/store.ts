@@ -165,9 +165,11 @@ export class NanocachedKeyvStore {
   }
 
   /** Resolves the stored string, or `undefined` (a miss) when the key is
-   * absent or its stored bytes are not valid UTF-8. Keyv only ever stores
-   * its own JSON text, so such bytes are an entry another application left
-   * in the namespace; it is left in place. */
+   * absent or its stored bytes are not valid UTF-8. Keyv hands this store
+   * JSON text only, so such bytes are an entry another application left
+   * in the namespace, or one written with `compress` on and read with it
+   * off; it is left in place. With `compress` on, an entry that was not
+   * written with it rejects with the SDK's `DecompressionError`. */
   async get<Value>(key: string): Promise<Value | undefined> {
     const raw = await this.ns.getBytes(key);
     return raw === null ? undefined : (decodeStored(raw) as Value | undefined);
