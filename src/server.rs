@@ -2686,7 +2686,8 @@ struct RereplicationForward {
     /// forward queue keeps a target's writes in order.
     connections: Mutex<HashMap<String, Arc<AsyncMutex<Option<ClientStream>>>>>,
     revoked: Arc<AtomicBool>,
-    /// Stamped when the pass returns; the window closes `grace` later.
+    /// Stamped when the pass returns; the window closes `grace` later (the
+    /// one the drain's own pass opened, when the process exits).
     completed_at: Option<Instant>,
     grace: Duration,
     of_the_drain: bool,
@@ -4641,18 +4642,8 @@ async fn handle_clear(
         }
         // An eviction's re-replication in flight: the same ordering for
         // the owners the change promoted, which this node mirrors its
-        // client writes to (`rereplication_targets_for_hashed`). In the
-        // window the drain's own pass opened, only behind a write still
-        // queued once the leave is out, for the entrants' reason above.
-        let mut window_targets = rereplication_clear_targets(node_context);
-        if node_context.leave_fence.has_left() {
-            let queues = queues_of_the_drains_window(node_context);
-            window_targets.retain(|target| {
-                let queue = Arc::as_ptr(&target.connection) as usize;
-                !queues.contains(&queue) || !config.forward_queues.is_drained(&[queue])
-            });
-        }
-        for target in window_targets {
+        // client writes to (`rereplication_targets_for_hashed`).
+        for target in rereplication_clear_targets(node_context) {
             spawn_forward(
                 config,
                 node_context.clone(),
@@ -11566,16 +11557,6 @@ impl OwedRereplication<'_> {
         self.owed_ring.is_some() || newest_parked_baseline(self.node_context).is_some()
     }
 
-    fn owes_what_no_pass_covers(&self) -> bool {
-        let Some(owed_ring) = self.owed_ring.clone() else {
-            return false;
-        };
-        let owed = RereplicationBaseline::plain(owed_ring);
-        baselines_of_all_passes(self.node_context)
-            .iter()
-            .all(|baseline| baseline.sorted_members() != owed.sorted_members())
-    }
-
     async fn finish(
         &mut self,
         until: Instant,
@@ -11583,8 +11564,7 @@ impl OwedRereplication<'_> {
         gaps_at_start: u64,
     ) {
         while Instant::now() < until {
-            let queue_now =
-                !rereplication_under_way(self.node_context) || self.owes_what_no_pass_covers();
+            let queue_now = !rereplication_under_way(self.node_context);
             if queue_now && !self.has_a_pass_to_run() {
                 return;
             }
@@ -12224,10 +12204,16 @@ async fn fence_and_leave(
                 .unwrap_or_default();
             let half_of_the_hold = hold_until.saturating_duration_since(Instant::now()) / 2;
             let window_queues = queues_of_the_drains_window(node_context);
-            let _ = tokio::join!(
+            let ((), window_flushed) = tokio::join!(
                 forward_queues.wait_drained(&entrant_queues),
                 timeout(half_of_the_hold, forward_queues.wait_drained(&window_queues)),
             );
+            if window_flushed.is_err() {
+                eprintln_unless_stderr_is_closed!(
+                    "WARN decommission: the writes mirrored for an earlier membership change were \
+                     not all delivered before the leave; one still queued may replace a newer write"
+                );
+            }
         }) => flushed.is_ok(),
     };
     if !flushed {
@@ -13310,7 +13296,11 @@ async fn run_superseding_rereplication(
                 .discovery_contact
                 .forwards_revoked_by_next_reset(),
             completed_at: None,
-            grace: FORWARDING_GRACE_BASE,
+            grace: if of_the_drain {
+                Duration::MAX
+            } else {
+                FORWARDING_GRACE_BASE
+            },
             of_the_drain,
         });
     }
@@ -15781,19 +15771,17 @@ impl ForwardQueues {
             let room = self.room.notified();
             let mut room = std::pin::pin!(room);
             room.as_mut().enable();
-            if self.is_drained(ids) {
-                return;
+            {
+                let targets = self
+                    .targets
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if ids.iter().all(|id| !targets.contains_key(id)) {
+                    return;
+                }
             }
             room.await;
         }
-    }
-
-    fn is_drained(&self, ids: &[usize]) -> bool {
-        let targets = self
-            .targets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        ids.iter().all(|id| !targets.contains_key(id))
     }
 
     /// Marks queue `id` as having no drainer, so the next `push` starts
@@ -34549,6 +34537,15 @@ mod tests {
             assert_eq!(drain.delivered(&frames), drain.owed.len(), "{hindrance}");
             assert_eq!(mirrored, drain.owed.len(), "{hindrance}");
             assert_eq!(drain.reported(), 0, "{hindrance}");
+            let long_ago = Instant::now() - FORWARDING_GRACE_BASE - Duration::from_secs(1);
+            let window = &drain.node_context.rereplication_forward;
+            window.lock().unwrap().as_mut().unwrap().completed_at = Some(long_ago);
+            let owed_key = key(drain.owed[0].as_bytes());
+            assert_eq!(
+                rereplication_targets_for_hashed(&drain.node_context, KeyHash::of(&owed_key)).len(),
+                1,
+                "{hindrance}: the drain's window closed before the exit"
+            );
             peer.abort();
             drain.stop();
         }
@@ -34647,52 +34644,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_clear_after_the_leave_goes_through_the_drains_window_only_behind_a_queued_write() {
-        let unreachable = "127.0.0.1:1".to_string();
-        let drain = DrainAfterADeparture::start(unreachable, &["leaver", "peer"]).await;
-        let node_context = &drain.node_context;
-        node_context.leave_fence.set(LEAVE_FENCE_LEFT);
-        for (of_the_drain, write_queued, forwarded) in [
-            (false, false, true),
-            (true, false, false),
-            (true, true, true),
-        ] {
-            let config = ConnectionConfig {
-                idle_timeout: IDLE_TIMEOUT,
-                auth_secret: None,
-                tls_acceptor: None,
-                node_context: Some(node_context.clone()),
-                migration_tx: mpsc::channel(1).0,
-                forward_tx: mpsc::channel(1).0,
-                forward_queues: Arc::new(ForwardQueues::default()),
-                in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
-            };
-            let mut window = rereplication_window("127.0.0.1:1", None);
-            window.of_the_drain = of_the_drain;
-            window.after_ring = ring_of(&["leaver", "peer"]);
-            let target = window.forward_target("peer").unwrap();
-            let queue = Arc::as_ptr(&target.connection) as usize;
-            *node_context.rereplication_forward.lock().unwrap() = Some(window);
-            if write_queued {
-                let write = OwnedForwardedWrite::Delete { key: key(b"k") };
-                let started = config.forward_queues.push(node_context, target, [write]);
-                assert!(started.await.is_some());
-            }
-
-            handle_clear(&node_context.request_tx, &config, ClearScope::All)
-                .await
-                .unwrap();
-
-            let mut queued = Vec::new();
-            while let Some((_, _, write)) = config.forward_queues.next(queue) {
-                queued.push(matches!(write, OwnedForwardedWrite::Clear(_)));
-            }
-            assert_eq!(queued.last() == Some(&true), forwarded, "{queued:?}");
-        }
-        drain.stop();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn a_pass_cut_short_by_the_shutdown_still_counts_as_owed() {
         let unreachable = "127.0.0.1:1".to_string();
         let drain = DrainAfterADeparture::start(unreachable, &["leaver", "peer"]).await;
@@ -34732,68 +34683,35 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_drain_takes_over_a_running_pass_to_a_member_gone_since_once_its_handoff_is_over() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = listener.local_addr().unwrap().to_string();
-        let (frames, peer) = spawn_recording_peer(listener);
-        let drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
-        drain.adopt(&["leaver", "gone", "peer"]);
-        let running = Arc::new(ActiveRereplication {
-            abort_requested: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-            unfinished_baselines: Mutex::new(Vec::new()),
-        });
-        *drain.node_context.active_rereplication.lock().unwrap() = Some(Arc::clone(&running));
-        let pass = Arc::clone(&running);
-        tokio::spawn(async move {
-            while !pass.abort_requested.load(Ordering::SeqCst) {
-                sleep(Duration::from_millis(10)).await;
-            }
-            pass.done.store(true, Ordering::SeqCst);
-        });
+    async fn a_drain_lets_a_running_pass_finish_before_its_own() {
+        for running_for in ["gone", "gone-before"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap().to_string();
+            let (frames, peer) = spawn_recording_peer(listener);
+            let drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+            drain.adopt(&["leaver", "gone", "peer"]);
+            let before = ring_of(&["leaver", running_for, "peer"]);
+            let running = Arc::new(ActiveRereplication {
+                abort_requested: AtomicBool::new(false),
+                done: AtomicBool::new(false),
+                unfinished_baselines: Mutex::new(vec![RereplicationBaseline::plain(before)]),
+            });
+            let slot = &drain.node_context.active_rereplication;
+            *slot.lock().unwrap() = Some(Arc::clone(&running));
+            let finishes = async {
+                sleep(Duration::from_secs(1)).await;
+                assert!(!running.abort_requested.load(Ordering::SeqCst));
+                assert_eq!(drain.delivered(&frames), 0);
+                running.done.store(true, Ordering::SeqCst);
+                *slot.lock().unwrap() = None;
+            };
 
-        drain.node_context.gates.drain_send.hold();
-        let handoff = async {
-            sleep(Duration::from_millis(500)).await;
-            assert!(!running.abort_requested.load(Ordering::SeqCst));
-            drain.node_context.gates.drain_send.release();
-        };
-        tokio::join!(drain.drain(Duration::from_secs(6)), handoff);
+            tokio::join!(drain.drain(Duration::from_secs(6)), finishes);
 
-        assert_eq!(drain.delivered(&frames), drain.owed.len());
-        peer.abort();
-        drain.stop();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_drain_lets_a_running_pass_for_the_same_departure_finish_before_its_own() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let peer_addr = listener.local_addr().unwrap().to_string();
-        let (frames, peer) = spawn_recording_peer(listener);
-        let drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
-        drain.adopt(&["leaver", "gone", "peer"]);
-        let owed = RereplicationBaseline::plain(ring_of(&["leaver", "gone", "peer"]));
-        let running = Arc::new(ActiveRereplication {
-            abort_requested: AtomicBool::new(false),
-            done: AtomicBool::new(false),
-            unfinished_baselines: Mutex::new(vec![owed]),
-        });
-        let slot = &drain.node_context.active_rereplication;
-        *slot.lock().unwrap() = Some(Arc::clone(&running));
-        let finishes = async {
-            sleep(Duration::from_secs(1)).await;
-            assert!(!running.abort_requested.load(Ordering::SeqCst));
-            assert_eq!(drain.delivered(&frames), 0);
-            running.unfinished_baselines.lock().unwrap().clear();
-            running.done.store(true, Ordering::SeqCst);
-            *slot.lock().unwrap() = None;
-        };
-
-        tokio::join!(drain.drain(Duration::from_secs(6)), finishes);
-
-        assert_eq!(drain.delivered(&frames), drain.owed.len());
-        peer.abort();
-        drain.stop();
+            assert_eq!(drain.delivered(&frames), drain.owed.len());
+            peer.abort();
+            drain.stop();
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
