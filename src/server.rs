@@ -2074,12 +2074,13 @@ pub(crate) const DISCOVERY_MIN_LIVENESS: Duration = Duration::from_secs(15);
 struct DiscoveryContact {
     /// When the last heartbeat the primary acknowledged was sent. `None`
     /// before the first, and again once the node starts over
-    /// (`reset_to_fresh_joiner`), which the check lets through. Every pass
-    /// but one starts from a heartbeat ack (a ring change, a departed
-    /// joiner, a rerun), so it has one. The exception is the join flip in
+    /// (`reset_to_fresh_joiner`), which the check lets through. Most passes
+    /// start from a heartbeat ack (a ring change, a departed
+    /// joiner, a rerun), so they have one. An exception is the join flip in
     /// `run_migration`, after an `M`: one that comes between a promotion and
     /// the first heartbeat after it, which the loop sends at once, is not
-    /// checked until that heartbeat is acknowledged. The `R` that promoted
+    /// checked until that heartbeat is acknowledged; nor is one the drain
+    /// queues in that time (`OwedRereplication`). The `R` that promoted
     /// the node has just shown it a member.
     last_acked_heartbeat_sent: Mutex<Option<Instant>>,
     /// A re-replication pass stopped because of the silence. Its ring
@@ -2124,7 +2125,7 @@ struct DiscoveryContact {
 #[derive(Default)]
 struct PassTurns {
     queued: u64,
-    waiting: std::collections::BTreeSet<u64>,
+    waiting: std::collections::BTreeMap<u64, Option<Arc<HashRing>>>,
 }
 
 /// Issue #2515: a re-replication pass's place among the passes, taken as its
@@ -2140,9 +2141,23 @@ struct PassTurn {
     number: u64,
     /// `DiscoveryContact::resets` when the pass was queued.
     generation: u64,
+    of_the_drain: bool,
 }
 
 impl PassTurn {
+    fn owes(&self, before_ring: &Arc<HashRing>) {
+        if let Some(owed) = self
+            .contact
+            .pass_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiting
+            .get_mut(&self.number)
+        {
+            *owed = Some(Arc::clone(before_ring));
+        }
+    }
+
     /// Bounded by what an earlier pass does in its own turn: a roster fetch
     /// (`OUTBOUND_IO_TIMEOUT`) and the wait for a join handoff to end
     /// (`RING_CHANGE_HANDOFF_WAIT`), which a later pass waits for as well.
@@ -2157,8 +2172,8 @@ impl PassTurn {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .waiting
-                .first()
-                .is_some_and(|first| *first < self.number);
+                .first_key_value()
+                .is_some_and(|(first, _)| *first < self.number);
             if !blocked {
                 return;
             }
@@ -2264,12 +2279,33 @@ impl DiscoveryContact {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         turns.queued += 1;
         let number = turns.queued;
-        turns.waiting.insert(number);
+        turns.waiting.insert(number, None);
         PassTurn {
             contact: Arc::clone(self),
             number,
             generation: self.resets(),
+            of_the_drain: false,
         }
+    }
+
+    fn passes_waiting(&self) -> bool {
+        !self
+            .pass_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiting
+            .is_empty()
+    }
+
+    fn rings_owed_by_waiting_passes(&self) -> Vec<Arc<HashRing>> {
+        self.pass_turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiting
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     /// A pass stopped for the silence and its rerun is owed: the next
@@ -2636,8 +2672,9 @@ impl LeaveState {
 /// same shared connection per target, same unconditional `U`/`u` frames.
 struct RereplicationForward {
     /// The ring before the change — who owned each key, so this node can
-    /// tell which keys it is an eligible sender for.
-    before_ring: Arc<HashRing>,
+    /// tell which keys it is an eligible sender for. Only the drain's own
+    /// pass has more than one, for the changes of all the passes it took over.
+    baselines: Vec<RereplicationBaseline>,
     /// The ring after it — who owns each key now.
     after_ring: Arc<HashRing>,
     replication: usize,
@@ -2649,15 +2686,35 @@ struct RereplicationForward {
     /// forward queue keeps a target's writes in order.
     connections: Mutex<HashMap<String, Arc<AsyncMutex<Option<ClientStream>>>>>,
     revoked: Arc<AtomicBool>,
-    /// Stamped when the pass returns; the window closes `grace` later.
+    /// Stamped when the pass returns; the window closes `grace` later (the
+    /// one the drain's own pass opened, when the process exits).
     completed_at: Option<Instant>,
     grace: Duration,
+    of_the_drain: bool,
 }
 
 impl RereplicationForward {
     fn forwarding_open(&self) -> bool {
         self.completed_at
             .is_none_or(|completed_at| completed_at.elapsed() < self.grace)
+    }
+
+    fn connections_to_the_same(
+        &self,
+        addresses: &HashMap<String, String>,
+        tokens: &HashMap<String, String>,
+    ) -> HashMap<String, Arc<AsyncMutex<Option<ClientStream>>>> {
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.addresses
+            .iter()
+            .filter(|(name, addr)| {
+                addresses.get(*name) == Some(addr) && tokens.get(*name) == self.tokens.get(*name)
+            })
+            .filter_map(|(_, addr)| Some((addr.clone(), Arc::clone(connections.get(addr)?))))
+            .collect()
     }
 
     /// The forward target for member `name` — `None` for a name the
@@ -2789,6 +2846,7 @@ pub(crate) struct SimGates {
     /// `run_decommission`: how many entries the drain counted as left
     /// behind, stored when the transfer loop ends.
     pub(crate) drain_left_behind: AtomicUsize,
+    pub(crate) drain_rereplication_unfinished: AtomicUsize,
     /// Set by unit tests whose fake discovery answers one scripted
     /// connection after another: a promoted joiner does not start its join
     /// fence (`hold_writes_until_old_owners_close`), whose roster fetch
@@ -10962,6 +11020,27 @@ async fn run_decommission(
         tokens: tokens.clone(),
         connections: Mutex::new(HashMap::new()),
     });
+    let known_ring = ring_before_unconfirmed_join(&node_context);
+    let unadopted_departure = known_ring
+        .as_ref()
+        .is_some_and(|known| ring_dropped_a_member(known, &before_ring));
+    let (owed_ring, current_ring) = if unadopted_departure {
+        (known_ring, None)
+    } else {
+        (None, known_ring)
+    };
+    let mut owed_rereplication = OwedRereplication {
+        node_context: &node_context,
+        owed_ring,
+        current: current_ring.unwrap_or_else(|| Arc::clone(&before_ring)),
+        replication,
+        roster: (addresses.clone(), tokens.clone()),
+        stop_rx: heartbeat.as_ref().map_or_else(
+            || node_context.shutdown_rx.clone(),
+            |heartbeat| heartbeat.stop_tx.subscribe(),
+        ),
+    };
+    owed_rereplication.start().await;
 
     // 3. Transfer.
     let Some(keys) = list_keys(&node_context.request_tx).await else {
@@ -11314,6 +11393,17 @@ async fn run_decommission(
         );
     }
     println_unless_stdout_is_closed!("INFO decommission: handed off {sent} entr(ies)");
+    if stopped_on.is_none() {
+        let reserved_for_the_leave = (drain_budget / 4).min(LEAVE_FENCE_HOLD + LEAVE_MIN_WAIT);
+        owed_rereplication
+            .finish(
+                deadline - reserved_for_the_leave,
+                &mut shutdown_rx,
+                gaps_at_start,
+            )
+            .await;
+    }
+    let unfinished = owed_rereplication.unfinished();
 
     // 4. Leave.
     #[cfg(test)]
@@ -11331,6 +11421,20 @@ async fn run_decommission(
         &mut shutdown_rx,
     )
     .await;
+
+    let owed = owed_rereplication.live_entries_owed(&unfinished).await;
+    #[cfg(test)]
+    node_context
+        .gates
+        .drain_rereplication_unfinished
+        .store(owed, Ordering::SeqCst);
+    if owed > 0 {
+        eprintln_unless_stderr_is_closed!(
+            "WARN decommission: the re-replication for an earlier membership change did not \
+             finish before the leave; up to {owed} entr(ies) may have no copy left on the \
+             surviving nodes"
+        );
+    }
 
     // 5. Grace: stay up while clients refresh onto the post-leave roster.
     // Behind the fence this node answers their keyed requests `W` (or,
@@ -11417,20 +11521,222 @@ impl DrainPlan<'_> {
         if candidates.is_empty() {
             return 0;
         }
-        let count = candidates.len();
-        match execute_command(
-            request_tx,
-            Command::LiveKeys {
-                keys: candidates,
-                skip_dead,
-            },
-        )
-        .await
-        {
-            Ok(Response::Keys(live)) => live.len(),
-            _ => count,
+        count_live(request_tx, candidates, skip_dead).await
+    }
+}
+
+async fn count_live(
+    request_tx: &mpsc::Sender<CacheRequest>,
+    keys: Vec<Key>,
+    skip_dead: bool,
+) -> usize {
+    let count = keys.len();
+    match execute_command(request_tx, Command::LiveKeys { keys, skip_dead }).await {
+        Ok(Response::Keys(live)) => live.len(),
+        _ => count,
+    }
+}
+
+struct OwedRereplication<'a> {
+    node_context: &'a NodeContext,
+    owed_ring: Option<Arc<HashRing>>,
+    current: Arc<HashRing>,
+    replication: usize,
+    roster: RereplicationRoster,
+    stop_rx: watch::Receiver<bool>,
+}
+
+impl OwedRereplication<'_> {
+    async fn start(&mut self) {
+        if !rereplication_under_way(self.node_context) && self.has_a_pass_to_run() {
+            self.queue_pass().await;
         }
     }
+
+    fn has_a_pass_to_run(&self) -> bool {
+        self.owed_ring.is_some() || newest_parked_baseline(self.node_context).is_some()
+    }
+
+    async fn finish(
+        &mut self,
+        until: Instant,
+        shutdown_rx: &mut watch::Receiver<bool>,
+        gaps_at_start: u64,
+    ) {
+        while Instant::now() < until {
+            let queue_now = !rereplication_under_way(self.node_context);
+            if queue_now && !self.has_a_pass_to_run() {
+                return;
+            }
+            match await_drain_contact(self.node_context, until, shutdown_rx, gaps_at_start).await {
+                DrainContact::Clear | DrainContact::Resumed => {}
+                DrainContact::Evicted
+                | DrainContact::Silenced
+                | DrainContact::DeadlinePassed
+                | DrainContact::Overridden => return,
+            }
+            let pause = if queue_now {
+                self.queue_pass().await;
+                ROSTER_RETRY_INTERVAL
+            } else {
+                DRAIN_CONTACT_POLL
+            };
+            tokio::select! {
+                biased;
+                _ = shutdown_requested(shutdown_rx) => return,
+                _ = sleep(pause) => {}
+            }
+        }
+    }
+
+    async fn queue_pass(&mut self) {
+        let node_context = self.node_context.clone();
+        let mut turn = node_context.discovery_contact.queue_pass();
+        turn.of_the_drain = true;
+        let owed_ring = self.owed_ring.take();
+        if let Some(owed_ring) = &owed_ring {
+            turn.owes(owed_ring);
+        }
+        let current = Arc::clone(&self.current);
+        let replication = self.replication;
+        let drain_roster = self.roster.clone();
+        let mut stop_rx = self.stop_rx.clone();
+        let task: RereplicationTask = Box::pin(async move {
+            let (addresses, tokens) =
+                fetch_rereplication_roster(&node_context, &node_context.discovery_addr)
+                    .await
+                    .unwrap_or(drain_roster);
+            turn.wait(&mut stop_rx).await;
+            wait_for_migration_to_clear(&node_context).await;
+            let Some(before_ring) = owed_ring.or_else(|| newest_parked_baseline(&node_context))
+            else {
+                return;
+            };
+            let still_registered = current
+                .nodes()
+                .iter()
+                .filter(|name| addresses.contains_key(*name) || **name == node_context.name)
+                .cloned()
+                .collect();
+            run_superseding_rereplication(
+                node_context,
+                turn,
+                before_ring,
+                Arc::new(HashRing::new(still_registered)),
+                replication,
+                addresses,
+                tokens,
+                stop_rx,
+            )
+            .await;
+        });
+        if self.node_context.rereplication_tx.send(task).await.is_err() {
+            eprintln_unless_stderr_is_closed!(
+                "WARN decommission: could not queue the re-replication still owed for an earlier \
+                 membership change (shutting down)"
+            );
+        }
+    }
+
+    fn unfinished(&self) -> Vec<RereplicationBaseline> {
+        let mut baselines = baselines_of_all_passes(self.node_context);
+        baselines.extend(self.owed_ring.clone().map(RereplicationBaseline::plain));
+        baselines
+    }
+
+    async fn live_entries_owed(&self, baselines: &[RereplicationBaseline]) -> usize {
+        if baselines.is_empty() {
+            return 0;
+        }
+        let request_tx = &self.node_context.request_tx;
+        let Some(keys) = list_keys(request_tx).await else {
+            return 0;
+        };
+        let mut hasher = KeyHasher::default();
+        let owed = keys
+            .into_iter()
+            .filter(|key| {
+                !rereplication_targets_since(
+                    baselines,
+                    &self.current,
+                    hasher.hash(key),
+                    self.replication,
+                    &self.node_context.name,
+                )
+                .is_empty()
+            })
+            .collect();
+        let skip_dead = marks_released(&self.node_context.active_migration);
+        count_live(request_tx, owed, skip_dead).await
+    }
+}
+
+fn ring_before_unconfirmed_join(node_context: &NodeContext) -> Option<Arc<HashRing>> {
+    let before_unconfirmed_join = node_context
+        .active_migration
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|active| !active.confirmed)
+        .and_then(|active| active.pre_completion_ring.clone());
+    before_unconfirmed_join
+        .or_else(|| {
+            node_context
+                .known_ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+        .map(|membership| Arc::clone(&membership.ring))
+}
+
+fn rereplication_under_way(node_context: &NodeContext) -> bool {
+    node_context.discovery_contact.passes_waiting()
+        || node_context
+            .active_rereplication
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .is_some_and(|run| !run.done.load(Ordering::SeqCst))
+}
+
+fn unfinished_baselines(node_context: &NodeContext) -> Vec<RereplicationBaseline> {
+    node_context
+        .active_rereplication
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|run| {
+            run.unfinished_baselines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        })
+        .unwrap_or_default()
+}
+
+fn baselines_of_all_passes(node_context: &NodeContext) -> Vec<RereplicationBaseline> {
+    let waiting = node_context
+        .discovery_contact
+        .rings_owed_by_waiting_passes();
+    let mut baselines = unfinished_baselines(node_context);
+    baselines.extend(waiting.into_iter().map(RereplicationBaseline::plain));
+    baselines
+}
+
+fn newest_parked_baseline(node_context: &NodeContext) -> Option<Arc<HashRing>> {
+    let slot = node_context
+        .active_rereplication
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let parked = slot
+        .as_ref()
+        .filter(|run| run.done.load(Ordering::SeqCst))?;
+    let baselines = parked
+        .unfinished_baselines
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    baselines.last().map(|baseline| Arc::clone(&baseline.ring))
 }
 
 /// The decommission drain's summary of the keys it left behind.
@@ -11852,7 +12158,9 @@ async fn ask_to_close_join_window(node_context: &NodeContext, addr: &str) -> boo
 
 /// Issue #2289: the leave behind the write fence (see `LeaveFence`).
 /// Holds new client writes, waits for the ones already taken to queue
-/// their forwards and for the entrants' queues to drain, sends the leave,
+/// their forwards and for the entrants' queues to drain (and, for at most
+/// half of the hold, those of the window the drain's own pass opened),
+/// sends the leave,
 /// and from then on refuses every keyed client request. Holding lasts at
 /// most `LEAVE_FENCE_HOLD` (less if the drain budget has less left), and
 /// a second shutdown signal ends it at once: either way the writes are let
@@ -11894,7 +12202,18 @@ async fn fence_and_leave(
                         .collect()
                 })
                 .unwrap_or_default();
-            forward_queues.wait_drained(&entrant_queues).await;
+            let half_of_the_hold = hold_until.saturating_duration_since(Instant::now()) / 2;
+            let window_queues = queues_of_the_drains_window(node_context);
+            let ((), window_flushed) = tokio::join!(
+                forward_queues.wait_drained(&entrant_queues),
+                timeout(half_of_the_hold, forward_queues.wait_drained(&window_queues)),
+            );
+            if window_flushed.is_err() {
+                eprintln_unless_stderr_is_closed!(
+                    "WARN decommission: the writes mirrored for an earlier membership change were \
+                     not all delivered before the leave; one still queued may replace a newer write"
+                );
+            }
         }) => flushed.is_ok(),
     };
     if !flushed {
@@ -11951,6 +12270,25 @@ async fn fence_and_leave(
             taken.unacknowledged
         );
     }
+}
+
+fn queues_of_the_drains_window(node_context: &NodeContext) -> Vec<usize> {
+    node_context
+        .rereplication_forward
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .filter(|window| window.of_the_drain)
+        .map(|window| {
+            window
+                .connections
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values()
+                .map(|connection| Arc::as_ptr(connection) as usize)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `V <name-len> <token-len>` to every discovery replica — membership
@@ -12803,10 +13141,11 @@ fn take_over_rereplication_slot(
 /// comment on why every producer goes through the same channel into
 /// `send_heartbeats`'s `JoinSet` rather than spawning directly.
 ///
-/// Two callers, both of which fetch the address map themselves and wait out
+/// Three callers, all of which fetch the address map themselves and wait out
 /// any join migration in progress first: `spawn_or_supersede_rereplication`
 /// (a ring change that dropped a member, adopted from a heartbeat or by
-/// `run_migration`'s join flip) and `rerun_stopped_rereplication`.
+/// `run_migration`'s join flip), `rerun_stopped_rereplication` and the
+/// decommission drain (`OwedRereplication`).
 ///
 /// Issue #1522: a run it aborted before that run had considered every key
 /// leaves its starting ring in `ActiveRereplication::unfinished_baselines`.
@@ -12864,6 +13203,7 @@ async fn run_superseding_rereplication(
     ) else {
         return;
     };
+    let of_the_drain = turn.of_the_drain;
     drop(turn);
     // Issue #1522: the rings the aborted run had not finished from, so
     // the keys its change promoted new owners for, and it had not reached,
@@ -12932,21 +13272,36 @@ async fn run_superseding_rereplication(
             before: sorted_members(&before_ring),
             after: sorted_members(&after_ring),
         });
-        *node_context
+        let mut window = node_context
             .rereplication_forward
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RereplicationForward {
-            before_ring: Arc::clone(&before_ring),
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let connections = window
+            .as_ref()
+            .map(|earlier| earlier.connections_to_the_same(&addresses, &tokens))
+            .unwrap_or_default();
+        let mirrored_baselines = if of_the_drain {
+            baselines.clone()
+        } else {
+            vec![RereplicationBaseline::plain(Arc::clone(&before_ring))]
+        };
+        *window = Some(RereplicationForward {
+            baselines: mirrored_baselines,
             after_ring: Arc::clone(&after_ring),
             replication,
             addresses: addresses.clone(),
             tokens: tokens.clone(),
-            connections: Mutex::new(HashMap::new()),
+            connections: Mutex::new(connections),
             revoked: node_context
                 .discovery_contact
                 .forwards_revoked_by_next_reset(),
             completed_at: None,
-            grace: FORWARDING_GRACE_BASE,
+            grace: if of_the_drain {
+                Duration::MAX
+            } else {
+                FORWARDING_GRACE_BASE
+            },
+            of_the_drain,
         });
     }
 
@@ -12979,7 +13334,8 @@ async fn run_superseding_rereplication(
     // Issue #2257: an unfinished run stays in the slot, done, so the next
     // pass takes its baselines over (as it would from a run it aborted)
     // instead of healing only from its own ring change. Not at shutdown:
-    // there is no next pass.
+    // there is no next pass, and only the drain still counts what the run
+    // owed.
     //
     // Issue #2258: a finished run drops only the baselines it ran from; one
     // `park_rereplication_baseline` added meanwhile stays. Under the slot
@@ -13008,7 +13364,8 @@ async fn run_superseding_rereplication(
     let in_slot = slot
         .as_ref()
         .is_some_and(|current| Arc::ptr_eq(current, &state));
-    if (!unfinished || *shutdown_rx.borrow()) && in_slot {
+    let dropped_at_shutdown = *shutdown_rx.borrow() && !node_context.drain.begun();
+    if (!unfinished || dropped_at_shutdown) && in_slot {
         *slot = None;
     }
     // Issue #2383: flagged only now, with the run done and still under the
@@ -13063,7 +13420,7 @@ fn flag_stopped_pass_again(node_context: &NodeContext, generation: u64) {
 /// `run_superseding_rereplication` — or, with the slot empty, parked there
 /// in a run of its own that is already done. Bounded by
 /// `fold_unfinished_baselines`; nothing reschedules a pass from here, the
-/// next ring change does.
+/// next ring change or this node's own drain does.
 ///
 /// Issue #2383: parks nothing, and returns false, once the node has started
 /// over since `generation` (see `take_over_rereplication_slot`): the ring
@@ -13138,6 +13495,7 @@ fn spawn_or_supersede_rereplication(
     rerun_if_fetch_fails: bool,
 ) -> impl Future<Output = ()> + Send + 'static {
     let turn = node_context.discovery_contact.queue_pass();
+    turn.owes(&before_ring);
     let generation = turn.generation;
     async move {
         let (addresses, tokens) =
@@ -13212,21 +13570,7 @@ fn rerun_stopped_rereplication(
     let turn = node_context.discovery_contact.queue_pass();
     let generation = turn.generation;
     async move {
-        let newest_parked = || -> Option<Arc<HashRing>> {
-            let slot = node_context
-                .active_rereplication
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let parked = slot
-                .as_ref()
-                .filter(|run| run.done.load(Ordering::SeqCst))?;
-            let baselines = parked
-                .unfinished_baselines
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            baselines.last().map(|baseline| Arc::clone(&baseline.ring))
-        };
-        if newest_parked().is_none() {
+        if newest_parked_baseline(&node_context).is_none() {
             return;
         }
         let (addresses, tokens) =
@@ -13251,7 +13595,7 @@ fn rerun_stopped_rereplication(
         // Read again: the fetch and the wait take time, and a reset or
         // another pass can have emptied the slot or taken the run over
         // meanwhile. A reset is caught as the rerun installs itself.
-        let Some(before_ring) = newest_parked() else {
+        let Some(before_ring) = newest_parked_baseline(&node_context) else {
             return;
         };
         run_superseding_rereplication(
@@ -13268,13 +13612,15 @@ fn rerun_stopped_rereplication(
     }
 }
 
+type RereplicationRoster = (HashMap<String, String>, HashMap<String, String>);
+
 /// The roster a re-replication pass sends by: name → address and name →
 /// membership token for every registered node. The error says why the
 /// fetch failed, for the caller's log line.
 async fn fetch_rereplication_roster(
     node_context: &NodeContext,
     discovery_addr: &str,
-) -> Result<(HashMap<String, String>, HashMap<String, String>), String> {
+) -> Result<RereplicationRoster, String> {
     #[cfg(test)]
     if node_context
         .gates
@@ -16389,7 +16735,10 @@ fn leave_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
 /// the owners expired it instead, and the SDK read a miss from the
 /// primary it had been handed on to). The adopted ring is never older
 /// than the window's own `after_ring`: both triggers of a pass adopt the
-/// ring first (`adopt_membership`, the join flip in `run_migration`).
+/// ring first (`adopt_membership`, the join flip in `run_migration`). A
+/// drain's own pass is the exception: it runs towards a roster the node does
+/// not adopt, and no join completes on a draining node, so its window is not
+/// checked.
 fn rereplication_targets_for_hashed(
     node_context: &NodeContext,
     key_hash: KeyHash,
@@ -16413,8 +16762,8 @@ fn rereplication_targets_for_hashed(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .map(Arc::clone);
-    rereplication_targets(
-        &window.before_ring,
+    rereplication_targets_since(
+        &window.baselines,
         &window.after_ring,
         key_hash,
         window.replication,
@@ -16422,11 +16771,12 @@ fn rereplication_targets_for_hashed(
     )
     .iter()
     .filter(|name| {
-        adopted.as_ref().is_none_or(|membership| {
-            membership
-                .ring
-                .is_owner_hashed(key_hash, name, membership.replication)
-        })
+        window.of_the_drain
+            || adopted.as_ref().is_none_or(|membership| {
+                membership
+                    .ring
+                    .is_owner_hashed(key_hash, name, membership.replication)
+            })
     })
     .filter_map(|name| window.forward_target(name))
     .collect()
@@ -28663,7 +29013,7 @@ mod tests {
         tokens.insert("me".to_string(), "tk-me".to_string());
         tokens.insert("peer".to_string(), "tok-peer".to_string());
         RereplicationForward {
-            before_ring: Arc::new(HashRing::new(vec!["dead".to_string(), "me".to_string()])),
+            baselines: vec![RereplicationBaseline::plain(ring_of(&["dead", "me"]))],
             after_ring: Arc::new(HashRing::new(vec!["me".to_string(), "peer".to_string()])),
             replication: 2,
             addresses,
@@ -28672,6 +29022,7 @@ mod tests {
             revoked: Arc::default(),
             completed_at,
             grace: FORWARDING_GRACE_BASE,
+            of_the_drain: false,
         }
     }
 
@@ -33299,19 +33650,26 @@ mod tests {
         dead_addr: String,
         peer_addr: String,
     ) -> tokio::task::JoinHandle<()> {
+        let members = vec![
+            ("leaver", "127.0.0.1:2".to_string()),
+            ("dead", dead_addr),
+            ("peer", peer_addr),
+        ];
+        spawn_discovery_listing(listener, members, 1)
+    }
+
+    fn spawn_discovery_listing(
+        listener: TcpListener,
+        members: Vec<(&'static str, String)>,
+        replication: usize,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let peer_addr = peer_addr.clone();
-                let dead_addr = dead_addr.clone();
+                let members = members.clone();
                 tokio::spawn(async move {
-                    let entries = [
-                        ("leaver", "127.0.0.1:2", "tok-leaver"),
-                        ("dead", dead_addr.as_str(), "tok-dead"),
-                        ("peer", peer_addr.as_str(), "tok-peer"),
-                    ];
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 1024];
                     loop {
@@ -33349,8 +33707,10 @@ mod tests {
                         buf.drain(..body_len);
                         if line == "L" || line.starts_with("T ") {
                             let with_tokens = line != "L";
-                            let mut response = format!("N {} 1\n", entries.len()).into_bytes();
-                            for (name, addr, token) in entries {
+                            let mut response =
+                                format!("N {} {replication}\n", members.len()).into_bytes();
+                            for (name, addr) in &members {
+                                let token = format!("tok-{name}");
                                 if with_tokens {
                                     response.extend_from_slice(
                                         format!(
@@ -34002,6 +34362,425 @@ mod tests {
         drop(node_context);
         drop(request_tx);
         cache_task.await.unwrap();
+    }
+
+    fn ring_of(names: &[&str]) -> Arc<HashRing> {
+        Arc::new(HashRing::new(
+            names.iter().map(|name| name.to_string()).collect(),
+        ))
+    }
+
+    struct DrainAfterADeparture {
+        node_context: NodeContext,
+        discovery_addr: String,
+        owed: Vec<String>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl DrainAfterADeparture {
+        async fn start(peer_addr: String, listed: &[&'static str]) -> Self {
+            let (request_tx, request_rx) = mpsc::channel(16);
+            let cache = tokio::spawn(run_cache(request_rx, MAX_CACHE_MEMORY_BYTES, Vec::new()));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let discovery_addr = listener.local_addr().unwrap().to_string();
+            let members = listed
+                .iter()
+                .map(|name| match *name {
+                    "peer" => ("peer", peer_addr.clone()),
+                    other => (other, "127.0.0.1:1".to_string()),
+                })
+                .collect();
+            let discovery = spawn_discovery_listing(listener, members, 2);
+            let mut node_context = drain_test_context(&discovery_addr, &request_tx);
+            let (rereplication_tx, mut passes) = mpsc::channel::<RereplicationTask>(4);
+            node_context.rereplication_tx = rereplication_tx;
+            let runner = tokio::spawn(async move {
+                while let Some(pass) = passes.recv().await {
+                    tokio::spawn(pass);
+                }
+            });
+            let before = ring_of(&["leaver", "gone", "peer"]);
+            let mut owed = Vec::new();
+            for index in 0..60u32 {
+                let name = format!("key-{index:03}");
+                let k = key(name.as_bytes());
+                if before.is_owner(&k, "leaver", 2) && before.is_owner(&k, "gone", 2) {
+                    owed.push(name);
+                    let value = Bytes::from_static(b"v");
+                    send_command(
+                        &request_tx,
+                        Command::Set {
+                            key: k,
+                            value,
+                            ttl: None,
+                        },
+                    )
+                    .await;
+                }
+            }
+            assert!(!owed.is_empty());
+            Self {
+                node_context,
+                discovery_addr,
+                owed,
+                tasks: vec![cache, discovery, runner],
+            }
+        }
+
+        fn adopt(&self, names: &[&str]) {
+            *self.node_context.known_ring.lock().unwrap() = Some(membership_of(names, 2));
+        }
+
+        async fn drain(&self, budget: Duration) {
+            run_decommission(
+                self.node_context.clone(),
+                vec![self.discovery_addr.clone()],
+                budget,
+                None,
+                Arc::default(),
+            )
+            .await;
+        }
+
+        fn delivered(&self, frames: &RecordedFrames) -> usize {
+            let frames = frames.lock().unwrap();
+            self.owed
+                .iter()
+                .filter(|name| {
+                    frames
+                        .iter()
+                        .any(|frame| String::from_utf8_lossy(frame).contains(name.as_str()))
+                })
+                .count()
+        }
+
+        fn reported(&self) -> usize {
+            self.node_context
+                .gates
+                .drain_rereplication_unfinished
+                .load(Ordering::SeqCst)
+        }
+
+        fn stop(self) {
+            for task in self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_sends_and_mirrors_what_it_owes_for_a_departure_it_had_not_adopted() {
+        for hindrance in [
+            "no heartbeat since",
+            "unconfirmed join",
+            "unconfirmed join past its window",
+            "standby",
+            "stale standby",
+            "older pass parked",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap().to_string();
+            let (frames, peer) = spawn_recording_peer(listener);
+            let listed: &[&'static str] = if hindrance == "stale standby" {
+                &["leaver", "gone", "gone-too", "peer"]
+            } else {
+                &["leaver", "peer"]
+            };
+            let mut drain = DrainAfterADeparture::start(peer_addr, listed).await;
+            drain.adopt(&["leaver", "gone", "peer"]);
+            let join = |grace| {
+                let after = ring_of(&["leaver", "peer", "joiner"]);
+                let mut slot = completed_slot_for("joiner", "127.0.0.1:1", after, grace, false);
+                slot.pre_completion_ring = Some(membership_of(&["leaver", "gone", "peer"], 2));
+                *drain.node_context.active_migration.lock().unwrap() = Some(slot);
+                drain.adopt(&["leaver", "peer", "joiner"]);
+            };
+            match hindrance {
+                "no heartbeat since" => {}
+                "unconfirmed join" => join(Duration::from_secs(60)),
+                "unconfirmed join past its window" => join(Duration::ZERO),
+                "standby" => drain.node_context.discovery_addr = "127.0.0.1:1".to_string(),
+                "older pass parked" => {
+                    drain.adopt(&["leaver", "gone-too", "peer"]);
+                    let older = ring_of(&["leaver", "gone", "peer"]);
+                    assert!(park_rereplication_baseline(&drain.node_context, older, 0));
+                }
+                _ => {
+                    drain.node_context.discovery_addr = "127.0.0.1:1".to_string();
+                    drain.adopt(&["leaver", "peer"]);
+                    assert!(park_rereplication_baseline(
+                        &drain.node_context,
+                        ring_of(&["leaver", "gone", "peer"]),
+                        0
+                    ));
+                }
+            }
+
+            drain.node_context.gates.pass.hold();
+            let write_during_the_pass = async {
+                let window = &drain.node_context.rereplication_forward;
+                while window.lock().unwrap().is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let mirrored = drain.owed.iter().filter(|name| {
+                    handoff_targets_for(&drain.node_context, &key(name.as_bytes()))
+                        .iter()
+                        .any(|target| target.name == "peer")
+                });
+                let mirrored = mirrored.count();
+                drain.node_context.gates.pass.release();
+                mirrored
+            };
+            let ((), mirrored) =
+                tokio::join!(drain.drain(Duration::from_secs(6)), write_during_the_pass);
+
+            assert_eq!(drain.delivered(&frames), drain.owed.len(), "{hindrance}");
+            assert_eq!(mirrored, drain.owed.len(), "{hindrance}");
+            assert_eq!(drain.reported(), 0, "{hindrance}");
+            let long_ago = Instant::now() - FORWARDING_GRACE_BASE - Duration::from_secs(1);
+            let window = &drain.node_context.rereplication_forward;
+            window.lock().unwrap().as_mut().unwrap().completed_at = Some(long_ago);
+            let owed_key = key(drain.owed[0].as_bytes());
+            assert_eq!(
+                rereplication_targets_for_hashed(&drain.node_context, KeyHash::of(&owed_key)).len(),
+                1,
+                "{hindrance}: the drain's window closed before the exit"
+            );
+            peer.abort();
+            drain.stop();
+        }
+    }
+
+    async fn route_connections_in_turn(routes: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            for route in routes {
+                let (mut inbound, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(route).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_goes_on_with_its_first_roster_when_discovery_answers_no_more() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let (frames, peer) = spawn_recording_peer(listener);
+        let mut drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "peer"]);
+        drain.discovery_addr = route_connections_in_turn(vec![drain.discovery_addr; 2]).await;
+        drain.node_context.discovery_addr = "127.0.0.1:1".to_string();
+
+        drain.drain(Duration::from_secs(6)).await;
+
+        assert_eq!(drain.delivered(&frames), drain.owed.len());
+        peer.abort();
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_repeats_its_pass_at_the_address_discovery_lists_by_then() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let (frames, peer) = spawn_recording_peer(listener);
+        let old_address = "127.0.0.1:1".to_string();
+        let earlier = DrainAfterADeparture::start(old_address, &["leaver", "peer"]).await;
+        let mut drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "peer"]);
+        let mut routes = vec![earlier.discovery_addr.clone(); 3];
+        routes.extend(vec![drain.discovery_addr.clone(); 20]);
+        drain.discovery_addr = route_connections_in_turn(routes).await;
+        drain.node_context.discovery_addr = drain.discovery_addr.clone();
+
+        drain.drain(Duration::from_secs(16)).await;
+
+        assert_eq!(drain.delivered(&frames), drain.owed.len());
+        assert_eq!(drain.reported(), 0);
+        peer.abort();
+        earlier.stop();
+        drain.stop();
+    }
+
+    async fn run_pass_to_an_unreachable_peer(
+        node_context: &NodeContext,
+        peer_token: &str,
+        shutdown_rx: watch::Receiver<bool>,
+    ) {
+        run_superseding_rereplication(
+            node_context.clone(),
+            node_context.discovery_contact.queue_pass(),
+            ring_of(&["leaver", "gone", "peer"]),
+            ring_of(&["leaver", "peer"]),
+            2,
+            HashMap::from([("peer".to_string(), "127.0.0.1:1".to_string())]),
+            HashMap::from([("peer".to_string(), peer_token.to_string())]),
+            shutdown_rx,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_pass_mirrors_writes_behind_the_ones_already_queued() {
+        let unreachable = "127.0.0.1:1".to_string();
+        let drain = DrainAfterADeparture::start(unreachable, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "peer"]);
+        let owed_key = key(drain.owed[0].as_bytes());
+        let mut queues = Vec::new();
+        for token in ["tok-peer", "tok-peer", "tok-restarted-peer"] {
+            let shutdown_rx = watch::channel(false).1;
+            run_pass_to_an_unreachable_peer(&drain.node_context, token, shutdown_rx).await;
+            let mut targets = handoff_targets_for(&drain.node_context, &owed_key);
+            queues.push(targets.remove(0).connection);
+        }
+        assert!(Arc::ptr_eq(&queues[0], &queues[1]));
+        assert!(!Arc::ptr_eq(&queues[1], &queues[2]));
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_cut_short_by_the_shutdown_still_counts_as_owed() {
+        let unreachable = "127.0.0.1:1".to_string();
+        let drain = DrainAfterADeparture::start(unreachable, &["leaver", "peer"]).await;
+        drain.node_context.drain.begin();
+        let shutdown_rx = watch::channel(true).1;
+        run_pass_to_an_unreachable_peer(&drain.node_context, "tok-peer", shutdown_rx).await;
+        assert_eq!(unfinished_baselines(&drain.node_context).len(), 1);
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_queues_what_it_owes_behind_an_older_pass() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let (frames, peer) = spawn_recording_peer(listener);
+        let drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "peer"]);
+        let held_up = drain.node_context.discovery_contact.queue_pass();
+        let older_pass = spawn_or_supersede_rereplication(
+            drain.node_context.clone(),
+            drain.discovery_addr.clone(),
+            ring_of(&["leaver", "gone", "peer"]),
+            membership_of(&["leaver", "gone", "peer"], 2),
+            watch::channel(false).1,
+            false,
+        );
+        tokio::spawn(older_pass);
+        let release = async {
+            sleep(Duration::from_millis(500)).await;
+            drop(held_up);
+        };
+        tokio::join!(drain.drain(Duration::from_secs(6)), release);
+
+        assert_eq!(drain.delivered(&frames), drain.owed.len());
+        peer.abort();
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_lets_a_running_pass_finish_before_its_own() {
+        for running_for in ["gone", "gone-before"] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_addr = listener.local_addr().unwrap().to_string();
+            let (frames, peer) = spawn_recording_peer(listener);
+            let drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+            drain.adopt(&["leaver", "gone", "peer"]);
+            let before = ring_of(&["leaver", running_for, "peer"]);
+            let running = Arc::new(ActiveRereplication {
+                abort_requested: AtomicBool::new(false),
+                done: AtomicBool::new(false),
+                unfinished_baselines: Mutex::new(vec![RereplicationBaseline::plain(before)]),
+            });
+            let slot = &drain.node_context.active_rereplication;
+            *slot.lock().unwrap() = Some(Arc::clone(&running));
+            let finishes = async {
+                sleep(Duration::from_secs(1)).await;
+                assert!(!running.abort_requested.load(Ordering::SeqCst));
+                assert_eq!(drain.delivered(&frames), 0);
+                running.done.store(true, Ordering::SeqCst);
+                *slot.lock().unwrap() = None;
+            };
+
+            tokio::join!(drain.drain(Duration::from_secs(6)), finishes);
+
+            assert_eq!(drain.delivered(&frames), drain.owed.len());
+            peer.abort();
+            drain.stop();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_stops_repeating_its_pass_for_a_member_gone_since() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let (_frames, peer) = spawn_recording_peer(listener);
+        let with_other = ["leaver", "other", "peer"];
+        let earlier = DrainAfterADeparture::start(peer_addr.clone(), &with_other).await;
+        let mut drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "other", "peer"]);
+        let mut routes = vec![earlier.discovery_addr.clone(); 2];
+        routes.extend(vec![drain.discovery_addr.clone(); 40]);
+        drain.discovery_addr = route_connections_in_turn(routes).await;
+        drain.node_context.discovery_addr = drain.discovery_addr.clone();
+
+        let started = Instant::now();
+        let left = async {
+            while !drain.node_context.leave_fence.has_left() {
+                sleep(Duration::from_millis(20)).await;
+            }
+            started.elapsed()
+        };
+        let ((), left_after) = tokio::join!(drain.drain(Duration::from_secs(20)), left);
+
+        assert!(left_after < Duration::from_secs(8), "{left_after:?}");
+        peer.abort();
+        earlier.stop();
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_counts_the_entries_of_a_pass_still_waiting_for_its_turn() {
+        let drain =
+            DrainAfterADeparture::start("127.0.0.1:1".to_string(), &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "peer"]);
+        let turn = drain.node_context.discovery_contact.queue_pass();
+        turn.owes(&ring_of(&["leaver", "gone", "peer"]));
+
+        drain.drain(Duration::from_secs(1)).await;
+
+        assert_eq!(drain.reported(), drain.owed.len());
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_repeats_a_failed_pass_while_its_budget_lasts() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "peer"]);
+        let unreachable_for = Duration::from_secs(4);
+        let peer = tokio::spawn(async move {
+            let _ = timeout(unreachable_for, async {
+                loop {
+                    drop(listener.accept().await);
+                }
+            })
+            .await;
+            spawn_recording_peer(listener)
+        });
+
+        drain.drain(Duration::from_secs(16)).await;
+
+        let (frames, peer) = peer.await.unwrap();
+        assert_eq!(drain.delivered(&frames), drain.owed.len());
+        assert_eq!(drain.reported(), 0);
+        peer.abort();
+        drain.stop();
     }
 
     /// Issue #1868: a join this node is still transferring (its slot not
@@ -37124,6 +37903,44 @@ mod tests {
         assert!(started.elapsed() >= JOIN_FENCE_HOLD);
         assert!(joiner_confirmed(&node_context));
         assert!(migration_targets_for(&node_context, &owned).is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_leave_fence_waits_half_its_hold_at_most_for_the_window_of_the_drains_own_pass() {
+        for of_the_drain in [false, true] {
+            let (node_context, _after_ring, _pre_completion_ring) =
+                completed_unconfirmed_context(&[]);
+            let promoted = "promoted".to_string();
+            let window = RereplicationForward {
+                baselines: Vec::new(),
+                after_ring: Arc::new(HashRing::new(vec![promoted.clone()])),
+                replication: 2,
+                addresses: HashMap::from([(promoted.clone(), "127.0.0.1:1".to_string())]),
+                tokens: HashMap::from([(promoted.clone(), "token".to_string())]),
+                connections: Mutex::new(HashMap::new()),
+                revoked: Arc::default(),
+                completed_at: None,
+                grace: FORWARDING_GRACE_BASE,
+                of_the_drain,
+            };
+            let target = window.forward_target(&promoted).unwrap();
+            *node_context.rereplication_forward.lock().unwrap() = Some(window);
+            let queues = ForwardQueues::default();
+            let write = OwnedForwardedWrite::Delete { key: key(b"k") };
+            assert!(queues.push(&node_context, target, [write]).await.is_some());
+
+            let started = Instant::now();
+            let mut shutdown_rx = watch::channel(false).1;
+            let deadline = started + Duration::from_secs(60);
+            fence_and_leave(&node_context, &[], &queues, deadline, &mut shutdown_rx).await;
+            let expected = if of_the_drain {
+                LEAVE_FENCE_HOLD / 2
+            } else {
+                Duration::ZERO
+            };
+            let held = started.elapsed();
+            assert!(held >= expected && held < expected + Duration::from_millis(100));
+        }
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]

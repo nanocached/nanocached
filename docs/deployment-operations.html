@@ -238,7 +238,9 @@ reclaim all get the graceful path with no extra hooks.</p>
 <ol>
   <li>It hands every key it owns to the node that becomes the new owner
   once it's gone — so even at R=1 the only copy <em>moves</em> rather
-  than dies.</li>
+  than dies. If the node still has copies to send for an earlier eviction
+  or leave, it sends those too before it leaves: for some keys it can be
+  the only node that still holds them.</li>
   <li>It leaves the cluster membership immediately once the handoff is
   done (no liveness timeout to wait out), so clients refresh onto the
   surviving nodes. Until then it stays a member and keeps heartbeating, so
@@ -306,6 +308,14 @@ because discovery may have evicted this node)</code>, or
 A larger <code>--drain-timeout</code> does not help with that part: check
 that the primary discovery server is up and reachable from the node
 instead.</p>
+<p>A second line, <code>WARN decommission: the re-replication for an earlier
+membership change did not finish before the leave; up to N entr(ies) may
+have no copy left on the surviving nodes</code>, is more serious: those
+entries were due to go to the nodes that took over from a member that had
+just gone, and they can be lost. N counts every entry that was due,
+including any that had already been sent. Raise
+<code>--drain-timeout</code>, or let the cluster settle after an eviction
+before scaling in.</p>
 <p><code>--drain-timeout 0</code> skips the handoff (the old
 crash-equivalent shutdown) — acceptable for fast restarts at
 R&nbsp;≥&nbsp;2, where replicas cover the gap.</p>

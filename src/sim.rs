@@ -7007,3 +7007,208 @@ async fn an_evicted_node_that_rejoins_does_not_rewind_counters_on_a_node_that_jo
     assert!(!counters.is_empty(), "nothing to check");
     assert_eq!(rewound, 0, "rewound on B, of {} counters", counters.len());
 }
+
+struct LeaverOwingAPass {
+    trio: Trio,
+    ports: [Port; 4],
+    keys: Vec<String>,
+    only_on_the_leaver: usize,
+}
+
+impl LeaverOwingAPass {
+    async fn start() -> Self {
+        use crate::hash_ring::HashRing;
+        use crate::key::Key;
+
+        let mut ports = std::array::from_fn(|_| Port::reserve());
+        let [dp, pa, pb, pc] = &mut ports;
+        let keys: Vec<String> = (0..200).map(|i| format!("o{i}")).collect();
+        let trio = trio(dp, pa, pb, pc, &keys).await;
+        let ring = HashRing::new(trio.names.to_vec());
+        let only_on_the_leaver = keys
+            .iter()
+            .filter(|key| {
+                let owners = ring.owners(&Key::unnamespaced(Bytes::from((*key).clone())), 2);
+                !owners.contains(&trio.names[1].as_str())
+            })
+            .count();
+        assert!(only_on_the_leaver > 0, "nothing to check");
+        Self {
+            trio,
+            ports,
+            keys,
+            only_on_the_leaver,
+        }
+    }
+
+    fn leaver(&self) -> &Node {
+        &self.trio.nodes[0]
+    }
+
+    async fn evict_c_and_let_the_leaver_adopt_it(&self) {
+        self.trio.nodes[2].abort();
+        run_until_members(self.trio.dport, 2).await;
+        run_for(Duration::from_secs(6)).await;
+    }
+
+    async fn missing_on_b_once_the_leaver_is_gone(mut self) -> usize {
+        run_until_gone(&self.trio.nodes[0], "A").await;
+        run_for(Duration::from_secs(10)).await;
+        let mut missing = 0;
+        for key in &self.keys {
+            missing += usize::from(!self.trio.client.holds(self.trio.b, key).await);
+        }
+        self.trio.disc.abort();
+        for node in &self.trio.nodes {
+            node.abort();
+        }
+        drop(self.ports);
+        missing
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_waits_for_the_pass_an_eviction_started() {
+    let _spin = spin();
+    let scenario = LeaverOwingAPass::start().await;
+    scenario.leaver().gates.pass.hold();
+    scenario.evict_c_and_let_the_leaver_adopt_it().await;
+    scenario.leaver().leave.notify_one();
+    run_for(Duration::from_secs(3)).await;
+    scenario.leaver().gates.pass.release();
+    let gates = Arc::clone(&scenario.leaver().gates);
+    assert_eq!(scenario.missing_on_b_once_the_leaver_is_gone().await, 0);
+    assert_eq!(
+        gates.drain_rereplication_unfinished.load(Ordering::SeqCst),
+        0
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_covers_an_eviction_the_node_had_not_heard_of() {
+    let _spin = spin();
+    let scenario = LeaverOwingAPass::start().await;
+    scenario.trio.nodes[2].abort();
+    run_for(Duration::from_secs(8)).await;
+    scenario.leaver().gates.heartbeat.hold();
+    assert_eq!(roster(scenario.trio.dport).await.len(), 3);
+    run_until_members(scenario.trio.dport, 2).await;
+    scenario.leaver().leave.notify_one();
+    run_for(Duration::from_millis(250)).await;
+    scenario.leaver().gates.heartbeat.release();
+    assert_eq!(scenario.missing_on_b_once_the_leaver_is_gone().await, 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_runs_the_pass_whose_roster_fetch_had_failed() {
+    let _spin = spin();
+    let scenario = LeaverOwingAPass::start().await;
+    let fetches = &scenario.leaver().gates.failed_rereplication_fetches;
+    fetches.store(1, Ordering::SeqCst);
+    scenario.evict_c_and_let_the_leaver_adopt_it().await;
+    assert_eq!(
+        scenario
+            .leaver()
+            .gates
+            .failed_rereplication_fetches
+            .load(Ordering::SeqCst),
+        0
+    );
+    scenario.leaver().leave.notify_one();
+    assert_eq!(scenario.missing_on_b_once_the_leaver_is_gone().await, 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_reruns_its_pass_after_a_silence_from_discovery() {
+    let _spin = spin();
+    let scenario = LeaverOwingAPass::start().await;
+    let leaver = scenario.leaver();
+    leaver
+        .gates
+        .failed_rereplication_fetches
+        .store(1, Ordering::SeqCst);
+    scenario.evict_c_and_let_the_leaver_adopt_it().await;
+    while leaver.started.elapsed().as_millis() % 5000 != 500 {
+        run_for(Duration::from_millis(250)).await;
+    }
+    leaver.gates.pass.hold();
+    leaver.gates.heartbeat.hold();
+    leaver.leave.notify_one();
+    run_for(Duration::from_secs(12)).await;
+    leaver.gates.pass.release();
+    run_for(Duration::from_millis(250)).await;
+    assert_eq!(
+        leaver
+            .gates
+            .passes_stopped_for_silence
+            .load(Ordering::SeqCst),
+        1
+    );
+    leaver.gates.heartbeat.release();
+    assert_eq!(scenario.missing_on_b_once_the_leaver_is_gone().await, 0);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_counts_the_entries_of_a_pass_that_outlasts_the_drain_budget() {
+    let _spin = spin();
+    let scenario = LeaverOwingAPass::start().await;
+    scenario.leaver().gates.pass.hold();
+    scenario.evict_c_and_let_the_leaver_adopt_it().await;
+    scenario.leaver().leave.notify_one();
+    let gates = Arc::clone(&scenario.leaver().gates);
+    let owed = scenario.only_on_the_leaver;
+    run_for(Duration::from_secs(22)).await;
+    assert_eq!(
+        roster(scenario.trio.dport).await.len(),
+        1,
+        "the wait left no budget for the leave"
+    );
+    assert!(!scenario.leaver().handle.is_finished());
+    assert_eq!(scenario.missing_on_b_once_the_leaver_is_gone().await, owed);
+    assert_eq!(
+        gates.drain_rereplication_unfinished.load(Ordering::SeqCst),
+        owed
+    );
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leave_after_an_eviction_leaves_every_key_on_both_of_its_owners() {
+    use crate::hash_ring::HashRing;
+    use crate::key::Key;
+
+    let _spin = spin();
+    let mut scenario = LeaverOwingAPass::start().await;
+    let mut pd = Port::reserve();
+    let nd = start_node(&mut pd, scenario.trio.dport, Some("node-d"));
+    run_until_members(scenario.trio.dport, 4).await;
+    run_for(Duration::from_secs(70)).await;
+    scenario.leaver().gates.pass.hold();
+    scenario.trio.nodes[2].abort();
+    run_until_members(scenario.trio.dport, 3).await;
+    run_for(Duration::from_secs(6)).await;
+    scenario.leaver().leave.notify_one();
+    run_for(Duration::from_secs(1)).await;
+    scenario.leaver().gates.pass.release();
+    run_until_gone(scenario.leaver(), "A").await;
+    run_for(Duration::from_secs(10)).await;
+
+    let name_b = scenario.trio.names[1].clone();
+    let ring = HashRing::new(vec![name_b.clone(), "node-d".to_string()]);
+    let mut missing = 0;
+    for key in &scenario.keys {
+        for owner in ring.owners(&Key::unnamespaced(Bytes::from(key.clone())), 2) {
+            let port = if owner == name_b {
+                scenario.trio.b
+            } else {
+                pd.number
+            };
+            missing += usize::from(!scenario.trio.client.holds(port, key).await);
+        }
+    }
+    scenario.trio.disc.abort();
+    nd.abort();
+    for node in &scenario.trio.nodes {
+        node.abort();
+    }
+    assert_eq!(missing, 0);
+}
