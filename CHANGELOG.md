@@ -14,6 +14,18 @@ with its language's adapters.
 
 ## [Unreleased]
 
+### Added
+
+- `nanocached-node`, `nanocached-discovery`, `nanocached-proxy`: a counter of
+  the log lines the process dropped because standard output or standard
+  error did not take them, on `/metrics` as
+  `nanocached_node_log_lines_dropped_total`,
+  `nanocached_discovery_log_lines_dropped_total` and
+  `nanocached_proxy_log_lines_dropped_total`. A server whose log pipe has
+  lost its reader goes on serving without its log lines; a counter above 0
+  is the sign of it. Both streams are counted together, and lines the log
+  rate limits hold back are not counted. (#2690)
+
 ### Changed
 
 - TLS (all three binaries): rustls now uses the aws-lc-rs crypto provider

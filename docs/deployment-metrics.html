@@ -40,8 +40,8 @@ kinds of metric behave once collected.</p>
 <p><code>GET /metrics</code> on <code>--metrics-port</code> answers in
 Prometheus text format (the endpoint, with its two probe paths, is
 described under <a href="deployment-operations.html#ops">what every
-deployment needs</a>). A node exports eighteen series plus two per
-namespace (three where a namespace has a budget), a discovery server six; the ones to scale on are listed under
+deployment needs</a>). A node exports nineteen series plus two per
+namespace (three where a namespace has a budget), a discovery server seven; the ones to scale on are listed under
 <a href="deployment-operations.html#metrics">metrics to scale on</a>,
 and <code>curl -s http://127.0.0.1:9356/metrics | grep -v '^#'</code>
 prints the full set with its current values. Three things about them

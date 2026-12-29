@@ -4218,7 +4218,12 @@ async fn serve_metrics_connection(
                     max_connections.saturating_sub(connection_limit.available_permits());
                 (
                     "200 OK",
-                    render_node_metrics(&stats, connections, max_connections),
+                    render_node_metrics(
+                        &stats,
+                        connections,
+                        max_connections,
+                        infra::dropped_log_lines(),
+                    ),
                 )
             }
             _ => (
@@ -4309,6 +4314,7 @@ fn render_node_metrics(
     stats: &crate::cache::CacheStats,
     connections: usize,
     max_connections: usize,
+    dropped_log_lines: u64,
 ) -> String {
     let mut out = String::new();
     let mut metric = |name: &str, kind: &str, help: &str, value: String| {
@@ -4440,6 +4446,14 @@ fn render_node_metrics(
             "nanocached_node_touch_misses_total {}\n",
             stats.touch_misses
         ),
+    );
+    metric(
+        "nanocached_node_log_lines_dropped_total",
+        "counter",
+        "Log lines dropped because standard output or standard error did \
+         not take them (a pipe whose reader is gone); lines held back by \
+         the log rate limits are not counted.",
+        format!("nanocached_node_log_lines_dropped_total {dropped_log_lines}\n"),
     );
 
     // `stats.namespaces` holds the largest `METRICS_MAX_NAMESPACE_SERIES`
@@ -21536,7 +21550,7 @@ mod tests {
         let stats = cache.stats();
         assert_eq!(stats.namespaces.len(), 301);
 
-        let body = render_node_metrics(&stats, 0, 8);
+        let body = render_node_metrics(&stats, 0, 8, 0);
         assert!(body.len() < 256 * 1024, "body is {} bytes", body.len());
         assert!(body.contains("nanocached_node_namespaces 301\n"), "{body}");
         assert!(
@@ -21603,7 +21617,7 @@ mod tests {
                 Bytes::from_static(b"v"),
             );
         }
-        let body = render_node_metrics(&cache.stats(), 0, 8);
+        let body = render_node_metrics(&cache.stats(), 0, 8, 0);
         let labels: Vec<&str> = body
             .lines()
             .filter_map(|line| line.strip_prefix("nanocached_node_namespace_entries{namespace=\""))

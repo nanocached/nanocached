@@ -10348,6 +10348,7 @@ async fn serve_metrics_connection(
             let replica_refusals = context
                 .replica_refusals_total
                 .load(std::sync::atomic::Ordering::Relaxed);
+            let dropped_log_lines = infra::dropped_log_lines();
             let body = format!(
                 "# HELP nanocached_proxy_client_connections Client connections currently held.\n\
                  # TYPE nanocached_proxy_client_connections gauge\n\
@@ -10366,7 +10367,10 @@ async fn serve_metrics_connection(
                  nanocached_proxy_upstream_failures_total {failures}\n\
                  # HELP nanocached_proxy_replica_refusals_total Replica legs of a write a node answered W or E: the client saw success, but that replica's copy is missing or stale until the next write.\n\
                  # TYPE nanocached_proxy_replica_refusals_total counter\n\
-                 nanocached_proxy_replica_refusals_total {replica_refusals}\n"
+                 nanocached_proxy_replica_refusals_total {replica_refusals}\n\
+                 # HELP nanocached_proxy_log_lines_dropped_total Log lines dropped because standard output or standard error did not take them (a pipe whose reader is gone); lines held back by the log rate limits are not counted.\n\
+                 # TYPE nanocached_proxy_log_lines_dropped_total counter\n\
+                 nanocached_proxy_log_lines_dropped_total {dropped_log_lines}\n"
             );
             ("200 OK", body)
         }
