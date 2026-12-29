@@ -1190,10 +1190,12 @@ func (c *Client) getRawNS(namespace []byte, key string) (raw []byte, ok bool, er
 	keyBytes := []byte(key)
 	started := time.Now()
 	var primary string
+	afterRefresh := false
 	err = c.withClusterRetry(func() error {
-		v, o, askedFirst, readErr := c.read(namespace, keyBytes, func(conn *connection) ([]byte, bool, error) {
+		v, o, askedFirst, readErr := c.read(namespace, keyBytes, afterRefresh, func(conn *connection) ([]byte, bool, error) {
 			return conn.getNS(namespace, keyBytes)
 		})
+		afterRefresh = true
 		raw, ok, primary = v, o, askedFirst
 		return readErr
 	})
@@ -1801,7 +1803,7 @@ func (c *Client) getManyNS(namespace []byte, keys []string) (map[string][]byte, 
 		return values, nil
 	}
 
-	outcome, err := c.multiGetPass(namespace, keys, keyBytes, values, nil, &decompressed)
+	outcome, err := c.multiGetPass(namespace, keys, keyBytes, values, nil, false, &decompressed)
 	if err != nil {
 		return values, err
 	}
@@ -1814,7 +1816,7 @@ func (c *Client) getManyNS(namespace []byte, keys []string) (map[string][]byte, 
 		// retry amounted to for it.
 		c.maybeRefresh(true)
 		pending := append(outcome.wrongNode, outcome.unreachable...)
-		outcome, err = c.multiGetPass(namespace, keys, keyBytes, values, pending, &decompressed)
+		outcome, err = c.multiGetPass(namespace, keys, keyBytes, values, pending, true, &decompressed)
 		if err != nil {
 			return values, err
 		}
@@ -1926,7 +1928,7 @@ func (c *Client) multiGetChunked(slot string, namespace []byte, keys [][]byte) (
 }
 
 // multiGetOutcome is what one multiGetPass leaves unresolved: the
-// indices whose owner answered a per-key `W`, the indices whose every
+// indices left without an answer by a per-key `W`, the indices whose every
 // owner was unreachable, and the last connection-level error seen (nil
 // when there was none).
 type multiGetOutcome struct {
@@ -1943,7 +1945,9 @@ type multiGetOutcome struct {
 // concurrently; hits are spliced into values. A key whose owner answered
 // a per-key `W` is done for this pass: that is stale routing, and the
 // caller's refresh is the answer, exactly as read() returns ErrWrongNode
-// rather than trying the next owner. A key whose owner group failed at
+// rather than trying the next owner. In the pass after the refresh
+// (afterRefresh) it moves on to its next owner instead, as in read(), and
+// counts as `W` only once no owner answered. A key whose owner group failed at
 // the connection level — a dead or unreachable node, a certificate this
 // client cannot verify, a possibly idle-closed connection;
 // indistinguishable, the stance read() takes — is sent to its *next*
@@ -1959,7 +1963,7 @@ type multiGetOutcome struct {
 // pass.
 func (c *Client) multiGetPass(
 	namespace []byte, keys []string, keyBytes [][]byte,
-	values map[string][]byte, retryIndices []int, decompressed *int64,
+	values map[string][]byte, retryIndices []int, afterRefresh bool, decompressed *int64,
 ) (multiGetOutcome, error) {
 	pending := retryIndices
 	if pending == nil {
@@ -1969,6 +1973,7 @@ func (c *Client) multiGetPass(
 		}
 	}
 	failed := make(map[int][]string, len(pending))
+	refused := make(map[int]bool)
 	var outcome multiGetOutcome
 	var spliceErr error
 
@@ -1986,7 +1991,7 @@ func (c *Client) multiGetPass(
 			owners := c.ownerNames(namespace, keyBytes[idx])
 			next := slices.IndexFunc(owners, func(name string) bool { return !slices.Contains(failed[idx], name) })
 			switch {
-			case len(owners) == 0:
+			case len(owners) == 0 || (next < 0 && refused[idx]):
 				outcome.wrongNode = append(outcome.wrongNode, idx)
 			case next < 0:
 				outcome.unreachable = append(outcome.unreachable, idx)
@@ -2027,6 +2032,10 @@ func (c *Client) multiGetPass(
 				idx := result.groupIndices[i]
 				entry := result.entries[i]
 				switch {
+				case entry.wrongNode && afterRefresh:
+					refused[idx] = true
+					failed[idx] = append(failed[idx], result.owner)
+					pending = append(pending, idx)
 				case entry.wrongNode:
 					outcome.wrongNode = append(outcome.wrongNode, idx)
 				case entry.ok:
@@ -2063,6 +2072,9 @@ func (c *Client) multiGetPass(
 				for _, idx := range result.groupIndices[result.resolved:] {
 					failed[idx] = append(failed[idx], result.owner)
 					pending = append(pending, idx)
+					if errors.Is(result.err, ErrClosed) {
+						delete(refused, idx)
+					}
 				}
 			}
 		}
@@ -3373,8 +3385,11 @@ func notSentIfLost(err error) error {
 // read drives the owner walk and error policy; op returns its outcome
 // directly (rather than writing into variables the caller captured) so
 // that readHedged below can run several legs concurrently without racing
-// on shared state.
-func (c *Client) read(namespace, key []byte, op func(*connection) ([]byte, bool, error)) (value []byte, ok bool, askedFirst string, err error) {
+// on shared state. An ErrWrongNode ends the walk, so that the caller
+// refreshes the node list; afterRefresh (the retry on the refreshed list)
+// moves on to the next owner instead: a node restarted on the address of
+// the owner the list still names answers `W` while a replica holds the key.
+func (c *Client) read(namespace, key []byte, afterRefresh bool, op func(*connection) ([]byte, bool, error)) (value []byte, ok bool, askedFirst string, err error) {
 	c.mu.Lock()
 	single := c.ring == nil
 	c.mu.Unlock()
@@ -3388,22 +3403,24 @@ func (c *Client) read(namespace, key []byte, op func(*connection) ([]byte, bool,
 		return nil, false, "", connectionLost("no owner is reachable for this key", nil)
 	}
 	if c.readHedgeAfter > 0 && len(names) > 1 {
-		value, ok, err = c.readHedged(names, op)
+		value, ok, err = c.readHedged(names, afterRefresh, op)
 		return value, ok, names[0], err
 	}
 
-	// Owners in rank order; fall through only on connection-level
-	// failure — a replica hedges against a dead holder, not a miss.
+	// Owners in rank order; fall through only when an owner gave no
+	// answer — a replica hedges against a dead holder, not a miss.
 	var lastError error
 	for _, name := range names {
 		v, o, err := c.readFromOwner(name, op)
 		if err == nil {
 			return v, o, names[0], nil
 		}
-		if errors.Is(err, ErrWrongNode) {
+		if errors.Is(err, ErrWrongNode) && !afterRefresh {
 			return nil, false, names[0], err
 		}
-		lastError = err
+		if !errors.Is(lastError, ErrWrongNode) || errors.Is(err, ErrClosed) {
+			lastError = err
+		}
 	}
 	return nil, false, names[0], lastError
 }
@@ -3438,7 +3455,8 @@ func (c *Client) readFromOwner(slot string, op func(*connection) ([]byte, bool, 
 //     hedges onward immediately (no wait for the interval, even while
 //     other legs are still in flight) and is remembered as the last
 //     error;
-//   - ErrWrongNode propagates exactly as read()'s sequential path does.
+//   - ErrWrongNode propagates exactly as read()'s sequential path does,
+//     and afterRefresh hedges onward like a failure.
 //
 // If every owner answers with a miss or fails, but at least one
 // non-primary owner's answer was a clean miss, the read is accepted as a
@@ -3455,7 +3473,7 @@ func (c *Client) readFromOwner(slot string, op func(*connection) ([]byte, bool, 
 // shared connection (see connection.request) — they run to completion
 // detached, their outcome discarded, tracked on hedgedReadsWG so Close()
 // waits for them exactly like a fire-and-forget replica write.
-func (c *Client) readHedged(names []string, op func(*connection) ([]byte, bool, error)) (value []byte, ok bool, err error) {
+func (c *Client) readHedged(names []string, afterRefresh bool, op func(*connection) ([]byte, bool, error)) (value []byte, ok bool, err error) {
 	type legResult struct {
 		index int
 		value []byte
@@ -3590,14 +3608,16 @@ func (c *Client) readHedged(names []string, op func(*connection) ([]byte, bool, 
 			pending--
 			switch {
 			case res.err != nil:
-				if errors.Is(res.err, ErrWrongNode) {
+				if errors.Is(res.err, ErrWrongNode) && !afterRefresh {
 					// Remaining legs, if any, are left running (or, past
 					// maxInFlightHedgeReadLosers, awaited synchronously
 					// right here) by finishHedge — see its doc comment.
 					finishHedge(pending, nextIndex)
 					return nil, false, res.err
 				}
-				lastError = res.err
+				if !errors.Is(lastError, ErrWrongNode) || errors.Is(res.err, ErrClosed) {
+					lastError = res.err
+				}
 				// A failed leg is replaced by the next owner, if any,
 				// right away, even while other legs (a silent primary)
 				// are still in flight.

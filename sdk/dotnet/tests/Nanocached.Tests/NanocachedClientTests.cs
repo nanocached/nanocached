@@ -6363,7 +6363,7 @@ public class NanocachedClientTests
             {
                 var task = (Task<string>)readHedged.Invoke(
                     client,
-                    new object[] { op, new List<string> { "a", "b" }, TimeSpan.FromMilliseconds(50) })!;
+                    new object[] { op, new List<string> { "a", "b" }, TimeSpan.FromMilliseconds(50), false })!;
                 await Assert.ThrowsAsync<AlreadyClosedException>(async () => await task);
                 Assert.Empty(HedgedReads(client));
             }

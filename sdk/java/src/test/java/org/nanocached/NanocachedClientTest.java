@@ -2570,7 +2570,7 @@ class NanocachedClientTest {
     @Test
     void getManyAndGetManyAndTouchKeepWrongNodeWhenAResolvedValueIsNotUtf8() throws Exception {
         for (boolean touch : new boolean[] {false, true}) {
-            try (Cluster cluster = startCluster(2)) {
+            try (Cluster cluster = startCluster(1)) {
                 try (NanocachedClient client =
                         connect("127.0.0.1", cluster.discovery().port())) {
                     MockNode nodeA = cluster.nodes().get(NAMES.get(0));
@@ -6346,7 +6346,8 @@ class NanocachedClientTest {
                         opInterface.getClassLoader(), new Class<?>[] {opInterface}, (proxy, method, args) -> {
                             throw injected;
                         });
-                Method readHedged = NanocachedClient.class.getDeclaredMethod("readHedged", opInterface, List.class);
+                Method readHedged =
+                        NanocachedClient.class.getDeclaredMethod("readHedged", opInterface, List.class, boolean.class);
                 readHedged.setAccessible(true);
 
                 // Run on a separate daemon thread so a regression shows up as a
@@ -6356,7 +6357,7 @@ class NanocachedClientTest {
                 Thread caller = new Thread(
                         () -> {
                             try {
-                                readHedged.invoke(client, op, List.of(NAMES.get(0), NAMES.get(1)));
+                                readHedged.invoke(client, op, List.of(NAMES.get(0), NAMES.get(1)), false);
                             } catch (InvocationTargetException e) {
                                 thrown.set(e.getCause());
                             } catch (Throwable e) {
@@ -6413,7 +6414,8 @@ class NanocachedClientTest {
                             release.await();
                             return null;
                         });
-                Method readHedged = NanocachedClient.class.getDeclaredMethod("readHedged", opInterface, List.class);
+                Method readHedged =
+                        NanocachedClient.class.getDeclaredMethod("readHedged", opInterface, List.class, boolean.class);
                 readHedged.setAccessible(true);
 
                 java.util.concurrent.atomic.AtomicReference<Throwable> thrown =
@@ -6421,7 +6423,7 @@ class NanocachedClientTest {
                 Thread caller = new Thread(
                         () -> {
                             try {
-                                readHedged.invoke(client, op, List.of(NAMES.get(0), NAMES.get(1)));
+                                readHedged.invoke(client, op, List.of(NAMES.get(0), NAMES.get(1)), false);
                             } catch (InvocationTargetException e) {
                                 thrown.set(e.getCause());
                             } catch (Throwable e) {
@@ -6543,13 +6545,15 @@ class NanocachedClientTest {
                         opInterface.getClassLoader(), new Class<?>[] {opInterface}, (proxy, method, args) -> {
                             throw new AssertionError("the leg must never be dialed after close() began");
                         });
-                Method readHedged = NanocachedClient.class.getDeclaredMethod("readHedged", opInterface, List.class);
+                Method readHedged =
+                        NanocachedClient.class.getDeclaredMethod("readHedged", opInterface, List.class, boolean.class);
                 readHedged.setAccessible(true);
 
                 closedField.setBoolean(client, true);
                 try {
                     InvocationTargetException thrown = assertThrows(
-                            InvocationTargetException.class, () -> readHedged.invoke(client, op, List.of("a", "b")));
+                            InvocationTargetException.class,
+                            () -> readHedged.invoke(client, op, List.of("a", "b"), false));
                     assertTrue(
                             thrown.getCause() instanceof NanocachedException.AlreadyClosed,
                             "expected AlreadyClosed, got " + thrown.getCause());

@@ -116,8 +116,10 @@ SDK needs no configuration: `set`/`delete` fan out to all R owners of a
 key (the primary's result decides; a dead replica never fails a write),
 and `get` asks the primary, falling over to the next owner only when the
 holder is unreachable (a read whose connection is lost in flight is first
-resent once to the same owner on a new connection). `client.replication`
-exposes the factor in use.
+resent once to the same owner on a new connection), or still answers `W`
+after the node-list refresh its `W` forced (a node restarted on its old
+address does, until discovery promotes it, while the replica holds the
+key). `client.replication` exposes the factor in use.
 A `delete` goes to the primary first and to the other owners only once the
 primary has answered, so a reroute after a failed or wrong-node primary still
 finds the key and returns `True`. If the primary is still unreachable after

@@ -6404,7 +6404,7 @@ class HedgedReadTests(unittest.IsolatedAsyncioTestCase):
 
             client._closed = True
             with self.assertRaises(AlreadyClosedError):
-                await client._read_hedged(b"k", op, names)
+                await client._read_hedged(b"k", op, names, False)
             self.assertEqual(
                 client._hedged_reads,
                 set(),
@@ -6479,7 +6479,7 @@ class HedgedReadTests(unittest.IsolatedAsyncioTestCase):
                 # way; only the post-call _hedged_reads state matters here.
                 with mock.patch("asyncio.wait", patched_wait):
                     try:
-                        await client._read_hedged(b"k", op, names)
+                        await client._read_hedged(b"k", op, names, False)
                     except WrongNodeError:
                         pass
 
@@ -6540,7 +6540,7 @@ class HedgedReadTests(unittest.IsolatedAsyncioTestCase):
                     return await real_wait(fs, **kwargs)
 
                 with mock.patch("asyncio.wait", patched_wait):
-                    self.assertEqual(await client._read_hedged(b"k", op, names), "v")
+                    self.assertEqual(await client._read_hedged(b"k", op, names, False), "v")
             finally:
                 await client.close()
         finally:
@@ -10249,9 +10249,8 @@ class MultiClusterTests(unittest.IsolatedAsyncioTestCase):
             try:
                 key, other = "some-key", "other-key"
                 await client.set_many({key: "v", other: "v2"})
-                owner = nodes[self.owners_of(key)[0]]
-
-                owner.answer_wrong_node_for_keys({key.encode()}, times=10)
+                for owner in nodes.values():
+                    owner.answer_wrong_node_for_keys({key.encode()}, times=10)
                 with self.assertRaises(PartialWrongNodeError) as ctx:
                     await client.get_many([key, other])
                 self.assertEqual(ctx.exception.partial_values, {other: "v2"})
@@ -10285,9 +10284,8 @@ class MultiClusterTests(unittest.IsolatedAsyncioTestCase):
                 key, other, plain = "some-key", "other-key", "plain-key"
                 non_utf8 = b"\xff\xfe\x00\x01"
                 await client.set_many({key: "v", other: non_utf8, plain: "text"})
-                owner = nodes[self.owners_of(key)[0]]
-
-                owner.answer_wrong_node_for_keys({key.encode()}, times=10)
+                for owner in nodes.values():
+                    owner.answer_wrong_node_for_keys({key.encode()}, times=10)
                 with self.assertRaises(PartialWrongNodeError) as ctx:
                     await client.get_many([key, other, plain])
                 self.assertEqual(ctx.exception.partial_values, {plain: "text"})

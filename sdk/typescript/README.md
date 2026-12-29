@@ -188,7 +188,9 @@ the node list, so the SDK needs no configuration:
   The primary's result is the operation's result; a dead replica never
   fails a write.
 - `get` asks the primary and falls over to the next owner only when the
-  holder is unreachable — a node death costs no cached data, not even a
+  holder is unreachable, or still answers `W` after the node-list refresh
+  its `W` forced (a node restarted on its old address does, until discovery
+  promotes it, while the replica holds the key) — a node death costs no cached data, not even a
   latency blip on keys whose primary survived.
 - `client.replication` exposes the factor in use (1 against a single
   node).

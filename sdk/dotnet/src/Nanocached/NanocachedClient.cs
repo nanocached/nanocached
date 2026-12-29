@@ -1254,9 +1254,13 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         ValidateKey(namespaceBytes, key);
         BeforeOperation();
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        (byte[]? value, string? askedFirst) = await WithClusterRetryAsync(
-            () => ReadAsync(namespaceBytes, key, connection => connection.GetAsync(namespaceBytes, key)))
-            .ConfigureAwait(false);
+        bool afterRefresh = false;
+        (byte[]? value, string? askedFirst) = await WithClusterRetryAsync(() =>
+        {
+            bool isRetry = afterRefresh;
+            afterRefresh = true;
+            return ReadAsync(namespaceBytes, key, connection => connection.GetAsync(namespaceBytes, key), isRetry);
+        }).ConfigureAwait(false);
         if (value is null && _readRepair && _ring is not null)
         {
             TimeSpan elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
@@ -1672,7 +1676,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
 
         (List<int> stillWrongNode, List<int> stillUnreachable, Exception? lastError) =
-            await MultiGetPassAsync(namespaceBytes, keys, keyBytes, values, null, budget).ConfigureAwait(false);
+            await MultiGetPassAsync(namespaceBytes, keys, keyBytes, values, null, false, budget).ConfigureAwait(false);
         if (stillWrongNode.Count > 0 || stillUnreachable.Count > 0)
         {
             // One bounded refresh-and-retry, as before, over everything
@@ -1683,7 +1687,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             await MaybeRefreshAsync(force: true).ConfigureAwait(false);
             stillWrongNode.AddRange(stillUnreachable);
             (stillWrongNode, stillUnreachable, Exception? secondError) =
-                await MultiGetPassAsync(namespaceBytes, keys, keyBytes, values, stillWrongNode, budget).ConfigureAwait(false);
+                await MultiGetPassAsync(namespaceBytes, keys, keyBytes, values, stillWrongNode, true, budget).ConfigureAwait(false);
             lastError = secondError ?? lastError;
         }
         if (stillWrongNode.Count > 0) throw new PartialWrongNodeException<Dictionary<string, byte[]>>(values);
@@ -1938,7 +1942,10 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// answered a per-key <c>W</c> is done for this pass: that is stale
     /// routing, and the caller's refresh is the answer, exactly as
     /// <see cref="ReadAsync{T}"/> rethrows a <see cref="WrongNodeException"/>
-    /// rather than trying the next owner. A key whose owner group failed
+    /// rather than trying the next owner. In the pass after the refresh
+    /// (<paramref name="afterRefresh"/>) it moves on to its next owner
+    /// instead, as in <see cref="ReadAsync{T}"/>, and ends the pass on a
+    /// <c>W</c> only once no owner answered. A key whose owner group failed
     /// at the connection level — a dead or unreachable node, a
     /// certificate this client cannot verify, a possibly idle-closed
     /// connection; indistinguishable, the stance <see cref="ReadAsync{T}"/>
@@ -1956,13 +1963,24 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// once more, if needed, after a single forced refresh.</para></summary>
     private async Task<(List<int> WrongNode, List<int> Unreachable, Exception? LastError)> MultiGetPassAsync(
         byte[] namespaceBytes, IReadOnlyList<string> keys, byte[][] keyBytes,
-        Dictionary<string, byte[]> values, List<int>? retryIndices, long[] budget)
+        Dictionary<string, byte[]> values, List<int>? retryIndices, bool afterRefresh, long[] budget)
     {
         List<int> pending = retryIndices is null ? Enumerable.Range(0, keys.Count).ToList() : new List<int>(retryIndices);
         var failed = new Dictionary<int, List<string>>();
+        var refused = new HashSet<int>();
         var wrongNode = new List<int>();
         var unreachable = new List<int>();
         Exception? lastError = null;
+
+        void MoveOn(IEnumerable<int> indices, string owner)
+        {
+            foreach (int idx in indices)
+            {
+                if (!failed.TryGetValue(idx, out List<string>? tried)) failed[idx] = tried = new List<string>();
+                tried.Add(owner);
+                pending.Add(idx);
+            }
+        }
 
         while (pending.Count > 0)
         {
@@ -1977,7 +1995,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 else if (owners.FirstOrDefault(name => !(failed.TryGetValue(idx, out List<string>? tried)
                     && tried.Contains(name))) is not string owner)
                 {
-                    unreachable.Add(idx);
+                    (refused.Contains(idx) ? wrongNode : unreachable).Add(idx);
                 }
                 else
                 {
@@ -2001,15 +2019,23 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             foreach ((string owner, Task<MultiGetLegResult> leg) in legs)
             {
                 MultiGetLegResult result = await leg.ConfigureAwait(false);
-                wrongNode.AddRange(result.WrongNode);
+                if (afterRefresh)
+                {
+                    refused.UnionWith(result.WrongNode);
+                    MoveOn(result.WrongNode, owner);
+                }
+                else
+                {
+                    wrongNode.AddRange(result.WrongNode);
+                }
                 if (result.Error is null) continue;
                 lastError = result.Error;
-                foreach (int idx in result.Unresolved)
+                if ((lastError as ChunkedBatchInterruptedException)?.InnerException is AlreadyClosedException
+                    || lastError is AlreadyClosedException)
                 {
-                    if (!failed.TryGetValue(idx, out List<string>? tried)) failed[idx] = tried = new List<string>();
-                    tried.Add(owner);
-                    pending.Add(idx);
+                    refused.ExceptWith(result.Unresolved);
                 }
+                MoveOn(result.Unresolved, owner);
             }
         }
         return (wrongNode, unreachable, lastError);
@@ -5115,7 +5141,14 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         }
     }
 
-    private async Task<(T Value, string? AskedFirst)> ReadAsync<T>(byte[] namespaceBytes, byte[] key, Func<Connection, Task<T>> op)
+    /// <summary>Asks the key's owners in rank order. A
+    /// <see cref="WrongNodeException"/> ends the walk, so that the caller
+    /// refreshes the node list; <paramref name="afterRefresh"/> (the retry on
+    /// the refreshed list) moves on to the next owner instead: a node
+    /// restarted on the address of the owner the list still names answers
+    /// <c>W</c> while a replica holds the key.</summary>
+    private async Task<(T Value, string? AskedFirst)> ReadAsync<T>(
+        byte[] namespaceBytes, byte[] key, Func<Connection, Task<T>> op, bool afterRefresh)
     {
         if (_ring is null)
         {
@@ -5125,11 +5158,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         IReadOnlyList<string> names = OwnerNames(namespaceBytes, key);
         if (_readHedgeAfter is TimeSpan hedgeAfter && names.Count > 1)
         {
-            return (await ReadHedgedAsync(op, names, hedgeAfter).ConfigureAwait(false), names[0]);
+            return (await ReadHedgedAsync(op, names, hedgeAfter, afterRefresh).ConfigureAwait(false), names[0]);
         }
 
-        // Owners in rank order; fall through only on connection-level
-        // failure — a replica hedges against a dead holder, not a miss.
+        // Owners in rank order; fall through only when an owner gave no
+        // answer — a replica hedges against a dead holder, not a miss.
         Exception? lastError = null;
         foreach (string name in names)
         {
@@ -5137,7 +5170,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             {
                 return (await ApplyReconnectingAsync(name, op).ConfigureAwait(false), names[0]);
             }
-            catch (WrongNodeException)
+            catch (WrongNodeException) when (!afterRefresh)
             {
                 throw;
             }
@@ -5150,7 +5183,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // the caller still surfaces it via lastError — the walk
                 // just no longer takes a different path than the other
                 // SDKs in the same race.
-                lastError = error;
+                if (lastError is not WrongNodeException || error is AlreadyClosedException) lastError = error;
             }
         }
         throw lastError
@@ -5178,7 +5211,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="WrongNodeException"/>) hedges onward immediately, with
     /// no wait, even while other legs are still in flight;</item>
     /// <item><see cref="WrongNodeException"/> propagates as in
-    /// <see cref="ReadAsync{T}"/>.</item>
+    /// <see cref="ReadAsync{T}"/>, and with <paramref name="afterRefresh"/>
+    /// hedges onward like a failure.</item>
     /// </list>
     ///
     /// The losing legs are never cancelled — cancelling mid-write could
@@ -5188,7 +5222,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="Close"/>.
     /// </summary>
     private async Task<T> ReadHedgedAsync<T>(
-        Func<Connection, Task<T>> op, IReadOnlyList<string> names, TimeSpan hedgeAfter)
+        Func<Connection, Task<T>> op, IReadOnlyList<string> names, TimeSpan hedgeAfter, bool afterRefresh)
     {
         // The primary is tracked by name: DemoteSilentOwners may move it away
         // from index 0, and only its miss is final.
@@ -5288,7 +5322,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             {
                 value = await completed.ConfigureAwait(false);
             }
-            catch (WrongNodeException)
+            catch (WrongNodeException) when (!afterRefresh)
             {
                 // Remaining legs are already tracked in _hedgedReads (added
                 // when started, above); issue #276: past
@@ -5301,7 +5335,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             }
             catch (Exception error) when (error is NanocachedException)
             {
-                lastError = error;
+                if (lastError is not WrongNodeException || error is AlreadyClosedException) lastError = error;
                 if (nextIndex < names.Count)
                 {
                     // A failed leg is replaced by the next owner right
