@@ -3444,7 +3444,11 @@ export class NanocachedClient {
         }
         if (error !== undefined) {
           lastError = error;
-          for (const index of groupIndices.slice(resolved)) moveOn(index, owner);
+          const cause = error instanceof PartialConnectionLostError ? error.cause : error;
+          for (const index of groupIndices.slice(resolved)) {
+            if (cause instanceof AlreadyClosedError) refused.delete(index);
+            moveOn(index, owner);
+          }
         }
       }
     }

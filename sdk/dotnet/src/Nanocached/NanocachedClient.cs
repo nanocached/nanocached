@@ -2030,6 +2030,11 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 }
                 if (result.Error is null) continue;
                 lastError = result.Error;
+                if ((lastError as ChunkedBatchInterruptedException)?.InnerException is AlreadyClosedException
+                    || lastError is AlreadyClosedException)
+                {
+                    refused.ExceptWith(result.Unresolved);
+                }
                 MoveOn(result.Unresolved, owner);
             }
         }

@@ -2381,6 +2381,8 @@ class NanocachedClient:
                             values[spelling] = value
                 if error is not None:
                     last_error = error
+                    if isinstance(error, AlreadyClosedError):
+                        refused.difference_update(group_indices[resolved:])
                     for idx in group_indices[resolved:]:
                         failed.setdefault(idx, set()).add(owner)
                         pending.append(idx)

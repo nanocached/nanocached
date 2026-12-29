@@ -15420,29 +15420,37 @@ async fn a_get_fails_as_wrong_node_when_the_replica_is_unreachable() {
 }
 
 #[tokio::test]
-async fn a_get_ended_by_close_fails_as_closed_after_the_primary_refused() {
-    let scene = RefusingPrimaryScene::start(false).await;
-    scene.refuse(0, 2);
-    let replica = &scene.owner(1).state;
-    replica.gets_delay_ms.store(2000, Ordering::SeqCst);
-    let client = scene.client.clone();
-    let get = tokio::spawn(async move { client.get(REFUSED_KEY).await });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while replica.gets.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("the replica was never asked");
+async fn a_read_ended_by_close_fails_as_closed_after_the_primary_refused() {
+    for batched in [false, true] {
+        let scene = RefusingPrimaryScene::start(false).await;
+        scene.refuse(0, 2);
+        let replica = &scene.owner(1).state;
+        replica.silent.store(true, Ordering::SeqCst);
+        let client = scene.client.clone();
+        let get = tokio::spawn(async move {
+            if batched {
+                client.get_many(&[REFUSED_KEY]).await.map(|_| ())
+            } else {
+                client.get(REFUSED_KEY).await.map(|_| ())
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while replica.held.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the replica was never asked");
 
-    scene.client.close().await;
+        scene.client.close().await;
 
-    let result = get.await.unwrap();
-    assert!(
-        matches!(result, Err(Error::AlreadyClosed)),
-        "got {result:?}"
-    );
-    scene.stop().await;
+        let result = get.await.unwrap();
+        assert!(
+            matches!(result, Err(Error::AlreadyClosed)),
+            "got {result:?}"
+        );
+        scene.stop().await;
+    }
 }
 
 #[tokio::test]

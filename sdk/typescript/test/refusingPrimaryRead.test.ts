@@ -95,20 +95,27 @@ describe("a primary that still answers W after the refresh", () => {
     });
   }
 
-  it("get: fails as closed when close() ends the read of the replica", async () => {
-    const { client, primary, replica } = await start();
-    refuseGets(primary, 2);
-    replica.delayGets(2000);
-    const rejected = assert.rejects(client.get(KEY), AlreadyClosedError);
-    for (const deadline = Date.now() + 5000; replica.getCount() === 0;) {
-      assert.ok(Date.now() < deadline, "the replica was never asked");
-      await new Promise((resolve) => setTimeout(resolve, 1));
-    }
+  const reads: Array<[string, (client: NanocachedClient) => Promise<unknown>]> = [
+    ["get", (client) => client.get(KEY)],
+    ["getMany", (client) => client.getMany([KEY])],
+  ];
+  for (const [name, read] of reads) {
+    it(`${name}: fails as closed when close() ends the read of the replica`, async () => {
+      const { client, primary, replica } = await start();
+      refuseGets(primary, 2);
+      primary.answerMultiWrongNodeTimes(KEY, 2);
+      replica.goSilentAfterHandshake();
+      const rejected = assert.rejects(read(client), AlreadyClosedError);
+      for (const deadline = Date.now() + 5000; replica.silentHeld() === 0;) {
+        assert.ok(Date.now() < deadline, "the replica was never asked");
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
 
-    await client.close();
+      await client.close();
 
-    await rejected;
-  });
+      await rejected;
+    });
+  }
 
   it("getMany: reads the replica", async () => {
     const { client, primary } = await start();

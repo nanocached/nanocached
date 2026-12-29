@@ -9,6 +9,7 @@ from nanocached import (
     WrongNodeError,
 )
 from nanocached._hashring import HashRing
+from test_close import wait_until
 
 NAMES = ["5f8a9c2e-1b3d-4e6f-8a90-c1d2e3f4a5b6", "0d47b1a9-7e2c-4f58-9b31-6a8d0c9e2f47"]
 KEY = "k"
@@ -79,19 +80,24 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(WrongNodeError):
                     await self.client.get(KEY)
 
-    async def test_a_get_ended_by_close_fails_as_closed_after_the_primary_refused(self) -> None:
-        await self.start()
-        self.primary._wrong_node_replies = 2
-        self.replica.delay_gets(2.0)
-        get = asyncio.ensure_future(self.client.get(KEY))
-        async with asyncio.timeout(5):
-            while self.replica.get_count == 0:
-                await asyncio.sleep(0.001)
+    async def test_a_read_ended_by_close_fails_as_closed_after_the_primary_refused(self) -> None:
+        for read in ("get", "get_many"):
+            with self.subTest(read):
+                await self.start()
+                self.primary._wrong_node_replies = 2
+                self.primary.answer_wrong_node_for_keys({KEY.encode()}, times=2)
+                self.replica.go_silent_after_handshake()
+                argument = KEY if read == "get" else [KEY]
+                pending = asyncio.ensure_future(getattr(self.client, read)(argument))
+                await wait_until(
+                    lambda: self.replica.get_count + self.replica.multi_get_count > 0,
+                    "the replica to be asked",
+                )
 
-        await self.client.close()
+                await self.client.close()
 
-        with self.assertRaises(AlreadyClosedError):
-            await get
+                with self.assertRaises(AlreadyClosedError):
+                    await pending
 
     async def test_get_many_reads_the_replica_when_the_primary_still_refuses_after_the_refresh(
         self,

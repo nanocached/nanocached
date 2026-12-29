@@ -49,14 +49,16 @@ public class RefusingPrimaryReadTests
         await Assert.ThrowsAsync<WrongNodeException>(() => scene.Client.GetAsync(Key));
     }
 
-    [Fact]
-    public async Task AGetEndedByCloseFailsAsClosedAfterThePrimaryRefused()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AReadEndedByCloseFailsAsClosedAfterThePrimaryRefused(bool batched)
     {
         using Scene scene = await Scene.StartAsync(hedged: false);
         Refuse(scene.Primary, 2);
         scene.Replica.DelayGets(2000);
-        Task<string?> get = scene.Client.GetAsync(Key);
-        for (int i = 0; scene.Replica.GetCount == 0; i++)
+        Task read = batched ? scene.Client.GetManyAsync([Key]) : scene.Client.GetAsync(Key);
+        for (int i = 0; scene.Replica.GetCount + scene.Replica.MultiGetRequestCount == 0; i++)
         {
             Assert.True(i < 5000, "the replica was never asked");
             await Task.Delay(1);
@@ -64,7 +66,7 @@ public class RefusingPrimaryReadTests
 
         scene.Client.Close();
 
-        await Assert.ThrowsAsync<AlreadyClosedException>(() => get);
+        await Assert.ThrowsAsync<AlreadyClosedException>(() => read);
     }
 
     [Fact]

@@ -88,16 +88,30 @@ func TestAGetFailsAsWrongNodeWhenThePrimaryAnswersWAndTheReplicaIsUnreachable(t 
 	})
 }
 
-func TestAGetEndedByCloseFailsAsClosedAfterThePrimaryAnsweredW(t *testing.T) {
+func TestAReadEndedByCloseFailsAsClosedAfterThePrimaryAnsweredW(t *testing.T) {
+	t.Run("Get", func(t *testing.T) {
+		assertCloseEndsReadAsClosed(t, func(c *Client) error {
+			_, _, err := c.Get(refusedKey)
+			return err
+		})
+	})
+	t.Run("GetMany", func(t *testing.T) {
+		assertCloseEndsReadAsClosed(t, func(c *Client) error {
+			_, err := c.GetMany([]string{refusedKey})
+			return err
+		})
+	})
+}
+
+func assertCloseEndsReadAsClosed(t *testing.T, read func(*Client) error) {
+	t.Helper()
 	c := startRefusingPrimaryCluster(t, 0)
 	c.primary.wrongNodeLeft.Store(2)
+	c.primary.multiWrongNodeLeft.Store(2)
 	c.replica.delayGets(2 * time.Second)
 	result := make(chan error, 1)
-	go func() {
-		_, _, err := c.client.Get(refusedKey)
-		result <- err
-	}()
-	for deadline := time.Now().Add(5 * time.Second); c.replica.getCount.Load() == 0; time.Sleep(time.Millisecond) {
+	go func() { result <- read(c.client) }()
+	for deadline := time.Now().Add(5 * time.Second); c.replica.getCount.Load()+c.replica.mCount.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the replica was never asked")
 		}
@@ -106,7 +120,7 @@ func TestAGetEndedByCloseFailsAsClosedAfterThePrimaryAnsweredW(t *testing.T) {
 	c.client.Close()
 
 	if err := <-result; !errors.Is(err, ErrClosed) {
-		t.Fatalf("Get err = %v, want ErrClosed", err)
+		t.Fatalf("err = %v, want ErrClosed", err)
 	}
 }
 

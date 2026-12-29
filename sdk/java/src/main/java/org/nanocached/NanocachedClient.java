@@ -2895,6 +2895,7 @@ public final class NanocachedClient implements AutoCloseable {
             if (legBug != null) throw legBug;
 
             pending.addAll(moved);
+            if (lastError.get() instanceof NanocachedException.AlreadyClosed) everRefused.removeAll(moved);
             if (afterRefresh) {
                 everRefused.addAll(refused);
                 pending.addAll(refused);
@@ -2949,7 +2950,7 @@ public final class NanocachedClient implements AutoCloseable {
             entries = multiGetChunked(() -> memberConnection(owner), namespace, groupKeys);
         } catch (ChunkedFailure partial) {
             entries = partial.partialEntries;
-            lastError.set(partial.cause);
+            lastError.updateAndGet(last -> last instanceof NanocachedException.AlreadyClosed ? last : partial.cause);
         }
 
         for (int i = 0; i < entries.size(); i++) {

@@ -63,17 +63,19 @@ class RefusingPrimaryReadTest {
         }
     }
 
-    @Test
-    void aGetEndedByCloseFailsAsClosedAfterThePrimaryRefused() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aReadEndedByCloseFailsAsClosedAfterThePrimaryRefused(boolean batched) throws Exception {
         try (Scene scene = new Scene(false)) {
             refuse(scene.primary, 2);
-            scene.replica.delayGets(2000);
-            CompletableFuture<Optional<String>> get = CompletableFuture.supplyAsync(() -> scene.client.get(KEY));
-            while (scene.replica.getCount.get() == 0) Thread.sleep(1);
+            scene.replica.goSilentAfterHandshake();
+            CompletableFuture<Object> read = CompletableFuture.supplyAsync(
+                    () -> batched ? scene.client.getMany(List.of(KEY)) : scene.client.get(KEY));
+            while (scene.replica.getCount.get() + scene.replica.multiGetCount.get() == 0) Thread.sleep(1);
 
             scene.client.close();
 
-            ExecutionException failure = assertThrows(ExecutionException.class, get::get);
+            ExecutionException failure = assertThrows(ExecutionException.class, read::get);
             assertInstanceOf(NanocachedException.AlreadyClosed.class, failure.getCause());
         }
     }

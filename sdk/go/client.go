@@ -2072,6 +2072,9 @@ func (c *Client) multiGetPass(
 				for _, idx := range result.groupIndices[result.resolved:] {
 					failed[idx] = append(failed[idx], result.owner)
 					pending = append(pending, idx)
+					if errors.Is(result.err, ErrClosed) {
+						delete(refused, idx)
+					}
 				}
 			}
 		}
