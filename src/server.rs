@@ -13674,7 +13674,9 @@ async fn fetch_rereplication_roster(
 ///
 /// Issue #2257: a key whose target was unreachable on every attempt, or
 /// written off for that, is retried in up to `REREPLICATION_RETRY_DELAYS`
-/// further rounds, each after its delay and with no target written off. A
+/// further rounds, each after its delay and with no target written off; not
+/// once this node's drain has begun, which repeats an unfinished pass itself
+/// (`OwedRereplication`), with a fresh roster and within its budget. A
 /// target with no address, no token or that answered `R` is not retried
 /// here (the maps are fixed for the run) and leaves the run unfinished.
 ///
@@ -13766,12 +13768,15 @@ async fn run_rereplication(
 
     'rounds: for round in 0..=REREPLICATION_RETRY_DELAYS.len() {
         if round > 0 {
-            if retry.is_empty() {
+            if retry.is_empty() || node_context.drain.begun() {
                 break;
             }
             let deadline = Instant::now() + REREPLICATION_RETRY_DELAYS[round - 1];
             loop {
-                if abort_requested.load(Ordering::SeqCst) || *shutdown_rx.borrow() {
+                if abort_requested.load(Ordering::SeqCst)
+                    || *shutdown_rx.borrow()
+                    || node_context.drain.begun()
+                {
                     break 'rounds;
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -16785,7 +16790,8 @@ fn rereplication_targets_for_hashed(
 /// is queued behind the writes `rereplication_targets_for_hashed`
 /// already mirrored to it: a write this node acknowledged and queued for
 /// a promoted owner must not land there after the owner's own clear.
-/// Nothing in flight: empty.
+/// Nothing in flight: empty. So is the window the drain's own pass opened
+/// once the leave is out, as for the entrants (see `handle_clear`).
 fn rereplication_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
     let mut slot = node_context
         .rereplication_forward
@@ -16800,6 +16806,9 @@ fn rereplication_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget>
     let Some(window) = slot.as_ref() else {
         return Vec::new();
     };
+    if window.of_the_drain && node_context.leave_fence.has_left() {
+        return Vec::new();
+    }
     let mut members: Vec<&String> = window
         .after_ring
         .nodes()
@@ -34619,6 +34628,66 @@ mod tests {
         }
         assert!(Arc::ptr_eq(&queues[0], &queues[1]));
         assert!(!Arc::ptr_eq(&queues[1], &queues[2]));
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pass_leaves_repeating_to_the_drain_once_that_has_begun() {
+        for (draining, rounds) in [(false, REREPLICATION_RETRY_DELAYS.len() + 1), (true, 1)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let dials = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&dials);
+            let refusing = tokio::spawn(async move {
+                loop {
+                    drop(listener.accept().await);
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            let drain = DrainAfterADeparture::start(addr.clone(), &["leaver", "peer"]).await;
+            if draining {
+                drain.node_context.drain.begin();
+            }
+            run_superseding_rereplication(
+                drain.node_context.clone(),
+                drain.node_context.discovery_contact.queue_pass(),
+                ring_of(&["leaver", "gone", "peer"]),
+                ring_of(&["leaver", "peer"]),
+                2,
+                HashMap::from([("peer".to_string(), addr)]),
+                HashMap::from([("peer".to_string(), "tok-peer".to_string())]),
+                watch::channel(false).1,
+            )
+            .await;
+            assert_eq!(
+                dials.load(Ordering::SeqCst),
+                rounds * KEY_TRANSFER_ATTEMPTS as usize,
+                "draining: {draining}"
+            );
+            assert_eq!(unfinished_baselines(&drain.node_context).len(), 1);
+            refusing.abort();
+            drain.stop();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_clear_after_the_leave_is_not_forwarded_through_the_drains_own_window() {
+        let unreachable = "127.0.0.1:1".to_string();
+        let drain = DrainAfterADeparture::start(unreachable, &["leaver", "peer"]).await;
+        let node_context = &drain.node_context;
+        for (of_the_drain, forwarded_after_the_leave) in [(false, 1), (true, 0)] {
+            node_context.leave_fence.set(LEAVE_FENCE_OPEN);
+            let mut window = rereplication_window("127.0.0.1:1", None);
+            window.of_the_drain = of_the_drain;
+            window.after_ring = ring_of(&["leaver", "peer"]);
+            *node_context.rereplication_forward.lock().unwrap() = Some(window);
+            assert_eq!(rereplication_clear_targets(node_context).len(), 1);
+            node_context.leave_fence.set(LEAVE_FENCE_LEFT);
+            assert_eq!(
+                rereplication_clear_targets(node_context).len(),
+                forwarded_after_the_leave
+            );
+        }
         drain.stop();
     }
 
