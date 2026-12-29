@@ -7631,8 +7631,12 @@ public final class NanocachedClient implements AutoCloseable {
             reconnectCooldowns.remove(address);
             return connection;
         } catch (RuntimeException error) {
-            if (!endedByInterrupt(error)) armReconnectCooldown(address, error);
-            throw error;
+            RuntimeException failure = isFailedDiscoveryReply(error)
+                    ? new NanocachedException.ConnectionLost(
+                            "nanocached: " + address + " no longer identifies as a cache node", null)
+                    : error;
+            if (!endedByInterrupt(failure)) armReconnectCooldown(address, failure);
+            throw failure;
         }
     }
 
@@ -7759,9 +7763,8 @@ public final class NanocachedClient implements AutoCloseable {
     }
 
     private static boolean isFailedDiscoveryReply(Exception dialError) {
-        return dialError instanceof NanocachedException
-                && !(dialError instanceof NanocachedException.ConnectionLost)
-                && !(dialError instanceof NanocachedException.AuthenticationFailed);
+        return dialError instanceof NanocachedException.DiscoveryBusy
+                || dialError.getClass() == NanocachedException.class;
     }
 
     private Connection openNodeConnection(String address) throws IOException {
@@ -7778,9 +7781,6 @@ public final class NanocachedClient implements AutoCloseable {
             identified = Identify.connectAndIdentify(host, port, authSecret, tls);
         } catch (Identify.UnexpectedHandshakeReply garbage) {
             throw handshakeNotSent(address);
-        } catch (NanocachedException error) {
-            if (!isFailedDiscoveryReply(error)) throw error;
-            identified = null;
         }
         if (!(identified instanceof Identify.NodeTarget node)) {
             // Connection-classified (issue #8): a topology change, healed

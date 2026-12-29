@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.nanocached.MockServers.MockDiscovery;
 import org.nanocached.MockServers.MockNode;
 
@@ -63,6 +64,24 @@ class FailedDiscoveryReplyAtMemberTest {
 
             assertEquals(NanocachedException.class, error.getClass());
             assertTrue(error.getMessage().contains("invalid node count in discovery response"), error.getMessage());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aProxyModeConnectReportsTheDiscoveryServersOwnErrorWhenTheOnlyRegisteredProxyIsOneWithoutANodeList(
+            boolean busy) throws Exception {
+        try (MockDiscovery reused = discoveryWithoutANodeList(busy);
+                MockDiscovery discovery = new MockDiscovery(List.of(), 1)) {
+            discovery.proxies = List.of(new DiscoveredNode("proxy", addressOf(reused)));
+            NanocachedClient.Options options = NanocachedClient.builder()
+                    .addresses(List.of(new NanocachedClient.Address("127.0.0.1", discovery.port())))
+                    .viaProxy(true);
+
+            NanocachedException error =
+                    assertThrows(NanocachedException.class, () -> NanocachedClient.connect(options));
+
+            assertEquals(busy ? NanocachedException.DiscoveryBusy.class : NanocachedException.class, error.getClass());
         }
     }
 
