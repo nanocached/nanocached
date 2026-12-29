@@ -111,6 +111,15 @@ with its language's adapters.
 
 ### Fixed
 
+- `nanocached-proxy`: a single-key write (`S`, `D`, `t`, `i`, `k`, `x`) whose
+  primary cannot be reached now makes the proxy fetch the node list before
+  its one retry, as a batch write, `clear` and a `W` answer already did. When
+  the node was gone and discovery had dropped it, these writes were answered
+  `R` (or `E` and a closed connection for a client without the retryable-error
+  capability) until the proxy's next periodic refresh, up to 5 s later. While
+  discovery still lists the node the write fails as before, after that fetch.
+  (#2710)
+
 - `nanocached-discovery`: a node that comes back within an hour of its
   eviction now drops its cache and joins again also when every member that
   went on without it has left, been evicted or been restarted since, for

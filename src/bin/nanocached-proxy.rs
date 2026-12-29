@@ -6963,8 +6963,8 @@ fn write_answer(reply: &NodeReply, tag: Option<u32>) -> Option<Vec<u8>> {
 /// A write/delete's completion: the primary's ack answers the client,
 /// replica failures are logged and swallowed (the SDKs' replica-leg
 /// stance) — but awaited before answering, so a client that reads its
-/// own write through a replica isn't racing the leg. A primary `W`
-/// forces one refresh-and-refan.
+/// own write through a replica isn't racing the leg. A primary `W` or
+/// transport failure forces one refresh-and-refan.
 ///
 /// A delete's other owners were not enqueued with the primary (see
 /// `enqueue_write`): `delete_on_other_owners` sends them theirs here, once
@@ -7024,9 +7024,11 @@ async fn finish_write(
         // A transport failure on the ordered attempt: the shared
         // connection may simply have been idle-closed by the node
         // (issue #110 — long-lived shared connections make that the
-        // common case). Re-fan once via `call`, whose transparent
-        // redial recovers it; a second failure is real.
+        // common case), or the node is gone and discovery has dropped it
+        // (issue #2710). Refresh, then re-fan once via `call`, whose
+        // transparent redial recovers the first; a second failure is real.
         Err(_) => {
+            force_refresh(context).await;
             refan_write(
                 context,
                 namespace,
@@ -7379,6 +7381,7 @@ async fn finish_touch(
             Err(Fatal::OutcomeUnknown)
         }
         Err(_) => {
+            force_refresh(context).await;
             refan_touch(
                 context,
                 namespace,
@@ -7752,6 +7755,7 @@ async fn finish_primary_evaluated(
         },
         Err(error) if request_not_sent(&error) => {
             drop(enqueued);
+            force_refresh(context).await;
             refan_primary_evaluated(context, command, address, tag, retry_capable).await
         }
         Err(_) => Err(Fatal::OutcomeUnknown),
@@ -21138,6 +21142,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_single_key_write_is_rerouted_once_discovery_dropped_its_dead_primary() {
+        let digest = mock_content_digest(b"10");
+        for (name, head, body, answer, left) in [
+            ("S", "S {len} 2 1", "20", "S 1", Some(&b"20"[..])),
+            ("D", "D {len} 1", "", "D 1", None),
+            ("t", "t 0 {len} 30 1", "", "S 1", Some(&b"10"[..])),
+            ("i", "i 0 {len} 5 1", "", "I 2 1", Some(&b"15"[..])),
+            ("k", "k 0 {len} 2 P 1", "20", "S 1", Some(&b"20"[..])),
+            ("x", "x 0 {len} {digest} 1", "", "D 1", None),
+        ] {
+            let (live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+            live.store
+                .lock()
+                .unwrap()
+                .insert((Vec::new(), key.as_bytes().to_vec()), b"10".to_vec());
+            let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+            discovery
+                .roster
+                .lock()
+                .unwrap()
+                .retain(|(_, addr)| *addr == live.addr);
+
+            let head = head
+                .replace("{len}", &key.len().to_string())
+                .replace("{digest}", &digest);
+            stream
+                .write_all(format!("{head}\n{key}{body}").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                answer,
+                "{name}"
+            );
+            if name == "i" {
+                read_exact_into(&mut stream, &mut buf, 2).await.unwrap();
+                assert_eq!(&buf.split_to(2)[..], b"15", "{name}");
+            }
+            assert_eq!(live.entry(b"", key.as_bytes()).as_deref(), left, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_zero_ttl_touch_answered_r_leaves_the_replica_for_the_resend() {
         // Issue #934: the plain `t ... 0` used to go to the replica together
         // with the primary leg, so a primary that could not be reached
@@ -21172,19 +21219,12 @@ mod tests {
 
             // The dead primary leaves the roster; the resend `R` invited
             // reaches the replica, now the primary, which still has the
-            // value and expires it. A single-key re-fan does not refresh
-            // the ring (the background refresh would, within
-            // `REFRESH_INTERVAL`), so a plain batch touch, whose retry pass
-            // does, gets the proxy onto the new ring first.
+            // value and expires it.
             discovery
                 .roster
                 .lock()
                 .unwrap()
                 .retain(|(_, addr)| *addr == live.addr);
-            let refresh = format!("y 0 1 {} 30 3\n{key}", key.len());
-            stream.write_all(refresh.as_bytes()).await.unwrap();
-            assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "Y 1 S 3");
-            live.touches.lock().unwrap().clear();
             stream.write_all(touch(2).as_bytes()).await.unwrap();
             if get {
                 assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "V 1 0 2");
