@@ -2895,7 +2895,7 @@ public final class NanocachedClient implements AutoCloseable {
             if (legBug != null) throw legBug;
 
             pending.addAll(moved);
-            if (lastError.get() instanceof NanocachedException.AlreadyClosed) everRefused.removeAll(moved);
+            if (lastError.get() instanceof NanocachedException.AlreadyClosed) moved.forEach(everRefused::remove);
             if (afterRefresh) {
                 everRefused.addAll(refused);
                 pending.addAll(refused);

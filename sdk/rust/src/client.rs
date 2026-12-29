@@ -4672,7 +4672,9 @@ impl NanocachedClient {
                 }
                 if let Some(error) = leg.error {
                     if matches!(error, Error::AlreadyClosed) {
-                        refused.retain(|idx| !moved.contains(idx));
+                        for idx in &moved {
+                            refused.remove(idx);
+                        }
                     }
                     outcome.last_error = Some(error);
                 }
