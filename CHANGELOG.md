@@ -121,7 +121,10 @@ with its language's adapters.
   fails as before, but only once that fetch has answered: usually within a
   second, after 5 s when discovery does not answer. A single-key read (`G`)
   none of whose owners could be reached fetches the list too, and asks the
-  owners it names if none of the unreachable ones is among them. (#2710)
+  owners it names if none of the unreachable ones is among them. A later
+  request of the same connection on the key waits until such a write has been
+  sent again, so a delete pipelined behind it is still applied after it.
+  (#2710)
 
 - `nanocached-discovery`: a node that comes back within an hour of its
   eviction now drops its cache and joins again also when every member that
