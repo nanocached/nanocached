@@ -161,18 +161,21 @@ function describe(value: unknown): string {
   }
 }
 
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 /**
- * Decodes one stored value, answering `undefined` (a miss) for text that
- * is not valid JSON (issue #1205). The namespace can hold an entry this
+ * Decodes one stored value, answering `undefined` (a miss) for bytes that
+ * are not valid UTF-8 (issue #2713) or text that is not valid JSON (issue
+ * #1205). The namespace can hold an entry this
  * adapter did not write — another application, or a value written with a
  * different serialization — and for a cache an unreadable entry is a miss
  * the caller recomputes and overwrites, not an exception; in `mget` one
  * such entry would otherwise throw away every good value in the batch. The
  * Django adapter degrades per key the same way. The entry is left in place.
  */
-function parseStored(raw: string): unknown {
+function parseStored(raw: Uint8Array): unknown {
   try {
-    return JSON.parse(raw);
+    return JSON.parse(STRICT_UTF8.decode(raw));
   } catch {
     return undefined;
   }
@@ -210,7 +213,7 @@ export class NanocachedStore implements Store {
   }
 
   async get<T>(key: string): Promise<T | undefined> {
-    const raw = await this.ns.get(key);
+    const raw = await this.ns.getBytes(key);
     return raw === null ? undefined : (parseStored(raw) as T | undefined);
   }
 
@@ -259,7 +262,7 @@ export class NanocachedStore implements Store {
   }
 
   /** One wire round trip per involved node (issue #152), via the SDK's
-   * `getMany` — vs. a `get` per key. Missing keys come back as
+   * `getManyBytes` — vs. a `get` per key. Missing keys come back as
    * `undefined` holes, exactly like individual `get` misses; array order
    * matches the input `keys` order regardless of the returned Map's
    * iteration order. */
@@ -272,7 +275,7 @@ export class NanocachedStore implements Store {
     });
   }
 
-  /** `getMany`, but resolving two kinds of mid-batch partial failure
+  /** `getManyBytes`, but resolving two kinds of mid-batch partial failure
    * itself instead of discarding an otherwise-successful batch: a ring
    * reconfiguration (issue #416) and, as of issue #439, a connection
    * loss on a later chunk of a >MAX_BATCH_KEYS batch (issue #438/#424).
@@ -281,7 +284,7 @@ export class NanocachedStore implements Store {
    * `ConnectionLostError`) with deliberately different retry-failure
    * semantics — see each branch below.
    *
-   * `ns.getMany` already does one bounded refresh-and-retry internally
+   * `ns.getManyBytes` already does one bounded refresh-and-retry internally
    * per key before giving up on it (the SDK's own `multiGetPass`); a
    * batch that's STILL got some keys routed to the wrong node after that
    * throws `PartialWrongNodeError` instead of returning, with
@@ -310,27 +313,27 @@ export class NanocachedStore implements Store {
    * what did land; this retries exactly the remaining keys once, and —
    * unlike the WrongNode branch — lets a second failure from that retry
    * propagate unchanged rather than swallowing it into a false miss. */
-  private async mgetResolved(keys: string[]): Promise<Map<string, string>> {
+  private async mgetResolved(keys: string[]): Promise<Map<string, Buffer>> {
     try {
-      return await this.ns.getMany(keys);
+      return await this.ns.getManyBytes(keys);
     } catch (error) {
       if (error instanceof PartialConnectionLostError) {
-        const succeeded = error.partialValues as Map<string, string>;
+        const succeeded = error.partialValues as Map<string, Buffer>;
         const stillNeeded = keys.filter((key) => !succeeded.has(key));
         if (stillNeeded.length === 0) return succeeded;
-        const retried = await this.ns.getMany(stillNeeded); // let a retry failure propagate as-is
+        const retried = await this.ns.getManyBytes(stillNeeded); // let a retry failure propagate as-is
         return new Map([...succeeded, ...retried]);
       }
       if (!(error instanceof PartialWrongNodeError)) throw error;
-      const succeeded = error.partialValues as Map<string, string>;
+      const succeeded = error.partialValues as Map<string, Buffer>;
       const stillNeeded = keys.filter((key) => !succeeded.has(key));
       if (stillNeeded.length === 0) return succeeded;
       try {
-        const retried = await this.ns.getMany(stillNeeded);
+        const retried = await this.ns.getManyBytes(stillNeeded);
         return new Map([...succeeded, ...retried]);
       } catch (retryError) {
         if (!(retryError instanceof PartialWrongNodeError)) throw retryError;
-        return new Map([...succeeded, ...(retryError.partialValues as Map<string, string>)]);
+        return new Map([...succeeded, ...(retryError.partialValues as Map<string, Buffer>)]);
       }
     }
   }
