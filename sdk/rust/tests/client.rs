@@ -14922,9 +14922,11 @@ async fn get_many_still_asks_the_replica_when_the_primary_fails_but_stays_listed
 async fn an_expiring_touch_reaches_the_promoted_owner_when_a_refresh_drops_the_primary_mid_call() {
     for with_value in [false, true] {
         let (nodes, discovery) = start_ranked_cluster("k").await;
-        let client = NanocachedClient::connect(options(discovery.port))
-            .await
-            .unwrap();
+        let client = NanocachedClient::connect(
+            options(discovery.port).request_timeout(Duration::from_millis(800)),
+        )
+        .await
+        .unwrap();
         for (_, node) in &nodes {
             put(node, "k", "v");
         }
@@ -14941,7 +14943,7 @@ async fn an_expiring_touch_reaches_the_promoted_owner_when_a_refresh_drops_the_p
             list_only(&client, &discovery, &nodes[1..]).await;
         });
         assert!(
-            matches!(result, Err(Error::ConnectionLost(_))),
+            matches!(&result, Err(Error::ConnectionLost(message)) if message.contains("timed out")),
             "{result:?}"
         );
         assert_eq!(
@@ -15614,5 +15616,295 @@ async fn a_proxy_mode_client_moves_to_another_proxy_when_the_pinned_address_no_l
         }
         discovery.stop();
         other.stop();
+    }
+}
+
+struct DepartingNode {
+    port: u16,
+    frames: Arc<Mutex<Vec<String>>>,
+    answer_wrong_node: tokio::sync::watch::Sender<bool>,
+    closed_by_the_client: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DepartingNode {
+    async fn start(held_frames: usize) -> Self {
+        Self::start_answering(held_frames, b"W\n").await
+    }
+
+    async fn start_answering(held_frames: usize, answer_bytes: &'static [u8]) -> Self {
+        let listener = bind_listener(0).await;
+        let port = listener.local_addr().unwrap().port();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let closed_by_the_client = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (answer_wrong_node, mut answer) = tokio::sync::watch::channel(false);
+        let held = Arc::clone(&frames);
+        let closed = Arc::clone(&closed_by_the_client);
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut stream = BufReader::new(socket);
+            let handshake = read_line(&mut stream).await.unwrap();
+            let secret_length = handshake.split(' ').nth(1).unwrap().parse().unwrap();
+            read_exact(&mut stream, secret_length).await;
+            stream.get_mut().write_all(b"On\n").await.unwrap();
+            for _ in 0..held_frames {
+                let Ok(header) = read_line(&mut stream).await else {
+                    closed.store(true, Ordering::SeqCst);
+                    return;
+                };
+                let lengths: Vec<usize> = header
+                    .split(' ')
+                    .skip(1)
+                    .take(if header.starts_with("i ") { 2 } else { 1 })
+                    .map(|field| field.parse().unwrap())
+                    .collect();
+                read_exact(&mut stream, lengths.iter().sum()).await;
+                held.lock().unwrap().push(header);
+            }
+            let answers = tokio::select! {
+                told = answer.wait_for(|answer| *answer) => told.is_ok(),
+                _ = read_line(&mut stream) => false,
+            };
+            if answers {
+                let _ = stream
+                    .get_mut()
+                    .write_all(&answer_bytes.repeat(held_frames))
+                    .await;
+                let _ = read_line(&mut stream).await;
+            }
+            closed.store(true, Ordering::SeqCst);
+        });
+        Self {
+            port,
+            frames,
+            answer_wrong_node,
+            closed_by_the_client,
+        }
+    }
+
+    fn frames_starting(&self, prefix: &str) -> usize {
+        let frames = self.frames.lock().unwrap();
+        frames
+            .iter()
+            .filter(|frame| frame.starts_with(prefix))
+            .count()
+    }
+
+    async fn received(&self, prefix: &str) {
+        within_five_seconds("the request to reach the departing node", async || {
+            self.frames_starting(prefix) == 1
+        })
+        .await;
+    }
+
+    async fn closed_by_the_client(&self) {
+        within_five_seconds(
+            "the client to close the departed node's connection",
+            async || self.closed_by_the_client.load(Ordering::SeqCst),
+        )
+        .await;
+    }
+
+    async fn still_open(&self) -> bool {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        !self.closed_by_the_client.load(Ordering::SeqCst)
+    }
+}
+
+struct ClusterWhoseOnlyNodeLeaves {
+    client: NanocachedClient,
+    departing: DepartingNode,
+    discovery: MockDiscovery,
+    successor: [(String, MockNode); 1],
+}
+
+impl ClusterWhoseOnlyNodeLeaves {
+    async fn start(held_frames: usize, options_of: impl Fn(Options) -> Options) -> Self {
+        Self::around(DepartingNode::start(held_frames).await, options_of).await
+    }
+
+    async fn around(departing: DepartingNode, options_of: impl Fn(Options) -> Options) -> Self {
+        let successor = [("n-added".to_string(), MockNode::start().await)];
+        put(&successor[0].1, "ctr", "41");
+        let roster = vec![("n-one".to_string(), format!("127.0.0.1:{}", departing.port))];
+        let discovery = MockDiscovery::start(roster, 1).await;
+        let client = NanocachedClient::connect(options_of(options(discovery.port)))
+            .await
+            .unwrap();
+        Self {
+            client,
+            departing,
+            discovery,
+            successor,
+        }
+    }
+
+    async fn refresh_onto_the_successor(&self) {
+        list_only(&self.client, &self.discovery, &self.successor).await;
+    }
+
+    fn incrs_on_the_successor(&self) -> usize {
+        self.successor[0].1.state.incrs.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn an_incr_in_flight_when_its_node_leaves_the_list_reads_the_w_and_runs_on_the_new_owner() {
+    let cluster = ClusterWhoseOnlyNodeLeaves::start(1, |options| options).await;
+
+    let (result, ()) = tokio::join!(cluster.client.incr("ctr", 1), async {
+        cluster.departing.received("i ").await;
+        cluster.refresh_onto_the_successor().await;
+        assert!(
+            cluster.departing.still_open().await,
+            "the refresh closed the connection while the incr was waiting for its reply"
+        );
+        cluster.departing.answer_wrong_node.send_replace(true);
+    });
+
+    assert_eq!(result.unwrap(), Some(42));
+    assert_eq!(cluster.departing.frames_starting("i "), 1);
+    assert_eq!(cluster.incrs_on_the_successor(), 1);
+    cluster.departing.closed_by_the_client().await;
+    cluster.client.close().await;
+}
+
+#[tokio::test]
+async fn a_get_ahead_of_an_incr_on_a_node_that_left_is_rerouted_at_once_and_the_incr_still_reads_its_w(
+) {
+    let cluster = ClusterWhoseOnlyNodeLeaves::start(2, |options| options).await;
+
+    let (got, incremented, ()) = tokio::join!(
+        async {
+            let got = tokio::time::timeout(Duration::from_secs(5), cluster.client.get("other"))
+                .await
+                .expect("the get waited for the departing node");
+            cluster.departing.answer_wrong_node.send_replace(true);
+            got
+        },
+        async {
+            cluster.departing.received("G ").await;
+            cluster.client.incr("ctr", 1).await
+        },
+        async {
+            cluster.departing.received("i ").await;
+            cluster.refresh_onto_the_successor().await;
+        }
+    );
+
+    assert_eq!(got.unwrap(), None);
+    assert_eq!(incremented.unwrap(), Some(42));
+    assert_eq!(cluster.incrs_on_the_successor(), 1);
+    cluster.departing.closed_by_the_client().await;
+    cluster.client.close().await;
+}
+
+#[tokio::test]
+async fn a_refresh_closes_the_connection_of_a_node_that_left_when_only_repeatable_requests_wait() {
+    let cluster = ClusterWhoseOnlyNodeLeaves::start(1, |options| options).await;
+
+    let (got, ()) = tokio::join!(cluster.client.get("other"), async {
+        cluster.departing.received("G ").await;
+        cluster.refresh_onto_the_successor().await;
+        cluster.departing.closed_by_the_client().await;
+    });
+
+    assert_eq!(got.unwrap(), None);
+    cluster.client.close().await;
+}
+
+#[tokio::test]
+async fn close_ends_an_incr_still_waiting_on_a_node_that_left() {
+    let cluster = ClusterWhoseOnlyNodeLeaves::start(1, |options| options).await;
+
+    let (result, ()) = tokio::join!(cluster.client.incr("ctr", 1), async {
+        cluster.departing.received("i ").await;
+        cluster.refresh_onto_the_successor().await;
+        cluster.client.close().await;
+    });
+
+    assert!(
+        matches!(&result, Err(Error::ConnectionLost(message)) if !message.contains("timed out")),
+        "{result:?}"
+    );
+    assert_eq!(cluster.incrs_on_the_successor(), 0);
+    cluster.departing.closed_by_the_client().await;
+}
+
+#[tokio::test]
+async fn an_incr_on_a_node_that_left_and_never_answers_ends_at_the_request_timeout() {
+    let cluster = ClusterWhoseOnlyNodeLeaves::start(1, |options| {
+        options.request_timeout(Duration::from_millis(800))
+    })
+    .await;
+
+    let (result, ()) = tokio::join!(cluster.client.incr("ctr", 1), async {
+        cluster.departing.received("i ").await;
+        cluster.refresh_onto_the_successor().await;
+    });
+
+    assert!(
+        matches!(&result, Err(Error::ConnectionLost(message)) if message.contains("timed out")),
+        "{result:?}"
+    );
+    assert_eq!(cluster.incrs_on_the_successor(), 0);
+    cluster.departing.closed_by_the_client().await;
+    cluster.client.close().await;
+}
+
+#[tokio::test]
+async fn an_incr_that_a_node_that_left_answers_with_a_result_stays_outcome_unknown() {
+    let departing = DepartingNode::start_answering(1, b"I 2\n42").await;
+    let cluster = ClusterWhoseOnlyNodeLeaves::around(departing, |options| options).await;
+
+    let (result, ()) = tokio::join!(cluster.client.incr("ctr", 1), async {
+        cluster.departing.received("i ").await;
+        cluster.refresh_onto_the_successor().await;
+        cluster.departing.answer_wrong_node.send_replace(true);
+    });
+
+    assert!(
+        matches!(&result, Err(Error::ConnectionLost(message)) if !message.contains("timed out")),
+        "{result:?}"
+    );
+    assert_eq!(cluster.incrs_on_the_successor(), 0);
+    cluster.departing.closed_by_the_client().await;
+    cluster.client.close().await;
+}
+
+#[tokio::test]
+async fn a_refresh_does_not_keep_the_connection_of_a_node_that_left_open_for_a_read_repair() {
+    let (nodes, discovery) = start_cluster(2).await;
+    let owners = owners_of("k");
+    let primary = node_by_name(&nodes, &owners[0]);
+    let replica = node_by_name(&nodes, &owners[1]);
+    put(replica, "k", "old");
+    let client = NanocachedClient::connect(options(discovery.port).read_repair(true))
+        .await
+        .unwrap();
+
+    assert_eq!(client.get("k").await.unwrap(), Some("old".to_string()));
+    replica.state.gets_delay_ms.store(200, Ordering::SeqCst);
+    wait_until("the recheck never read the replica", || {
+        replica.state.gets.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    primary.state.silent.store(true, Ordering::SeqCst);
+    held_a_request(primary).await;
+    let (dropped, remaining): (Vec<_>, Vec<_>) =
+        nodes.into_iter().partition(|(name, _)| *name == owners[0]);
+    list_only(&client, &discovery, &remaining).await;
+
+    wait_until_within(
+        Duration::from_secs(2),
+        "the refresh left the repair waiting on the node that left",
+        || client.stats().read_repair_failures == 1,
+    )
+    .await;
+    client.close().await;
+    discovery.stop();
+    for (_, node) in dropped.into_iter().chain(remaining) {
+        node.stop();
     }
 }

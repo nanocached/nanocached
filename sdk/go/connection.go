@@ -112,8 +112,16 @@ type multiEntry struct {
 // is delivered on, paired with the tag (echoed response tags) its response
 // must echo. tag is meaningless when the connection is untagged.
 type pendingRequest struct {
-	ch  chan roundTripResult
-	tag uint32
+	ch               chan roundTripResult
+	tag              uint32
+	unrepeatable     bool
+	failedByRetiring bool
+}
+
+func (p pendingRequest) deliver(result roundTripResult) {
+	if !p.failedByRetiring {
+		p.ch <- result
+	}
 }
 
 type connection struct {
@@ -136,6 +144,7 @@ type connection struct {
 	nextTag  uint32
 	pending  []pendingRequest
 	closed   bool
+	retired  bool
 	lastErr  error
 	lastUsed time.Time
 	// onClose, when set, fires exactly once — the moment this connection
@@ -201,6 +210,45 @@ func (c *connection) close() {
 	c.poison(connectionLost("connection closed", nil))
 }
 
+func (c *connection) closeAfterUnrepeatableReplies() {
+	err := connectionLost("connection closed", nil)
+	c.mu.Lock()
+	if c.closed || c.retired {
+		c.mu.Unlock()
+		return
+	}
+	c.retired = true
+	kept := 0
+	for i := range c.pending {
+		if c.pending[i].unrepeatable {
+			kept = i + 1
+		}
+	}
+	for i := range c.pending {
+		if !c.pending[i].unrepeatable {
+			c.pending[i].deliver(roundTripResult{err: err})
+			c.pending[i].failedByRetiring = true
+		}
+	}
+	c.pending = c.pending[:kept:kept]
+	c.mu.Unlock()
+	if kept == 0 {
+		c.poison(err)
+	}
+}
+
+func mayHaveBeenApplied(marker byte, entries []multiEntry) bool {
+	if marker == 'W' || marker == 'R' {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.wrongNode {
+			return true
+		}
+	}
+	return len(entries) == 0
+}
+
 func (c *connection) idle() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -250,8 +298,8 @@ func (c *connection) getNS(namespace, key []byte) ([]byte, bool, error) {
 // the TTL); N >= 0 is sent, and 0 expires the entry at once — unlike
 // setNS, where 0 means no expiry. Returns whether the key existed (`S`);
 // `N` for a missing or expired key — a touch never creates one.
-func (c *connection) touchNS(namespace, key []byte, ttlSeconds int64, admit ...func() bool) (bool, error) {
-	marker, _, _, _, err := c.request(func(tag uint32) []byte {
+func (c *connection) touchNS(namespace, key []byte, ttlSeconds int64, unrepeatable bool, admit ...func() bool) (bool, error) {
+	marker, _, _, _, err := c.requestMarked(unrepeatable, func(tag uint32) []byte {
 		return appendTouchFrame(namespace, key, ttlSeconds, false, c.tagged, tag)
 	}, admit...)
 	if err != nil {
@@ -272,8 +320,8 @@ func (c *connection) touchNS(namespace, key []byte, ttlSeconds int64, admit ...f
 // getAndTouchNS sends `t ... G` (issue #825): replaces the entry's TTL and
 // returns its raw value. The reply's own TTL field (the TTL now in effect)
 // is read and dropped — the caller just set it.
-func (c *connection) getAndTouchNS(namespace, key []byte, ttlSeconds int64, admit ...func() bool) ([]byte, bool, error) {
-	marker, value, _, _, err := c.request(func(tag uint32) []byte {
+func (c *connection) getAndTouchNS(namespace, key []byte, ttlSeconds int64, unrepeatable bool, admit ...func() bool) ([]byte, bool, error) {
+	marker, value, _, _, err := c.requestMarked(unrepeatable, func(tag uint32) []byte {
 		return appendTouchFrame(namespace, key, ttlSeconds, true, c.tagged, tag)
 	}, admit...)
 	if err != nil {
@@ -428,7 +476,7 @@ func appendDeleteFrame(namespace, key []byte, tagged bool, tag uint32) []byte {
 // straight to a replica's setNS call to forward the literal result
 // (client.go's Incr — replicas never replay `i`, see its doc comment).
 func (c *connection) incrNS(namespace, key []byte, delta int64) (value []byte, ttlSeconds int64, ok bool, err error) {
-	marker, raw, ttl, _, err := c.request(func(tag uint32) []byte {
+	marker, raw, ttl, _, err := c.requestUnrepeatable(func(tag uint32) []byte {
 		return appendIncrFrame(namespace, key, delta, c.tagged, tag)
 	})
 	if err != nil {
@@ -481,7 +529,15 @@ func appendIncrFrame(namespace, key []byte, delta int64, tagged bool, tag uint32
 // one); unlike incrNS there is no old TTL to preserve, since the caller
 // supplies the whole new value.
 func (c *connection) casNS(namespace, key, value []byte, cond string, ttlSeconds int64) (bool, error) {
-	marker, _, _, _, err := c.request(func(tag uint32) []byte {
+	return c.casMarked(true, namespace, key, value, cond, ttlSeconds)
+}
+
+func (c *connection) readRepairNS(namespace, key, value []byte) (bool, error) {
+	return c.casMarked(false, namespace, key, value, casCondAbsent, readRepairTTL)
+}
+
+func (c *connection) casMarked(unrepeatable bool, namespace, key, value []byte, cond string, ttlSeconds int64) (bool, error) {
+	marker, _, _, _, err := c.requestMarked(unrepeatable, func(tag uint32) []byte {
 		return appendCasFrame(namespace, key, value, cond, ttlSeconds, c.tagged, tag)
 	})
 	if err != nil {
@@ -532,7 +588,7 @@ func appendCasFrame(namespace, key, value []byte, cond string, ttlSeconds int64,
 // mismatch or missing key answers `N` (false) — the same status a plain
 // delete already gives when there was nothing to delete.
 func (c *connection) deleteIfMatchesNS(namespace, key []byte, digest string) (bool, error) {
-	marker, _, _, _, err := c.request(func(tag uint32) []byte {
+	marker, _, _, _, err := c.requestUnrepeatable(func(tag uint32) []byte {
 		return appendDeleteIfMatchesFrame(namespace, key, digest, c.tagged, tag)
 	})
 	if err != nil {
@@ -675,8 +731,8 @@ func appendMultiGetFrame(namespace []byte, keys [][]byte, tagged bool, tag uint3
 // request order: ok is `S` (touched), wrongNode is `W`, neither is `N` (no
 // live entry — a touch never creates one). As for multiGetNS, only a
 // desynced roster is an error.
-func (c *connection) multiTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64, admit ...func() bool) ([]multiEntry, error) {
-	marker, _, _, entries, err := c.request(func(tag uint32) []byte {
+func (c *connection) multiTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64, unrepeatable bool, admit ...func() bool) ([]multiEntry, error) {
+	marker, _, _, entries, err := c.requestMarked(unrepeatable, func(tag uint32) []byte {
 		return appendMultiTouchFrame(namespace, keys, ttlSeconds, false, c.tagged, tag)
 	}, admit...)
 	if err != nil {
@@ -700,8 +756,8 @@ func (c *connection) multiTouchNS(namespace []byte, keys [][]byte, ttlSeconds in
 // frame's TTL, a miss (or a value the node had no room for in its reply,
 // which it also leaves untouched) is a clean miss, and a per-key `W` stays
 // in the roster. Unlike getAndTouchNS the reply carries no per-key TTL.
-func (c *connection) multiGetAndTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64, admit ...func() bool) ([]multiEntry, error) {
-	marker, _, _, entries, err := c.request(func(tag uint32) []byte {
+func (c *connection) multiGetAndTouchNS(namespace []byte, keys [][]byte, ttlSeconds int64, unrepeatable bool, admit ...func() bool) ([]multiEntry, error) {
+	marker, _, _, entries, err := c.requestMarked(unrepeatable, func(tag uint32) []byte {
 		return appendMultiTouchFrame(namespace, keys, ttlSeconds, true, c.tagged, tag)
 	}, admit...)
 	if err != nil {
@@ -861,10 +917,10 @@ func (c *connection) poisonRejecting(err, rejected error) {
 	}
 	for i, req := range pending {
 		if i == 0 && rejected != nil {
-			req.ch <- roundTripResult{err: rejected}
+			req.deliver(roundTripResult{err: rejected})
 			continue
 		}
-		req.ch <- roundTripResult{err: behind}
+		req.deliver(roundTripResult{err: behind})
 	}
 	if onClose != nil {
 		onClose()
@@ -892,8 +948,16 @@ func (c *connection) closedByTimeout() bool {
 // budget is exhausted (every attempt answered `R`), returns ErrRetryable
 // without touching the connection's open/closed state.
 func (c *connection) request(build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
+	return c.requestMarked(false, build, admit...)
+}
+
+func (c *connection) requestUnrepeatable(build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
+	return c.requestMarked(true, build, admit...)
+}
+
+func (c *connection) requestMarked(unrepeatable bool, build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
 	for attempt := 0; ; attempt++ {
-		marker, value, ttlSeconds, entries, err := c.attemptRequest(build, admit...)
+		marker, value, ttlSeconds, entries, err := c.attemptMarked(unrepeatable, build, admit...)
 		if err != nil {
 			return 0, nil, 0, nil, err
 		}
@@ -925,11 +989,15 @@ func (c *connection) request(build func(tag uint32) []byte, admit ...func() bool
 // caller of request()/attemptRequest still just sees ErrConnectionLost/
 // ErrProtocol exactly as before.
 func (c *connection) attemptRequest(build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
+	return c.attemptMarked(false, build, admit...)
+}
+
+func (c *connection) attemptMarked(unrepeatable bool, build func(tag uint32) []byte, admit ...func() bool) (byte, []byte, int64, []multiEntry, error) {
 	resultCh := make(chan roundTripResult, 1)
 
 	c.writeMu.Lock()
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.retired {
 		lastErr := c.lastErr
 		c.mu.Unlock()
 		c.writeMu.Unlock()
@@ -958,7 +1026,7 @@ func (c *connection) attemptRequest(build func(tag uint32) []byte, admit ...func
 	tag := c.nextTag
 	c.nextTag++ // wraps at the uint32's own width, matching the wire
 	frame := build(tag)
-	c.pending = append(c.pending, pendingRequest{ch: resultCh, tag: tag})
+	c.pending = append(c.pending, pendingRequest{ch: resultCh, tag: tag, unrepeatable: unrepeatable})
 	// requestTimeout is progress-based: the deadline is armed when the
 	// queue goes from empty to non-empty, re-armed by readLoop each time
 	// a response is dispatched with more still outstanding, and cleared
@@ -1055,6 +1123,8 @@ func (c *connection) readLoop() {
 			c.pending = c.pending[1:]
 		}
 		noneOutstanding := len(c.pending) == 0
+		lastOfRetired := haveReq && c.retired && noneOutstanding
+		outcomeUnknown := c.retired && req.unrepeatable && mayHaveBeenApplied(marker, entries)
 		if haveReq {
 			// Progress-based deadline (see request()): a dispatched
 			// response is progress, so the next-oldest request gets a
@@ -1089,7 +1159,7 @@ func (c *connection) readLoop() {
 				// req has already been shifted out of c.pending above, so
 				// poison()'s own rejection sweep won't reach it — reject it
 				// here, same as the tag-mismatch case below.
-				req.ch <- roundTripResult{err: err}
+				req.deliver(roundTripResult{err: err})
 			}
 			return
 		}
@@ -1116,11 +1186,19 @@ func (c *connection) readLoop() {
 			// own rejection sweep won't reach it — reject it here; the
 			// rest drain when poison() runs.
 			c.poison(err)
-			req.ch <- roundTripResult{err: err}
+			req.deliver(roundTripResult{err: err})
 			return
 		}
 
-		req.ch <- roundTripResult{marker: marker, value: value, ttlSeconds: ttlSeconds, entries: entries}
+		if outcomeUnknown {
+			req.deliver(roundTripResult{err: connectionLost("connection closed", nil)})
+		} else {
+			req.deliver(roundTripResult{marker: marker, value: value, ttlSeconds: ttlSeconds, entries: entries})
+		}
+		if lastOfRetired {
+			c.close()
+			return
+		}
 	}
 }
 

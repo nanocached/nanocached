@@ -362,6 +362,9 @@ func TestGetManyStillAsksTheReplicaWhenThePrimaryFailsButStaysListed(t *testing.
 }
 
 func TestAnExpiringTouchReachesThePromotedOwnerWhenARefreshDropsThePrimaryMidCall(t *testing.T) {
+	previous := requestTimeout
+	requestTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = previous })
 	for _, call := range []struct {
 		name string
 		do   func(c *Client, key string) error
@@ -378,8 +381,8 @@ func TestAnExpiringTouchReachesThePromotedOwnerWhenARefreshDropsThePrimaryMidCal
 			wait := inBackground(t, func() error { return call.do(client, key) })
 			waitFor(t, func() bool { return dropped.silentHeld.Load() >= 1 }, "the call to reach the old primary")
 			drop()
-			if err := wait(); !errors.Is(err, ErrConnectionLost) {
-				t.Fatalf("err = %v, want ErrConnectionLost", err)
+			if err := wait(); !errors.Is(err, ErrConnectionLost) || !errors.Is(err, errRequestTimedOut) {
+				t.Fatalf("err = %v, want the request timeout of the dropped primary", err)
 			}
 			if promoted.hasKey(key) || last.hasKey(key) {
 				t.Fatalf("still held: new primary %v, new replica %v", promoted.hasKey(key), last.hasKey(key))

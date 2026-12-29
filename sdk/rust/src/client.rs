@@ -23,7 +23,8 @@ use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, Semaphore};
 use crate::cas::{content_digest, CasToken};
 use crate::compression::{resolve_compression, Compressor, Decompressor};
 use crate::connection::{
-    may_have_been_applied, Admit, CasCondition, Connection, MultiEntry, REQUEST_TIMEOUT_MS,
+    may_have_been_applied, unrepeatable, Admit, CasCondition, Connection, MultiEntry,
+    REQUEST_TIMEOUT_MS,
 };
 use crate::error::{Error, Result};
 use crate::hash_ring::HashRing;
@@ -1799,17 +1800,21 @@ impl Inner {
 
 struct State {
     target: Target,
+    retiring: Vec<Arc<Connection>>,
     last_fetch: Instant,
 }
 
-fn close_all_connections(target: &Target) {
-    match target {
+fn close_all_connections(state: &State) {
+    match &state.target {
         Target::Single { connection, .. } => connection.close(),
         Target::Cluster { members, .. } => {
             for member in members.values() {
                 member.connection.close();
             }
         }
+    }
+    for connection in &state.retiring {
+        connection.close();
     }
 }
 
@@ -2398,6 +2403,7 @@ impl NanocachedClient {
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 target,
+                retiring: Vec::new(),
                 last_fetch: Instant::now(),
             }),
             dials: std::sync::Mutex::new(HashMap::new()),
@@ -2598,7 +2604,7 @@ impl NanocachedClient {
         // (see Connection::close).
         let teardown = tokio::spawn(async move {
             let _ = drain_ended.await;
-            close_all_connections(&inner.state.lock().await.target);
+            close_all_connections(&*inner.state.lock().await);
         });
 
         // Every in-flight background write holds one permit and releases
@@ -2991,9 +2997,8 @@ impl NanocachedClient {
                                         .await
                                 }
                             };
-                            if let Err(error) = client
-                                .apply_reconnecting_no_replay(Some(&primary), &op)
-                                .await
+                            if let Err(error) =
+                                client.resend_only_if_unsent(Some(&primary), &op).await
                             {
                                 client
                                     .inner
@@ -7347,6 +7352,15 @@ impl NanocachedClient {
         F: Fn(Arc<Connection>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        self.resend_only_if_unsent(slot, &|connection| unrepeatable(op(connection)))
+            .await
+    }
+
+    async fn resend_only_if_unsent<T, F, Fut>(&self, slot: Option<&str>, op: &F) -> Result<T>
+    where
+        F: Fn(Arc<Connection>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
         match op(self.slot_connection(slot).await?).await {
             Err(Error::ConnectionLost(_)) => op(self.slot_connection(slot).await?).await,
             outcome => outcome,
@@ -7769,15 +7783,16 @@ impl NanocachedClient {
                 );
             }
         }
-        // Nodes no longer listed: close their connections now — both to
-        // release the sockets immediately and to keep open_targets
-        // accurate (see Connection::close) — rather than waiting for
-        // `members` to drop here. Newly listed nodes are dialed lazily on
+        // Nodes no longer listed: retire their connections now — both to
+        // release the sockets and to keep open_targets accurate (see
+        // Connection::close) — rather than waiting for `members` to drop
+        // here. Newly listed nodes are dialed lazily on
         // first use (slot_connection), which keeps this refresh free of
         // network I/O under the lock.
-        for member in members.values() {
-            member.connection.close();
-        }
+        let dropped: Vec<Arc<Connection>> = members
+            .drain()
+            .map(|(_, member)| member.connection)
+            .collect();
         for node in &nodes {
             fresh.entry(node.name.clone()).or_insert_with(|| Member {
                 address: node.address.clone(),
@@ -7790,6 +7805,13 @@ impl NanocachedClient {
             members: fresh,
             replication,
         };
+        state.retiring.retain(|connection| !connection.is_closed());
+        for connection in dropped {
+            connection.close_after_unrepeatable_replies();
+            if !connection.is_closed() {
+                state.retiring.push(connection);
+            }
+        }
         drop(state);
 
         // A departed

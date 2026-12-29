@@ -293,8 +293,8 @@ no confirmed cause and no code fix, and is accepted as it stands:</p>
   fire-and-forget replicas, in the background leg, leaving out every key a
   later write of the same client has reached since. An
   SDK treats a replica leg that fails because a refresh dropped its node the
-  same way: the refresh closes that node&rsquo;s connection, failing the
-  request in flight on it, where the node, having left, would have answered
+  same way: the refresh fails the requests in flight on that node&rsquo;s
+  connection that can be sent again, where the node, having left, would have answered
   <code>W</code> (without this, a delete issued about 0.1&nbsp;s after a
   decommissioning node left reached only the other owner, and the copy the
   node had handed to its successor came back). A leg to a node the list

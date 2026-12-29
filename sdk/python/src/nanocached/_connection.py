@@ -445,12 +445,26 @@ class _PendingSlot:
     have reached the server before the reply was lost" (``sent`` True —
     see Connection._error_for)."""
 
-    __slots__ = ("future", "sent", "tag")
+    __slots__ = ("future", "sent", "tag", "unrepeatable")
 
-    def __init__(self, future: asyncio.Future[tuple[bytes, _ResponsePayload]]) -> None:
+    def __init__(
+        self, future: asyncio.Future[tuple[bytes, _ResponsePayload]], unrepeatable: bool
+    ) -> None:
         self.tag: int | None = None
         self.future = future
         self.sent = False
+        self.unrepeatable = unrepeatable
+
+    def awaits_an_unrepeatable_reply(self) -> bool:
+        return self.unrepeatable and not self.future.done()
+
+
+def _may_have_been_applied(marker: bytes, payload: _ResponsePayload) -> bool:
+    if marker in (b"W", b"R"):
+        return False
+    if isinstance(payload, list) and payload:
+        return any(entry is not WRONG_NODE for entry in payload)
+    return True
 
 
 class Connection:
@@ -486,6 +500,7 @@ class Connection:
         # _read_loop checks the response against before handing it out.
         self._pending: deque[_PendingSlot] = deque()
         self._closed = False
+        self._retired = False
         # Issue #599: set by _poison() when the transport was already
         # closing before it closed the writer — the peer reset or closed
         # the connection, which is what leaves an error on the protocol's
@@ -513,6 +528,22 @@ class Connection:
 
     def close(self) -> None:
         self._poison(ConnectionError("nanocached: connection closed"))
+
+    def close_after_unrepeatable_replies(self) -> None:
+        if self._closed or self._retired:
+            return
+        self._retired = True
+        error = ConnectionError("nanocached: connection closed")
+        kept = 0
+        for position, slot in enumerate(self._pending, 1):
+            if slot.awaits_an_unrepeatable_reply():
+                kept = position
+            elif not slot.future.done():
+                slot.future.set_exception(self._error_for(slot, error))
+        while len(self._pending) > kept:
+            self._pending.pop()
+        if not kept:
+            self._poison(error)
 
     async def wait_closed(self) -> None:
         """Reaps ``_read_task`` (issue #412) — call this after close()
@@ -561,13 +592,16 @@ class Connection:
         ttl_seconds: int | None,
         namespace: bytes = b"",
         admit: Admit = None,
+        unrepeatable: bool = False,
     ) -> bool:
         """Sends one plain ``t`` request to *this* node only (issue #825)
         — cluster fan-out to every owner is the client's job, as for
         set(). Returns ``True`` if the key existed (``S``), ``False`` for
         a missing or expired key (``N``): a touch never creates one."""
         marker, _ = await self._request(
-            lambda tag: _encode_touch(key, ttl_seconds, False, tag, namespace), admit
+            lambda tag: _encode_touch(key, ttl_seconds, False, tag, namespace),
+            admit,
+            unrepeatable,
         )
         if marker == b"S":
             return True
@@ -583,13 +617,16 @@ class Connection:
         ttl_seconds: int | None,
         namespace: bytes = b"",
         admit: Admit = None,
+        unrepeatable: bool = False,
     ) -> bytes | None:
         """Sends one ``t ... G`` request to *this* node only (issue #825):
         replaces the entry's TTL and returns its raw value, or ``None``
         for a miss. The reply's own TTL field (the TTL now in effect) is
         read and dropped — the caller just set it."""
         marker, payload = await self._request(
-            lambda tag: _encode_touch(key, ttl_seconds, True, tag, namespace), admit
+            lambda tag: _encode_touch(key, ttl_seconds, True, tag, namespace),
+            admit,
+            unrepeatable,
         )
         if marker == b"V":
             if isinstance(payload, tuple):
@@ -645,7 +682,9 @@ class Connection:
         — a malformed body raises ``NanocachedError`` there (poisoning
         this connection like any other malformed response) rather than a
         bare ``ValueError`` escaping from a later ``int()`` call."""
-        marker, payload = await self._request(lambda tag: _encode_incr(key, delta, tag, namespace))
+        marker, payload = await self._request(
+            lambda tag: _encode_incr(key, delta, tag, namespace), unrepeatable=True
+        )
         if marker == b"I":
             assert payload is not None
             return payload  # type: ignore[return-value]
@@ -658,7 +697,13 @@ class Connection:
         raise self._mismatch(marker)
 
     async def cas_set(
-        self, key: bytes, value: bytes, cond: bytes, ttl_seconds: int = 0, namespace: bytes = b""
+        self,
+        key: bytes,
+        value: bytes,
+        cond: bytes,
+        ttl_seconds: int = 0,
+        namespace: bytes = b"",
+        unrepeatable: bool = True,
     ) -> bool:
         """Sends one ``k`` request to *this* node only (issue #141) —
         exactly like incr(), cluster fan-out to replicas is the client's
@@ -668,7 +713,8 @@ class Connection:
         a condition mismatch (``N`` — reused as-is, no new response
         marker exists for this)."""
         marker, _ = await self._request(
-            lambda tag: _encode_cas_set(key, value, cond, ttl_seconds, tag, namespace)
+            lambda tag: _encode_cas_set(key, value, cond, ttl_seconds, tag, namespace),
+            unrepeatable=unrepeatable,
         )
         if marker == b"S":
             return True
@@ -682,7 +728,9 @@ class Connection:
         """Sends one ``x`` request to *this* node only (issue #141) — see
         cas_set(). Returns ``True`` on success (``D``), ``False`` on a
         mismatch or missing key (``N``)."""
-        marker, _ = await self._request(lambda tag: _encode_cas_delete(key, cond, tag, namespace))
+        marker, _ = await self._request(
+            lambda tag: _encode_cas_delete(key, cond, tag, namespace), unrepeatable=True
+        )
         if marker == b"D":
             return True
         if marker == b"N":
@@ -748,6 +796,7 @@ class Connection:
         ttl_seconds: int | None,
         namespace: bytes = b"",
         admit: Admit = None,
+        unrepeatable: bool = False,
     ) -> list[bool | _MultiWrongNode]:
         """Sends one plain ``y`` request to *this* node only (issue #871)
         — cluster fan-out to every owner is the client's job, as for
@@ -757,7 +806,9 @@ class Connection:
         for that key's own ``W`` — see multi_get(). Same entry-count
         desync check as multi_get() (issue #181)."""
         marker, entries = await self._request(
-            lambda tag: _encode_multi_touch(keys, ttl_seconds, False, tag, namespace), admit
+            lambda tag: _encode_multi_touch(keys, ttl_seconds, False, tag, namespace),
+            admit,
+            unrepeatable,
         )
         if marker == b"Y":
             assert entries is not None
@@ -775,6 +826,7 @@ class Connection:
         ttl_seconds: int | None,
         namespace: bytes = b"",
         admit: Admit = None,
+        unrepeatable: bool = False,
     ) -> list[bytes | _MultiWrongNode | None]:
         """Sends one ``y ... G`` request to *this* node only (issue #871)
         and returns multi_get()'s roster for it: the hit's raw bytes (the
@@ -783,7 +835,9 @@ class Connection:
         WRONG_NODE. Unlike get_and_touch(), the reply carries no per-key
         TTL: every key has the one the frame carried."""
         marker, entries = await self._request(
-            lambda tag: _encode_multi_touch(keys, ttl_seconds, True, tag, namespace), admit
+            lambda tag: _encode_multi_touch(keys, ttl_seconds, True, tag, namespace),
+            admit,
+            unrepeatable,
         )
         if marker == b"M":
             assert entries is not None
@@ -871,7 +925,7 @@ class Connection:
         self._peer_closed = transport.is_closing()
         transport.abort()
         for slot in pending:
-            if not slot.future.cancelled():
+            if not slot.future.done():
                 slot.future.set_exception(self._error_for(slot, error))
         if self._on_close is not None:
             self._on_close()
@@ -926,7 +980,10 @@ class Connection:
         return tag
 
     async def _request(
-        self, build: Callable[[int | None], bytes], admit: Admit = None
+        self,
+        build: Callable[[int | None], bytes],
+        admit: Admit = None,
+        unrepeatable: bool = False,
     ) -> tuple[bytes, _ResponsePayload]:
         """Sends ``build``'s request and returns its (marker, value)
         answer. Retryable-error status `R` (issue #125): when the answer
@@ -944,7 +1001,7 @@ class Connection:
         reordering needed for request pipelining to stay correct."""
         attempt = 0
         while True:
-            future = await self._send(build, admit)
+            future = await self._send(build, admit, unrepeatable)
             marker, value = await future
             if marker != b"R":
                 return marker, value
@@ -956,19 +1013,22 @@ class Connection:
             await asyncio.sleep(_RETRYABLE_RETRY_DELAYS[attempt - 1])
 
     async def _send(
-        self, build: Callable[[int | None], bytes], admit: Admit = None
+        self,
+        build: Callable[[int | None], bytes],
+        admit: Admit = None,
+        unrepeatable: bool = False,
     ) -> asyncio.Future[tuple[bytes, _ResponsePayload]]:
         """Enqueues one request frame and returns its pending future,
         unawaited — the raw "write one frame, get back a slot to await"
         primitive _request() calls once per attempt (including retries)."""
-        if self.closed:
+        if self.closed or self._retired:
             raise ConnectionError("nanocached: connection is closed")
 
         future: asyncio.Future[tuple[bytes, _ResponsePayload]] = (
             asyncio.get_running_loop().create_future()
         )
         async with self._write_lock:
-            if self.closed:
+            if self.closed or self._retired:
                 raise ConnectionError("nanocached: connection is closed")
             if admit is not None and not admit():
                 raise _NotAdmittedError("nanocached: a later write to the key came first")
@@ -982,7 +1042,7 @@ class Connection:
             # orphaned slot and desync the stream.
             tag = self._claim_tag() if self._tagged else None
             frame = build(tag)
-            slot = _PendingSlot(future)
+            slot = _PendingSlot(future, unrepeatable)
             slot.tag = tag
             self._pending.append(slot)
             # Armed only on the empty→non-empty transition: arming on
@@ -1088,7 +1148,7 @@ class Connection:
                 for slot in self._pending:
                     slot.sent = False
                 self._poison(ConnectionError("nanocached: connection closed by server"))
-                if oldest is not None and not oldest.future.cancelled():
+                if oldest is not None and not oldest.future.done():
                     oldest.future.set_exception(self._error_for(oldest, error))
                 return
             except (ConnectionError, NanocachedError) as error:
@@ -1162,12 +1222,20 @@ class Connection:
                 # #935): the reply being read means the frame was written,
                 # so this request must surface as ConnectionLostError and
                 # never be replayed by incr/CAS or an expiring touch.
-                if not future.cancelled():
+                if not future.done():
                     future.set_exception(self._error_for(slot, desync))
                 return
 
-            if not future.cancelled():
-                future.set_result((marker, value))
+            if not future.done():
+                if self._retired and slot.unrepeatable and _may_have_been_applied(marker, value):
+                    future.set_exception(
+                        self._error_for(slot, ConnectionError("nanocached: connection closed"))
+                    )
+                else:
+                    future.set_result((marker, value))
+            if self._retired and not self._pending:
+                self.close()
+                return
 
     # _read_one_response and _parse_tag below are the raw wire-frame
     # parser — the direct analog of the TypeScript SDK's protocol.ts

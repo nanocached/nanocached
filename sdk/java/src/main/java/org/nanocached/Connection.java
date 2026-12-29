@@ -19,6 +19,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * One already-identified connection to a single nanocached-node, speaking the cache protocol
@@ -89,6 +90,8 @@ final class Connection {
     private final Object writeLock = new Object();
 
     private volatile boolean closed = false;
+    private volatile boolean retired = false;
+    private static final ThreadLocal<Boolean> SENDING_UNREPEATABLE = ThreadLocal.withInitial(() -> false);
     private volatile long lastUsedNanos = System.nanoTime();
 
     /**
@@ -291,6 +294,39 @@ final class Connection {
 
     void close() {
         poison(new NanocachedException.ConnectionLost("nanocached: connection closed", null));
+    }
+
+    static <T> T sendingUnrepeatable(Supplier<T> send) {
+        boolean outer = SENDING_UNREPEATABLE.get();
+        SENDING_UNREPEATABLE.set(true);
+        try {
+            return send.get();
+        } finally {
+            SENDING_UNREPEATABLE.set(outer);
+        }
+    }
+
+    void closeAfterUnrepeatableReplies() {
+        NanocachedException error = new NanocachedException.ConnectionLost("nanocached: connection closed", null);
+        boolean unrepeatableWaiting;
+        synchronized (this) {
+            if (closed || retired) return;
+            retired = true;
+            while (!pending.isEmpty() && !pending.peekLast().unrepeatable()) {
+                pending.pollLast().future().completeExceptionally(error);
+            }
+            for (Pending p : pending) {
+                if (!p.unrepeatable()) p.future().completeExceptionally(error);
+            }
+            unrepeatableWaiting = !pending.isEmpty();
+        }
+        if (!unrepeatableWaiting) poison(error);
+    }
+
+    private static boolean mayHaveBeenApplied(Response response) {
+        if (response.marker() == 'W' || response.marker() == 'R') return false;
+        List<MultiEntry> entries = response.entries();
+        return entries == null || entries.isEmpty() || !entries.stream().allMatch(MultiEntry::wrongNode);
     }
 
     byte[] get(byte[] key) {
@@ -1005,7 +1041,7 @@ final class Connection {
      * A pending request's future paired with the tag its response must echo (echoed response tags)
      * — meaningless (and never compared) on an untagged connection.
      */
-    private record Pending(CompletableFuture<Response> future, int tag) {}
+    private record Pending(CompletableFuture<Response> future, int tag, boolean unrepeatable) {}
 
     /**
      * A request's frame, fixed for the whole call including any transient ({@code R}) retries
@@ -1044,7 +1080,8 @@ final class Connection {
     }
 
     private Response request(Function<Integer, byte[]> build, BooleanSupplier admit) {
-        if (isClosed()) {
+        boolean unrepeatable = SENDING_UNREPEATABLE.get();
+        if (isClosed() || retired) {
             // notSent=true (issue #225): this call's frame never touched
             // the wire — the connection was already dead (e.g. an
             // idle-timeout FIN the reader thread already noticed), so a
@@ -1062,7 +1099,7 @@ final class Connection {
             // pop responses meanwhile (see writeLock).
             synchronized (writeLock) {
                 synchronized (this) {
-                    if (isClosed()) {
+                    if (isClosed() || retired) {
                         // As above (notSent=true) — this attempt's frame still
                         // hasn't been written; only a concurrent poison() (or
                         // an 'R' retry racing a close) landed between the
@@ -1084,7 +1121,7 @@ final class Connection {
                         Integer tag = tagged ? claimTag() : null;
                         prepared = new PreparedRequest(build.apply(tag), tag == null ? -1 : tag);
                     }
-                    pending.addLast(new Pending(future, prepared.tag()));
+                    pending.addLast(new Pending(future, prepared.tag(), unrepeatable));
                     // Armed only on the empty→non-empty transition: arming on
                     // *every* request would let a continuous stream of new
                     // requests push the deadline forever ahead of a server that
@@ -1273,9 +1310,13 @@ final class Connection {
 
             Pending waiter;
             boolean wasEmpty;
+            boolean lastOfRetired;
+            boolean outcomeUnknown;
             synchronized (this) {
                 wasEmpty = pending.isEmpty();
                 waiter = wasEmpty ? null : pending.pollFirst();
+                lastOfRetired = retired && waiter != null && pending.isEmpty();
+                outcomeUnknown = retired && waiter != null && waiter.unrepeatable() && mayHaveBeenApplied(response);
                 // Progress-based deadline (see request()): a dispatched
                 // response is progress, so the next-oldest request gets a
                 // fresh window; with nothing left waiting, clear it so an
@@ -1327,7 +1368,17 @@ final class Connection {
                 return;
             }
 
-            waiter.future().complete(response);
+            if (outcomeUnknown) {
+                waiter.future()
+                        .completeExceptionally(
+                                new NanocachedException.ConnectionLost("nanocached: connection closed", null));
+            } else {
+                waiter.future().complete(response);
+            }
+            if (lastOfRetired) {
+                close();
+                return;
+            }
         }
     }
 

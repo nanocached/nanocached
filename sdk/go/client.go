@@ -599,6 +599,7 @@ type Client struct {
 	single        *connection // single-node mode
 	singleAddress string
 	members       map[string]*member // cluster mode
+	retiring      []*connection
 	ring          *hashRing
 	replication   int
 	lastFetch     time.Time
@@ -1247,7 +1248,7 @@ func (c *Client) tryReadRepair(namespace, key []byte, askedFirst string, recheck
 			primary := names[0]
 			repair := func(repairValue []byte) {
 				if err := c.applyNonIdempotent(primary, func(conn *connection) error {
-					_, err := conn.casNS(namespace, key, repairValue, casCondAbsent, readRepairTTL)
+					_, err := conn.readRepairNS(namespace, key, repairValue)
 					return err
 				}); err != nil {
 					c.stats.readRepairFailures.Add(1)
@@ -3149,6 +3150,8 @@ func (c *Client) teardown() {
 	for _, m := range c.members {
 		toClose = append(toClose, m.connection)
 	}
+	toClose = append(toClose, c.retiring...)
+	c.retiring = nil
 	c.mu.Unlock()
 	for _, open := range toClose {
 		open.close()
@@ -4328,7 +4331,7 @@ func (c *Client) refreshNodeList() {
 	var dropped []*connection
 	defer func() {
 		for _, stale := range dropped {
-			stale.close()
+			stale.closeAfterUnrepeatableReplies()
 		}
 	}()
 
@@ -4364,10 +4367,11 @@ func (c *Client) refreshNodeList() {
 		// under the lock.
 		fresh[node.Name] = &member{address: node.Address, connection: deadConnection()}
 	}
-	// Nodes no longer listed: close their connections.
+	// Nodes no longer listed: retire their connections.
 	for _, gone := range c.members {
 		dropped = append(dropped, gone.connection)
 	}
+	c.retiring = append(slices.DeleteFunc(c.retiring, (*connection).isClosed), dropped...)
 
 	c.members = fresh
 	c.ring = newHashRing(names)

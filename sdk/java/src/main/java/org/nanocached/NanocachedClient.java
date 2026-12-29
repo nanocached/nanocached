@@ -796,6 +796,7 @@ public final class NanocachedClient implements AutoCloseable {
     private volatile Connection single; // single-node mode
     private String singleAddress;
     private final Map<String, Member> members = new LinkedHashMap<>(); // cluster mode
+    private final List<Connection> retiring = new ArrayList<>();
     // volatile: written under stateLock by the refresh, read lock-free on
     // the request path (ring == null picks single-node vs cluster routing,
     // ring.owners(...) routes). HashRing is immutable, so a reader sees
@@ -2151,7 +2152,7 @@ public final class NanocachedClient implements AutoCloseable {
                         return;
                     }
                     try {
-                        applyReconnectingNonIdempotent(
+                        resendingOnlyIfNotSent(
                                 () -> memberConnection(primary),
                                 connection -> connection.casSet(
                                         repairNamespace, repairKey, repairValue, READ_REPAIR_TTL_SECONDS, CAS_ABSENT));
@@ -3803,7 +3804,14 @@ public final class NanocachedClient implements AutoCloseable {
             NanocachedException failure = null;
             try {
                 entries = multiTouchChunked(
-                        this::singleConnection, namespace, keys, wireTtl, get, ignored -> null, (position, lost) -> {});
+                        this::singleConnection,
+                        namespace,
+                        keys,
+                        wireTtl,
+                        get,
+                        true,
+                        ignored -> null,
+                        (position, lost) -> {});
             } catch (ChunkedFailure partial) {
                 entries = partial.partialEntries;
                 failure = partial.cause;
@@ -3915,6 +3923,7 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] keys,
             Long wireTtl,
             boolean get,
+            boolean holdsPrimaryKeys,
             WriteOrder.Admission admission,
             BiConsumer<Integer, NanocachedException.ConnectionLost> onLostReply)
             throws ChunkedFailure {
@@ -3937,7 +3946,7 @@ public final class NanocachedClient implements AutoCloseable {
                     lost -> positions.forEach(position -> onLostReply.accept(position, lost)));
             try {
                 chunkEntries = expiring
-                        ? applyReconnectingUnlessSent(connectionFor, chunkOp)
+                        ? applyReconnectingUnlessSent(connectionFor, holdsPrimaryKeys ? unrepeatable(chunkOp) : chunkOp)
                         : applyReconnecting(connectionFor, chunkOp);
             } catch (NanocachedException failure) {
                 // Issue #901: with ttl 0 a chunk whose frame may have been
@@ -4149,6 +4158,7 @@ public final class NanocachedClient implements AutoCloseable {
                     groupKeys,
                     wireTtl,
                     leg.get,
+                    leg.isPrimary.contains(Boolean.TRUE),
                     state.call.batchLegTo(leg.owner),
                     (position, lost) -> {
                         if (leg.isPrimary.get(position)) state.primaryLostReply.put(leg.indices.get(position), lost);
@@ -5551,6 +5561,8 @@ public final class NanocachedClient implements AutoCloseable {
             for (Member member : members.values()) {
                 if (member.connection != null) open.add(member.connection);
             }
+            open.addAll(retiring);
+            retiring.clear();
         }
         // Outside stateLock, which every operation takes to route.
         for (Connection connection : open) connection.close();
@@ -5820,12 +5832,16 @@ public final class NanocachedClient implements AutoCloseable {
         // flagged notSent (see connectionNotSent) and surfaces without an
         // immediate second dial: withWrongNodeRetry refreshes the node list
         // and reroutes on it, exactly as it does for a touch (issue #1481).
+        return resendingOnlyIfNotSent(source, unrepeatable(op));
+    }
+
+    private <T> T resendingOnlyIfNotSent(java.util.function.Supplier<Connection> source, ConnectionOp<T> send) {
         Connection connection = connectionNotSent(source);
         try {
-            return op.apply(connection);
+            return send.apply(connection);
         } catch (NanocachedException.ConnectionLost retryable) {
             if (!retryable.notSent()) throw retryable;
-            return op.apply(connectionNotSent(source));
+            return send.apply(connectionNotSent(source));
         }
     }
 
@@ -5844,6 +5860,10 @@ public final class NanocachedClient implements AutoCloseable {
             if (!retryable.notSent()) throw retryable;
             return op.apply(connectionNotSent(source));
         }
+    }
+
+    private static <T> ConnectionOp<T> unrepeatable(ConnectionOp<T> op) {
+        return connection -> Connection.sendingUnrepeatable(() -> op.apply(connection));
     }
 
     private static Connection connectionNotSent(java.util.function.Supplier<Connection> source) {
@@ -6484,7 +6504,7 @@ public final class NanocachedClient implements AutoCloseable {
         if (ring == null) {
             return primaryReplaySafe
                     ? applyReconnecting(this::singleConnection, primaryOp)
-                    : applyReconnectingUnlessSent(this::singleConnection, primaryOp);
+                    : applyReconnectingUnlessSent(this::singleConnection, unrepeatable(primaryOp));
         }
 
         List<String> names = ownerNames(namespace, key);
@@ -6509,7 +6529,7 @@ public final class NanocachedClient implements AutoCloseable {
             try {
                 value = primaryReplaySafe
                         ? applyReconnecting(() -> memberConnection(names.get(0)), primaryOp)
-                        : applyReconnectingUnlessSent(() -> memberConnection(names.get(0)), primaryOp);
+                        : applyReconnectingUnlessSent(() -> memberConnection(names.get(0)), unrepeatable(primaryOp));
                 primaryOk = true;
             } catch (RuntimeException error) {
                 primaryError = error;
@@ -6679,8 +6699,8 @@ public final class NanocachedClient implements AutoCloseable {
 
     /**
      * Issue #2332: whether a replica leg to {@code name} that failed with {@code error} is followed
-     * up like one answered {@code W}. A refresh that drops a member closes its connection, failing
-     * the legs in flight on it; the member had left, so it would have answered {@code W}. Only a
+     * up like one answered {@code W}. A refresh that drops a member fails the legs in flight on
+     * its connection that can be sent again; the member had left, so it would have answered {@code W}. Only a
      * connection failure counts (not a node's {@code En}), and only once the list no longer names
      * the member: a leg to a member still listed (a dead node discovery has not dropped yet) is left
      * short, as before.
@@ -7015,6 +7035,7 @@ public final class NanocachedClient implements AutoCloseable {
                                 namespace,
                                 groupKeys,
                                 wireTtl,
+                                false,
                                 false,
                                 ignored -> admit,
                                 (position, lost) -> {});
@@ -8029,9 +8050,11 @@ public final class NanocachedClient implements AutoCloseable {
             ring = new HashRing(new ArrayList<>(members.keySet()));
             replication = cluster.replication();
             lastFetchNanos = System.nanoTime();
+            retiring.removeIf(Connection::isClosed);
+            retiring.addAll(departed);
         }
         // Outside stateLock, which every operation takes to route.
-        for (Connection connection : departed) connection.close();
+        for (Connection connection : departed) connection.closeAfterUnrepeatableReplies();
     }
 
     /** Walks every address (discovery HA); {@code null} means keep the last-known list. */

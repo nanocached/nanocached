@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { ConnectionLostError, NanocachedClient, WrongNodeError, type NanocachedClientOptions } from "../src/index.js";
 import { FIRE_AND_FORGET_TUNING } from "../src/client.js";
 import { HashRing } from "../src/hashRing.js";
-import type { Connection } from "../src/connection.js";
+import { REQUEST_TIMEOUT_TUNING, type Connection } from "../src/connection.js";
 import type { Admission, WriteCall, WriteOrder } from "../src/writeOrder.js";
 import { startMockDiscovery, startMockNode, type MockDiscovery, type MockNode } from "./mockServers.js";
 
@@ -472,6 +472,11 @@ describe("owners are tracked by name across a refresh (issue #2516)", () => {
     ["getAndTouch", (c: NanocachedClient): Promise<unknown> => c.getAndTouch(KEY, 0)],
   ] as const) {
     it(`an expiring ${name} reaches the promoted owner when a refresh drops the primary mid-call`, async () => {
+      const defaultTimeoutMs = REQUEST_TIMEOUT_TUNING.timeoutMs;
+      REQUEST_TIMEOUT_TUNING.timeoutMs = 1000;
+      cleanups.push(async () => {
+        REQUEST_TIMEOUT_TUNING.timeoutMs = defaultTimeoutMs;
+      });
       const { client, ranked, listOnly } = await startThree();
       for (const node of ranked) node.store.set(KEY, Buffer.from("v"));
       ranked[0].goSilentAfterHandshake();
@@ -479,7 +484,10 @@ describe("owners are tracked by name across a refresh (issue #2516)", () => {
       touched.catch(() => {});
       await waitFor(() => ranked[0].silentHeld() >= 1, "the call to reach the old primary");
       await listOnly(1, 2);
-      await assert.rejects(within(touched, name), ConnectionLostError);
+      await assert.rejects(
+        within(touched, name),
+        (error: unknown) => error instanceof ConnectionLostError && error.requestTimedOut,
+      );
       assert.deepEqual([ranked[1].store.has(KEY), ranked[2].store.has(KEY)], [false, false]);
     });
   }
