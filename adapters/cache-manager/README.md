@@ -16,7 +16,7 @@ nanocached cluster.
 - **`get`/`set`/`del`/`mget`/`mset`/`mdel`** map to the SDK's namespaced
   operations, with all of its routing, replication and retries (hedged
   reads and read repair apply to single-key `get` only, not to batches).
-  `mget`/`mset` use the SDK's batched `getMany`/`setMany`: one wire
+  `mget`/`mset` use the SDK's batched `getManyBytes`/`setMany`: one wire
   round trip per involved node. `mdel` remains a loop of concurrent
   `del` calls — the wire has no multi-key delete.
 - **Values are JSON-serialized** (`JSON.stringify`/`JSON.parse`), the

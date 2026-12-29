@@ -11,6 +11,10 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A stored value that is not valid UTF-8 (an entry another application left in the same namespace, such as a Python pickle or a Java-serialized object) made `get` throw a `TypeError` and made `mget` throw for the whole batch, losing every good value next to it. Such an entry is now a miss (`undefined`), like one that is not valid JSON, and is left in place. (#2713)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added
