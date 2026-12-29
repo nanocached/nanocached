@@ -1,6 +1,6 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ConnectionLostError, DiscoveryBusyError, NanocachedClient } from "../src/index.js";
+import { ConnectionLostError, DiscoveryBusyError, NanocachedClient, NanocachedError } from "../src/index.js";
 import { HashRing } from "../src/hashRing.js";
 import { startMockDiscovery, startMockNode } from "./mockServers.js";
 
@@ -30,11 +30,14 @@ function keyOwnedBy(name: string): string {
   }
 }
 
-async function startBusyDiscovery(): Promise<string> {
-  const busy = await startMockDiscovery([]);
-  busy.setWarmingUp(true);
-  cleanups.push(() => busy.close());
-  return busy.address;
+type FailedReply = "B" | "an invalid list";
+
+async function startDiscoveryAnswering(reply: FailedReply): Promise<string> {
+  const failing = await startMockDiscovery([]);
+  if (reply === "B") failing.setWarmingUp(true);
+  else failing.answerEveryListHeaderWith("N x 1\n");
+  cleanups.push(() => failing.close());
+  return failing.address;
 }
 
 async function startNode() {
@@ -63,104 +66,135 @@ async function closed(condition: () => boolean): Promise<void> {
   }
 }
 
-describe("a member whose address now belongs to a busy discovery server", () => {
-  for (const [label, write] of writes) {
-    it(`${label} refreshes the node list and is routed to the remaining node when the address was listed at connect()`, async () => {
+for (const reply of ["B", "an invalid list"] as const) {
+  describe(`a member whose address now belongs to a discovery server that answers L with ${reply}`, () => {
+    for (const [label, write] of writes) {
+      it(`${label} refreshes the node list and is routed to the remaining node when the address was listed at connect()`, async () => {
+        const remaining = await startNode();
+        const reused = await startDiscoveryAnswering(reply);
+        const discovery = await startDiscovery([
+          { name: remainingName, address: remaining.address },
+          { name: departedName, address: reused },
+        ]);
+        const client = await connect(discovery.port);
+        discovery.setNodes([{ name: remainingName, address: remaining.address }]);
+        const refreshes = discovery.listCount();
+
+        await write(client);
+
+        assert.equal(discovery.listCount() - refreshes, 1);
+      });
+    }
+
+    it("set refreshes the node list and is routed to the remaining node when a redial meets it", async () => {
+      const [remaining, departed] = [await startNode(), await startNode()];
+      const reused = await startDiscoveryAnswering(reply);
+      const discovery = await startDiscovery([
+        { name: remainingName, address: remaining.address },
+        { name: departedName, address: departed.address },
+      ]);
+      const client = await connect(discovery.port);
+      const member = (client as any).target.members.get(departedName);
+      departed.dropConnections();
+      await closed(() => member.connection.isClosed());
+      member.address = reused;
+      discovery.setNodes([{ name: remainingName, address: remaining.address }]);
+
+      await client.set(departedKey, "v");
+
+      assert.ok(remaining.store.has(departedKey));
+    });
+
+    it("set refreshes the node list and is routed to the remaining node when a refresh listed it", async () => {
       const remaining = await startNode();
-      const reused = await startBusyDiscovery();
+      const reused = await startDiscoveryAnswering(reply);
+      const discovery = await startDiscovery([{ name: remainingName, address: remaining.address }]);
+      const client = await connect(discovery.port);
+      discovery.setNodes([
+        { name: remainingName, address: remaining.address },
+        { name: departedName, address: reused },
+      ]);
+      await (client as any).refreshNodeList();
+      discovery.setNodes([{ name: remainingName, address: remaining.address }]);
+
+      await client.set(departedKey, "v");
+
+      assert.ok(remaining.store.has(departedKey));
+    });
+
+    it("a proxy-mode client pinned to it moves to another registered proxy", async () => {
+      const [pinned, other] = [await startNode(), await startNode()];
+      const reused = await startDiscoveryAnswering(reply);
+      const discovery = await startDiscovery([]);
+      discovery.setProxies([{ name: "proxy-pinned", address: pinned.address }]);
+      const client = await connect(discovery.port, true);
+      const target = (client as any).target;
+      discovery.setProxies([{ name: "proxy-other", address: other.address }]);
+      pinned.dropConnections();
+      await closed(() => target.connection.isClosed());
+      target.address = reused;
+
+      await client.set("k", "v");
+
+      assert.equal(await client.get("k"), "v");
+      assert.ok(other.store.has("k"));
+    });
+
+    it("an operation that meets it during the reconnect cooldown fails as a connection that was never used", async () => {
+      const remaining = await startNode();
+      const reused = await startDiscoveryAnswering(reply);
       const discovery = await startDiscovery([
         { name: remainingName, address: remaining.address },
         { name: departedName, address: reused },
       ]);
       const client = await connect(discovery.port);
-      discovery.setNodes([{ name: remainingName, address: remaining.address }]);
-      const refreshes = discovery.listCount();
 
-      await write(client);
+      const error = await client.set(departedKey, "v").then(
+        () => assert.fail("expected set to reject while discovery still lists the address"),
+        (reason: unknown) => reason,
+      );
 
-      assert.equal(discovery.listCount() - refreshes, 1);
+      assert.ok(error instanceof ConnectionLostError, String(error));
+      assert.equal(error.requestWasSent, false);
+      assert.match(error.message, /identif(y|ies) as a cache node/);
     });
-  }
-
-  it("set refreshes the node list and is routed to the remaining node when a redial meets it", async () => {
-    const [remaining, departed] = [await startNode(), await startNode()];
-    const reused = await startBusyDiscovery();
-    const discovery = await startDiscovery([
-      { name: remainingName, address: remaining.address },
-      { name: departedName, address: departed.address },
-    ]);
-    const client = await connect(discovery.port);
-    const member = (client as any).target.members.get(departedName);
-    departed.dropConnections();
-    await closed(() => member.connection.isClosed());
-    member.address = reused;
-    discovery.setNodes([{ name: remainingName, address: remaining.address }]);
-
-    await client.set(departedKey, "v");
-
-    assert.ok(remaining.store.has(departedKey));
   });
 
-  it("set refreshes the node list and is routed to the remaining node when a refresh listed it", async () => {
-    const remaining = await startNode();
-    const reused = await startBusyDiscovery();
-    const discovery = await startDiscovery([{ name: remainingName, address: remaining.address }]);
-    const client = await connect(discovery.port);
-    discovery.setNodes([
-      { name: remainingName, address: remaining.address },
-      { name: departedName, address: reused },
-    ]);
-    await (client as any).refreshNodeList();
-    discovery.setNodes([{ name: remainingName, address: remaining.address }]);
+  describe(`a client connected to one node address that now belongs to a discovery server that answers L with ${reply}`, () => {
+    it("fails an operation as a connection that was never used", async () => {
+      const node = await startNode();
+      const reused = await startDiscoveryAnswering(reply);
+      const client = await NanocachedClient.connect({ addresses: [{ host: "127.0.0.1", port: node.port }] });
+      cleanups.push(() => client.close());
+      node.dropConnections();
+      await closed(() => (client as any).target.connection.isClosed());
+      (client as any).url = reused;
 
-    await client.set(departedKey, "v");
+      const error = await client.incr("k").then(
+        () => assert.fail("expected incr to reject"),
+        (reason: unknown) => reason,
+      );
 
-    assert.ok(remaining.store.has(departedKey));
+      assert.ok(error instanceof ConnectionLostError, String(error));
+      assert.equal(error.requestWasSent, false);
+    });
   });
 
-  it("a proxy-mode client pinned to it moves to another registered proxy", async () => {
-    const [pinned, other] = [await startNode(), await startNode()];
-    const reused = await startBusyDiscovery();
-    const discovery = await startDiscovery([]);
-    discovery.setProxies([{ name: "proxy-pinned", address: pinned.address }]);
-    const client = await connect(discovery.port, true);
-    const target = (client as any).target;
-    discovery.setProxies([{ name: "proxy-other", address: other.address }]);
-    pinned.dropConnections();
-    await closed(() => target.connection.isClosed());
-    target.address = reused;
+  describe(`connect() when the only listed node is a discovery server that answers L with ${reply}`, () => {
+    it("rejects with that server's own error", async () => {
+      const reused = await startDiscoveryAnswering(reply);
+      const discovery = await startDiscovery([{ name: departedName, address: reused }]);
 
-    await client.set("k", "v");
+      const error = await connect(discovery.port).then(
+        () => assert.fail("expected connect() to reject"),
+        (reason: unknown) => reason,
+      );
 
-    assert.equal(await client.get("k"), "v");
-    assert.ok(other.store.has("k"));
+      if (reply === "B") assert.ok(error instanceof DiscoveryBusyError, String(error));
+      else {
+        assert.ok(error instanceof NanocachedError && !(error instanceof ConnectionLostError), String(error));
+        assert.equal(error.message, "nanocached: invalid node count in discovery response");
+      }
+    });
   });
-
-  it("an operation that meets it during the reconnect cooldown fails as a connection that was never used", async () => {
-    const remaining = await startNode();
-    const reused = await startBusyDiscovery();
-    const discovery = await startDiscovery([
-      { name: remainingName, address: remaining.address },
-      { name: departedName, address: reused },
-    ]);
-    const client = await connect(discovery.port);
-
-    const error = await client.set(departedKey, "v").then(
-      () => assert.fail("expected set to reject while discovery still lists the address"),
-      (reason: unknown) => reason,
-    );
-
-    assert.ok(error instanceof ConnectionLostError, String(error));
-    assert.equal(error.requestWasSent, false);
-    assert.match(error.message, /identif(y|ies) as a cache node/);
-  });
-});
-
-describe("connect() when the only listed node is a busy discovery server", () => {
-  it("reports busy", async () => {
-    const reused = await startBusyDiscovery();
-    const discovery = await startDiscovery([{ name: departedName, address: reused }]);
-
-    await assert.rejects(connect(discovery.port), DiscoveryBusyError);
-  });
-});
+}

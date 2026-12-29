@@ -327,6 +327,46 @@ pub(crate) async fn connect_and_identify(
     deadline: std::time::Duration,
     query: DiscoveryQuery,
 ) -> Result<Identified> {
+    identify_with_fallback(host, port, auth_secret, tls, deadline, query)
+        .await
+        .map_err(AuthFailure::into_error)
+}
+
+pub(crate) enum NodeDialFailure {
+    InvalidList(Error),
+    Other(Error),
+}
+
+pub(crate) async fn connect_and_identify_node(
+    host: &str,
+    port: u16,
+    auth_secret: Option<&[u8]>,
+    tls: Option<&TlsConfig>,
+    deadline: std::time::Duration,
+) -> std::result::Result<Identified, NodeDialFailure> {
+    identify_with_fallback(
+        host,
+        port,
+        auth_secret,
+        tls,
+        deadline,
+        DiscoveryQuery::Nodes,
+    )
+    .await
+    .map_err(|failure| match failure {
+        AuthFailure::InvalidList(error) => NodeDialFailure::InvalidList(error),
+        other => NodeDialFailure::Other(other.into_error()),
+    })
+}
+
+async fn identify_with_fallback(
+    host: &str,
+    port: u16,
+    auth_secret: Option<&[u8]>,
+    tls: Option<&TlsConfig>,
+    deadline: std::time::Duration,
+    query: DiscoveryQuery,
+) -> std::result::Result<Identified, AuthFailure> {
     match run_identify_attempt(
         host,
         port,
@@ -369,12 +409,11 @@ pub(crate) async fn connect_and_identify(
                         query,
                     )
                     .await
-                    .map_err(AuthFailure::into_error)
                 }
-                Err(failure) => Err(failure.into_error()),
+                Err(failure) => Err(failure),
             }
         }
-        Err(failure) => Err(failure.into_error()),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -408,6 +447,7 @@ async fn run_identify_attempt(
 /// `isLegacyServerSignal`).
 enum AuthFailure {
     LegacyServer,
+    InvalidList(Error),
     Other(Error),
 }
 
@@ -417,7 +457,14 @@ impl AuthFailure {
             AuthFailure::LegacyServer => Error::ConnectionLost(
                 "nanocached: connection closed before the expected response arrived".to_string(),
             ),
-            AuthFailure::Other(error) => error,
+            AuthFailure::InvalidList(error) | AuthFailure::Other(error) => error,
+        }
+    }
+
+    fn of_list_read(error: Error) -> Self {
+        match error {
+            Error::Protocol(_) => AuthFailure::InvalidList(error),
+            other => AuthFailure::Other(other),
         }
     }
 }
@@ -563,7 +610,7 @@ async fn do_connect_and_identify(
                 .map_err(|error| AuthFailure::Other(error.into()))?;
             read_node_list(&mut stream)
                 .await
-                .map_err(AuthFailure::Other)
+                .map_err(AuthFailure::of_list_read)
         }
         DiscoveryQuery::Proxies => {
             stream
@@ -578,7 +625,7 @@ async fn do_connect_and_identify(
                 .map_err(|error| AuthFailure::Other(error.into()))?;
             read_proxy_list(&mut stream)
                 .await
-                .map_err(AuthFailure::Other)
+                .map_err(AuthFailure::of_list_read)
         }
     }
 }

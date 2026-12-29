@@ -157,7 +157,7 @@ function readFrame<T>(
       if (chunksLength < needed) {
         if (maxBufferLength !== undefined && discarded + chunksLength > maxBufferLength) {
           cleanup();
-          reject(new NanocachedError("nanocached: discovery response exceeds maximum size (connection desynced)"));
+          reject(new InvalidListError("nanocached: discovery response exceeds maximum size (connection desynced)"));
         }
         return;
       }
@@ -180,7 +180,7 @@ function readFrame<T>(
 
       if (maxBufferLength !== undefined && discarded + buffer.length > maxBufferLength) {
         cleanup();
-        reject(new NanocachedError("nanocached: discovery response exceeds maximum size (connection desynced)"));
+        reject(new InvalidListError("nanocached: discovery response exceeds maximum size (connection desynced)"));
         return;
       }
 
@@ -301,6 +301,8 @@ export class DiscoveryBusyError extends NanocachedError {
   }
 }
 
+export class InvalidListError extends NanocachedError {}
+
 /** Parses an `N <count>\n` header followed by `count` entries, each
  * `<name-length> <addr-length>\n<name><addr>\n` (node identity decoupled from address) —
  * name and address are simply concatenated, split by their declared
@@ -328,14 +330,14 @@ function parseEntry(buf: Buffer, offset: number): { node: DiscoveredNode; end: n
   const entryHeaderEnd = buf.indexOf(0x0a, offset);
   if (entryHeaderEnd === -1) {
     if (buf.length - offset > MAX_NODE_ENTRY_HEADER_LENGTH) {
-      throw new NanocachedError("nanocached: invalid entry header in discovery response (missing header terminator)");
+      throw new InvalidListError("nanocached: invalid entry header in discovery response (missing header terminator)");
     }
     return { needed: 0 };
   }
 
   const lengths = headerText(buf.subarray(offset, entryHeaderEnd)).split(" ");
   if (lengths.length !== 2) {
-    throw new NanocachedError("nanocached: invalid entry header in discovery response");
+    throw new InvalidListError("nanocached: invalid entry header in discovery response");
   }
 
   // `parseStrictInteger` (digits only,
@@ -355,7 +357,7 @@ function parseEntry(buf: Buffer, offset: number): { node: DiscoveredNode; end: n
     addrLength === 0 ||
     addrLength > MAX_NODE_FIELD_LENGTH
   ) {
-    throw new NanocachedError("nanocached: invalid entry lengths in discovery response");
+    throw new InvalidListError("nanocached: invalid entry lengths in discovery response");
   }
 
   const nameStart = entryHeaderEnd + 1;
@@ -365,7 +367,7 @@ function parseEntry(buf: Buffer, offset: number): { node: DiscoveredNode; end: n
 
   if (buf.length < entryEnd) return { needed: entryEnd };
   if (buf[addrEnd] !== 0x0a) {
-    throw new NanocachedError("nanocached: malformed entry in discovery response");
+    throw new InvalidListError("nanocached: malformed entry in discovery response");
   }
 
   return {
@@ -432,7 +434,7 @@ function readNodeListHeader(buf: Buffer): ListHeader<{ nodes: DiscoveredNode[]; 
     // malicious server withholding the LF forever must not be able to
     // buffer this unboundedly (issue #12 follow-up).
     if (buf.length > MAX_NODE_LIST_HEADER_LENGTH) {
-      throw new NanocachedError("nanocached: invalid node-list header in discovery response (missing header terminator)");
+      throw new InvalidListError("nanocached: invalid node-list header in discovery response (missing header terminator)");
     }
     return null;
   }
@@ -442,27 +444,29 @@ function readNodeListHeader(buf: Buffer): ListHeader<{ nodes: DiscoveredNode[]; 
   }
 
   if (buf[0] !== 0x4e /* 'N' */) {
-    throw new NanocachedError(`nanocached: unexpected response from discovery server: ${headerText(buf.subarray(0, headerEnd))}`);
+    throw new InvalidListError(
+      `nanocached: unexpected response from discovery server: ${headerText(buf.subarray(0, headerEnd))}`,
+    );
   }
 
   // `N <count> <r>\n` (client-side replication) — the replication factor rides along.
   // The space after `N` is checked, not skipped: `NX1 2\n` is not `N 1 2\n`.
   if (buf[1] !== 0x20 /* ' ' */) {
-    throw new NanocachedError("nanocached: invalid node-list header in discovery response");
+    throw new InvalidListError("nanocached: invalid node-list header in discovery response");
   }
   const header = headerText(buf.subarray(2, headerEnd)).split(" ");
   if (header.length !== 2) {
-    throw new NanocachedError("nanocached: invalid node-list header in discovery response");
+    throw new InvalidListError("nanocached: invalid node-list header in discovery response");
   }
 
   const count = parseStrictInteger(header[0]);
   if (count === undefined || count > MAX_NODE_COUNT) {
-    throw new NanocachedError("nanocached: invalid node count in discovery response");
+    throw new InvalidListError("nanocached: invalid node count in discovery response");
   }
 
   const replication = parseStrictInteger(header[1]);
   if (replication === undefined || replication < 1) {
-    throw new NanocachedError("nanocached: invalid replication factor in discovery response");
+    throw new InvalidListError("nanocached: invalid replication factor in discovery response");
   }
 
   return { count, headerEnd, finish: (nodes) => ({ nodes, replication }) };
@@ -482,7 +486,7 @@ function readProxyListHeader(buf: Buffer): ListHeader<DiscoveredNode[]> | null {
     // MAX_NODE_LIST_HEADER_LENGTH is a safe (if slightly generous) bound
     // here too — see the same reasoning on readNodeListHeader above.
     if (buf.length > MAX_NODE_LIST_HEADER_LENGTH) {
-      throw new NanocachedError("nanocached: invalid proxy-list header in discovery response (missing header terminator)");
+      throw new InvalidListError("nanocached: invalid proxy-list header in discovery response (missing header terminator)");
     }
     return null;
   }
@@ -493,15 +497,17 @@ function readProxyListHeader(buf: Buffer): ListHeader<DiscoveredNode[]> | null {
   }
 
   if (buf[0] !== 0x4e /* 'N' */) {
-    throw new NanocachedError(`nanocached: unexpected response from discovery server: ${headerText(buf.subarray(0, headerEnd))}`);
+    throw new InvalidListError(
+      `nanocached: unexpected response from discovery server: ${headerText(buf.subarray(0, headerEnd))}`,
+    );
   }
 
   if (buf[1] !== 0x20 /* ' ' */) {
-    throw new NanocachedError("nanocached: invalid proxy-list header in discovery response");
+    throw new InvalidListError("nanocached: invalid proxy-list header in discovery response");
   }
   const count = parseStrictInteger(headerText(buf.subarray(2, headerEnd)));
   if (count === undefined || count > MAX_NODE_COUNT) {
-    throw new NanocachedError("nanocached: invalid proxy count in discovery response");
+    throw new InvalidListError("nanocached: invalid proxy count in discovery response");
   }
 
   return { count, headerEnd, finish: (proxies) => proxies };
