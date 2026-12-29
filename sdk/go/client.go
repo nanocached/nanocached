@@ -4134,8 +4134,12 @@ func (c *Client) reconnectAnotherProxy(deadAddress string) (*connection, string,
 // other error is returned as it was. Never apply this to an error from an
 // established connection: there a protocol error comes after a request was
 // written. The first Connect does not use it (its errors are returned as
-// they are).
+// they are). A discovery server at the address that answers `L` with `B`
+// is no longer a node either, and becomes the same lost connection.
 func handshakeFailureAsLost(address string, err error) error {
+	if errors.Is(err, ErrDiscoveryBusy) {
+		return notSent(connectionLost("nanocached: "+address+" no longer identifies as a cache node", nil))
+	}
 	if !errors.Is(err, ErrProtocol) {
 		return err
 	}

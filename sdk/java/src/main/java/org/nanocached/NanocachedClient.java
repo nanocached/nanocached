@@ -1171,10 +1171,10 @@ public final class NanocachedClient implements AutoCloseable {
 
         /**
          * Set when the address identified as something other than a cache node: the dead member's
-         * error is a not-sent lost connection, but a connect that reaches no node reports the plain
+         * error is a not-sent lost connection, but a connect that reaches no node reports this
          * exception.
          */
-        final String nonNodeAddress;
+        final RuntimeException nonNodeConnectError;
 
         final boolean skippedForCooldown;
 
@@ -1182,25 +1182,31 @@ public final class NanocachedClient implements AutoCloseable {
             this(connection, error, hard, null);
         }
 
-        private DialOutcome(Connection connection, RuntimeException error, boolean hard, String nonNodeAddress) {
-            this(connection, error, hard, nonNodeAddress, false);
+        private DialOutcome(
+                Connection connection, RuntimeException error, boolean hard, RuntimeException nonNodeConnectError) {
+            this(connection, error, hard, nonNodeConnectError, false);
         }
 
         private DialOutcome(
                 Connection connection,
                 RuntimeException error,
                 boolean hard,
-                String nonNodeAddress,
+                RuntimeException nonNodeConnectError,
                 boolean skippedForCooldown) {
             this.connection = connection;
             this.error = error;
             this.hard = hard;
-            this.nonNodeAddress = nonNodeAddress;
+            this.nonNodeConnectError = nonNodeConnectError;
             this.skippedForCooldown = skippedForCooldown;
         }
 
-        static DialOutcome nonNode(RuntimeException error, String address) {
-            return new DialOutcome(null, error, false, address);
+        static DialOutcome nonNode(String address, RuntimeException connectError) {
+            return new DialOutcome(
+                    null,
+                    new NanocachedException.ConnectionLost(
+                            "nanocached: " + address + " does not identify as a cache node", null, true),
+                    false,
+                    connectError);
         }
 
         static DialOutcome success(Connection connection) {
@@ -1247,6 +1253,7 @@ public final class NanocachedClient implements AutoCloseable {
         } catch (Identify.UnexpectedHandshakeReply garbage) {
             return DialOutcome.tolerable(handshakeNotSent(address));
         } catch (IOException | RuntimeException error) {
+            if (isFailedDiscoveryReply(error)) return DialOutcome.nonNode(address, (RuntimeException) error);
             return DialOutcome.tolerable(
                     error instanceof RuntimeException runtime
                             ? runtime
@@ -1260,9 +1267,8 @@ public final class NanocachedClient implements AutoCloseable {
             // or proxy process is a dead member with a reconnect cooldown,
             // not a reason to fail every new client's connect.
             return DialOutcome.nonNode(
-                    new NanocachedException.ConnectionLost(
-                            "nanocached: " + address + " does not identify as a cache node", null, true),
-                    address);
+                    address,
+                    new NanocachedException("nanocached: discovery server returned a non-node address: " + address));
         }
 
         try {
@@ -1384,7 +1390,7 @@ public final class NanocachedClient implements AutoCloseable {
         List<String> names = new ArrayList<>(nodes.size());
         int reachable = 0;
         RuntimeException lastError = null;
-        String lastNonNodeAddress = null;
+        RuntimeException lastNonNodeConnectError = null;
         for (int i = 0; i < nodes.size(); i++) {
             DiscoveredNode node = nodes.get(i);
             DialOutcome outcome = outcomes.get(i);
@@ -1396,17 +1402,16 @@ public final class NanocachedClient implements AutoCloseable {
                 members.put(node.name(), new Member(node.address(), null));
                 armReconnectCooldown(node.address(), outcome.error);
                 lastError = outcome.error;
-                lastNonNodeAddress = outcome.nonNodeAddress;
+                lastNonNodeConnectError = outcome.nonNodeConnectError;
             }
         }
 
         if (reachable == 0) {
-            if (lastNonNodeAddress != null) {
+            if (lastNonNodeConnectError != null) {
                 // No node reachable and the last failure was a non-node
                 // answer: a configuration error, as before (the dead
                 // members keep the not-sent lost-connection error).
-                throw new NanocachedException(
-                        "nanocached: discovery server returned a non-node address: " + lastNonNodeAddress);
+                throw lastNonNodeConnectError;
             }
             throw lastError != null
                     ? lastError
@@ -7753,6 +7758,12 @@ public final class NanocachedClient implements AutoCloseable {
                 "nanocached: unexpected response to A from " + address, null, true);
     }
 
+    private static boolean isFailedDiscoveryReply(Exception dialError) {
+        return dialError instanceof NanocachedException
+                && !(dialError instanceof NanocachedException.ConnectionLost)
+                && !(dialError instanceof NanocachedException.AuthenticationFailed);
+    }
+
     private Connection openNodeConnection(String address) throws IOException {
         int separator = address.lastIndexOf(':');
         Integer port = separator == -1 ? null : parsePort(address.substring(separator + 1));
@@ -7767,6 +7778,9 @@ public final class NanocachedClient implements AutoCloseable {
             identified = Identify.connectAndIdentify(host, port, authSecret, tls);
         } catch (Identify.UnexpectedHandshakeReply garbage) {
             throw handshakeNotSent(address);
+        } catch (NanocachedException error) {
+            if (!isFailedDiscoveryReply(error)) throw error;
+            identified = null;
         }
         if (!(identified instanceof Identify.NodeTarget node)) {
             // Connection-classified (issue #8): a topology change, healed

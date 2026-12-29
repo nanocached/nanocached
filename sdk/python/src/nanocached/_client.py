@@ -66,6 +66,7 @@ from ._errors import (
     CompressionIncompatibleError,
     ConnectFailedError,
     ConnectionLostError,
+    DiscoveryBusyError,
     NanocachedError,
     PartialConnectionLostError,
     PartialServerTooOldError,
@@ -116,7 +117,10 @@ def _handshake_failure_as_connect_failed(address: str, error: BaseException) -> 
     ``ConnectionError``. Every other error is returned as it was. Not for
     ``connect()``'s own dial round, which raises what the handshake raised,
     nor for an error from an established connection (there a request was
-    written)."""
+    written). A discovery server at the address that answers ``L`` with ``B``
+    is no longer a node either, and becomes a ``ConnectFailedError`` too."""
+    if isinstance(error, DiscoveryBusyError):
+        return ConnectFailedError(f"nanocached: {address} no longer identifies as a cache node")
     if not isinstance(error, HandshakeProtocolError):
         return error
     failure = ConnectFailedError(f"nanocached: {address} did not complete the handshake: {error}")

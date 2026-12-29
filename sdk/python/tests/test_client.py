@@ -7374,6 +7374,85 @@ class TolerantBootstrapTests(unittest.IsolatedAsyncioTestCase):
             for node in nodes.values():
                 await node.close()
 
+    async def test_writes_to_a_member_whose_address_now_belongs_to_a_busy_discovery_server_refresh_and_reroute(
+        self,
+    ):
+        operations = {
+            "set": lambda client, key: client.set(key, "v"),
+            "delete": lambda client, key: client.delete(key),
+            "incr": lambda client, key: client.incr(key),
+            "touch": lambda client, key: client.touch(key, 60),
+            "put_if_absent": lambda client, key: client.put_if_absent(key, "v"),
+        }
+        for name, operation in operations.items():
+            with self.subTest(name):
+                nodes, discovery = await self.start_cluster(set())
+                busy = MockDiscovery([])
+                busy.warming_up = True
+                await busy.start()
+                departed = "departed-node"
+                try:
+                    client = await NanocachedClient.connect(
+                        [("127.0.0.1", discovery.port)], reconnect_cooldown=100
+                    )
+                    try:
+                        original = list(discovery.nodes)
+                        discovery.nodes = [*original, (departed, f"127.0.0.1:{busy.port}")]
+                        await client._refresh_node_list()
+                        key = next(
+                            f"counter-{i}"
+                            for i in range(1000)
+                            if client._ring.owners(f"counter-{i}".encode(), 2)[0] == departed
+                        )
+                        discovery.nodes = original
+                        refreshes = discovery.list_count
+
+                        await operation(client, key)
+
+                        self.assertEqual(discovery.list_count - refreshes, 1)
+                        self.assertNotIn(departed, client._members)
+                    finally:
+                        await client.close()
+                finally:
+                    await busy.close()
+                    await discovery.close()
+                    for node in nodes.values():
+                        await node.close()
+
+    async def test_redialing_a_member_whose_address_now_belongs_to_a_busy_discovery_server_is_a_connect_failure(
+        self,
+    ):
+        nodes, discovery = await self.start_cluster(set())
+        busy = MockDiscovery([])
+        busy.warming_up = True
+        await busy.start()
+        try:
+            client = await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+            try:
+                with self.assertRaisesRegex(
+                    ConnectFailedError, "no longer identifies as a cache node"
+                ):
+                    await client._open_node_connection(f"127.0.0.1:{busy.port}")
+            finally:
+                await client.close()
+        finally:
+            await busy.close()
+            await discovery.close()
+            for node in nodes.values():
+                await node.close()
+
+    async def test_connect_reports_busy_when_the_only_listed_node_is_a_busy_discovery_server(self):
+        busy = MockDiscovery([])
+        busy.warming_up = True
+        await busy.start()
+        discovery = await MockDiscovery([("node-a", f"127.0.0.1:{busy.port}")]).start()
+        try:
+            with self.assertRaises(DiscoveryBusyError):
+                await NanocachedClient.connect([("127.0.0.1", discovery.port)])
+        finally:
+            await busy.close()
+            await discovery.close()
+
     async def test_a_ttl_zero_touch_chunk_whose_dial_found_garbage_is_not_counted_as_written(self):
         nodes, discovery = await self.start_cluster(set())
         garbage, garbage_port = await self.start_garbage_listener()
