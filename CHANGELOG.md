@@ -136,6 +136,17 @@ with its language's adapters.
   joined meanwhile held the newer state. Nodes that were all cut off from
   discovery together still keep their caches. (#2707)
 
+- `nanocached-discovery`: a node that comes back within an hour of its
+  eviction now drops its cache and joins again also when the surviving
+  members each missed a heartbeat around the moment it was evicted (a gap of
+  9 s or more that spans the eviction), once such a member has been back in
+  contact for the liveness timeout (`--liveness-timeout`, 15 s by default).
+  Such a gap used to excuse the member for the whole hour, so the returning
+  node was registered with its old cache however long the member had been
+  taking its writes, and served values overwritten and keys deleted
+  meanwhile. Nodes evicted while the whole fleet was cut off still keep
+  their caches when they announce before that time is up. (#2718)
+
 - `nanocached-proxy`: requests that nodes answer `W` at the same time, as after
   a ring change, no longer wait up to 5 s for a node list the proxy already
   has. The proxy took only about 17 of them into each forced refresh, one

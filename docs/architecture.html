@@ -190,7 +190,25 @@ refreshed its node list.</p>
   saw no roster without the evicted node. So when the path to the whole
   fleet heals after the first evictions and before the last, the nodes
   still listed were cut off just the same, and the evicted ones are
-  registered with their caches rather than sent back. A member that has
+  registered with their caches rather than sent back. That holds only for
+  a while: the heartbeat that ends the gap is answered with the roster
+  without the evicted node, and from then on the member takes its keys over
+  and is written to. Once the member has been back in contact, with no
+  further gap, for the liveness timeout (<code>--liveness-timeout</code>,
+  15 seconds by default), it counts as one the cluster went on with, for
+  that eviction and every earlier one, also after it has left or been
+  evicted itself. Only heartbeats count toward that time: it is up at the
+  first heartbeat that arrives the liveness timeout or more after the one
+  that ended the gap. An evicted node that announces later than that is
+  sent back; one that announces sooner keeps its cache, and may bring back
+  an older value for a key that was written or deleted on the member in
+  those seconds. What counts is the announce that discovery accepts: a
+  node whose earlier attempts were turned away (more than 64 new
+  registrations from one source address at once, then one every two
+  seconds; a full registry; a join in progress that takes no more late
+  members) and that gets through later than that is sent back as well.
+  After a cut that hit the whole fleet the evicted nodes first announce
+  within about two heartbeat intervals of the path healing. A member that has
   not been heard from since the eviction and has been silent for nine
   seconds or more already counts as cut off when the evicted node
   announces, before its own heartbeat arrives, so the outcome does not
