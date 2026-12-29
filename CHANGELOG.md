@@ -128,6 +128,16 @@ with its language's adapters.
   the cluster. Both now stop as they do with standard output open, a node
   after its decommission, and exit with status 0. (#2661)
 
+- `nanocached-node`, `nanocached-discovery`, `nanocached-proxy`: a server
+  whose standard output or standard error is a pipe that nothing reads any
+  more, for example after its log collector exited, now goes on serving and
+  drops the lines it cannot write. Writing a log line to such a pipe ended
+  the task that wrote it: a node whose standard output was gone reset every
+  client connection without a reply, discovery admitted no node, and with
+  standard error gone as well (one pipe for both) the node exited with
+  status 101 at its first connection and discovery at the first request it
+  refused. None of the three started with standard output closed. (#2690)
+
 - `nanocached-node`: an expiry (a touch with a TTL of 0) of a key no longer
   goes on deleting values clients write to that key afterwards while a node
   leaves before its own join is confirmed. The leaving node and the node

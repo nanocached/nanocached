@@ -11,6 +11,7 @@ mod sim;
 
 use bytes::Bytes;
 use nanocached::infra::{self, load_tls_acceptor, load_tls_connector};
+use nanocached::{eprintln_unless_stderr_is_closed, println_unless_stdout_is_closed};
 use server::HeartbeatConfig;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -444,11 +445,11 @@ async fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
         Err(ArgsError::Help(message)) => {
-            println!("{message}");
+            println_unless_stdout_is_closed!("{message}");
             return ExitCode::SUCCESS;
         }
         Err(ArgsError::Invalid(message)) => {
-            eprintln!("{message}");
+            eprintln_unless_stderr_is_closed!("{message}");
             return ExitCode::FAILURE;
         }
     };
@@ -457,7 +458,7 @@ async fn main() -> ExitCode {
         (Some(cert), Some(key)) => match load_tls_acceptor(cert, key) {
             Ok(acceptor) => Some(acceptor),
             Err(err) => {
-                eprintln!("nanocached-node: {err}");
+                eprintln_unless_stderr_is_closed!("nanocached-node: {err}");
                 return ExitCode::FAILURE;
             }
         },
@@ -468,7 +469,7 @@ async fn main() -> ExitCode {
         Some(ca) => match load_tls_connector(ca) {
             Ok(connector) => Some(connector),
             Err(err) => {
-                eprintln!("nanocached-node: {err}");
+                eprintln_unless_stderr_is_closed!("nanocached-node: {err}");
                 return ExitCode::FAILURE;
             }
         },
@@ -480,12 +481,12 @@ async fn main() -> ExitCode {
     // to discovery and its handoffs to joiners) TLS are independent
     // settings; half-configuring them is easy and otherwise silent.
     match (&tls_acceptor, &tls_connector, args.discovery.is_none()) {
-        (Some(_), None, false) => eprintln!(
+        (Some(_), None, false) => eprintln_unless_stderr_is_closed!(
             "nanocached-node: WARN TLS is enabled for inbound connections only (no --tls-ca): \
              registration, heartbeats and handoffs to other nodes — and the membership token \
              they carry — go out in plaintext"
         ),
-        (None, Some(_), _) => eprintln!(
+        (None, Some(_), _) => eprintln_unless_stderr_is_closed!(
             "nanocached-node: WARN TLS is enabled for outbound connections only \
              (no --tls-cert/--tls-key): client traffic and incoming M/X arrive in plaintext"
         ),
@@ -496,7 +497,7 @@ async fn main() -> ExitCode {
     let auth_secret = match read_auth_secret() {
         Ok(secret) => secret,
         Err(message) => {
-            eprintln!("nanocached-node: {message}");
+            eprintln_unless_stderr_is_closed!("nanocached-node: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -507,7 +508,7 @@ async fn main() -> ExitCode {
     if let Some(secret) = &auth_secret
         && !server::auth_frame_fits(secret.len())
     {
-        eprintln!(
+        eprintln_unless_stderr_is_closed!(
             "nanocached-node: {AUTH_SECRET_ENV_VAR} is {} bytes; an auth frame must fit in {} \
              bytes, so the secret can be at most ~{} bytes",
             secret.len(),
@@ -527,7 +528,9 @@ async fn main() -> ExitCode {
                 .collect();
 
             if discovery_addrs.is_empty() {
-                eprintln!("nanocached-node: --discovery requires at least one address");
+                eprintln_unless_stderr_is_closed!(
+                    "nanocached-node: --discovery requires at least one address"
+                );
                 return ExitCode::FAILURE;
             }
 
@@ -560,7 +563,7 @@ async fn main() -> ExitCode {
     .await
     {
         trace::finish();
-        eprintln!("nanocached-node: {err}");
+        eprintln_unless_stderr_is_closed!("nanocached-node: {err}");
         return ExitCode::FAILURE;
     }
 
