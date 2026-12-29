@@ -5620,8 +5620,9 @@ async fn dispatch_request(
 /// A read's completion: the primary's ordered reply first; a `W` forces
 /// one refresh-and-reroute, an unreachable owner falls through to the
 /// next (the key's replicas hold live copies — the SDKs' dead-primary
-/// stance). When no owner answered, one refresh follows, and if it
-/// names none of them any more its owners are asked (issue #2710).
+/// stance). When no owner answered and one could not be dialed, one
+/// refresh follows, and if it names none of them any more its owners
+/// are asked (issue #2710).
 async fn finish_get(
     context: &ProxyContext,
     namespace: &[u8],
@@ -5659,7 +5660,10 @@ async fn finish_get(
         retry_owners.push(failed_primary);
     }
     let answered = retry_get_on(context, namespace, key, retry_owners, tag).await;
-    if answered.is_ok() {
+    let an_owner_could_not_be_dialed = owners
+        .iter()
+        .any(|addr| context.backends.dial_recently_failed(addr));
+    if answered.is_ok() || !an_owner_could_not_be_dialed {
         return answered;
     }
 
