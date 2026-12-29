@@ -15,6 +15,7 @@ import { ServerTooOldError } from "./connection.js";
 import {
   connectAndIdentify,
   connectAndListProxies,
+  DiscoveryBusyError,
   HandshakeError,
   type DiscoveredNode,
   type IdentifyOptions,
@@ -255,14 +256,25 @@ function isReadResendable(error: unknown): boolean {
  * non-idempotent op), exactly like an address that answers as a non-node.
  * Only the handshake's own error is re-tagged — a protocol error on an
  * established connection never comes through here — and the first
- * `connect()` does not use this, keeping its documented plain error. */
-async function dialMember(options: IdentifyOptions): Promise<IdentifyResult> {
+ * `connect()` does not use this, keeping its documented plain error. An
+ * address where a discovery server answers `L` with `B` is a non-node too,
+ * and fails the same way. */
+async function dialMember(address: string, options: IdentifyOptions): Promise<IdentifyResult> {
   try {
     return await connectAndIdentify(options);
   } catch (error) {
+    if (error instanceof DiscoveryBusyError) throw noLongerACacheNode(address);
     if (!(error instanceof HandshakeError)) throw error;
     throw neverSentConnectionLoss(error);
   }
+}
+
+function noLongerACacheNode(address: string): ConnectionLostError {
+  return new ConnectionLostError(`nanocached: ${address} no longer identifies as a cache node`, { requestWasSent: false });
+}
+
+function notACacheNode(address: string): ConnectionLostError {
+  return new ConnectionLostError(`nanocached: ${address} does not identify as a cache node`, { requestWasSent: false });
 }
 
 function neverSentConnectionLoss(handshakeFailure: HandshakeError): ConnectionLostError {
@@ -942,6 +954,9 @@ async function dialClusterNode(
     if (error instanceof HandshakeError) {
       return { node, kind: "unreachable", error, cooldownError: neverSentConnectionLoss(error) };
     }
+    if (error instanceof DiscoveryBusyError) {
+      return { node, kind: "unreachable", error, cooldownError: notACacheNode(node.address) };
+    }
     // Connection-level failure (issue #67): typically a node that just
     // died and discovery hasn't evicted yet — its liveness window is
     // seconds long, and every key is still served by another owner when
@@ -959,9 +974,7 @@ async function dialClusterNode(
       node,
       kind: "unreachable",
       error: new NanocachedError(`nanocached: discovery server returned a non-node address: ${node.address}`),
-      cooldownError: new ConnectionLostError(`nanocached: ${node.address} does not identify as a cache node`, {
-        requestWasSent: false,
-      }),
+      cooldownError: notACacheNode(node.address),
     };
   }
 
@@ -5631,7 +5644,7 @@ export class NanocachedClient {
     // At most MAX_CONCURRENT_DIALS at a time, though: a roster of tens of
     // thousands of new nodes must not open that many sockets at once.
     const dialResults = await allSettledBounded(newNodes, MAX_CONCURRENT_DIALS, async (node) =>
-      dialMember({ ...splitHostPort(node.address), authSecret: this.authSecret, tls: this.tls, ca: this.ca }),
+      dialMember(node.address, { ...splitHostPort(node.address), authSecret: this.authSecret, tls: this.tls, ca: this.ca }),
     );
 
     if (this.closed) {
@@ -6108,14 +6121,19 @@ export class NanocachedClient {
   }
 
   private async openNodeConnection(address: string): Promise<Connection> {
-    const identified = await dialMember({ ...splitHostPort(address), authSecret: this.authSecret, tls: this.tls, ca: this.ca });
+    const identified = await dialMember(address, {
+      ...splitHostPort(address),
+      authSecret: this.authSecret,
+      tls: this.tls,
+      ca: this.ca,
+    });
 
     if (identified.kind !== "node") {
       // Connection-classified and never sent: the usual cause is an address
       // another kind of server now answers on, which a node-list refresh
       // fixes, so the refresh-and-retry layer must recognise it (a plain
       // NanocachedError would fail even a never-sent incr/cas outright).
-      throw new ConnectionLostError(`nanocached: ${address} no longer identifies as a cache node`, { requestWasSent: false });
+      throw noLongerACacheNode(address);
     }
     if (this.closed) {
       identified.socket.destroy();

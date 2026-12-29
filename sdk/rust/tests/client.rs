@@ -15488,3 +15488,131 @@ async fn get_many_fails_as_wrong_node_when_no_owner_answers_after_a_refusal() {
         scene.stop().await;
     }
 }
+
+async fn start_busy_discovery_on_port(port: u16) -> MockDiscovery {
+    let busy = MockDiscovery::start_on_port(port, Vec::new(), 2, Vec::new()).await;
+    *busy.warming.lock().unwrap() = true;
+    busy
+}
+
+async fn write_to(client: &NanocachedClient, write: &str, key: &str) -> Result<(), Error> {
+    match write {
+        "set" => client.set(key, "v", 0).await,
+        "delete" => client.delete(key).await.map(drop),
+        "incr" => client.incr(key, 1).await.map(drop),
+        "touch" => client.touch(key, Some(60)).await.map(drop),
+        "put_if_absent" => client.put_if_absent(key, "v", 0).await.map(drop),
+        other => panic!("unknown write {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_write_to_a_member_whose_address_now_belongs_to_a_busy_discovery_server_is_rerouted() {
+    for with_reconnect_cooldown in [true, false] {
+        for write in ["set", "delete", "incr", "touch", "put_if_absent"] {
+            let busy = start_busy_discovery_on_port(0).await;
+            let remaining = MockNode::start().await;
+            let discovery = MockDiscovery::start(
+                vec![
+                    (NAMES[0].to_string(), format!("127.0.0.1:{}", busy.port)),
+                    (NAMES[1].to_string(), remaining.address()),
+                ],
+                2,
+            )
+            .await;
+            let options = if with_reconnect_cooldown {
+                options(discovery.port)
+            } else {
+                options(discovery.port).disable_reconnect_cooldown()
+            };
+            let client = NanocachedClient::connect(options).await.unwrap();
+            *discovery.nodes.lock().unwrap() = vec![(NAMES[1].to_string(), remaining.address())];
+            let refreshes = discovery.l_requests.load(Ordering::SeqCst);
+
+            let outcome = write_to(&client, write, &key_with_primary(NAMES[0])).await;
+
+            assert!(
+                outcome.is_ok(),
+                "cooldown {with_reconnect_cooldown}, {write}: {outcome:?}"
+            );
+            assert_eq!(
+                discovery.l_requests.load(Ordering::SeqCst) - refreshes,
+                1,
+                "cooldown {with_reconnect_cooldown}, {write}"
+            );
+            client.close().await;
+            discovery.stop();
+            remaining.stop();
+            busy.stop();
+        }
+    }
+}
+
+#[tokio::test]
+async fn connect_reports_busy_when_the_only_listed_node_is_a_busy_discovery_server() {
+    let busy = start_busy_discovery_on_port(0).await;
+    let discovery = MockDiscovery::start(
+        vec![(NAMES[0].to_string(), format!("127.0.0.1:{}", busy.port))],
+        1,
+    )
+    .await;
+
+    let result = NanocachedClient::connect(options(discovery.port)).await;
+
+    assert!(matches!(result, Err(Error::DiscoveryBusy)));
+    discovery.stop();
+    busy.stop();
+}
+
+#[tokio::test]
+async fn a_proxy_mode_client_moves_to_another_proxy_when_the_pinned_address_no_longer_serves_it() {
+    for reused_by in ["a busy discovery server", "a node with another secret"] {
+        let pinned = MockNode::start().await;
+        let other = MockNode::start().await;
+        let discovery = MockDiscovery::start_with_proxies(
+            vec![],
+            1,
+            vec![("proxy-pinned".to_string(), pinned.address())],
+        )
+        .await;
+        let client = NanocachedClient::connect(options(discovery.port).via_proxy(true))
+            .await
+            .unwrap();
+        client.set("k", "1", 0).await.unwrap();
+        discovery.set_proxies(vec![("proxy-other".to_string(), other.address())]);
+        let port = pinned.port;
+        pinned.stop();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut busy = None;
+        let mut guarded = None;
+        if reused_by == "a busy discovery server" {
+            busy = Some(start_busy_discovery_on_port(port).await);
+        } else {
+            guarded = Some(
+                MockNode::start_on(
+                    NodeState {
+                        required_secret: Some(b"another".to_vec()),
+                        ..Default::default()
+                    },
+                    port,
+                )
+                .await,
+            );
+        }
+
+        let written = client.set("k", "2", 0).await;
+        let read = client.get("k").await;
+
+        assert!(written.is_ok(), "{reused_by}: {written:?}");
+        assert_eq!(read.unwrap(), Some("2".to_string()), "{reused_by}");
+        client.close().await;
+        if let Some(discovery) = busy {
+            discovery.stop();
+        }
+        if let Some(node) = guarded {
+            node.stop();
+        }
+        discovery.stop();
+        other.stop();
+    }
+}

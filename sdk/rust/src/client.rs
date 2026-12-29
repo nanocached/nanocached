@@ -2282,6 +2282,13 @@ impl NanocachedClient {
                                     connect_error = Some(Error::Protocol(message.clone()));
                                     Err(Error::ConnectionLost(message))
                                 }
+                                Err(Error::DiscoveryBusy) => {
+                                    connect_error = Some(Error::DiscoveryBusy);
+                                    Err(Error::ConnectionLost(format!(
+                                        "nanocached: {} does not identify as a cache node",
+                                        node.address
+                                    )))
+                                }
                                 Err(error) => Err(error),
                             };
                             match outcome {
@@ -7516,11 +7523,12 @@ impl NanocachedClient {
                 // error without asking discovery, so a proxy-tier outage
                 // costs one roster fetch per cooldown period, not one per
                 // request.
-                if self.inner.via_proxy && slot.is_none() {
-                    if let Error::ConnectionLost(_) = &error {
-                        if let Some(connection) = self.reconnect_proxy(address).await {
-                            return Ok(connection);
-                        }
+                if self.inner.via_proxy
+                    && slot.is_none()
+                    && matches!(error, Error::ConnectionLost(_) | Error::Authentication(_))
+                {
+                    if let Some(connection) = self.reconnect_proxy(address).await {
+                        return Ok(connection);
                     }
                 }
                 return Err(error);
@@ -7595,6 +7603,9 @@ impl NanocachedClient {
             Error::Protocol(message) if message == crate::identify::UNEXPECTED_A_REPLY => {
                 Error::ConnectionLost(message)
             }
+            Error::DiscoveryBusy => Error::ConnectionLost(format!(
+                "nanocached: {address} no longer identifies as a cache node"
+            )),
             other => other,
         })?;
         match identified {
