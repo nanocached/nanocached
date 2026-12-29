@@ -104,6 +104,35 @@ describe("a proxy-mode client whose pinned proxy rejects its secret on the redia
     });
   }
 
+  it("dials the proxy once per reconnect cooldown when it is the only one registered", async () => {
+    const { client, discovery, pinned } = await clientWhosePinnedProxyNowRejectsItsSecret(30_000);
+    const fetches = discovery.listProxiesCount();
+    const pinnedDials = pinned.connectionCount();
+
+    for (let i = 0; i < 10; i++) assert.ok((await rejectionOf(client.get("k"))) instanceof AuthenticationError);
+
+    assert.deepEqual(
+      { rosterFetches: discovery.listProxiesCount() - fetches, pinnedDials: pinned.connectionCount() - pinnedDials },
+      { rosterFetches: 1, pinnedDials: 1 },
+    );
+  });
+
+  it("moves to a proxy registered during the cooldown when the redial came too soon after a refresh to start another", async () => {
+    const { client, discovery, pinned } = await clientWhosePinnedProxyNowRejectsItsSecret(30_000);
+    await (client as any).maybeRefreshNodeList({ force: true });
+    assert.ok((await rejectionOf(client.get("k"))) instanceof AuthenticationError);
+    const other = await startProxy();
+    discovery.setProxies([
+      { name: "proxy-pinned", address: pinned.address },
+      { name: "proxy-other", address: other.address },
+    ]);
+
+    await pause(LONGER_THAN_THE_FORCED_REFRESH_INTERVAL_MS);
+    await client.set("k", "after");
+
+    assert.equal(other.store.get("k")?.toString(), "after");
+  });
+
   it("moves to a proxy registered meanwhile once the reconnect cooldown has ended", async () => {
     const reconnectCooldownMs = 100;
     const { client, discovery, pinned } = await clientWhosePinnedProxyNowRejectsItsSecret(reconnectCooldownMs);
