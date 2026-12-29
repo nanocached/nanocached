@@ -25,18 +25,21 @@ use std::io;
 use std::io::BufReader;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 /// Writes one line to standard output like `println!`, except that a line
 /// standard output does not take (a pipe whose reader is gone) is dropped
-/// where `println!` panics.
+/// and counted in `dropped_log_lines` where `println!` panics.
 #[macro_export]
 macro_rules! println_unless_stdout_is_closed {
     ($($line:tt)*) => {{
         use ::std::io::Write as _;
-        let _ = writeln!(::std::io::stdout(), $($line)*);
+        if writeln!(::std::io::stdout(), $($line)*).is_err() {
+            $crate::infra::count_dropped_log_line();
+        }
     }};
 }
 
@@ -45,8 +48,27 @@ macro_rules! println_unless_stdout_is_closed {
 macro_rules! eprintln_unless_stderr_is_closed {
     ($($line:tt)*) => {{
         use ::std::io::Write as _;
-        let _ = writeln!(::std::io::stderr(), $($line)*);
+        if writeln!(::std::io::stderr(), $($line)*).is_err() {
+            $crate::infra::count_dropped_log_line();
+        }
     }};
+}
+
+static DROPPED_LOG_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// Records one line that `println_unless_stdout_is_closed!` or
+/// `eprintln_unless_stderr_is_closed!` dropped. Public only for those
+/// macros.
+#[doc(hidden)]
+pub fn count_dropped_log_line() {
+    DROPPED_LOG_LINES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many log lines this process dropped since it started because
+/// standard output or standard error did not take them: the value of each
+/// binary's `…_log_lines_dropped_total` metric.
+pub fn dropped_log_lines() -> u64 {
+    DROPPED_LOG_LINES.load(Ordering::Relaxed)
 }
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf,

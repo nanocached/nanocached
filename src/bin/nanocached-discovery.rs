@@ -2635,6 +2635,7 @@ async fn serve_metrics_connection(
                 .len();
             let joins = registry.joins_total.load(Ordering::Relaxed);
             let abandoned = registry.joins_abandoned_total.load(Ordering::Relaxed);
+            let dropped_log_lines = infra::dropped_log_lines();
             let body = format!(
                 "# HELP nanocached_discovery_members Joined cluster members.\n\
                  # TYPE nanocached_discovery_members gauge\n\
@@ -2653,7 +2654,10 @@ async fn serve_metrics_connection(
                  nanocached_discovery_joins_total {joins}\n\
                  # HELP nanocached_discovery_joins_abandoned_total Joins abandoned.\n\
                  # TYPE nanocached_discovery_joins_abandoned_total counter\n\
-                 nanocached_discovery_joins_abandoned_total {abandoned}\n"
+                 nanocached_discovery_joins_abandoned_total {abandoned}\n\
+                 # HELP nanocached_discovery_log_lines_dropped_total Log lines dropped because standard output or standard error did not take them (a pipe whose reader is gone); lines held back by the log rate limits are not counted.\n\
+                 # TYPE nanocached_discovery_log_lines_dropped_total counter\n\
+                 nanocached_discovery_log_lines_dropped_total {dropped_log_lines}\n"
             );
             ("200 OK", body)
         }

@@ -92,6 +92,18 @@ a node that is down does not fill the log; the counter counts every leg.</p>
 <code>…_waiting_nodes</code>, <code>…_joining_nodes</code>) and join
 counters — not scaling signals, but the first thing to graph when a
 scale event misbehaves.</p>
+<p><strong>All three</strong> export a counter of the log lines they
+could not write: <code>nanocached_node_log_lines_dropped_total</code>,
+<code>nanocached_discovery_log_lines_dropped_total</code> and
+<code>nanocached_proxy_log_lines_dropped_total</code>. A server whose
+standard output or standard error is a pipe that nothing reads any more
+(a log collector that exited) goes on serving and drops the lines it
+cannot write, so its log ends without a last line that says why. The
+counter is 0 while both streams take every line and rises by one for
+each line dropped, on either stream; alert on any increase. The process
+does not get its log back by itself: that takes starting it again with a
+working log pipe. Lines the log rate limits hold back are not counted
+here.</p>
 
 <h2 id="memory-budget">Sizing a node process</h2>
 <p>Size a node process at <code>--max-memory</code> (the cache only) plus
