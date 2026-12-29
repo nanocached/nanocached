@@ -6,6 +6,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace Nanocached;
 
@@ -46,7 +47,9 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         /// wire as an explicit zero-length secret, which the server
         /// rejects and closes the connection for without replying —
         /// turning what should be "no auth configured" into an opaque
-        /// <see cref="ConnectionLostException"/>.</summary>
+        /// <see cref="ConnectionLostException"/>. System.Text.Json leaves it
+        /// out when it writes the options, and still reads it.</summary>
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
         public string? AuthSecret { get; set; }
 
         /// <summary>Connect over TLS. Defaults to the platform/system

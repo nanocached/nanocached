@@ -11,6 +11,10 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `JsonSerializer.Serialize` wrote `NanocachedCacheOptions.Secret` in clear, so a program that logged its options as JSON put the cluster's shared secret in its logs. It is now left out of what `System.Text.Json` writes, by reflection or from a source-generated context; the other options are unchanged, and reading the options from JSON still takes the secret. A program that saves its options by serializing them no longer gets the secret back.
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Nanocached.Caching;
 
 /// <summary>
@@ -26,7 +28,9 @@ public sealed class NanocachedCacheOptions
 
     /// <summary>Shared secret matching <c>NANOCACHED_AUTH_SECRET</c> on the
     /// server. <c>null</c> or empty means no auth, matching
-    /// <see cref="NanocachedClient.Options.AuthSecret"/>.</summary>
+    /// <see cref="NanocachedClient.Options.AuthSecret"/>. System.Text.Json
+    /// leaves it out when it writes the options, and still reads it.</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public string? Secret { get; set; }
 
     /// <summary>Connect over TLS — see <see cref="NanocachedClient.Options.Tls"/>.
