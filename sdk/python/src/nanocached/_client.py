@@ -1502,11 +1502,7 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         await self._before_operation()
         started = time.monotonic()
-        value, primary = await self._with_wrong_node_retry(
-            lambda: self._read(
-                namespace, key_bytes, lambda connection: connection.get(key_bytes, namespace)
-            )
-        )
+        value, primary = await self._get_from_owners(namespace, key_bytes)
         if value is None and self._read_repair and self._ring is not None:
             value = await self._try_read_repair(
                 namespace, key_bytes, primary, time.monotonic() - started
@@ -1540,11 +1536,7 @@ class NanocachedClient:
         _check_key(key_bytes, namespace)
         await self._before_operation()
         started = time.monotonic()
-        raw, primary = await self._with_wrong_node_retry(
-            lambda: self._read(
-                namespace, key_bytes, lambda connection: connection.get(key_bytes, namespace)
-            )
-        )
+        raw, primary = await self._get_from_owners(namespace, key_bytes)
         if raw is None and self._read_repair and self._ring is not None:
             raw = await self._try_read_repair(
                 namespace, key_bytes, primary, time.monotonic() - started
@@ -2155,7 +2147,7 @@ class NanocachedClient:
 
         values = {}
         wrong_node, unreachable, last_error = await self._multi_get_pass(
-            namespace, originals, key_bytes_list, values, None, budget
+            namespace, originals, key_bytes_list, values, None, False, budget
         )
         if wrong_node or unreachable:
             # One bounded refresh-and-retry, as before, over everything
@@ -2165,7 +2157,13 @@ class NanocachedClient:
             # same-primary retry amounted to for it.
             await self._maybe_refresh(force=True)
             wrong_node, unreachable, error = await self._multi_get_pass(
-                namespace, originals, key_bytes_list, values, wrong_node + unreachable, budget
+                namespace,
+                originals,
+                key_bytes_list,
+                values,
+                wrong_node + unreachable,
+                True,
+                budget,
             )
             last_error = error or last_error
         if wrong_node:
@@ -2305,6 +2303,7 @@ class NanocachedClient:
         key_bytes_list: list[bytes],
         values: dict[str | bytes, bytes],
         retry_indices: list[int] | None,
+        after_refresh: bool,
         budget: list[int],
     ) -> tuple[list[int], list[int], BaseException | None]:
         """Runs one pass of get_many_bytes' cluster routing, with the
@@ -2315,8 +2314,10 @@ class NanocachedClient:
         Hits are spliced into ``values``. A key whose owner answered a
         per-key ``W`` is done for this pass: that is stale routing, and
         the caller's refresh is the answer, exactly as _read() raises
-        WrongNodeError rather than trying the next owner. A key whose
-        owner group failed at the connection level — a dead or
+        WrongNodeError rather than trying the next owner. In the pass
+        after the refresh (``after_refresh``) it moves on to its next
+        owner instead, as in _read(), and ends the pass on a ``W`` only
+        once no owner answered. A key whose owner group failed at the connection level — a dead or
         unreachable node, a certificate the client cannot verify, a
         possibly idle-closed connection; indistinguishable, the stance
         _read() takes — is sent to its *next* owner in rank order (once
@@ -2335,6 +2336,7 @@ class NanocachedClient:
         it."""
         pending = list(retry_indices) if retry_indices is not None else list(range(len(originals)))
         failed: dict[int, set[str]] = {}
+        refused: set[int] = set()
         wrong_node: list[int] = []
         unreachable: list[int] = []
         last_error: BaseException | None = None
@@ -2354,7 +2356,7 @@ class NanocachedClient:
                 owners = self._owner_names(namespace, key_bytes_list[idx])
                 tried = failed.get(idx, ())
                 owner = next((name for name in owners if name not in tried), None)
-                if not owners:
+                if not owners or (owner is None and idx in refused):
                     wrong_node.append(idx)
                 elif owner is None:
                     unreachable.append(idx)
@@ -2367,7 +2369,11 @@ class NanocachedClient:
             for owner, group_indices, entries, error, failed_at in results:
                 resolved = len(group_indices) if error is None else failed_at
                 for idx, entry in zip(group_indices[:resolved], entries[:resolved], strict=False):
-                    if entry is WRONG_NODE:
+                    if entry is WRONG_NODE and after_refresh:
+                        refused.add(idx)
+                        failed.setdefault(idx, set()).add(owner)
+                        pending.append(idx)
+                    elif entry is WRONG_NODE:
                         wrong_node.append(idx)
                     elif isinstance(entry, bytes):
                         value = self._decompress_for_batch(entry, budget)
@@ -4222,11 +4228,36 @@ class NanocachedClient:
         assert self._ring is not None
         return self._ring.owners(key, self._replication, namespace=namespace)
 
+    async def _get_from_owners(
+        self, namespace: bytes, key: bytes
+    ) -> tuple[bytes | None, str | None]:
+        """_read() of a plain get, retried once on a refreshed node list."""
+        after_refresh = False
+
+        async def attempt() -> tuple[bytes | None, str | None]:
+            nonlocal after_refresh
+            is_retry, after_refresh = after_refresh, True
+            return await self._read(
+                namespace, key, lambda connection: connection.get(key, namespace), is_retry
+            )
+
+        return await self._with_wrong_node_retry(attempt)
+
     async def _read(
-        self, namespace: bytes, key: bytes, op: Callable[[Connection], Awaitable[_T]]
+        self,
+        namespace: bytes,
+        key: bytes,
+        op: Callable[[Connection], Awaitable[_T]],
+        after_refresh: bool,
     ) -> tuple[_T, str | None]:
         """The read's result and the node it took for the key's primary
-        (None against a single node or a proxy)."""
+        (None against a single node or a proxy).
+
+        A WrongNodeError ends the walk over the owners, so that the caller
+        refreshes the node list. ``after_refresh`` (the retry on the
+        refreshed list) moves on to the next owner instead: a node restarted
+        on the address of the owner the list still names answers ``W`` while
+        a replica holds the key."""
         if self._ring is None:
             return await op(await self._single_connection()), None
 
@@ -4234,7 +4265,7 @@ class NanocachedClient:
         if self._read_hedge_after is not None and len(names) > 1:
             # The winning leg's own result, or None for a miss — which
             # every op hedged here also returns for one.
-            return cast(_T, await self._read_hedged(key, op, names)), names[0]
+            return cast(_T, await self._read_hedged(key, op, names, after_refresh)), names[0]
 
         # Owners in rank order; fall through only on failure — a replica
         # hedges against a dead holder, not a miss. Each owner gets one
@@ -4243,13 +4274,11 @@ class NanocachedClient:
         for name in names:
             try:
                 return await self._read_from_owner(name, op), names[0]
-            except WrongNodeError:
-                raise
             except (NanocachedError, ConnectionError, OSError) as error:
-                # Fall through to the next owner on anything but a
-                # WrongNode answer (issue #8) — matching the TypeScript
-                # SDK's semantics.
-                last_error = error
+                if isinstance(error, WrongNodeError) and not after_refresh:
+                    raise
+                if not isinstance(last_error, WrongNodeError):
+                    last_error = error
         raise (
             last_error
             if last_error is not None
@@ -4285,7 +4314,11 @@ class NanocachedClient:
         return await op(await connection_getter())
 
     async def _read_hedged(
-        self, key: bytes, op: Callable[[Connection], Awaitable[object]], names: list[str]
+        self,
+        key: bytes,
+        op: Callable[[Connection], Awaitable[object]],
+        names: list[str],
+        after_refresh: bool,
     ) -> object:
         """Hedged reads (issue #64): one slow — not dead — owner otherwise
         bounds every read that touches it at its full RTT, since the
@@ -4308,7 +4341,8 @@ class NanocachedClient:
           if any, starts right away, even while other legs are still in
           flight. A leg whose connection is lost is first resent once to
           its own owner (_read_from_owner), so that is one failure;
-        - WrongNodeError propagates as in _read().
+        - WrongNodeError propagates as in _read(), and with
+          ``after_refresh`` hedges onward like a failure.
 
         An owner with _HEDGE_SUSPECT_LATE_LEGS late legs outstanding (see
         _demote_silent_owners) is tried last, while the primary stays the
@@ -4446,7 +4480,8 @@ class NanocachedClient:
                 # visited first, violating the "hedging never turns a hit
                 # into a miss" contract above. Evaluate the whole batch
                 # first, then decide by the documented priority: a hit
-                # from any owner is final; then WrongNodeError propagates;
+                # from any owner is final; then WrongNodeError propagates
+                # (unless after_refresh, when it is a failed leg);
                 # only then is the primary's miss accepted as the answer.
                 hit_value: object = None
                 wrong_node: WrongNodeError | None = None
@@ -4456,10 +4491,12 @@ class NanocachedClient:
                     index = legs[task]
                     try:
                         value = task.result()
-                    except WrongNodeError as error:
-                        wrong_node = error
                     except (NanocachedError, ConnectionError, OSError) as error:
-                        last_error = error
+                        if isinstance(error, WrongNodeError) and not after_refresh:
+                            wrong_node = error
+                            continue
+                        if not isinstance(last_error, WrongNodeError):
+                            last_error = error
                         failed += 1
                     else:
                         if value is not None:

@@ -431,8 +431,10 @@ The cluster's replication factor R rides along with the node list, so the
 SDK needs no configuration: `SetAsync`/`DeleteAsync` fan out to all R owners
 of a key (the primary's result decides; a dead replica never fails a write),
 and `GetAsync`/`GetBytesAsync` ask the primary, falling over to the next
-owner only when the holder is unreachable. `client.Replication` exposes the
-factor in use. A write whose primary just died recovers automatically once
+owner only when the holder is unreachable, or still answers `W` after the
+node-list refresh its `W` forced (a node restarted on its old address does,
+until discovery promotes it, while the replica holds the key).
+`client.Replication` exposes the factor in use. A write whose primary just died recovers automatically once
 discovery drops the node (bounded by its liveness timeout): the failed
 attempt forces a node-list refresh and one retry. A refresh forced this way
 starts at least 200 ms after the previous refresh finished: while discovery

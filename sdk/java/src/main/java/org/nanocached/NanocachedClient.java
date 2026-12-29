@@ -41,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -2070,8 +2071,13 @@ public final class NanocachedClient implements AutoCloseable {
         beforeOperation();
         long started = System.nanoTime();
         AtomicReference<String> askedFirst = new AtomicReference<>();
-        byte[] value = withWrongNodeRetry(
-                () -> read(namespace, key, connection -> connection.get(namespace, key), askedFirst));
+        AtomicBoolean afterRefresh = new AtomicBoolean();
+        byte[] value = withWrongNodeRetry(() -> read(
+                namespace,
+                key,
+                connection -> connection.get(namespace, key),
+                askedFirst,
+                afterRefresh.getAndSet(true)));
         if (value == null && readRepair && ring != null) {
             long recheckAfterNanos = Math.min(
                     Math.max(System.nanoTime() - started, READ_REPAIR_RECHECK_MIN_NANOS),
@@ -2494,7 +2500,7 @@ public final class NanocachedClient implements AutoCloseable {
             return values;
         }
 
-        MultiGetPassOutcome outcome = multiGetPass(namespace, keys, values, null, budget, undecodable);
+        MultiGetPassOutcome outcome = multiGetPass(namespace, keys, values, null, false, budget, undecodable);
         NanocachedException lastError = outcome.lastError;
         if (!outcome.wrongNode.isEmpty() || !outcome.unreachable.isEmpty()) {
             // One bounded refresh-and-retry, as before, over everything
@@ -2505,7 +2511,7 @@ public final class NanocachedClient implements AutoCloseable {
             maybeRefresh(true);
             List<Integer> pending = new ArrayList<>(outcome.wrongNode);
             pending.addAll(outcome.unreachable);
-            outcome = multiGetPass(namespace, keys, values, pending, budget, undecodable);
+            outcome = multiGetPass(namespace, keys, values, pending, true, budget, undecodable);
             if (outcome.lastError != null) lastError = outcome.lastError;
         }
         if (!outcome.wrongNode.isEmpty()) {
@@ -2793,7 +2799,9 @@ public final class NanocachedClient implements AutoCloseable {
      * is dispatched per owner concurrently; hits are spliced into {@code values}. A key whose owner
      * answered a per-key {@code W} is done for this pass: that is stale routing, and the caller's
      * refresh is the answer, exactly as {@link #read} rethrows a {@code WrongNode} rather than
-     * trying the next owner. A key whose owner group failed at the connection level — a dead or
+     * trying the next owner. In the pass after the refresh ({@code afterRefresh}) it moves on to
+     * its next owner instead, as in {@link #read}, and ends the pass on a {@code W} only once no
+     * owner answered. A key whose owner group failed at the connection level — a dead or
      * unreachable node, a certificate this client cannot verify, a possibly idle-closed connection;
      * indistinguishable, the stance {@link #read} takes — is sent to its <em>next</em> owner in
      * rank order, the same walk {@link #read} does for one key, until an owner answers or the key
@@ -2807,6 +2815,7 @@ public final class NanocachedClient implements AutoCloseable {
             byte[][] keyBytes,
             byte[][] values,
             List<Integer> retryIndices,
+            boolean afterRefresh,
             long[] budget,
             Map<Integer, NanocachedException.DecompressionFailed> undecodable) {
         List<Integer> pending;
@@ -2823,11 +2832,13 @@ public final class NanocachedClient implements AutoCloseable {
         // replicaWriters thread runs its leg, one leg per owner running
         // concurrently — mirrors multiSetPass's own retry list. `asked` is
         // only touched here, after every leg has been drained.
-        List<Integer> wrongNode = Collections.synchronizedList(new ArrayList<>());
+        List<Integer> refused = Collections.synchronizedList(new ArrayList<>());
         List<Integer> moved = Collections.synchronizedList(new ArrayList<>());
         java.util.concurrent.atomic.AtomicReference<NanocachedException> lastError =
                 new java.util.concurrent.atomic.AtomicReference<>();
         List<Integer> unreachable = new ArrayList<>();
+        List<Integer> wrongNode = new ArrayList<>();
+        Set<Integer> everRefused = new HashSet<>();
 
         while (!pending.isEmpty()) {
             Map<String, List<Integer>> groups = new LinkedHashMap<>();
@@ -2836,7 +2847,7 @@ public final class NanocachedClient implements AutoCloseable {
                 Optional<String> next = owners.stream()
                         .filter(owner -> !asked.get(idx).contains(owner))
                         .findFirst();
-                if (owners.isEmpty()) {
+                if (owners.isEmpty() || (next.isEmpty() && everRefused.contains(idx))) {
                     wrongNode.add(idx);
                 } else if (next.isEmpty()) {
                     unreachable.add(idx);
@@ -2848,6 +2859,7 @@ public final class NanocachedClient implements AutoCloseable {
             }
             pending = new ArrayList<>();
             moved.clear();
+            refused.clear();
 
             List<CompletableFuture<Void>> legs = new ArrayList<>(groups.size());
             for (Map.Entry<String, List<Integer>> group : groups.entrySet()) {
@@ -2859,7 +2871,7 @@ public final class NanocachedClient implements AutoCloseable {
                         groupIndices,
                         keyBytes,
                         values,
-                        wrongNode,
+                        refused,
                         moved,
                         lastError,
                         budget,
@@ -2883,8 +2895,14 @@ public final class NanocachedClient implements AutoCloseable {
             if (legBug != null) throw legBug;
 
             pending.addAll(moved);
+            if (afterRefresh) {
+                everRefused.addAll(refused);
+                pending.addAll(refused);
+            } else {
+                wrongNode.addAll(refused);
+            }
         }
-        return new MultiGetPassOutcome(new ArrayList<>(wrongNode), unreachable, lastError.get());
+        return new MultiGetPassOutcome(wrongNode, unreachable, lastError.get());
     }
 
     /**
@@ -2892,13 +2910,13 @@ public final class NanocachedClient implements AutoCloseable {
      * (via {@link #submitReplicaWrite}): a hit is spliced into {@code values} (one that
      * cannot be decompressed goes to {@code undecodable}, never into the retry pass, since that's a
      * client-side {@code compress} mismatch, not a routing outcome); a per-key {@code W}
-     * is added to {@code wrongNode}; a connection-level failure (indistinguishable from a
+     * is added to {@code refused}; a connection-level failure (indistinguishable from a
      * possibly-idle-closed connection, same stance {@link #applyReconnecting}'s own callers take
      * elsewhere) adds whatever the group's chunk(s) never resolved to {@code moved} so {@link
      * #multiGetPass} can send those keys to their next owner — the whole group when its first chunk
      * failed, only the tail from the failing chunk onward when an earlier chunk had already
      * succeeded (issue #411: a {@link ChunkedFailure}'s already-resolved entries are
-     * kept, not re-fetched) — and records the failure in {@code lastError}. {@code wrongNode} and
+     * kept, not re-fetched) — and records the failure in {@code lastError}. {@code refused} and
      * {@code moved} must already be thread-safe lists — this runs concurrently with every other
      * owner's leg, mirroring {@link #runMultiSetLeg}.
      *
@@ -2916,7 +2934,7 @@ public final class NanocachedClient implements AutoCloseable {
             List<Integer> groupIndices,
             byte[][] keyBytes,
             byte[][] values,
-            List<Integer> wrongNode,
+            List<Integer> refused,
             List<Integer> moved,
             java.util.concurrent.atomic.AtomicReference<NanocachedException> lastError,
             long[] budget,
@@ -2940,7 +2958,7 @@ public final class NanocachedClient implements AutoCloseable {
             if (entry == null) {
                 moved.add(idx);
             } else if (entry.wrongNode()) {
-                wrongNode.add(idx);
+                refused.add(idx);
             } else if (entry.ok()) {
                 decompressInto(values, idx, entry.value(), budget, undecodable);
             }
@@ -5834,7 +5852,18 @@ public final class NanocachedClient implements AutoCloseable {
         }
     }
 
-    private <T> T read(byte[] namespace, byte[] key, ConnectionOp<T> op, AtomicReference<String> askedFirst) {
+    /**
+     * Asks the key's owners in rank order. A {@code W} ends the walk, so that the caller refreshes
+     * the node list; {@code afterRefresh} (the retry on the refreshed list) moves on to the next
+     * owner instead: a node restarted on the address of the owner the list still names answers
+     * {@code W} while a replica holds the key.
+     */
+    private <T> T read(
+            byte[] namespace,
+            byte[] key,
+            ConnectionOp<T> op,
+            AtomicReference<String> askedFirst,
+            boolean afterRefresh) {
         if (ring == null) {
             return applyReconnecting(this::singleConnection, op);
         }
@@ -5842,15 +5871,13 @@ public final class NanocachedClient implements AutoCloseable {
         List<String> names = ownerNames(namespace, key);
         if (!names.isEmpty()) askedFirst.set(names.get(0));
         if (readHedgeAfterNanos > 0 && names.size() > 1) {
-            return readHedged(op, names);
+            return readHedged(op, names, afterRefresh);
         }
 
-        // Owners in rank order; fall through only on connection-level
-        // failure — a replica hedges against a dead holder, not a miss.
+        // Owners in rank order; fall through only when an owner gave no
+        // answer — a replica hedges against a dead holder, not a miss.
         // Narrowed to NanocachedException, matching write()'s replicaWrite
-        // catch (~line 836): WrongNode is already peeled off by the catch
-        // above, so this only ever sees ConnectionLost/AlreadyClosed/etc,
-        // and a genuine programming bug (e.g. a NullPointerException)
+        // catch: a genuine programming bug (e.g. a NullPointerException)
         // propagates instead of being treated identically to a dead owner
         // and silently retried against the next one (audit finding,
         // overbroad RuntimeException catch).
@@ -5858,10 +5885,9 @@ public final class NanocachedClient implements AutoCloseable {
         for (String name : names) {
             try {
                 return applyReconnecting(() -> memberConnection(name), op);
-            } catch (NanocachedException.WrongNode error) {
-                throw error;
             } catch (NanocachedException error) {
-                lastError = error;
+                if (error instanceof NanocachedException.WrongNode && !afterRefresh) throw error;
+                if (!(lastError instanceof NanocachedException.WrongNode)) lastError = error;
             }
         }
         throw lastError != null ? lastError : new NanocachedException("nanocached: no owner is reachable for this key");
@@ -6024,7 +6050,8 @@ public final class NanocachedClient implements AutoCloseable {
      *       NanocachedException.WrongNode}, or a connection-level one) hedges onward immediately:
      *       the next owner, if any, starts right away, even while other legs are still in flight,
      *       not after waiting out another full interval;
-     *   <li>{@link NanocachedException.WrongNode} propagates exactly as the sequential path's does;
+     *   <li>{@link NanocachedException.WrongNode} propagates exactly as the sequential path's does,
+     *       and with {@code afterRefresh} hedges onward like a failure;
      *   <li>an {@link Error} thrown by a leg is rethrown as itself on the calling thread (issue
      *       #1150).
      * </ul>
@@ -6034,7 +6061,7 @@ public final class NanocachedClient implements AutoCloseable {
      * #hedgeLegs}; its result is discarded and {@link #close()} drains it via {@link #hedgedReads}
      * exactly like a {@code fireAndForgetReplicas} write.
      */
-    private <T> T readHedged(ConnectionOp<T> op, List<String> names) {
+    private <T> T readHedged(ConnectionOp<T> op, List<String> names, boolean afterRefresh) {
         // The primary is tracked by name: demoteSilentOwners may move it
         // away from index 0, and only its miss is final.
         String primary = names.get(0);
@@ -6129,7 +6156,7 @@ public final class NanocachedClient implements AutoCloseable {
                     hedgedReads.remove(finishedLeg);
                 }
                 LegOutcome<T> outcome = settlement.take(index);
-                if (outcome.wrongNode != null) {
+                if (outcome.wrongNode != null && !afterRefresh) {
                     resolved = true;
                     resolveLosers(legFutures.values());
                     throw outcome.wrongNode;
@@ -6142,8 +6169,12 @@ public final class NanocachedClient implements AutoCloseable {
                     resolved = true;
                     resolveLosers(legFutures.values());
                     throw outcome.fatal;
-                } else if (outcome.failure != null) {
-                    lastError = outcome.failure;
+                } else if (outcome.failure != null || outcome.wrongNode != null) {
+                    if (outcome.wrongNode != null) {
+                        lastError = outcome.wrongNode;
+                    } else if (!(lastError instanceof NanocachedException.WrongNode)) {
+                        lastError = outcome.failure;
+                    }
                     if (nextIndex < names.size()) {
                         // Issue #2118: a failed leg is replaced by the next
                         // owner right away, even while other legs (a silent

@@ -15328,3 +15328,129 @@ async fn a_cancelled_batch_counts_only_the_chunks_a_replica_had_not_answered() {
         }
     }
 }
+
+// ── a primary that still answers `W` after the refresh ──────────────
+
+const REFUSED_KEY: &str = "k";
+
+struct RefusingPrimaryScene {
+    client: NanocachedClient,
+    discovery: MockDiscovery,
+    nodes: Vec<(String, MockNode)>,
+}
+
+impl RefusingPrimaryScene {
+    async fn start(hedged: bool) -> Self {
+        let (nodes, discovery) = start_cluster(2).await;
+        let mut options = options(discovery.port);
+        if hedged {
+            options = options.read_hedge_after(Duration::from_secs(10));
+        }
+        let client = NanocachedClient::connect(options).await.unwrap();
+        client.set(REFUSED_KEY, "v", 0).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Self {
+            client,
+            discovery,
+            nodes,
+        }
+    }
+
+    fn owner(&self, rank: usize) -> &MockNode {
+        node_by_name(&self.nodes, &owners_of(REFUSED_KEY)[rank])
+    }
+
+    fn refuse(&self, rank: usize, times: usize) {
+        self.owner(rank)
+            .state
+            .wrong_node_replies
+            .store(times, Ordering::SeqCst);
+    }
+
+    async fn stop(self) {
+        stop_cluster(self.client, self.nodes, self.discovery).await;
+    }
+}
+
+#[tokio::test]
+async fn a_get_reads_the_replica_when_the_primary_still_refuses_after_the_refresh() {
+    for hedged in [false, true] {
+        let scene = RefusingPrimaryScene::start(hedged).await;
+        scene.refuse(0, 2);
+
+        assert_eq!(
+            scene.client.get(REFUSED_KEY).await.unwrap(),
+            Some("v".to_string()),
+            "hedged: {hedged}"
+        );
+
+        let gets = |rank| scene.owner(rank).state.gets.load(Ordering::SeqCst);
+        assert_eq!((gets(0), gets(1)), (2, 1), "hedged: {hedged}");
+        scene.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_get_fails_as_wrong_node_when_every_owner_refuses() {
+    for hedged in [false, true] {
+        let scene = RefusingPrimaryScene::start(hedged).await;
+        scene.refuse(0, 2);
+        scene.refuse(1, 1);
+
+        let result = scene.client.get(REFUSED_KEY).await;
+
+        assert!(matches!(result, Err(Error::WrongNode)), "got {result:?}");
+        scene.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_get_fails_as_wrong_node_when_the_replica_is_unreachable() {
+    for hedged in [false, true] {
+        let scene = RefusingPrimaryScene::start(hedged).await;
+        scene.refuse(0, 2);
+        scene.owner(1).stop();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let result = scene.client.get(REFUSED_KEY).await;
+
+        assert!(matches!(result, Err(Error::WrongNode)), "got {result:?}");
+        scene.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn get_many_reads_the_replica_when_the_primary_still_refuses_after_the_refresh() {
+    let scene = RefusingPrimaryScene::start(false).await;
+    let keys = concat(
+        &keys_whose_primary_is(NAMES[0], 3),
+        &keys_whose_primary_is(NAMES[1], 3),
+    );
+    let values = values_for(&keys);
+    scene.client.set_many(&values, 0).await.unwrap();
+    scene.refuse(0, 2);
+
+    assert_eq!(scene.client.get_many(&keys).await.unwrap(), values);
+
+    scene.stop().await;
+}
+
+#[tokio::test]
+async fn get_many_fails_as_wrong_node_when_no_owner_answers_after_a_refusal() {
+    for replica_refuses in [true, false] {
+        let scene = RefusingPrimaryScene::start(false).await;
+        scene.refuse(0, 2);
+        if replica_refuses {
+            scene.refuse(1, 1);
+        } else {
+            scene.owner(1).stop();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        match scene.client.get_many(&[REFUSED_KEY]).await {
+            Err(Error::PartialWrongNodeText(partial)) => assert!(partial.is_empty()),
+            other => panic!("expected PartialWrongNodeText, got {other:?}"),
+        }
+        scene.stop().await;
+    }
+}

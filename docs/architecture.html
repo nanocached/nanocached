@@ -73,12 +73,14 @@ identically from every language.</p>
 <p>Writes fan out from the client to all R owners; the primary's result
 decides the operation, and a dead replica never fails a write. Reads go
 to the primary and fail over to the next owner only when the holder is
-unreachable.</p>
+unreachable, or still answers <code>W</code> (below) after the client has
+refreshed its node list.</p>
 <p>Two self-healing behaviors close the failure gaps:</p>
 <ul>
   <li>A node that is asked for a key it does not own (stale client
   routing) answers <code>W</code>; the client refreshes its node list
-  and retries once.</li>
+  and retries once. A read retried this way goes on to the key&rsquo;s next
+  owner when the first one answers <code>W</code> again.</li>
   <li>A write whose primary just died fails its connection, which
   triggers the same refresh-and-retry — so writes recover as soon as
   discovery drops the dead node (bounded by the liveness timeout,
@@ -379,7 +381,10 @@ are orchestrated by discovery in stages:</p>
   connection a client dialed to the previous occupant of the same
   address can land on it — so the client refreshes and retries on an
   owner that has the key, instead of reading a miss from a node still
-  being filled.</li>
+  being filled. When a node restarts on its own address, the refreshed list
+  can still name its previous process as the key&rsquo;s primary until that
+  one has been silent for long enough to be dropped: a read is answered
+  <code>W</code> once more and goes on to a replica.</li>
   <li>From its promotion the joiner holds client writes, without
   answering them, and asks every other member to close its forwarding
   window for it (<code>K</code>). A member confirms the join from the

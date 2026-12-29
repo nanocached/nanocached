@@ -13,7 +13,7 @@
 //! may have been sent, see issue #225), and an opt-in keep-alive can hold
 //! connections open across the server's 60s idle timeout.
 
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -2814,8 +2814,11 @@ impl NanocachedClient {
     /// server's own digest).
     async fn read_raw_with_repair(&self, namespace: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
         let started = Instant::now();
+        let after_refresh = AtomicBool::new(false);
         let (mut value, asked_first) = self
-            .with_cluster_retry(|| self.read(namespace, key))
+            .with_cluster_retry(|| {
+                self.read(namespace, key, after_refresh.swap(true, Ordering::Relaxed))
+            })
             .await?;
         if value.is_none() && self.inner.read_repair {
             let clustered = matches!(self.inner.state.lock().await.target, Target::Cluster { .. });
@@ -4401,6 +4404,7 @@ impl NanocachedClient {
                 &key_bytes,
                 &mut values,
                 indices,
+                false,
                 &budget,
             )
             .await?;
@@ -4421,6 +4425,7 @@ impl NanocachedClient {
                     &key_bytes,
                     &mut values,
                     pending,
+                    true,
                     &budget,
                 )
                 .await?;
@@ -4581,7 +4586,9 @@ impl NanocachedClient {
     /// owner answered a per-key `W` is done for this pass: that is stale
     /// routing, and the caller's refresh is the answer, exactly as
     /// `read()` returns `Error::WrongNode` rather than trying the next
-    /// owner. A key whose owner group failed at the connection level — a
+    /// owner. In the pass after the refresh (`after_refresh`) it moves on
+    /// to its next owner instead, as in `read()`, and ends the pass on a
+    /// `W` only once no owner answered. A key whose owner group failed at the connection level — a
     /// dead or unreachable node, a certificate this client cannot verify,
     /// a possibly idle-closed connection; indistinguishable, the stance
     /// `read()` takes — is sent to its *next* owner in rank order, the
@@ -4601,9 +4608,11 @@ impl NanocachedClient {
         key_bytes: &[Vec<u8>],
         values: &mut HashMap<String, Vec<u8>>,
         indices: Vec<usize>,
+        after_refresh: bool,
         budget: &AtomicU64,
     ) -> Result<MultiGetOutcome> {
         let mut failed: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut refused: HashSet<usize> = HashSet::new();
         let mut pending = indices;
         let mut outcome = MultiGetOutcome::default();
 
@@ -4621,6 +4630,8 @@ impl NanocachedClient {
                         .find(|owner| !tried.is_some_and(|names| names.contains(owner)))
                     {
                         groups.entry(owner).or_default().push(idx);
+                    } else if refused.contains(&idx) {
+                        outcome.wrong_node.push(idx);
                     } else {
                         outcome.unreachable.push(idx);
                     }
@@ -4642,16 +4653,22 @@ impl NanocachedClient {
 
             for (owner, leg) in groups.keys().zip(legs) {
                 let leg = leg?;
-                outcome.wrong_node.extend(leg.wrong_node);
+                let mut moved = leg.moved;
+                if after_refresh {
+                    refused.extend(&leg.wrong_node);
+                    moved.extend(leg.wrong_node);
+                } else {
+                    outcome.wrong_node.extend(leg.wrong_node);
+                }
                 for (key, value) in leg.hits {
                     values.insert(key, value);
                 }
                 if let Some(error) = leg.error {
                     outcome.last_error = Some(error);
-                    for idx in leg.moved {
-                        failed.entry(idx).or_default().push(owner.clone());
-                        pending.push(idx);
-                    }
+                }
+                for idx in moved {
+                    failed.entry(idx).or_default().push(owner.clone());
+                    pending.push(idx);
                 }
             }
         }
@@ -6082,7 +6099,17 @@ impl NanocachedClient {
         }
     }
 
-    async fn read(&self, namespace: &[u8], key: &[u8]) -> Result<(Option<Vec<u8>>, String)> {
+    /// Asks the key's owners in rank order. `Error::WrongNode` ends the
+    /// walk, so that the caller refreshes the node list; `after_refresh`
+    /// (the retry on the refreshed list) moves on to the next owner
+    /// instead: a node restarted on the address of the owner the list still
+    /// names answers `W` while a replica holds the key.
+    async fn read(
+        &self,
+        namespace: &[u8],
+        key: &[u8],
+        after_refresh: bool,
+    ) -> Result<(Option<Vec<u8>>, String)> {
         let owners = {
             let state = self.inner.state.lock().await;
             if let Target::Single { .. } = state.target {
@@ -6106,21 +6133,22 @@ impl NanocachedClient {
             if owners.len() >= 2 {
                 let asked_first = owners[0].clone();
                 return self
-                    .read_hedged(namespace, key, owners, hedge_after)
+                    .read_hedged(namespace, key, owners, hedge_after, after_refresh)
                     .await
                     .map(|value| (value, asked_first));
             }
         }
 
-        // Owners in rank order; fall through only on connection-level
-        // failure — a replica hedges against a dead holder, not a miss.
+        // Owners in rank order; fall through only when an owner gave no
+        // answer — a replica hedges against a dead holder, not a miss.
         let mut last_error: Option<Error> = None;
         for name in &owners {
             let op =
                 |connection: Arc<Connection>| async move { connection.get(namespace, key).await };
             match self.apply_reconnecting(Some(name), &op).await {
                 Ok(value) => return Ok((value, owners[0].clone())),
-                Err(Error::WrongNode) => return Err(Error::WrongNode),
+                Err(Error::WrongNode) if !after_refresh => return Err(Error::WrongNode),
+                Err(_) if matches!(last_error, Some(Error::WrongNode)) => {}
                 Err(error) => last_error = Some(error),
             }
         }
@@ -6143,7 +6171,8 @@ impl NanocachedClient {
     ///   once every owner has answered or failed (`replica_missed` with no
     ///   owner left to try);
     /// - `Error::WrongNode` propagates immediately, exactly as the
-    ///   sequential path's does;
+    ///   sequential path's does, and with `after_refresh` hedges onward
+    ///   like any other error;
     /// - any other error hedges onward immediately (the next owner, if
     ///   any, starts right away rather than waiting out the rest of the
     ///   interval, even while other legs are still in flight) and is
@@ -6166,6 +6195,7 @@ impl NanocachedClient {
         key: &[u8],
         owners: Vec<String>,
         hedge_after: Duration,
+        after_refresh: bool,
     ) -> Result<Option<Vec<u8>>> {
         // A miss is final only from the key's primary, which is tracked by
         // name: `owners` below may put a silent owner last.
@@ -6269,12 +6299,14 @@ impl NanocachedClient {
                     replica_missed = true;
                     false
                 }
-                Err(Error::WrongNode) => {
+                Err(Error::WrongNode) if !after_refresh => {
                     self.resolve_hedge_losers(&mut rx, in_flight).await;
                     return Err(Error::WrongNode);
                 }
                 Err(error) => {
-                    last_error = Some(error);
+                    if !matches!(last_error, Some(Error::WrongNode)) {
+                        last_error = Some(error);
+                    }
                     true
                 }
             };

@@ -1815,13 +1815,16 @@ export class NanocachedClient {
     this.refreshIfStale();
     const started = performance.now();
     let askedFirst: string | undefined;
+    let afterRefresh = false;
     let value = await this.withWrongNodeRetry(() => {
+      const isRetry = afterRefresh;
+      afterRefresh = true;
       if (this.target.kind !== "cluster") {
         return this.connectionForSingleTarget().then((connection) => connection.get(key, namespace));
       }
       const names = this.ownerNames(key, namespace);
       askedFirst = names[0];
-      return this.readFromOwners(names, (connection) => connection.get(key, namespace));
+      return this.readFromOwners(names, (connection) => connection.get(key, namespace), isRetry);
     });
     if (value === null && this.readRepair && this.target.kind === "cluster") {
       value = await this.tryReadRepair(key, namespace, askedFirst, performance.now() - started);
@@ -3214,7 +3217,15 @@ export class NanocachedClient {
       return values;
     }
 
-    let { wrongNode, unreachable, lastError } = await this.multiGetPass(namespace, keys, keyBytes, values, undefined, budget);
+    let { wrongNode, unreachable, lastError } = await this.multiGetPass(
+      namespace,
+      keys,
+      keyBytes,
+      values,
+      undefined,
+      false,
+      budget,
+    );
     if (wrongNode.length > 0 || unreachable.length > 0) {
       // One bounded refresh-and-retry, as before, over everything still
       // unresolved: a `W` is stale routing the refresh fixes; a key whose
@@ -3222,7 +3233,8 @@ export class NanocachedClient {
       // re-ranked) owners, which is what the old same-primary retry
       // amounted to for it.
       await this.maybeRefreshNodeList({ force: true });
-      const second = await this.multiGetPass(namespace, keys, keyBytes, values, [...wrongNode, ...unreachable], budget);
+      const unresolved = [...wrongNode, ...unreachable];
+      const second = await this.multiGetPass(namespace, keys, keyBytes, values, unresolved, true, budget);
       wrongNode = second.wrongNode;
       unreachable = second.unreachable;
       lastError = second.lastError ?? lastError;
@@ -3326,7 +3338,9 @@ export class NanocachedClient {
    * answered a per-key `W` is done for this pass: that is stale
    * routing, and the caller's refresh is the answer, exactly as
    * readFromOwners rethrows WrongNodeError rather than trying the next
-   * owner. A key whose owner group failed at the connection level — a
+   * owner. In the pass after the refresh (`afterRefresh`) it moves on to
+   * its next owner instead, as in readFromOwners, and ends the pass on a
+   * `W` only once no owner answered. A key whose owner group failed at the connection level — a
    * dead or unreachable node, a certificate this client cannot verify,
    * a possibly idle-closed connection; indistinguishable, the stance
    * readFromOwners takes — is sent to its *next* owner in rank order,
@@ -3351,10 +3365,18 @@ export class NanocachedClient {
     keyBytes: readonly Buffer[],
     values: Map<string, Buffer>,
     retryIndices: readonly number[] | undefined,
+    afterRefresh: boolean,
     budget: DecompressionBudget,
   ): Promise<{ wrongNode: number[]; unreachable: number[]; lastError: unknown }> {
     let pending = retryIndices ? [...retryIndices] : keyBytes.map((_, index) => index);
     const failed = new Map<number, string[]>();
+    const refused = new Set<number>();
+    const moveOn = (index: number, owner: string): void => {
+      const names = failed.get(index);
+      if (names) names.push(owner);
+      else failed.set(index, [owner]);
+      pending.push(index);
+    };
     const wrongNode: number[] = [];
     const unreachable: number[] = [];
     let lastError: unknown = undefined;
@@ -3394,7 +3416,7 @@ export class NanocachedClient {
       for (const index of pending) {
         const owners = this.ownerNames(keyBytes[index], namespace);
         const owner = owners.find((name) => !failed.get(index)?.includes(name));
-        if (owners.length === 0) wrongNode.push(index);
+        if (owners.length === 0 || (owner === undefined && refused.has(index))) wrongNode.push(index);
         else if (owner === undefined) unreachable.push(index);
         else {
           const group = groups.get(owner);
@@ -3408,7 +3430,10 @@ export class NanocachedClient {
         for (let i = 0; i < resolved; i++) {
           const index = groupIndices[i];
           const entry = entries[i];
-          if (entry.kind === "wrongNode") wrongNode.push(index);
+          if (entry.kind === "wrongNode" && afterRefresh) {
+            refused.add(index);
+            moveOn(index, owner);
+          } else if (entry.kind === "wrongNode") wrongNode.push(index);
           // Same decompression getBytesInNamespace applies to a single get
           // (issue #294) — a cluster-mode batch read must not hand back
           // marker-prefixed DEFLATE bytes when compress is enabled.
@@ -3419,12 +3444,7 @@ export class NanocachedClient {
         }
         if (error !== undefined) {
           lastError = error;
-          for (const index of groupIndices.slice(resolved)) {
-            const names = failed.get(index);
-            if (names) names.push(owner);
-            else failed.set(index, [owner]);
-            pending.push(index);
-          }
+          for (const index of groupIndices.slice(resolved)) moveOn(index, owner);
         }
       }
     }
@@ -4165,13 +4185,20 @@ export class NanocachedClient {
    * a replica is a hedge against a *dead* holder, not an extra lookup on
    * every miss (a `notFound` from a live owner is the answer). A `W`
    * propagates untouched: it means this client's routing table is stale,
-   * which withWrongNodeRetry fixes with a refresh and one retry. */
-  private async readFromOwners<T>(names: string[], op: (connection: Connection) => Promise<T>): Promise<T> {
+   * which withWrongNodeRetry fixes with a refresh and one retry. That retry
+   * (`afterRefresh`) moves on to the next owner instead: a node restarted
+   * on the address of the owner the list still names answers `W` while a
+   * replica holds the key. */
+  private async readFromOwners<T>(
+    names: string[],
+    op: (connection: Connection) => Promise<T>,
+    afterRefresh: boolean,
+  ): Promise<T> {
     // Hedged reads (issue #64): only meaningful with at least 2 owners —
     // with a single copy there is nobody to hedge to, so the plain
     // sequential path below runs unchanged.
     if (this.readHedgeAfterMs !== undefined && names.length > 1) {
-      return this.readHedged(op, names);
+      return this.readHedged(op, names, afterRefresh);
     }
 
     let lastError: Error | null = null;
@@ -4180,8 +4207,8 @@ export class NanocachedClient {
       try {
         return await this.readOnOwner(name, op);
       } catch (error) {
-        if (error instanceof WrongNodeError) throw error;
-        lastError = error as Error;
+        if (error instanceof WrongNodeError && !afterRefresh) throw error;
+        if (!(lastError instanceof WrongNodeError)) lastError = error as Error;
       }
     }
 
@@ -4224,7 +4251,8 @@ export class NanocachedClient {
    * - a failure (anything but `WrongNodeError`) hedges onward
    *   immediately, even while other legs are still in flight — the same
    *   fall-through condition `readFromOwners` uses;
-   * - `WrongNodeError` propagates exactly as in `readFromOwners`.
+   * - `WrongNodeError` propagates exactly as in `readFromOwners`, and
+   *   with `afterRefresh` hedges onward like a failure.
    *
    * The losing legs are never cancelled — there is nothing to cancel a
    * pending Promise with, and doing so would risk poisoning a connection
@@ -4234,7 +4262,11 @@ export class NanocachedClient {
    * HEDGE_READ_TUNING.maxLoserLegs concurrently tracked legs, though, the
    * decided read's own losers are awaited synchronously right here
    * instead (issue #276) — see resolveLosers below. */
-  private async readHedged<T>(op: (connection: Connection) => Promise<T>, ownerNames: string[]): Promise<T> {
+  private async readHedged<T>(
+    op: (connection: Connection) => Promise<T>,
+    ownerNames: string[],
+    afterRefresh: boolean,
+  ): Promise<T> {
     const hedgeAfterMs = this.readHedgeAfterMs;
     if (hedgeAfterMs === undefined) {
       throw new NanocachedError("nanocached: internal error — readHedged called without readHedgeAfterMs");
@@ -4351,11 +4383,11 @@ export class NanocachedClient {
       pending = pending.filter((leg) => leg.index !== winner.index);
 
       if (!winner.ok) {
-        if (winner.error instanceof WrongNodeError) {
+        if (winner.error instanceof WrongNodeError && !afterRefresh) {
           await resolveLosers(pending);
           throw winner.error;
         }
-        lastError = winner.error;
+        if (!(lastError instanceof WrongNodeError)) lastError = winner.error;
         if (nextIndex < names.length) {
           // A failed leg is replaced by the next owner right away, even
           // while other legs (a silent primary) are still in flight.
