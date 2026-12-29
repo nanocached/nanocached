@@ -13,6 +13,7 @@ import {
 import { NotAdmittedError, WriteCall, WriteOrder, type Admission, type BatchLeg } from "./writeOrder.js";
 import { ServerTooOldError } from "./connection.js";
 import {
+  AuthenticationError,
   connectAndIdentify,
   connectAndListProxies,
   DiscoveryBusyError,
@@ -1265,6 +1266,7 @@ export class NanocachedClient {
    * different address by a refresh, but the address itself is what's
    * actually unreachable. */
   private readonly reconnectCooldowns = new Map<string, { until: number; error: Error }>();
+  private readonly failoversFromRejectedSecret = new WeakMap<AuthenticationError, Promise<void>>();
   private keepAliveTimer: NodeJS.Timeout | null = null;
 
   // Backing counters for stats()/ClientStats — see its doc comment.
@@ -5896,12 +5898,13 @@ export class NanocachedClient {
 
     // Leave out the proxy that just failed (issue #2203), as Go does: a
     // black-holed one would cost a whole connect deadline. It stays a
-    // candidate only when the roster lists nothing else. Only a closed
+    // candidate only when the roster lists nothing else and it is not in
+    // the reconnect cooldown of a rejected secret. Only a closed
     // connection marks `target.address` as failed: a live one means an
     // earlier failover already moved to that address.
     const failedAddress = this.target.connection.isClosed() ? this.target.address : null;
     const others = proxies.filter((proxy) => proxy.address !== failedAddress);
-    const candidates = others.length > 0 ? others : proxies;
+    const candidates = others.length > 0 ? others : proxies.filter((proxy) => !this.rejectedSecretWithinCooldown(proxy.address));
 
     for (const proxy of shuffled(candidates)) {
       if (this.closed) return; // close() ran while we were dialing (issue #10-style race)
@@ -5993,7 +5996,9 @@ export class NanocachedClient {
    * When that redial fails (or the address is still in its reconnect
    * cooldown), this fails over to another proxy right here, through a
    * forced refresh (`refreshProxyTarget`), and returns the connection it
-   * installs (issue #2170). */
+   * installs (issue #2170). When the proxy rejected the secret, only the
+   * redial itself starts a failover: the cooldown's replays of that
+   * rejection wait for it and start none. */
   private async proxyConnection(): Promise<Connection> {
     if (this.target.kind !== "proxy") {
       throw new NanocachedError("nanocached: internal error — proxyConnection on a non-proxy target");
@@ -6004,8 +6009,9 @@ export class NanocachedClient {
     try {
       connection = await this.ensureConnected("", this.target.address);
     } catch (error) {
-      if (!isConnectionError(error)) throw error;
-      await this.maybeRefreshNodeList({ force: true });
+      if (error instanceof AuthenticationError) await this.failoverFromRejectedSecret(error);
+      else if (isConnectionError(error)) await this.maybeRefreshNodeList({ force: true });
+      else throw error;
       if (this.closed) throw new AlreadyClosedError();
       if (this.target.kind === "proxy" && !this.target.connection.isClosed()) return this.target.connection;
       throw error;
@@ -6020,6 +6026,24 @@ export class NanocachedClient {
     }
     if (this.target.kind === "proxy") this.target.connection = connection;
     return connection;
+  }
+
+  private failoverFromRejectedSecret(rejection: AuthenticationError): Promise<void> {
+    let failover = this.failoversFromRejectedSecret.get(rejection);
+    if (failover === undefined) {
+      const refreshesBefore = this.refreshStarts;
+      failover = this.maybeRefreshNodeList({ force: true }).finally(() => {
+        const refreshWasSkipped = this.refreshStarts === refreshesBefore;
+        if (refreshWasSkipped) this.failoversFromRejectedSecret.delete(rejection);
+      });
+      this.failoversFromRejectedSecret.set(rejection, failover);
+    }
+    return failover;
+  }
+
+  private rejectedSecretWithinCooldown(address: string): boolean {
+    const cooldown = this.reconnectCooldowns.get(address);
+    return cooldown !== undefined && performance.now() < cooldown.until && cooldown.error instanceof AuthenticationError;
   }
 
   /** Dispatches to whichever single-connection path applies —

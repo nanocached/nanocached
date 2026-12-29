@@ -429,6 +429,13 @@ On a connection loss, the client first retries the same proxy (it may have
 simply restarted); if that fails, it re-fetches the proxy roster and picks
 another at random, the same reconnect/refresh machinery cluster mode uses
 for the node list.
+A retry that the proxy answers by rejecting the client's secret counts as
+failed too. Once the other registered proxies have been tried, and while
+the address stays in its
+[reconnect cooldown](#idle-connections-reconnect-and-keep-alive) after such
+a rejection, operations fail with the stored `AuthenticationError` and the
+roster is not fetched again, so a client whose secret every proxy rejects
+sends each of them one handshake per cooldown.
 
 ## Idle connections, reconnect, and keep-alive
 
