@@ -90,6 +90,16 @@ function wireTtlSeconds(ttlMs: number | null | undefined): number | typeof DO_NO
   return seconds > Number.MAX_SAFE_INTEGER ? 0 : seconds;
 }
 
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function decodeStored(raw: Uint8Array): string | undefined {
+  try {
+    return STRICT_UTF8.decode(raw);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * A Keyv storage adapter backed by one nanocached namespace, for keyv 5 and
  * keyv 6 (the versions `cache-manager` v6+ and `@nestjs/cache-manager`
@@ -112,7 +122,8 @@ function wireTtlSeconds(ttlMs: number | null | undefined): number | typeof DO_NO
  * expires}` before ever calling `set()`, and decodes whatever `get()`
  * returns — confirmed directly against keyv 5.6.0 and 6.1.0. This store
  * never touches that envelope; it just persists and returns the raw string
- * byte-for-byte.
+ * byte-for-byte. Stored bytes that are not valid UTF-8 are no string at
+ * all, and `get()` answers a miss for them.
  *
  * **Deliberately minimal surface — `has`/`hasMany`, `getMany`/`setMany`/
  * `deleteMany`, and `iterator` are all omitted**, not implemented and left
@@ -153,9 +164,13 @@ export class NanocachedKeyvStore {
     this.ns = client.namespace(namespace);
   }
 
+  /** Resolves the stored string, or `undefined` (a miss) when the key is
+   * absent or its stored bytes are not valid UTF-8. Keyv only ever stores
+   * its own JSON text, so such bytes are an entry another application left
+   * in the namespace; it is left in place. */
   async get<Value>(key: string): Promise<Value | undefined> {
-    const raw = await this.ns.get(key);
-    return raw === null ? undefined : (raw as unknown as Value);
+    const raw = await this.ns.getBytes(key);
+    return raw === null ? undefined : (decodeStored(raw) as Value | undefined);
   }
 
   async set(key: string, value: unknown, ttl?: number | null): Promise<void> {

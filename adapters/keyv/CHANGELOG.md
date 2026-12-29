@@ -10,6 +10,10 @@ the [compatibility page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A stored value that is not valid UTF-8 (an entry another application left in the same namespace, such as a Python pickle or a Java-serialized object) made the store's `get` reject with a `TypeError`. Under keyv 6 that turned a batch read (`get([...])`, `getMany`) holding one such key into a miss for every key, losing the good values next to it. The store's `get` now resolves `undefined` for such an entry, a miss for that key only, and leaves it in place. As a consequence keyv 6 no longer emits an `error` event for such an entry (and a single `get` on a `Keyv` with no `error` listener resolves `undefined` instead of rejecting): an application that watched the event to notice foreign data in its namespace no longer sees it. (#2729)
+
 ## [0.7.0] - 2026-12-01
 
 ### Added

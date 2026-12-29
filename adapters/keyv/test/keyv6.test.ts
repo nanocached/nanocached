@@ -301,6 +301,50 @@ describe("nanocached-keyv under keyv 6", () => {
     });
   });
 
+  describe("a stored value that is not valid UTF-8", () => {
+    const notUtf8 = Buffer.from([0x80, 0x04, 0x95, 0xff]);
+
+    it("is a miss for get(), with no error event, and is left in place", async () => {
+      await withStore(async ({ node, store }) => {
+        const keyv = new Keyv(store);
+        const seen: unknown[] = [];
+        keyv.on("error", (error: unknown) => seen.push(error));
+        node.store("keyv").set("foreign", notUtf8);
+
+        assert.equal(await keyv.get("foreign"), undefined);
+        assert.deepEqual(seen, []);
+        assert.deepEqual(node.store("keyv").get("foreign"), notUtf8);
+
+        assert.equal(await new Keyv(store).get("foreign"), undefined);
+      });
+    });
+
+    it("is a miss in a batch read, which keeps the values next to it", async () => {
+      await withStore(async ({ node, store }) => {
+        const keyv = new Keyv(store);
+        const seen: unknown[] = [];
+        keyv.on("error", (error: unknown) => seen.push(error));
+        await keyv.set("before", 1);
+        await keyv.set("after", { n: 2 });
+        node.store("keyv").set("foreign", notUtf8);
+
+        assert.deepEqual(await keyv.get(["before", "foreign", "after"]), [1, undefined, { n: 2 }]);
+        assert.deepEqual(await keyv.getMany(["before", "foreign", "after"]), [1, undefined, { n: 2 }]);
+        assert.deepEqual(seen, []);
+        assert.equal(await keyv.has("foreign"), false);
+      });
+    });
+
+    it("can be overwritten and then read", async () => {
+      await withStore(async ({ node, store }) => {
+        const keyv = new Keyv(store);
+        node.store("keyv").set("foreign", notUtf8);
+        assert.equal(await keyv.set("foreign", "mine"), true);
+        assert.equal(await keyv.get("foreign"), "mine");
+      });
+    });
+  });
+
   it("disconnect() through Keyv closes the underlying client", async () => {
     const node = await startMockNode();
     try {
