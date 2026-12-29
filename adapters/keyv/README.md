@@ -22,7 +22,8 @@ keyv 5). If you're still on `cache-manager` v5, see the sibling
 - **Values pass through opaque.** Keyv itself JSON-encodes `{value,
   expires}` before ever calling `set()`, and decodes whatever `get()`
   returns — this store never touches that envelope, it just persists and
-  returns the raw string.
+  returns the raw string. A stored value that is not valid UTF-8 is a
+  miss — see "Stored format".
 - **`has`/`hasMany`, `getMany`/`setMany`/`deleteMany`, and `iterator` are
   all deliberately omitted** — see "Honest subset" below for why each one
   is the *more correct* choice, not just less code.
@@ -294,6 +295,8 @@ described above, so an oversize value is silently not cached unless
 ## Stored format
 
 Values are stored as whatever string Keyv hands the store: Keyv's own serialization, not this package's. That format is **not covered** by the compatibility promise: a release may change it, and says so in its changelog. Plan a rolling deploy accordingly: while old and new workers share a namespace, one side may fail to read what the other wrote (see the [compatibility page](https://nanocached.org/compatibility.html)).
+
+A stored value that is not valid UTF-8 is not what Keyv wrote through this store: it is an entry another application left in the same namespace (a Python pickle, a Java-serialized object), or a value a store with `compress` on wrote, read by a store with `compress` off. The store's `get` resolves `undefined` for it, so it is a miss for `get`, `has` and each position of a batch read (`get([...])`, `getMany`), the values next to it in the batch are returned, and the entry is left in place until something overwrites or deletes it. Keyv is not told about it: no `error` event is emitted for such an entry, on keyv 5 or keyv 6, so an `error` listener cannot be used to notice foreign data in the namespace. A value that is valid UTF-8 but not what Keyv wrote reaches Keyv's own deserializer, which decides: keyv 5 rejects a single `get` with the `SyntaxError`, keyv 6 reports it on the `error` event, and both answer a miss for that key in a batch read. With `compress` on, the SDK reads the first byte of every stored value as its compression marker before the store sees the value, so an entry that was not written with `compress` on makes `get` reject with the SDK's `DecompressionError` instead (and, on keyv 6, fails the batch read it is part of): every client of a namespace must agree on `compress`.
 
 ## Requirements
 

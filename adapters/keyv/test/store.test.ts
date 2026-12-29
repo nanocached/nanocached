@@ -435,6 +435,29 @@ describe("nanocached-keyv, through Keyv's own API", () => {
     });
   });
 
+  it("a stored value that is not valid UTF-8 is a miss, alone and in a batch read, and is left in place", async () => {
+    const node = await startMockNode();
+    try {
+      const store = await connectStore(node);
+      try {
+        const notUtf8 = Buffer.from([0x80, 0x04, 0x95, 0xff]);
+        const keyv = new Keyv({ store, useKeyPrefix: false, throwOnErrors: true });
+        await keyv.set("before", 1);
+        await keyv.set("after", { n: 2 });
+        node.store("keyv").set("foreign", notUtf8);
+
+        assert.equal(await store.get("foreign"), undefined);
+        assert.equal(await keyv.get("foreign"), undefined);
+        assert.deepEqual(await keyv.get(["before", "foreign", "after"]), [1, undefined, { n: 2 }]);
+        assert.deepEqual(node.store("keyv").get("foreign"), notUtf8);
+      } finally {
+        await store.disconnect();
+      }
+    } finally {
+      await node.close();
+    }
+  });
+
   it("forwards disableReconnectCooldown to the SDK, which rejects it next to a non-zero reconnectCooldownMs", async () => {
     // The SDK refuses the two together before dialing, so the rejection
     // proves the switch reaches NanocachedClient.connect(): were it
