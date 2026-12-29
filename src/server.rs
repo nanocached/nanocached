@@ -34459,7 +34459,7 @@ mod tests {
             let peer_addr = listener.local_addr().unwrap().to_string();
             let (frames, peer) = spawn_recording_peer(listener);
             let listed: &[&'static str] = if hindrance == "stale standby" {
-                &["leaver", "gone", "peer"]
+                &["leaver", "gone", "gone-too", "peer"]
             } else {
                 &["leaver", "peer"]
             };
