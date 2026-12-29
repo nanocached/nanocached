@@ -5178,7 +5178,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 // the caller still surfaces it via lastError — the walk
                 // just no longer takes a different path than the other
                 // SDKs in the same race.
-                if (lastError is not WrongNodeException) lastError = error;
+                if (lastError is not WrongNodeException || error is AlreadyClosedException) lastError = error;
             }
         }
         throw lastError
@@ -5330,7 +5330,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             }
             catch (Exception error) when (error is NanocachedException)
             {
-                if (lastError is not WrongNodeException) lastError = error;
+                if (lastError is not WrongNodeException || error is AlreadyClosedException) lastError = error;
                 if (nextIndex < names.Count)
                 {
                     // A failed leg is replaced by the next owner right

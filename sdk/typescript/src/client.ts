@@ -4208,7 +4208,7 @@ export class NanocachedClient {
         return await this.readOnOwner(name, op);
       } catch (error) {
         if (error instanceof WrongNodeError && !afterRefresh) throw error;
-        if (!(lastError instanceof WrongNodeError)) lastError = error as Error;
+        if (!(lastError instanceof WrongNodeError) || error instanceof AlreadyClosedError) lastError = error as Error;
       }
     }
 
@@ -4387,7 +4387,7 @@ export class NanocachedClient {
           await resolveLosers(pending);
           throw winner.error;
         }
-        if (!(lastError instanceof WrongNodeError)) lastError = winner.error;
+        if (!(lastError instanceof WrongNodeError) || winner.error instanceof AlreadyClosedError) lastError = winner.error;
         if (nextIndex < names.length) {
           // A failed leg is replaced by the next owner right away, even
           // while other legs (a silent primary) are still in flight.

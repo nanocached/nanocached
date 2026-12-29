@@ -50,6 +50,24 @@ public class RefusingPrimaryReadTests
     }
 
     [Fact]
+    public async Task AGetEndedByCloseFailsAsClosedAfterThePrimaryRefused()
+    {
+        using Scene scene = await Scene.StartAsync(hedged: false);
+        Refuse(scene.Primary, 2);
+        scene.Replica.DelayGets(2000);
+        Task<string?> get = scene.Client.GetAsync(Key);
+        for (int i = 0; scene.Replica.GetCount == 0; i++)
+        {
+            Assert.True(i < 5000, "the replica was never asked");
+            await Task.Delay(1);
+        }
+
+        scene.Client.Close();
+
+        await Assert.ThrowsAsync<AlreadyClosedException>(() => get);
+    }
+
+    [Fact]
     public async Task GetManyReadsTheReplicaWhenThePrimaryStillRefusesAfterTheRefresh()
     {
         using Scene scene = await Scene.StartAsync(hedged: false);

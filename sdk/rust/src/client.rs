@@ -6155,13 +6155,18 @@ impl NanocachedClient {
             match self.apply_reconnecting(Some(name), &op).await {
                 Ok(value) => return Ok((value, owners[0].clone())),
                 Err(Error::WrongNode) if !after_refresh => return Err(Error::WrongNode),
-                Err(_) if matches!(last_error, Some(Error::WrongNode)) => {}
-                Err(error) => last_error = Some(error),
+                Err(error) => Self::keep_read_error(&mut last_error, error),
             }
         }
         Err(last_error.unwrap_or_else(|| {
             Error::ConnectionLost("nanocached: no owner is reachable for this key".to_string())
         }))
+    }
+
+    fn keep_read_error(last: &mut Option<Error>, error: Error) {
+        if !matches!(last, Some(Error::WrongNode)) || matches!(error, Error::AlreadyClosed) {
+            *last = Some(error);
+        }
     }
 
     /// Hedged reads (issue #64): the read starts at `owners[0]` (the
@@ -6311,9 +6316,7 @@ impl NanocachedClient {
                     return Err(Error::WrongNode);
                 }
                 Err(error) => {
-                    if !matches!(last_error, Some(Error::WrongNode)) {
-                        last_error = Some(error);
-                    }
+                    Self::keep_read_error(&mut last_error, error);
                     true
                 }
             };

@@ -1,6 +1,7 @@
 package org.nanocached;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.nio.charset.StandardCharsets;
@@ -9,6 +10,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -57,6 +60,21 @@ class RefusingPrimaryReadTest {
             scene.replica.close();
 
             assertThrows(NanocachedException.WrongNode.class, () -> scene.client.get(KEY));
+        }
+    }
+
+    @Test
+    void aGetEndedByCloseFailsAsClosedAfterThePrimaryRefused() throws Exception {
+        try (Scene scene = new Scene(false)) {
+            refuse(scene.primary, 2);
+            scene.replica.delayGets(2000);
+            CompletableFuture<Optional<String>> get = CompletableFuture.supplyAsync(() -> scene.client.get(KEY));
+            while (scene.replica.getCount.get() == 0) Thread.sleep(1);
+
+            scene.client.close();
+
+            ExecutionException failure = assertThrows(ExecutionException.class, get::get);
+            assertInstanceOf(NanocachedException.AlreadyClosed.class, failure.getCause());
         }
     }
 

@@ -25,7 +25,11 @@ func startRefusingPrimaryCluster(t *testing.T, hedgeAfter time.Duration) refusin
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(client.Close)
+	t.Cleanup(func() {
+		if !client.IsClosed() {
+			client.Close()
+		}
+	})
 	if err := client.Set(refusedKey, "v", 0); err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +86,28 @@ func TestAGetFailsAsWrongNodeWhenThePrimaryAnswersWAndTheReplicaIsUnreachable(t 
 			t.Fatalf("Get err = %v, want ErrWrongNode", err)
 		}
 	})
+}
+
+func TestAGetEndedByCloseFailsAsClosedAfterThePrimaryAnsweredW(t *testing.T) {
+	c := startRefusingPrimaryCluster(t, 0)
+	c.primary.wrongNodeLeft.Store(2)
+	c.replica.delayGets(2 * time.Second)
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := c.client.Get(refusedKey)
+		result <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); c.replica.getCount.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the replica was never asked")
+		}
+	}
+
+	c.client.Close()
+
+	if err := <-result; !errors.Is(err, ErrClosed) {
+		t.Fatalf("Get err = %v, want ErrClosed", err)
+	}
 }
 
 func TestGetManyReadsTheReplicaWhenThePrimaryStillAnswersWAfterTheRefresh(t *testing.T) {

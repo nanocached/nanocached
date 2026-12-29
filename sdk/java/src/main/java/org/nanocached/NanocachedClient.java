@@ -5887,7 +5887,10 @@ public final class NanocachedClient implements AutoCloseable {
                 return applyReconnecting(() -> memberConnection(name), op);
             } catch (NanocachedException error) {
                 if (error instanceof NanocachedException.WrongNode && !afterRefresh) throw error;
-                if (!(lastError instanceof NanocachedException.WrongNode)) lastError = error;
+                if (!(lastError instanceof NanocachedException.WrongNode)
+                        || error instanceof NanocachedException.AlreadyClosed) {
+                    lastError = error;
+                }
             }
         }
         throw lastError != null ? lastError : new NanocachedException("nanocached: no owner is reachable for this key");
@@ -6172,7 +6175,8 @@ public final class NanocachedClient implements AutoCloseable {
                 } else if (outcome.failure != null || outcome.wrongNode != null) {
                     if (outcome.wrongNode != null) {
                         lastError = outcome.wrongNode;
-                    } else if (!(lastError instanceof NanocachedException.WrongNode)) {
+                    } else if (!(lastError instanceof NanocachedException.WrongNode)
+                            || outcome.failure instanceof NanocachedException.AlreadyClosed) {
                         lastError = outcome.failure;
                     }
                     if (nextIndex < names.size()) {

@@ -4277,7 +4277,9 @@ class NanocachedClient:
             except (NanocachedError, ConnectionError, OSError) as error:
                 if isinstance(error, WrongNodeError) and not after_refresh:
                     raise
-                if not isinstance(last_error, WrongNodeError):
+                if not isinstance(last_error, WrongNodeError) or isinstance(
+                    error, AlreadyClosedError
+                ):
                     last_error = error
         raise (
             last_error
@@ -4495,7 +4497,9 @@ class NanocachedClient:
                         if isinstance(error, WrongNodeError) and not after_refresh:
                             wrong_node = error
                             continue
-                        if not isinstance(last_error, WrongNodeError):
+                        if not isinstance(last_error, WrongNodeError) or isinstance(
+                            error, AlreadyClosedError
+                        ):
                             last_error = error
                         failed += 1
                     else:

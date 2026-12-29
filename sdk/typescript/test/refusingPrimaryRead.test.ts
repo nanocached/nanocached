@@ -1,6 +1,6 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { NanocachedClient, PartialWrongNodeError, WrongNodeError } from "../src/index.js";
+import { AlreadyClosedError, NanocachedClient, PartialWrongNodeError, WrongNodeError } from "../src/index.js";
 import { HashRing } from "../src/hashRing.js";
 import { startMockDiscovery, startMockNode, type MockNode } from "./mockServers.js";
 
@@ -94,6 +94,21 @@ describe("a primary that still answers W after the refresh", () => {
       await assert.rejects(client.get(KEY), WrongNodeError);
     });
   }
+
+  it("get: fails as closed when close() ends the read of the replica", async () => {
+    const { client, primary, replica } = await start();
+    refuseGets(primary, 2);
+    replica.delayGets(2000);
+    const rejected = assert.rejects(client.get(KEY), AlreadyClosedError);
+    for (const deadline = Date.now() + 5000; replica.getCount() === 0;) {
+      assert.ok(Date.now() < deadline, "the replica was never asked");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+
+    await client.close();
+
+    await rejected;
+  });
 
   it("getMany: reads the replica", async () => {
     const { client, primary } = await start();

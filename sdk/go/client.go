@@ -3415,7 +3415,7 @@ func (c *Client) read(namespace, key []byte, afterRefresh bool, op func(*connect
 		if errors.Is(err, ErrWrongNode) && !afterRefresh {
 			return nil, false, names[0], err
 		}
-		if !errors.Is(lastError, ErrWrongNode) {
+		if !errors.Is(lastError, ErrWrongNode) || errors.Is(err, ErrClosed) {
 			lastError = err
 		}
 	}
@@ -3612,7 +3612,7 @@ func (c *Client) readHedged(names []string, afterRefresh bool, op func(*connecti
 					finishHedge(pending, nextIndex)
 					return nil, false, res.err
 				}
-				if !errors.Is(lastError, ErrWrongNode) {
+				if !errors.Is(lastError, ErrWrongNode) || errors.Is(res.err, ErrClosed) {
 					lastError = res.err
 				}
 				// A failed leg is replaced by the next owner, if any,
