@@ -2032,6 +2032,14 @@ pub struct NanocachedClient {
     keepalive: Option<Arc<tokio::task::JoinHandle<()>>>,
 }
 
+/// Which pass of a batched read `multi_get_pass` runs, and over which keys.
+enum MultiGetPass {
+    /// Every key, over the node list the client has.
+    First,
+    /// The indices the first pass left unresolved, over the refreshed list.
+    AfterRefresh(Vec<usize>),
+}
+
 /// What one `multi_get_pass` left unresolved: the indices whose owner
 /// answered a per-key `W`, the indices whose every owner was
 /// unreachable, and the last connection-level error seen (`None` when
@@ -4396,15 +4404,13 @@ impl NanocachedClient {
             }
         }
 
-        let indices: Vec<usize> = (0..key_strings.len()).collect();
         let mut outcome = self
             .multi_get_pass(
                 namespace,
                 &key_strings,
                 &key_bytes,
                 &mut values,
-                indices,
-                false,
+                MultiGetPass::First,
                 &budget,
             )
             .await?;
@@ -4424,8 +4430,7 @@ impl NanocachedClient {
                     &key_strings,
                     &key_bytes,
                     &mut values,
-                    pending,
-                    true,
+                    MultiGetPass::AfterRefresh(pending),
                     &budget,
                 )
                 .await?;
@@ -4579,14 +4584,14 @@ impl NanocachedClient {
 
     /// One pass of [`Self::get_many_bytes_in`]'s cluster routing, with
     /// the same owner fallback a single `get` has ([`Self::read`]). The
-    /// given `indices` (every key, on the initial pass, or just the keys
+    /// keys of `pass` (every key, on the initial pass, or just the keys
     /// a previous pass left unresolved) are grouped by their current
     /// owner and one (possibly chunked) `m` exchange is dispatched per
     /// owner concurrently; hits are spliced into `values`. A key whose
     /// owner answered a per-key `W` is done for this pass: that is stale
     /// routing, and the caller's refresh is the answer, exactly as
     /// `read()` returns `Error::WrongNode` rather than trying the next
-    /// owner. In the pass after the refresh (`after_refresh`) it moves on
+    /// owner. In the pass after the refresh it moves on
     /// to its next owner instead, as in `read()`, and ends the pass on a
     /// `W` only once no owner answered. A key whose owner group failed at the connection level — a
     /// dead or unreachable node, a certificate this client cannot verify,
@@ -4607,13 +4612,15 @@ impl NanocachedClient {
         key_strings: &[&str],
         key_bytes: &[Vec<u8>],
         values: &mut HashMap<String, Vec<u8>>,
-        indices: Vec<usize>,
-        after_refresh: bool,
+        pass: MultiGetPass,
         budget: &AtomicU64,
     ) -> Result<MultiGetOutcome> {
         let mut failed: HashMap<usize, Vec<String>> = HashMap::new();
         let mut refused: HashSet<usize> = HashSet::new();
-        let mut pending = indices;
+        let (mut pending, after_refresh) = match pass {
+            MultiGetPass::First => ((0..key_bytes.len()).collect(), false),
+            MultiGetPass::AfterRefresh(unresolved) => (unresolved, true),
+        };
         let mut outcome = MultiGetOutcome::default();
 
         while !pending.is_empty() {

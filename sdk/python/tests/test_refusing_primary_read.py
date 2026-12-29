@@ -23,13 +23,17 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
         self.client = await NanocachedClient.connect(
             [("127.0.0.1", self.discovery.port)], read_hedge_after=read_hedge_after
         )
-        for closeable in (*nodes.values(), self.discovery, self.client):
-            self.addAsyncCleanup(closeable.close)
+        for node in nodes.values():
+            self.addAsyncCleanup(node.close)
+        self.addAsyncCleanup(self.discovery.close)
+        self.addAsyncCleanup(self.client.close)
         self.primary, self.replica = (nodes[name] for name in owners_of(KEY))
         await self.client.set(KEY, "v")
         await asyncio.sleep(0.3)
 
-    async def test_a_get_reads_the_replica_when_the_primary_still_refuses_after_the_refresh(self):
+    async def test_a_get_reads_the_replica_when_the_primary_still_refuses_after_the_refresh(
+        self,
+    ) -> None:
         for path, read_hedge_after in READ_PATHS.items():
             with self.subTest(path):
                 await self.start(read_hedge_after)
@@ -41,7 +45,7 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.discovery.list_count - lists, 1)
                 self.assertEqual((self.primary.get_count, self.replica.get_count), (2, 1))
 
-    async def test_a_get_with_token_reads_the_replica_too(self):
+    async def test_a_get_with_token_reads_the_replica_too(self) -> None:
         await self.start()
         self.primary._wrong_node_replies = 2
 
@@ -50,7 +54,7 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
         assert found is not None
         self.assertEqual(found[0], b"v")
 
-    async def test_a_get_fails_as_wrong_node_when_every_owner_refuses(self):
+    async def test_a_get_fails_as_wrong_node_when_every_owner_refuses(self) -> None:
         for path, read_hedge_after in READ_PATHS.items():
             with self.subTest(path):
                 await self.start(read_hedge_after)
@@ -60,7 +64,7 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(WrongNodeError):
                     await self.client.get(KEY)
 
-    async def test_a_get_fails_as_wrong_node_when_the_replica_is_unreachable(self):
+    async def test_a_get_fails_as_wrong_node_when_the_replica_is_unreachable(self) -> None:
         for path, read_hedge_after in READ_PATHS.items():
             with self.subTest(path):
                 await self.start(read_hedge_after)
@@ -72,7 +76,7 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_get_many_reads_the_replica_when_the_primary_still_refuses_after_the_refresh(
         self,
-    ):
+    ) -> None:
         await self.start()
         other = next(k for k in map(str, range(99)) if owners_of(k)[0] != owners_of(KEY)[0])
         await self.client.set(other, "o")
@@ -80,7 +84,7 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await self.client.get_many([KEY, other]), {KEY: "v", other: "o"})
 
-    async def test_get_many_fails_as_wrong_node_when_every_owner_refuses(self):
+    async def test_get_many_fails_as_wrong_node_when_every_owner_refuses(self) -> None:
         await self.start()
         self.primary.answer_wrong_node_for_keys({KEY.encode()}, times=2)
         self.replica.answer_wrong_node_for_keys({KEY.encode()}, times=1)
@@ -89,7 +93,7 @@ class RefusingPrimaryReadTests(unittest.IsolatedAsyncioTestCase):
             await self.client.get_many([KEY])
         self.assertEqual(raised.exception.partial_values, {})
 
-    async def test_get_many_fails_as_wrong_node_when_the_replica_is_unreachable(self):
+    async def test_get_many_fails_as_wrong_node_when_the_replica_is_unreachable(self) -> None:
         await self.start()
         self.primary.answer_wrong_node_for_keys({KEY.encode()}, times=2)
         await self.replica.close()

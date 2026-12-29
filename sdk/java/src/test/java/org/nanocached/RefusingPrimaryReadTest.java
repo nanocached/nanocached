@@ -96,8 +96,8 @@ class RefusingPrimaryReadTest {
     }
 
     private static void assertGetManyIsRefused(NanocachedClient client) {
-        NanocachedException.PartialWrongNodeStrings refusal = assertThrows(
-                NanocachedException.PartialWrongNodeStrings.class, () -> client.getMany(List.of(KEY)));
+        NanocachedException.PartialWrongNodeStrings refusal =
+                assertThrows(NanocachedException.PartialWrongNodeStrings.class, () -> client.getMany(List.of(KEY)));
         assertEquals(Map.of(), refusal.partialValues);
     }
 
@@ -120,7 +120,8 @@ class RefusingPrimaryReadTest {
             for (String name : NAMES) nodes.put(name, new MockNode());
             discovery = new MockDiscovery(
                     NAMES.stream()
-                            .map(name -> new DiscoveredNode(name, nodes.get(name).address()))
+                            .map(name ->
+                                    new DiscoveredNode(name, nodes.get(name).address()))
                             .toList(),
                     2);
             NanocachedClient.Options options = NanocachedClient.builder()

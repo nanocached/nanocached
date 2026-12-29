@@ -6404,7 +6404,7 @@ class HedgedReadTests(unittest.IsolatedAsyncioTestCase):
 
             client._closed = True
             with self.assertRaises(AlreadyClosedError):
-                await client._read_hedged(b"k", op, names)
+                await client._read_hedged(b"k", op, names, False)
             self.assertEqual(
                 client._hedged_reads,
                 set(),
@@ -6479,7 +6479,7 @@ class HedgedReadTests(unittest.IsolatedAsyncioTestCase):
                 # way; only the post-call _hedged_reads state matters here.
                 with mock.patch("asyncio.wait", patched_wait):
                     try:
-                        await client._read_hedged(b"k", op, names)
+                        await client._read_hedged(b"k", op, names, False)
                     except WrongNodeError:
                         pass
 
@@ -6540,7 +6540,7 @@ class HedgedReadTests(unittest.IsolatedAsyncioTestCase):
                     return await real_wait(fs, **kwargs)
 
                 with mock.patch("asyncio.wait", patched_wait):
-                    self.assertEqual(await client._read_hedged(b"k", op, names), "v")
+                    self.assertEqual(await client._read_hedged(b"k", op, names, False), "v")
             finally:
                 await client.close()
         finally:
