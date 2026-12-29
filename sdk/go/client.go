@@ -41,6 +41,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -212,6 +213,17 @@ func (c Config) String() string {
 // secret in plain text.
 func (c Config) GoString() string {
 	return c.String()
+}
+
+// MarshalJSON implements json.Marshaler, replacing a set AuthSecret with
+// "REDACTED", as String does. This also covers a Config logged through
+// slog.JSONHandler. Reading a Config from JSON is unaffected.
+func (c Config) MarshalJSON() ([]byte, error) {
+	type fields Config
+	if c.AuthSecret != "" {
+		c.AuthSecret = "REDACTED"
+	}
+	return json.Marshal(fields(c))
 }
 
 // defaultCompressionThreshold is the CompressionThreshold used when

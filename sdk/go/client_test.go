@@ -13,10 +13,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"math/big"
 	"net"
@@ -2080,6 +2082,51 @@ func TestConfigStringAndGoStringRedactAuthSecret(t *testing.T) {
 	cfg.AuthSecret = ""
 	if got := cfg.String(); strings.Contains(got, "REDACTED") {
 		t.Fatalf("Config.String() redacted an unset AuthSecret: %s", got)
+	}
+}
+
+func TestConfigJSONRedactsAuthSecret(t *testing.T) {
+	cfg := Config{
+		Addresses:         []Address{addr("127.0.0.1:8357")},
+		AuthSecret:        "s3cret",
+		TLS:               true,
+		ReconnectCooldown: 2 * time.Second,
+	}
+	marshal := func(c Config) string {
+		t.Helper()
+		encoded, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(encoded)
+	}
+	var logged bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("connecting", "config", cfg)
+	for name, rendered := range map[string]string{
+		"json.Marshal": marshal(cfg),
+		"slog":         logged.String(),
+	} {
+		if strings.Contains(rendered, "s3cret") {
+			t.Errorf("%s: JSON leaked AuthSecret: %s", name, rendered)
+		}
+		if !strings.Contains(rendered, `"AuthSecret":"REDACTED"`) {
+			t.Errorf("%s: JSON did not redact a set AuthSecret: %s", name, rendered)
+		}
+	}
+
+	var decoded Config
+	if err := json.Unmarshal([]byte(marshal(cfg)), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	want := cfg
+	want.AuthSecret = "REDACTED"
+	if !reflect.DeepEqual(decoded, want) {
+		t.Errorf("JSON changed a field other than AuthSecret: got %v, want %v", decoded, want)
+	}
+
+	cfg.AuthSecret = ""
+	if rendered := marshal(cfg); !strings.Contains(rendered, `"AuthSecret":""`) {
+		t.Errorf("JSON hid that AuthSecret is unset: %s", rendered)
 	}
 }
 
