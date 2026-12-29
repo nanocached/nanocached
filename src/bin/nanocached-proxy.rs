@@ -1618,11 +1618,13 @@ async fn run_refresher(
                         true
                     }
                 });
+                backends.note_roster_fetch_ended();
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(());
                 }
             }
             Err(error) => {
+                backends.note_roster_fetch_ended();
                 eprintln_unless_stderr_is_closed!(
                     "{}",
                     roster_refresh_warning(&tls_connector, &error)
@@ -4353,23 +4355,43 @@ fn frame_clear_all() -> Bytes {
 /// "definitely not sent" vs. "possibly sent" split, applied here instead
 /// of at the SDK layer.
 #[derive(Debug)]
-struct RequestNotSent(io::Error);
+struct RequestNotSent {
+    cause: io::Error,
+    backend_not_dialed: bool,
+}
 
 impl std::fmt::Display for RequestNotSent {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
+        self.cause.fmt(formatter)
     }
 }
 
 impl std::error::Error for RequestNotSent {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.cause)
     }
 }
 
 /// Wraps `error` with the `RequestNotSent` marker (see its doc comment).
 fn not_sent(error: io::Error) -> io::Error {
-    io::Error::other(RequestNotSent(error))
+    io::Error::other(RequestNotSent {
+        cause: error,
+        backend_not_dialed: false,
+    })
+}
+
+fn not_dialed(error: io::Error) -> io::Error {
+    io::Error::other(RequestNotSent {
+        cause: error,
+        backend_not_dialed: true,
+    })
+}
+
+fn backend_not_dialed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<RequestNotSent>())
+        .is_some_and(|marker| marker.backend_not_dialed)
 }
 
 /// Whether `error` (from `SharedBackends::enqueue`) was wrapped by
@@ -4403,6 +4425,7 @@ struct SharedBackends {
     /// clone can be moved into `run_backend`, which does that decrement
     /// itself.
     dialed: Arc<std::sync::atomic::AtomicUsize>,
+    roster_fetches_ended: std::sync::atomic::AtomicU64,
     /// Issue #177: when an address's last dial attempt failed, and how
     /// long ago — `enqueue` fails fast against `DIAL_BACKOFF` instead of
     /// re-dialing. Cleared on the next successful dial to that address.
@@ -4426,10 +4449,21 @@ impl SharedBackends {
         Self {
             slots: std::sync::Mutex::new(HashMap::new()),
             dialed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            roster_fetches_ended: std::sync::atomic::AtomicU64::new(0),
             dial_failures: std::sync::Mutex::new(HashMap::new()),
             keepalive_interval,
             exit_logs: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn note_roster_fetch_ended(&self) {
+        self.roster_fetches_ended
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn roster_fetches_ended(&self) -> u64 {
+        self.roster_fetches_ended
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn exit_log(&self, addr: &str) -> Arc<BackendExitLog> {
@@ -4579,7 +4613,7 @@ impl SharedBackends {
         // failed shouldn't make every concurrent caller queue up behind
         // the lock only to hit the same backoff once they get it.
         if self.dial_recently_failed(addr) {
-            return PendingReply::failed(not_sent(dial_backoff_error(addr)));
+            return PendingReply::failed(not_dialed(dial_backoff_error(addr)));
         }
 
         let slot = self.slot(addr);
@@ -4603,7 +4637,7 @@ impl SharedBackends {
                         // fail fast on the recheck instead of each
                         // paying their own `UPSTREAM_IO_TIMEOUT`.
                         if self.dial_recently_failed(addr) {
-                            return PendingReply::failed(not_sent(dial_backoff_error(addr)));
+                            return PendingReply::failed(not_dialed(dial_backoff_error(addr)));
                         }
                         let exit_log = self.exit_log(addr);
                         match BackendHandle::connect(
@@ -4642,7 +4676,7 @@ impl SharedBackends {
                                 ) {
                                     eprintln_unless_stderr_is_closed!("{line}");
                                 }
-                                return PendingReply::failed(not_sent(error));
+                                return PendingReply::failed(not_dialed(error));
                             }
                         }
                     }
@@ -4854,6 +4888,16 @@ fn dial_backoff_error(addr: &str) -> io::Error {
 
 /// A reply still in flight on a backend connection.
 type PendingReply = Pin<Box<dyn std::future::Future<Output = io::Result<NodeReply>> + Send>>;
+
+fn failed_before_a_dial(pending: &mut PendingReply) -> bool {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let Poll::Ready(settled) = pending.as_mut().poll(&mut context) else {
+        return false;
+    };
+    let not_dialed = settled.as_ref().is_err_and(backend_not_dialed);
+    *pending = Box::pin(std::future::ready(settled));
+    not_dialed
+}
 
 trait PendingReplyExt {
     fn failed(error: io::Error) -> PendingReply;
@@ -5216,7 +5260,8 @@ fn soften(
 /// `slot` is this request's place in the connection's order
 /// (`ConnectionOrder`, issue #1659); the default for a request nothing
 /// waits on. Its signal fires when the request is out of this function —
-/// its initial enqueues are done — except for `i`/`k`/`x`, which hand the
+/// its initial enqueues are done — except for a write with a backend that
+/// was not dialed (`RerouteRegistration`) and for `i`/`k`/`x`, which hand the
 /// slot to their completion: the result's replica frames are an enqueue the
 /// next request on the key has to come after, and (`OrderSlot::after`) one
 /// that comes after the result of the `i`/`k`/`x` dispatched inline before.
@@ -5227,10 +5272,11 @@ async fn dispatch_request(
     retry_capable: bool,
     charge: Arc<InFlightCharge>,
     slot: OrderSlot,
-) -> oneshot::Receiver<DriverResult> {
+) -> (oneshot::Receiver<DriverResult>, Option<RerouteRegistration>) {
     context
         .requests_total
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut reroute = None;
 
     let (result, result_rx) = oneshot::channel();
     let result_tx = DriverTx {
@@ -5243,7 +5289,7 @@ async fn dispatch_request(
         // answers a specific request), the legacy bare `B` otherwise.
         let _ = result_tx.send(Ok(transient_reply(retry_capable, tag)));
         slot.release_after_waits();
-        return result_rx;
+        return (result_rx, reroute);
     };
 
     match request {
@@ -5251,7 +5297,7 @@ async fn dispatch_request(
             let owners = ring.owners(&namespace, &key);
             let Some(primary) = owners.first() else {
                 let _ = result_tx.send(Ok(transient_reply(retry_capable, tag)));
-                return result_rx;
+                return (result_rx, reroute);
             };
             let pending = context
                 .backends
@@ -5273,8 +5319,23 @@ async fn dispatch_request(
             value,
             ttl,
         } => {
-            let enqueued =
+            let mut enqueued =
                 enqueue_write(&context, &ring, &namespace, &key, Some((&value, ttl))).await;
+            enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
+            let signal = signal_held_through_a_reroute(
+                enqueued
+                    .pending
+                    .first_mut()
+                    .is_some_and(failed_before_a_dial),
+                slot.signal,
+                || Request::Set {
+                    namespace: namespace.clone(),
+                    key: key.clone(),
+                    value: Bytes::new(),
+                    ttl,
+                },
+                &mut reroute,
+            );
             tokio::spawn(async move {
                 let write = Some((value, ttl));
                 let result = finish_write(
@@ -5284,14 +5345,15 @@ async fn dispatch_request(
                     write,
                     enqueued,
                     (tag, retry_capable),
-                    None,
+                    signal,
                 )
                 .await;
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
         Request::Delete { namespace, key } => {
-            let enqueued = enqueue_write(&context, &ring, &namespace, &key, None).await;
+            let mut enqueued = enqueue_write(&context, &ring, &namespace, &key, None).await;
+            enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
             // Like an expiring touch's, a delete's replica legs are enqueued
             // by `finish_write`, once the primary has answered, so it holds
             // its slot's signal until then.
@@ -5316,16 +5378,30 @@ async fn dispatch_request(
             ttl,
             get,
         } => {
-            let enqueued = enqueue_touch(&context, &ring, &namespace, &key, ttl, get).await;
+            let mut enqueued = enqueue_touch(&context, &ring, &namespace, &key, ttl, get).await;
+            enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
             // Only an expiring touch holds its slot's signal (issue #1847):
             // its replica legs are enqueued by `finish_touch`. Any other
             // touch has enqueued every frame by now, so its signal goes with
             // the slot when this returns (issue #1865), not once every owner
-            // has answered.
+            // has answered — unless its primary was not dialed (issue #2710).
             let signal = if expires_at_once(ttl) {
                 slot.signal
             } else {
-                None
+                signal_held_through_a_reroute(
+                    enqueued
+                        .pending
+                        .first_mut()
+                        .is_some_and(failed_before_a_dial),
+                    slot.signal,
+                    || Request::Touch {
+                        namespace: namespace.clone(),
+                        key: key.clone(),
+                        ttl,
+                        get,
+                    },
+                    &mut reroute,
+                )
             };
             tokio::spawn(async move {
                 let result = finish_touch(
@@ -5351,7 +5427,7 @@ async fn dispatch_request(
                 key,
                 command: PrimaryCommand::Incr { delta },
             };
-            dispatch_primary_evaluated(
+            reroute = dispatch_primary_evaluated(
                 context,
                 &ring,
                 request,
@@ -5378,7 +5454,7 @@ async fn dispatch_request(
                     ttl,
                 },
             };
-            dispatch_primary_evaluated(
+            reroute = dispatch_primary_evaluated(
                 context,
                 &ring,
                 request,
@@ -5399,7 +5475,7 @@ async fn dispatch_request(
                 key,
                 command: PrimaryCommand::CasDelete { expected_digest },
             };
-            dispatch_primary_evaluated(
+            reroute = dispatch_primary_evaluated(
                 context,
                 &ring,
                 request,
@@ -5443,7 +5519,7 @@ async fn dispatch_request(
 
             if groups.is_empty() {
                 let _ = result_tx.send(Ok(transient_reply(retry_capable, tag)));
-                return result_rx;
+                return (result_rx, reroute);
             }
 
             let groups = groups.into_named();
@@ -5486,7 +5562,7 @@ async fn dispatch_request(
 
             if groups.is_empty() {
                 let _ = result_tx.send(Ok(transient_reply(retry_capable, tag)));
-                return result_rx;
+                return (result_rx, reroute);
             }
 
             let requests = groups.iter().map(|(owner, legs)| {
@@ -5503,10 +5579,21 @@ async fn dispatch_request(
                     frame_multi_set(&namespace, &group_keys, &group_values, ttl),
                 )
             });
-            let pending = context
+            let mut pending = context
                 .backends
                 .enqueue_each(&context, requests, Expect::MultiAck)
                 .await;
+            let held_through_the_retry = signal_held_through_a_reroute(
+                pending.iter_mut().any(failed_before_a_dial),
+                slot.signal,
+                || Request::MultiSet {
+                    namespace: namespace.clone(),
+                    keys: keys.clone(),
+                    values: Vec::new(),
+                    ttl,
+                },
+                &mut reroute,
+            );
 
             tokio::spawn(async move {
                 let result = finish_multi_set(
@@ -5523,6 +5610,7 @@ async fn dispatch_request(
                     tag,
                 )
                 .await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
@@ -5544,19 +5632,30 @@ async fn dispatch_request(
 
             if groups.is_empty() {
                 let _ = result_tx.send(Ok(transient_reply(retry_capable, tag)));
-                return result_rx;
+                return (result_rx, reroute);
             }
 
             let requests = groups
                 .iter()
                 .map(|group| (group.addr.as_str(), group.frame.clone(), group.expect));
-            let pending = context.backends.enqueue_mixed(&context, requests).await;
+            let mut pending = context.backends.enqueue_mixed(&context, requests).await;
             // As for `t` (issues #1847, #1865): only an expiring batch
             // enqueues frames after its primaries answer.
-            let signal = if expires_at_once(ttl) {
-                slot.signal
+            let (signal, held_through_the_retry) = if expires_at_once(ttl) {
+                (slot.signal, None)
             } else {
-                None
+                let held = signal_held_through_a_reroute(
+                    pending.iter_mut().any(failed_before_a_dial),
+                    slot.signal,
+                    || Request::MultiTouch {
+                        namespace: namespace.clone(),
+                        keys: keys.clone(),
+                        ttl,
+                        get,
+                    },
+                    &mut reroute,
+                );
+                (None, held)
             };
 
             tokio::spawn(async move {
@@ -5575,32 +5674,55 @@ async fn dispatch_request(
                     signal,
                 )
                 .await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
         Request::Clear { namespace } => {
-            let pending = enqueue_clear(&context, &ring, Some(&namespace)).await;
+            let mut pending = enqueue_clear(&context, &ring, Some(&namespace)).await;
+            let held_through_the_retry = signal_held_through_a_reroute(
+                pending
+                    .iter_mut()
+                    .any(|(_, reply)| failed_before_a_dial(reply)),
+                slot.signal,
+                || Request::Clear {
+                    namespace: namespace.clone(),
+                },
+                &mut reroute,
+            );
             tokio::spawn(async move {
                 let result = finish_clear(&context, Some(namespace), pending, tag).await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
         Request::ClearAll => {
-            let pending = enqueue_clear(&context, &ring, None).await;
+            let mut pending = enqueue_clear(&context, &ring, None).await;
+            let held_through_the_retry = signal_held_through_a_reroute(
+                pending
+                    .iter_mut()
+                    .any(|(_, reply)| failed_before_a_dial(reply)),
+                slot.signal,
+                || Request::ClearAll,
+                &mut reroute,
+            );
             tokio::spawn(async move {
                 let result = finish_clear(&context, None, pending, tag).await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
     }
 
-    result_rx
+    (result_rx, reroute)
 }
 
 /// A read's completion: the primary's ordered reply first; a `W` forces
 /// one refresh-and-reroute, an unreachable owner falls through to the
 /// next (the key's replicas hold live copies — the SDKs' dead-primary
-/// stance).
+/// stance). When no owner answered and one could not be dialed, one
+/// refresh follows, and if it names none of them any more its owners
+/// are asked (issue #2710).
 async fn finish_get(
     context: &ProxyContext,
     namespace: &[u8],
@@ -5609,7 +5731,7 @@ async fn finish_get(
     pending: PendingReply,
     tag: Option<u32>,
 ) -> DriverResult {
-    match pending.await {
+    let primary_not_dialed = match pending.await {
         Ok(NodeReply::Value(value)) => return Ok(respond_value(&value, tag)),
         Ok(NodeReply::NotFound) => return Ok(respond("N", tag)),
         Ok(NodeReply::WrongNode) => {
@@ -5619,8 +5741,9 @@ async fn finish_get(
             };
             return retry_get_on(context, namespace, key, ring.owners(namespace, key), tag).await;
         }
-        Ok(_) | Err(_) => {}
-    }
+        Ok(_) => false,
+        Err(error) => backend_not_dialed(&error),
+    };
 
     // The ordered primary attempt failed outright: try the remaining
     // owners *first* (issue #177) — a black-holed primary shouldn't
@@ -5632,12 +5755,34 @@ async fn finish_get(
     // rare one); by the time it's retried it also falls within
     // `enqueue`'s dial backoff window, so a genuinely dead primary fails
     // that last attempt fast instead of costing a second full timeout.
-    let mut retry_owners = owners;
+    let mut retry_owners = owners.clone();
     if !retry_owners.is_empty() {
         let failed_primary = retry_owners.remove(0);
         retry_owners.push(failed_primary);
     }
-    retry_get_on(context, namespace, key, retry_owners, tag).await
+    let unanswered = match ask_owners_in_turn(context, namespace, key, retry_owners, tag).await {
+        Ok(answer) => return Ok(answer),
+        Err(unanswered) => unanswered,
+    };
+    let answered = Err(Fatal::Transient);
+    if !primary_not_dialed && !unanswered.an_owner_was_not_dialed {
+        return answered;
+    }
+
+    let owners_once_no_unanswered_one_is_listed = || {
+        let listed = current_ring(context)?.owners(namespace, key);
+        let an_unanswered_owner_may_hold_the_key = listed.iter().any(|addr| owners.contains(addr));
+        (!an_unanswered_owner_may_hold_the_key).then_some(listed)
+    };
+    let mut other_owners = owners_once_no_unanswered_one_is_listed();
+    if other_owners.is_none() {
+        force_refresh(context).await;
+        other_owners = owners_once_no_unanswered_one_is_listed();
+    }
+    match other_owners {
+        Some(other_owners) => retry_get_on(context, namespace, key, other_owners, tag).await,
+        None => answered,
+    }
 }
 
 async fn retry_get_on(
@@ -5647,6 +5792,25 @@ async fn retry_get_on(
     owners: Vec<String>,
     tag: Option<u32>,
 ) -> DriverResult {
+    ask_owners_in_turn(context, namespace, key, owners, tag)
+        .await
+        .map_err(|_| Fatal::Transient)
+}
+
+struct NoOwnerAnswered {
+    an_owner_was_not_dialed: bool,
+}
+
+async fn ask_owners_in_turn(
+    context: &ProxyContext,
+    namespace: &[u8],
+    key: &[u8],
+    owners: Vec<String>,
+    tag: Option<u32>,
+) -> Result<Vec<u8>, NoOwnerAnswered> {
+    let mut unanswered = NoOwnerAnswered {
+        an_owner_was_not_dialed: false,
+    };
     for addr in &owners {
         match context
             .backends
@@ -5655,10 +5819,11 @@ async fn retry_get_on(
         {
             Ok(NodeReply::Value(value)) => return Ok(respond_value(&value, tag)),
             Ok(NodeReply::NotFound) => return Ok(respond("N", tag)),
-            Ok(_) | Err(_) => continue,
+            Ok(_) => {}
+            Err(error) => unanswered.an_owner_was_not_dialed |= backend_not_dialed(&error),
         }
     }
-    Err(Fatal::Transient)
+    Err(unanswered)
 }
 
 /// Issue #150: awaits every owner group's `M` sub-reply and splices the
@@ -6928,7 +7093,11 @@ async fn enqueue_write(
         .backends
         .enqueue_each(context, requests, expect)
         .await;
-    EnqueuedWrite { owners, pending }
+    EnqueuedWrite {
+        owners,
+        pending,
+        roster_fetches_ended_when_read: None,
+    }
 }
 
 /// A write fanned out to its owners: the owner addresses in ring order
@@ -6937,6 +7106,7 @@ async fn enqueue_write(
 struct EnqueuedWrite {
     owners: Vec<String>,
     pending: Vec<PendingReply>,
+    roster_fetches_ended_when_read: Option<u64>,
 }
 
 fn write_frame(
@@ -6964,7 +7134,8 @@ fn write_answer(reply: &NodeReply, tag: Option<u32>) -> Option<Vec<u8>> {
 /// replica failures are logged and swallowed (the SDKs' replica-leg
 /// stance) — but awaited before answering, so a client that reads its
 /// own write through a replica isn't racing the leg. A primary `W`
-/// forces one refresh-and-refan.
+/// forces one refresh-and-refan, and so does a primary that could not be
+/// dialed (`retry_can_reach_a_primary`).
 ///
 /// A delete's other owners were not enqueued with the primary (see
 /// `enqueue_write`): `delete_on_other_owners` sends them theirs here, once
@@ -6979,7 +7150,11 @@ async fn finish_write(
     (tag, retry_capable): (Option<u32>, bool),
     signal: Option<OrderSignal>,
 ) -> DriverResult {
-    let EnqueuedWrite { owners, pending } = enqueued;
+    let EnqueuedWrite {
+        owners,
+        pending,
+        roster_fetches_ended_when_read,
+    } = enqueued;
     let write_ref = write.as_ref().map(|(value, ttl)| (value, *ttl));
     let mut replies = Vec::with_capacity(pending.len());
     for reply in pending {
@@ -7026,7 +7201,16 @@ async fn finish_write(
         // (issue #110 — long-lived shared connections make that the
         // common case). Re-fan once via `call`, whose transparent
         // redial recovers it; a second failure is real.
-        Err(_) => {
+        Err(error) => {
+            let failure = (error, roster_fetches_ended_when_read);
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first(), failure).await {
+                if write.is_none()
+                    && let Some(primary) = owners.first()
+                {
+                    delete_on_other_owners(context, namespace, key, primary, signal).await;
+                }
+                return Err(Fatal::Transient);
+            }
             refan_write(
                 context,
                 namespace,
@@ -7060,6 +7244,32 @@ async fn finish_write(
             Ok(answer)
         }
     }
+}
+
+/// Issue #2710.
+async fn retry_can_reach_a_primary(
+    context: &ProxyContext,
+    namespace: &[u8],
+    key: &[u8],
+    primary: Option<&String>,
+    (failure, roster_fetches_ended_when_read): (&io::Error, Option<u64>),
+) -> bool {
+    let Some(primary) = primary else {
+        return true;
+    };
+    let ring_names_another_primary = || {
+        current_ring(context)
+            .is_none_or(|ring| ring.owners(namespace, key).first() != Some(primary))
+    };
+    if !backend_not_dialed(failure) || ring_names_another_primary() {
+        return true;
+    }
+    let a_fetch_ended_since_the_request_was_read = roster_fetches_ended_when_read
+        .is_some_and(|read| context.backends.roster_fetches_ended() > read);
+    if !a_fetch_ended_since_the_request_was_read {
+        force_refresh(context).await;
+    }
+    ring_names_another_primary()
 }
 
 /// One whole write fan-out over the *current* ring via `call` (redials
@@ -7230,7 +7440,11 @@ async fn enqueue_touch(
         touch_legs(&owners, namespace, key, ttl, get)
     };
     let pending = context.backends.enqueue_mixed(context, legs).await;
-    EnqueuedWrite { owners, pending }
+    EnqueuedWrite {
+        owners,
+        pending,
+        roster_fetches_ended_when_read: None,
+    }
 }
 
 /// Whether a touch's TTL expires the keys it finds (`0`), which is what
@@ -7328,7 +7542,11 @@ async fn finish_touch(
     (tag, retry_capable): (Option<u32>, bool),
     signal: Option<OrderSignal>,
 ) -> DriverResult {
-    let EnqueuedWrite { owners, pending } = enqueued;
+    let EnqueuedWrite {
+        owners,
+        pending,
+        roster_fetches_ended_when_read,
+    } = enqueued;
     let mut replies = Vec::with_capacity(pending.len());
     for reply in pending {
         replies.push(reply.await);
@@ -7378,7 +7596,11 @@ async fn finish_touch(
             }
             Err(Fatal::OutcomeUnknown)
         }
-        Err(_) => {
+        Err(error) => {
+            let failure = (error, roster_fetches_ended_when_read);
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first(), failure).await {
+                return Err(Fatal::Transient);
+            }
             refan_touch(
                 context,
                 namespace,
@@ -7702,6 +7924,9 @@ fn replica_addresses(owners: &[String]) -> Vec<String> {
 /// without a replica write — an error, an unexpected reply, or a retry,
 /// which is outside the order (`refan_primary_evaluated` carries none), so
 /// a request waiting behind this one never waits for a retry's refresh.
+/// The retry of a command whose primary was not dialed is the exception
+/// (issue #2710): no frame of it has gone out yet, so the signal is held
+/// until it has been re-run.
 /// Whatever the primary's answer, the signal is not released before the
 /// points in `leg.after` are — those of the `i`/`k`/`x` dispatched inline
 /// ahead of this one on the key — so the replicas get the results of a run
@@ -7725,6 +7950,7 @@ async fn finish_primary_evaluated(
         pending,
         enqueued,
         after,
+        roster_fetches_ended_when_read,
     } = leg.into();
     let answer = pending.await;
     for wait in after {
@@ -7751,8 +7977,20 @@ async fn finish_primary_evaluated(
             PrimaryVerdict::Unexpected => Err(Fatal::Transient),
         },
         Err(error) if request_not_sent(&error) => {
-            drop(enqueued);
-            refan_primary_evaluated(context, command, address, tag, retry_capable).await
+            let held_through_a_reroute = if backend_not_dialed(&error) {
+                enqueued
+            } else {
+                drop(enqueued);
+                None
+            };
+            let failure = (&error, roster_fetches_ended_when_read);
+            if !retry_can_reach_a_primary(context, namespace, key, owners.first(), failure).await {
+                return Err(Fatal::Transient);
+            }
+            let outcome =
+                refan_primary_evaluated(context, command, address, tag, retry_capable).await;
+            drop(held_through_a_reroute);
+            outcome
         }
         Err(_) => Err(Fatal::OutcomeUnknown),
     }
@@ -7766,6 +8004,7 @@ struct PrimaryLeg {
     pending: PendingReply,
     enqueued: Option<OrderSignal>,
     after: Vec<OrderWait>,
+    roster_fetches_ended_when_read: Option<u64>,
 }
 
 /// A leg nothing waits on.
@@ -7775,6 +8014,7 @@ impl From<PendingReply> for PrimaryLeg {
             pending,
             enqueued: None,
             after: Vec::new(),
+            roster_fetches_ended_when_read: None,
         }
     }
 }
@@ -7849,7 +8089,7 @@ async fn dispatch_primary_evaluated(
     retry_capable: bool,
     result_tx: DriverTx,
     slot: OrderSlot,
-) {
+) -> Option<RerouteRegistration> {
     let PrimaryRequest {
         namespace,
         key,
@@ -7859,9 +8099,9 @@ async fn dispatch_primary_evaluated(
     let Some(primary) = owners.first() else {
         let _ = result_tx.send(Ok(transient_reply(retry_capable, tag)));
         slot.release_after_waits();
-        return;
+        return None;
     };
-    let pending = context
+    let mut pending = context
         .backends
         .enqueue(
             &context,
@@ -7870,6 +8110,10 @@ async fn dispatch_primary_evaluated(
             command.expect(),
         )
         .await;
+    let reroute = failed_before_a_dial(&mut pending).then(|| RerouteRegistration::InlinePrimary {
+        namespace_hash: order_hash(&namespace),
+        key_hash: order_hash(&key),
+    });
     tokio::spawn(async move {
         let result = finish_primary_evaluated(
             &context,
@@ -7880,6 +8124,7 @@ async fn dispatch_primary_evaluated(
                 pending,
                 enqueued: slot.signal,
                 after: slot.after,
+                roster_fetches_ended_when_read: slot.roster_fetches_ended_when_read,
             },
             tag,
             retry_capable,
@@ -7887,6 +8132,7 @@ async fn dispatch_primary_evaluated(
         .await;
         let _ = result_tx.send(soften(result, retry_capable, tag, &context));
     });
+    reroute
 }
 
 /// Sends `frame` to every replica in `replicas` concurrently via `call`
@@ -9047,6 +9293,38 @@ impl Pending {
     }
 }
 
+/// Issue #2710: a write or clear with a backend that was not dialed. Its
+/// driver sends it again once it knows the owners, which is an enqueue a
+/// later request on its keys has to come after: sent before, a pipelined
+/// delete was applied first and the write brought the key back.
+enum RerouteRegistration {
+    /// `scope` is a request of the kind and keys of the one to register;
+    /// it carries no value.
+    Unregistered { scope: Request, wait: OrderWait },
+    /// An `i`/`k`/`x`, which is registered already: only what
+    /// `Registration::inline_primary` allowed has to end.
+    InlinePrimary { namespace_hash: u64, key_hash: u64 },
+}
+
+fn signal_held_through_a_reroute(
+    a_backend_was_not_dialed: bool,
+    registered: Option<OrderSignal>,
+    scope: impl FnOnce() -> Request,
+    reroute: &mut Option<RerouteRegistration>,
+) -> Option<OrderSignal> {
+    if !a_backend_was_not_dialed {
+        return None;
+    }
+    registered.or_else(|| {
+        let (signal, wait) = order_signal();
+        *reroute = Some(RerouteRegistration::Unregistered {
+            scope: scope(),
+            wait,
+        });
+        Some(signal)
+    })
+}
+
 /// What `dispatch_request` is given of the connection's order for a request.
 #[derive(Default)]
 struct OrderSlot {
@@ -9058,6 +9336,9 @@ struct OrderSlot {
     /// replicas, and before it releases `signal` — a request waiting for
     /// `signal` is thereby behind the whole run.
     after: Vec<OrderWait>,
+    /// For a request dispatched after others (`dispatch_ordered`):
+    /// `SharedBackends::roster_fetches_ended` when the reader read it.
+    roster_fetches_ended_when_read: Option<u64>,
 }
 
 impl OrderSlot {
@@ -9067,7 +9348,7 @@ impl OrderSlot {
     /// request waiting for it is still behind the `i`/`k`/`x` dispatched
     /// inline ahead of this one.
     fn release_after_waits(self) {
-        let OrderSlot { signal, after } = self;
+        let OrderSlot { signal, after, .. } = self;
         if after.is_empty() {
             return;
         }
@@ -9099,6 +9380,7 @@ impl OrderTicket {
         OrderSlot {
             signal: self.signal,
             after: self.waits,
+            roster_fetches_ended_when_read: None,
         }
     }
 }
@@ -9336,6 +9618,26 @@ impl ConnectionOrder {
         }
     }
 
+    fn register_reroute(&mut self, reroute: RerouteRegistration) {
+        match reroute {
+            RerouteRegistration::Unregistered { scope, wait } => {
+                self.register_gated(&scope, wait, false, None);
+            }
+            RerouteRegistration::InlinePrimary {
+                namespace_hash,
+                key_hash,
+            } => {
+                let registered = self
+                    .namespaces
+                    .get_mut(&namespace_hash)
+                    .and_then(|order| order.keys.get_mut(&key_hash));
+                if let Some(registered) = registered {
+                    registered.inline_primary = false;
+                }
+            }
+        }
+    }
+
     /// Drops the entries that have been released: a connection that
     /// registers keys without end must not grow without bound.
     fn sweep(&mut self) {
@@ -9398,6 +9700,7 @@ fn dispatch_ordered(
     ticket: OrderTicket,
 ) -> oneshot::Receiver<DriverResult> {
     let (mut result_tx, result_rx) = oneshot::channel();
+    let roster_fetches_ended_when_read = Some(context.backends.roster_fetches_ended());
     tokio::spawn(async move {
         let OrderTicket { waits, signal, .. } = ticket;
         for wait in waits.clone() {
@@ -9406,7 +9709,12 @@ fn dispatch_ordered(
                 // The client is gone (its writer dropped the queue): the
                 // request is not applied, like one still in the buffer.
                 () = result_tx.closed() => {
-                    OrderSlot { signal, after: waits }.release_after_waits();
+                    OrderSlot {
+                        signal,
+                        after: waits,
+                        roster_fetches_ended_when_read,
+                    }
+                    .release_after_waits();
                     return;
                 }
             }
@@ -9417,8 +9725,10 @@ fn dispatch_ordered(
         let slot = OrderSlot {
             signal,
             after: Vec::new(),
+            roster_fetches_ended_when_read,
         };
-        let driver = dispatch_request(context, request, tag, retry_capable, charge, slot).await;
+        let (driver, _) =
+            dispatch_request(context, request, tag, retry_capable, charge, slot).await;
         if let Ok(result) = driver.await {
             let _ = result_tx.send(result);
         }
@@ -9712,7 +10022,7 @@ async fn handle_client(
                     let (ticket, observed_request) =
                         record_read(&request, ticket, &mut requests_read);
                     let result = if !ticket.defer {
-                        dispatch_request(
+                        let (result, reroute) = dispatch_request(
                             Arc::clone(&context),
                             request,
                             tag,
@@ -9720,7 +10030,11 @@ async fn handle_client(
                             Arc::clone(&charge),
                             ticket.into_slot(),
                         )
-                        .await
+                        .await;
+                        if let Some(reroute) = reroute {
+                            order.register_reroute(reroute);
+                        }
+                        result
                     } else {
                         dispatch_ordered(
                             Arc::clone(&context),
@@ -19538,6 +19852,38 @@ mod tests {
     }
 
     #[test]
+    fn an_incr_behind_one_whose_primary_was_not_dialed_is_deferred() {
+        let mut order = ConnectionOrder::new();
+        let _undialed = order.admit(&order_request("incr", "k"));
+        order.register_reroute(RerouteRegistration::InlinePrimary {
+            namespace_hash: order_hash(b""),
+            key_hash: order_hash(b"k"),
+        });
+
+        let later = order.admit(&order_request("incr", "k"));
+
+        assert!(later.defer);
+    }
+
+    #[test]
+    fn a_request_behind_a_set_whose_primary_was_not_dialed_waits_for_its_signal() {
+        let mut order = ConnectionOrder::new();
+        assert!(order.admit(&order_request("set", "k")).signal.is_none());
+        let (signal, wait) = order_signal();
+        order.register_reroute(RerouteRegistration::Unregistered {
+            scope: order_request("set", "k"),
+            wait,
+        });
+
+        let later = order.admit(&order_request("get", "k"));
+        assert!(later.defer);
+        assert!(order.admit(&order_request("get", "other")).waits.is_empty());
+
+        drop(signal);
+        assert!(!order_pending(&later.waits[0]));
+    }
+
+    #[test]
     fn a_request_admitted_once_the_follow_up_has_started_waits_for_its_frames() {
         let mut order = ConnectionOrder::new();
         let incr = order.admit(&order_request("incr", "k"));
@@ -21138,6 +21484,318 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_single_key_write_is_rerouted_once_discovery_dropped_its_dead_primary() {
+        let digest = mock_content_digest(b"10");
+        for (name, head, body, answer, left) in [
+            ("S", "S {len} 2 1", "20", "S 1", Some(&b"20"[..])),
+            ("D", "D {len} 1", "", "D 1", None),
+            ("t", "t 0 {len} 30 1", "", "S 1", Some(&b"10"[..])),
+            ("i", "i 0 {len} 5 1", "", "I 2 1", Some(&b"15"[..])),
+            ("k", "k 0 {len} 2 P 1", "20", "S 1", Some(&b"20"[..])),
+            ("x", "x 0 {len} {digest} 1", "", "D 1", None),
+        ] {
+            let (live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+            live.store
+                .lock()
+                .unwrap()
+                .insert((Vec::new(), key.as_bytes().to_vec()), b"10".to_vec());
+            let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+            discovery
+                .roster
+                .lock()
+                .unwrap()
+                .retain(|(_, addr)| *addr == live.addr);
+
+            let head = head
+                .replace("{len}", &key.len().to_string())
+                .replace("{digest}", &digest);
+            stream
+                .write_all(format!("{head}\n{key}{body}").as_bytes())
+                .await
+                .unwrap();
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                answer,
+                "{name}"
+            );
+            if name == "i" {
+                read_exact_into(&mut stream, &mut buf, 2).await.unwrap();
+                assert_eq!(&buf.split_to(2)[..], b"15", "{name}");
+            }
+            assert_eq!(live.entry(b"", key.as_bytes()).as_deref(), left, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_pipelined_behind_a_write_rerouted_off_a_dead_primary_is_applied_after_it() {
+        let digest = mock_content_digest(b"10");
+        for (name, first, first_answer, second, second_answer, left) in [
+            (
+                "S then D",
+                "S {len} 2 1\n{key}20",
+                "S 1",
+                "D {len} 2\n{key}",
+                "D 2",
+                None,
+            ),
+            (
+                "t then D",
+                "t 0 {len} 30 1\n{key}",
+                "S 1",
+                "D {len} 2\n{key}",
+                "D 2",
+                None,
+            ),
+            (
+                "o then D",
+                "o 0 1 {len} 2 1\n{key}20",
+                "O 1 S 1",
+                "D {len} 2\n{key}",
+                "D 2",
+                None,
+            ),
+            (
+                "i then D",
+                "i 0 {len} 5 1\n{key}",
+                "I 2 1",
+                "D {len} 2\n{key}",
+                "D 2",
+                None,
+            ),
+            (
+                "x then S",
+                "x 0 {len} {digest} 1\n{key}",
+                "D 1",
+                "S {len} 2 2\n{key}20",
+                "S 2",
+                Some(&b"20"[..]),
+            ),
+            (
+                "D then S",
+                "D {len} 1\n{key}",
+                "D 1",
+                "S {len} 2 2\n{key}20",
+                "S 2",
+                Some(&b"20"[..]),
+            ),
+        ] {
+            let (live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+            live.store
+                .lock()
+                .unwrap()
+                .insert((Vec::new(), key.as_bytes().to_vec()), b"10".to_vec());
+            let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+            discovery
+                .roster
+                .lock()
+                .unwrap()
+                .retain(|(_, addr)| *addr == live.addr);
+
+            let pipelined = format!("{first}{second}")
+                .replace("{len}", &key.len().to_string())
+                .replace("{digest}", &digest)
+                .replace("{key}", &key);
+            stream.write_all(pipelined.as_bytes()).await.unwrap();
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                first_answer,
+                "{name}"
+            );
+            if name == "i then D" {
+                read_exact_into(&mut stream, &mut buf, 2).await.unwrap();
+                let _ = buf.split_to(2);
+            }
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                second_answer,
+                "{name}"
+            );
+            assert_eq!(live.entry(b"", key.as_bytes()).as_deref(), left, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_to_a_dead_primary_discovery_still_lists_is_not_fanned_out_again() {
+        let (live, proxy, key) = live_replica_dead_primary_cluster().await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+
+        stream
+            .write_all(format!("S {} 1 1\n{key}v", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 1");
+        assert_eq!(live.set_ttls().len(), 1);
+
+        stream
+            .write_all(format!("t 0 {} 30 2\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 2");
+        assert_eq!(live.touches(), vec![(Some(30), false)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writes_pipelined_on_one_key_to_a_dead_primary_still_listed_share_one_roster_fetch() {
+        let (_live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        let fetches = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        let pipelined: String = (1..=3)
+            .map(|tag| format!("S {} 1 {tag}\n{key}v", key.len()))
+            .collect();
+        stream.write_all(pipelined.as_bytes()).await.unwrap();
+        for tag in 1..=3 {
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                format!("R {tag}")
+            );
+        }
+        assert_eq!(discovery.roster_fetches.load(Ordering::SeqCst), fetches + 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writes_pipelined_on_one_key_to_a_dead_primary_wait_once_for_a_roster_that_cannot_be_fetched()
+     {
+        let (_live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        discovery.roster.lock().unwrap().clear();
+
+        let pipelined: String = (1..=3)
+            .map(|tag| format!("S {} 1 {tag}\n{key}v", key.len()))
+            .collect();
+        let started = std::time::Instant::now();
+        stream.write_all(pipelined.as_bytes()).await.unwrap();
+        for tag in 1..=3 {
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                format!("R {tag}")
+            );
+        }
+        let waited = started.elapsed();
+        assert!(waited < UPSTREAM_IO_TIMEOUT * 2, "waited {waited:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_whose_connection_broke_is_re_sent_without_a_roster_fetch() {
+        let (mut live, proxy, _dead_addr, discovery) = cluster_with_a_dead_node(1).await;
+        let live = live.remove(0);
+        let ring = RingView::new(discovery.roster.lock().unwrap().clone(), 2);
+        let key = (0..64u8)
+            .map(|index| format!("k{index}"))
+            .find(|key| ring.owners(b"", key.as_bytes())[0] == live.addr)
+            .expect("some key routes to the live node first");
+        store_on(&live, b"", key.as_bytes());
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        let touch = |tag: u32| format!("t 0 {} 30 {tag}\n{key}", key.len());
+        stream.write_all(touch(1).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S 1");
+        let fetches = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        live.close_after_touch_apply_once
+            .store(true, Ordering::SeqCst);
+        stream.write_all(touch(2).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "S 2");
+        assert_eq!(discovery.roster_fetches.load(Ordering::SeqCst), fetches);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_goes_ahead_without_a_roster_fetch_when_the_ring_already_names_another_primary()
+    {
+        let ring = Arc::new(RingView::new(
+            vec![("node-live".to_string(), "127.0.0.1:2".to_string())],
+            1,
+        ));
+        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
+        let context = ProxyContext {
+            refresh_now: refresh_tx,
+            ..context_with_ring(Some(ring))
+        };
+        let departed = DEAD_NODE_ADDR.to_string();
+
+        let can_reach = retry_can_reach_a_primary(
+            &context,
+            b"",
+            b"key",
+            Some(&departed),
+            (&not_dialed(dial_backoff_error(&departed)), None),
+        )
+        .await;
+
+        assert!(can_reach);
+        assert!(refresh_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_get_no_owner_answered_in_time_fetches_no_roster_when_every_owner_was_dialed() {
+        let node = MockNode::start().await;
+        *node.get_delay.lock().unwrap() = UPSTREAM_IO_TIMEOUT * 2;
+        let roster = vec![("node".to_string(), node.addr.clone())];
+        let discovery = start_mock_discovery_handle(roster, 1).await;
+        let proxy = start_proxy(&discovery.addr, None, 64).await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        let fetches = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        stream.write_all(b"G 3 1\nkey").await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 1");
+        assert_eq!(discovery.roster_fetches.load(Ordering::SeqCst), fetches);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_get_is_not_rerouted_while_an_owner_that_did_not_answer_is_still_listed() {
+        let (live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+        *live.get_delay.lock().unwrap() = UPSTREAM_IO_TIMEOUT * 2;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        discovery
+            .roster
+            .lock()
+            .unwrap()
+            .retain(|(_, addr)| *addr == live.addr);
+        let fetches = discovery.roster_fetches.load(Ordering::SeqCst);
+
+        stream
+            .write_all(format!("G {} 1\n{key}", key.len()).as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 1");
+        assert_eq!(
+            discovery.roster_fetches.load(Ordering::SeqCst),
+            fetches + 1,
+            "the dead primary was worth a fetch"
+        );
+        assert_eq!(live.gets(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_get_is_rerouted_once_discovery_dropped_its_only_owner() {
+        let live = MockNode::start().await;
+        let roster = vec![
+            ("node-live".to_string(), live.addr.clone()),
+            ("node-dead".to_string(), DEAD_NODE_ADDR.to_string()),
+        ];
+        let key = (0..64u8)
+            .map(|index| format!("k{index}"))
+            .find(|key| {
+                RingView::new(roster.clone(), 1).owners(b"", key.as_bytes())[0] != live.addr
+            })
+            .expect("some key is owned by the dead node");
+        let discovery = start_mock_discovery_handle(roster, 1).await;
+        let proxy = start_proxy(&discovery.addr, None, 64).await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        let get = |tag: u32| format!("G {} {tag}\n{key}", key.len());
+
+        stream.write_all(get(1).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "R 1");
+
+        discovery
+            .roster
+            .lock()
+            .unwrap()
+            .retain(|(_, addr)| *addr == live.addr);
+        stream.write_all(get(2).as_bytes()).await.unwrap();
+        assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "N 2");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_zero_ttl_touch_answered_r_leaves_the_replica_for_the_resend() {
         // Issue #934: the plain `t ... 0` used to go to the replica together
         // with the primary leg, so a primary that could not be reached
@@ -21172,19 +21830,12 @@ mod tests {
 
             // The dead primary leaves the roster; the resend `R` invited
             // reaches the replica, now the primary, which still has the
-            // value and expires it. A single-key re-fan does not refresh
-            // the ring (the background refresh would, within
-            // `REFRESH_INTERVAL`), so a plain batch touch, whose retry pass
-            // does, gets the proxy onto the new ring first.
+            // value and expires it.
             discovery
                 .roster
                 .lock()
                 .unwrap()
                 .retain(|(_, addr)| *addr == live.addr);
-            let refresh = format!("y 0 1 {} 30 3\n{key}", key.len());
-            stream.write_all(refresh.as_bytes()).await.unwrap();
-            assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "Y 1 S 3");
-            live.touches.lock().unwrap().clear();
             stream.write_all(touch(2).as_bytes()).await.unwrap();
             if get {
                 assert_eq!(read_line(&mut stream, &mut buf).await.unwrap(), "V 1 0 2");
