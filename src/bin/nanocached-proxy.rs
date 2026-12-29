@@ -1618,12 +1618,13 @@ async fn run_refresher(
                         true
                     }
                 });
-                backends.note_roster_fetched();
+                backends.note_roster_fetch_ended();
                 for waiter in waiters.drain(..) {
                     let _ = waiter.send(());
                 }
             }
             Err(error) => {
+                backends.note_roster_fetch_ended();
                 eprintln_unless_stderr_is_closed!(
                     "{}",
                     roster_refresh_warning(&tls_connector, &error)
@@ -4424,7 +4425,7 @@ struct SharedBackends {
     /// clone can be moved into `run_backend`, which does that decrement
     /// itself.
     dialed: Arc<std::sync::atomic::AtomicUsize>,
-    roster_fetches: std::sync::atomic::AtomicU64,
+    roster_fetches_ended: std::sync::atomic::AtomicU64,
     /// Issue #177: when an address's last dial attempt failed, and how
     /// long ago — `enqueue` fails fast against `DIAL_BACKOFF` instead of
     /// re-dialing. Cleared on the next successful dial to that address.
@@ -4448,20 +4449,20 @@ impl SharedBackends {
         Self {
             slots: std::sync::Mutex::new(HashMap::new()),
             dialed: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            roster_fetches: std::sync::atomic::AtomicU64::new(0),
+            roster_fetches_ended: std::sync::atomic::AtomicU64::new(0),
             dial_failures: std::sync::Mutex::new(HashMap::new()),
             keepalive_interval,
             exit_logs: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    fn note_roster_fetched(&self) {
-        self.roster_fetches
+    fn note_roster_fetch_ended(&self) {
+        self.roster_fetches_ended
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn roster_fetches(&self) -> u64 {
-        self.roster_fetches
+    fn roster_fetches_ended(&self) -> u64 {
+        self.roster_fetches_ended
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -5320,7 +5321,7 @@ async fn dispatch_request(
         } => {
             let mut enqueued =
                 enqueue_write(&context, &ring, &namespace, &key, Some((&value, ttl))).await;
-            enqueued.roster_fetches_when_read = slot.roster_fetches_when_read;
+            enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
             let signal = signal_held_through_a_reroute(
                 &mut enqueued,
                 slot.signal,
@@ -5344,7 +5345,7 @@ async fn dispatch_request(
         }
         Request::Delete { namespace, key } => {
             let mut enqueued = enqueue_write(&context, &ring, &namespace, &key, None).await;
-            enqueued.roster_fetches_when_read = slot.roster_fetches_when_read;
+            enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
             // Like an expiring touch's, a delete's replica legs are enqueued
             // by `finish_write`, once the primary has answered, so it holds
             // its slot's signal until then.
@@ -5370,7 +5371,7 @@ async fn dispatch_request(
             get,
         } => {
             let mut enqueued = enqueue_touch(&context, &ring, &namespace, &key, ttl, get).await;
-            enqueued.roster_fetches_when_read = slot.roster_fetches_when_read;
+            enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
             // Only an expiring touch holds its slot's signal (issue #1847):
             // its replica legs are enqueued by `finish_touch`. Any other
             // touch has enqueued every frame by now, so its signal goes with
@@ -7035,7 +7036,7 @@ async fn enqueue_write(
     EnqueuedWrite {
         owners,
         pending,
-        roster_fetches_when_read: None,
+        roster_fetches_ended_when_read: None,
     }
 }
 
@@ -7045,7 +7046,7 @@ async fn enqueue_write(
 struct EnqueuedWrite {
     owners: Vec<String>,
     pending: Vec<PendingReply>,
-    roster_fetches_when_read: Option<u64>,
+    roster_fetches_ended_when_read: Option<u64>,
 }
 
 fn write_frame(
@@ -7092,7 +7093,7 @@ async fn finish_write(
     let EnqueuedWrite {
         owners,
         pending,
-        roster_fetches_when_read,
+        roster_fetches_ended_when_read,
     } = enqueued;
     let write_ref = write.as_ref().map(|(value, ttl)| (value, *ttl));
     let mut replies = Vec::with_capacity(pending.len());
@@ -7141,7 +7142,7 @@ async fn finish_write(
         // common case). Re-fan once via `call`, whose transparent
         // redial recovers it; a second failure is real.
         Err(error) => {
-            let failure = (error, roster_fetches_when_read);
+            let failure = (error, roster_fetches_ended_when_read);
             if !retry_can_reach_a_primary(context, namespace, key, owners.first(), failure).await {
                 if write.is_none()
                     && let Some(primary) = owners.first()
@@ -7191,7 +7192,7 @@ async fn retry_can_reach_a_primary(
     namespace: &[u8],
     key: &[u8],
     primary: Option<&String>,
-    (failure, roster_fetches_when_read): (&io::Error, Option<u64>),
+    (failure, roster_fetches_ended_when_read): (&io::Error, Option<u64>),
 ) -> bool {
     let Some(primary) = primary else {
         return true;
@@ -7203,9 +7204,9 @@ async fn retry_can_reach_a_primary(
     if !backend_not_dialed(failure) || ring_names_another_primary() {
         return true;
     }
-    let fetched_since_the_request_was_read =
-        roster_fetches_when_read.is_some_and(|read| context.backends.roster_fetches() > read);
-    if !fetched_since_the_request_was_read {
+    let a_fetch_ended_since_the_request_was_read = roster_fetches_ended_when_read
+        .is_some_and(|read| context.backends.roster_fetches_ended() > read);
+    if !a_fetch_ended_since_the_request_was_read {
         force_refresh(context).await;
     }
     ring_names_another_primary()
@@ -7382,7 +7383,7 @@ async fn enqueue_touch(
     EnqueuedWrite {
         owners,
         pending,
-        roster_fetches_when_read: None,
+        roster_fetches_ended_when_read: None,
     }
 }
 
@@ -7484,7 +7485,7 @@ async fn finish_touch(
     let EnqueuedWrite {
         owners,
         pending,
-        roster_fetches_when_read,
+        roster_fetches_ended_when_read,
     } = enqueued;
     let mut replies = Vec::with_capacity(pending.len());
     for reply in pending {
@@ -7536,7 +7537,7 @@ async fn finish_touch(
             Err(Fatal::OutcomeUnknown)
         }
         Err(error) => {
-            let failure = (error, roster_fetches_when_read);
+            let failure = (error, roster_fetches_ended_when_read);
             if !retry_can_reach_a_primary(context, namespace, key, owners.first(), failure).await {
                 return Err(Fatal::Transient);
             }
@@ -7889,7 +7890,7 @@ async fn finish_primary_evaluated(
         pending,
         enqueued,
         after,
-        roster_fetches_when_read,
+        roster_fetches_ended_when_read,
     } = leg.into();
     let answer = pending.await;
     for wait in after {
@@ -7922,7 +7923,7 @@ async fn finish_primary_evaluated(
                 drop(enqueued);
                 None
             };
-            let failure = (&error, roster_fetches_when_read);
+            let failure = (&error, roster_fetches_ended_when_read);
             if !retry_can_reach_a_primary(context, namespace, key, owners.first(), failure).await {
                 return Err(Fatal::Transient);
             }
@@ -7943,7 +7944,7 @@ struct PrimaryLeg {
     pending: PendingReply,
     enqueued: Option<OrderSignal>,
     after: Vec<OrderWait>,
-    roster_fetches_when_read: Option<u64>,
+    roster_fetches_ended_when_read: Option<u64>,
 }
 
 /// A leg nothing waits on.
@@ -7953,7 +7954,7 @@ impl From<PendingReply> for PrimaryLeg {
             pending,
             enqueued: None,
             after: Vec::new(),
-            roster_fetches_when_read: None,
+            roster_fetches_ended_when_read: None,
         }
     }
 }
@@ -8064,7 +8065,7 @@ async fn dispatch_primary_evaluated(
                 pending,
                 enqueued: slot.signal,
                 after: slot.after,
-                roster_fetches_when_read: slot.roster_fetches_when_read,
+                roster_fetches_ended_when_read: slot.roster_fetches_ended_when_read,
             },
             tag,
             retry_capable,
@@ -9282,8 +9283,8 @@ struct OrderSlot {
     /// `signal` is thereby behind the whole run.
     after: Vec<OrderWait>,
     /// For a request dispatched after others (`dispatch_ordered`):
-    /// `SharedBackends::roster_fetches` when the reader read it.
-    roster_fetches_when_read: Option<u64>,
+    /// `SharedBackends::roster_fetches_ended` when the reader read it.
+    roster_fetches_ended_when_read: Option<u64>,
 }
 
 impl OrderSlot {
@@ -9325,7 +9326,7 @@ impl OrderTicket {
         OrderSlot {
             signal: self.signal,
             after: self.waits,
-            roster_fetches_when_read: None,
+            roster_fetches_ended_when_read: None,
         }
     }
 }
@@ -9652,7 +9653,7 @@ fn dispatch_ordered(
     ticket: OrderTicket,
 ) -> oneshot::Receiver<DriverResult> {
     let (mut result_tx, result_rx) = oneshot::channel();
-    let roster_fetches_when_read = Some(context.backends.roster_fetches());
+    let roster_fetches_ended_when_read = Some(context.backends.roster_fetches_ended());
     tokio::spawn(async move {
         let OrderTicket { waits, signal, .. } = ticket;
         for wait in waits.clone() {
@@ -9664,7 +9665,7 @@ fn dispatch_ordered(
                     OrderSlot {
                         signal,
                         after: waits,
-                        roster_fetches_when_read,
+                        roster_fetches_ended_when_read,
                     }
                     .release_after_waits();
                     return;
@@ -9677,7 +9678,7 @@ fn dispatch_ordered(
         let slot = OrderSlot {
             signal,
             after: Vec::new(),
-            roster_fetches_when_read,
+            roster_fetches_ended_when_read,
         };
         let (driver, _) =
             dispatch_request(context, request, tag, retry_capable, charge, slot).await;
@@ -21597,6 +21598,28 @@ mod tests {
             );
         }
         assert_eq!(discovery.roster_fetches.load(Ordering::SeqCst), fetches + 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writes_pipelined_on_one_key_to_a_dead_primary_wait_once_for_a_roster_that_cannot_be_fetched()
+     {
+        let (_live, proxy, key, discovery) = live_replica_dead_primary_cluster_handle().await;
+        let (mut stream, mut buf) = connect_and_auth_tagged(&proxy).await;
+        discovery.roster.lock().unwrap().clear();
+
+        let pipelined: String = (1..=3)
+            .map(|tag| format!("S {} 1 {tag}\n{key}v", key.len()))
+            .collect();
+        let started = std::time::Instant::now();
+        stream.write_all(pipelined.as_bytes()).await.unwrap();
+        for tag in 1..=3 {
+            assert_eq!(
+                read_line(&mut stream, &mut buf).await.unwrap(),
+                format!("R {tag}")
+            );
+        }
+        let waited = started.elapsed();
+        assert!(waited < UPSTREAM_IO_TIMEOUT * 2, "waited {waited:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
