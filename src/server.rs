@@ -2694,6 +2694,24 @@ impl RereplicationForward {
             .is_none_or(|completed_at| completed_at.elapsed() < self.grace)
     }
 
+    fn connections_to_the_same(
+        &self,
+        addresses: &HashMap<String, String>,
+        tokens: &HashMap<String, String>,
+    ) -> HashMap<String, Arc<AsyncMutex<Option<ClientStream>>>> {
+        let connections = self
+            .connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.addresses
+            .iter()
+            .filter(|(name, addr)| {
+                addresses.get(*name) == Some(addr) && tokens.get(*name) == self.tokens.get(*name)
+            })
+            .filter_map(|(_, addr)| Some((addr.clone(), Arc::clone(connections.get(addr)?))))
+            .collect()
+    }
+
     /// The forward target for member `name` — `None` for a name the
     /// roster carried no address or token for (skipped, like the pass
     /// itself skips such a target).
@@ -8134,12 +8152,40 @@ async fn register_with_discovery(
                             if let Some((members, replication)) = roster
                                 && recorded
                             {
-                                let change = adopt_published_roster(
-                                    &node_context,
+                                let published = members.clone();
+                                let change = adopt_membership(
+                                    &node_context.known_ring,
+                                    &node_context.active_migration,
                                     &discovery_addr,
                                     members,
                                     replication,
                                 );
+                                #[cfg(test)]
+                                {
+                                    let mut published = published.clone();
+                                    published.sort_unstable();
+                                    published.dedup();
+                                    if node_context.view() == published {
+                                        node_context.observe_view("adopted");
+                                    }
+                                }
+                                // Issue #582: this is the only place a
+                                // discovery-published membership enters
+                                // the reclaim pass's history. No change
+                                // means either the roster is what this
+                                // node already holds — usually the ring a
+                                // handoff it ran installed at completion,
+                                // which discovery has now published — or
+                                // it was withheld while this node's own
+                                // join is pending; only the former counts.
+                                if let Some(membership) = published_membership(
+                                    change.as_ref(),
+                                    &node_context.known_ring,
+                                    &published,
+                                    replication,
+                                ) {
+                                    node_context.ring_history.record_if_new(membership);
+                                }
 
                                 // Issue #266: a ring change that dropped a
                                 // member — an eviction, or a leave this
@@ -8234,6 +8280,7 @@ async fn register_with_discovery(
                                             discovery_addr.clone(),
                                             current,
                                             shutdown_rx.clone(),
+                                            None,
                                         ));
                                     if node_context.rereplication_tx.send(task).await.is_err() {
                                         eprintln_unless_stderr_is_closed!(
@@ -8636,45 +8683,6 @@ fn adopt_membership(
     );
 
     Some(RingChange { before, after })
-}
-
-fn adopt_published_roster(
-    node_context: &NodeContext,
-    discovery_addr: &str,
-    published: Vec<String>,
-    replication: usize,
-) -> Option<RingChange> {
-    let change = adopt_membership(
-        &node_context.known_ring,
-        &node_context.active_migration,
-        discovery_addr,
-        published.clone(),
-        replication,
-    );
-    #[cfg(test)]
-    {
-        let mut published = published.clone();
-        published.sort_unstable();
-        published.dedup();
-        if node_context.view() == published {
-            node_context.observe_view("adopted");
-        }
-    }
-    // Issue #582: this is the only place a discovery-published membership
-    // enters the reclaim pass's history. No change means either the roster
-    // is what this node already holds — usually the ring a handoff it ran
-    // installed at completion, which discovery has now published — or it
-    // was withheld while this node's own join is pending; only the former
-    // counts.
-    if let Some(membership) = published_membership(
-        change.as_ref(),
-        &node_context.known_ring,
-        &published,
-        replication,
-    ) {
-        node_context.ring_history.record_if_new(membership);
-    }
-    change
 }
 
 /// True if `membership` is exactly the roster `members` (any order,
@@ -10937,66 +10945,32 @@ async fn run_decommission(
     // this task before `send_leave` ever ran — membership left dangling
     // until the peer's liveness timeout, the very thing the override
     // path's clean-leave promise exists to avoid.
-    let self_name = node_context.name.clone();
-    let reconcile_until = Instant::now() + migration_wait_budget;
-    let mut adopted_over = None;
-    let LeaveRoster {
-        members,
-        replication,
-        ..
-    } = loop {
-        let asked_at = Instant::now();
-        let fetched = tokio::select! {
-            biased;
-            _ = shutdown_requested(&mut shutdown_rx) => None,
-            result = fetch_roster_for_leave(&node_context, &discovery_addrs, deadline) => Some(result),
-        };
-        let roster = match fetched {
-            None => {
-                eprintln_unless_stderr_is_closed!(
-                    "WARN decommission: shutdown override while fetching the roster; leaving \
-                 without a handoff"
-                );
-                leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
-                return;
-            }
-            Some(Ok(roster)) => roster,
-            Some(Err(error)) => {
-                eprintln_unless_stderr_is_closed!(
-                    "WARN decommission: fetching the roster failed ({error}); leaving without a \
-                 handoff"
-                );
-                leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
-                return;
-            }
-        };
-        let roster_names: Vec<String> = roster
-            .members
-            .iter()
-            .map(|(name, _, _)| name.clone())
-            .collect();
-        let listed = roster_names.contains(&self_name);
-        if listed
-            && roster.from_primary
-            && note_published_roster(&node_context, &roster_names, roster.replication, asked_at)
-        {
-            adopted_over = adopt_published_roster(
-                &node_context,
-                &node_context.discovery_addr,
-                roster_names.clone(),
-                roster.replication,
-            )
-            .filter(RingChange::dropped_a_member)
-            .and_then(|change| change.before)
-            .map(|before| Arc::clone(&before.ring));
-        }
-        let drops_an_adopted_member = adopted_ring(&node_context)
-            .is_some_and(|adopted| ring_dropped_a_member(&adopted, &HashRing::new(roster_names)));
-        if !listed || !drops_an_adopted_member || Instant::now() >= reconcile_until {
-            break roster;
-        }
-        sleep(DRAIN_CONTACT_POLL).await;
+    let fetched = tokio::select! {
+        biased;
+        _ = shutdown_requested(&mut shutdown_rx) => None,
+        result = fetch_roster_for_leave(&node_context, &discovery_addrs, deadline) => Some(result),
     };
+    let roster = match fetched {
+        None => {
+            eprintln_unless_stderr_is_closed!(
+                "WARN decommission: shutdown override while fetching the roster; leaving \
+                 without a handoff"
+            );
+            leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
+            return;
+        }
+        Some(Ok(roster)) => roster,
+        Some(Err(error)) => {
+            eprintln_unless_stderr_is_closed!(
+                "WARN decommission: fetching the roster failed ({error}); leaving without a \
+                 handoff"
+            );
+            leave_membership(&node_context, &discovery_addrs, &mut heartbeat, deadline).await;
+            return;
+        }
+    };
+    let (members, replication) = roster;
+    let self_name = node_context.name.clone();
     if !members.iter().any(|(name, _, _)| *name == self_name) {
         // Not a member (already expired, or never joined): nothing to
         // hand off.
@@ -11042,20 +11016,26 @@ async fn run_decommission(
         tokens: tokens.clone(),
         connections: Mutex::new(HashMap::new()),
     });
-    let (departed_ring, current) = match adopted_ring(&node_context) {
-        Some(adopted) if ring_dropped_a_member(&adopted, &before_ring) => {
-            (Some(adopted), Arc::clone(&before_ring))
-        }
-        Some(adopted) => (adopted_over, adopted),
-        None => (None, Arc::clone(&before_ring)),
+    let known_ring = ring_before_unconfirmed_join(&node_context);
+    let unadopted_departure = known_ring
+        .as_ref()
+        .is_some_and(|known| ring_dropped_a_member(known, &before_ring));
+    let (owed_ring, current_ring) = if unadopted_departure {
+        (known_ring, None)
+    } else {
+        (None, known_ring)
     };
+    if let Some(owed_ring) = owed_ring {
+        let generation = node_context.discovery_contact.resets();
+        park_rereplication_baseline(&node_context, owed_ring, generation);
+    }
     let owed_rereplication = OwedRereplication {
         node_context: &node_context,
-        departed_ring,
-        current,
-        replication,
-        addresses: &addresses,
-        tokens: &tokens,
+        current: Arc::new(Membership {
+            ring: current_ring.unwrap_or_else(|| Arc::clone(&before_ring)),
+            replication,
+        }),
+        roster: (addresses.clone(), tokens.clone()),
         stop_rx: heartbeat.as_ref().map_or_else(
             || node_context.shutdown_rx.clone(),
             |heartbeat| heartbeat.stop_tx.subscribe(),
@@ -11560,17 +11540,14 @@ async fn count_live(
 
 struct OwedRereplication<'a> {
     node_context: &'a NodeContext,
-    departed_ring: Option<Arc<HashRing>>,
-    current: Arc<HashRing>,
-    replication: usize,
-    addresses: &'a HashMap<String, String>,
-    tokens: &'a HashMap<String, String>,
+    current: Arc<Membership>,
+    roster: RereplicationRoster,
     stop_rx: watch::Receiver<bool>,
 }
 
 impl OwedRereplication<'_> {
     async fn start(&self) {
-        if self.departed_ring.is_some() || newest_parked_baseline(self.node_context).is_some() {
+        if newest_parked_baseline(self.node_context).is_some() {
             self.queue_pass().await;
         }
     }
@@ -11608,36 +11585,13 @@ impl OwedRereplication<'_> {
     }
 
     async fn queue_pass(&self) {
-        let node_context = self.node_context.clone();
-        let turn = node_context.discovery_contact.queue_pass();
-        let departed_ring = self.departed_ring.clone();
-        if let Some(departed_ring) = &departed_ring {
-            turn.owes(departed_ring);
-        }
-        let current = Arc::clone(&self.current);
-        let replication = self.replication;
-        let addresses = self.addresses.clone();
-        let tokens = self.tokens.clone();
-        let mut stop_rx = self.stop_rx.clone();
-        let task: RereplicationTask = Box::pin(async move {
-            turn.wait(&mut stop_rx).await;
-            wait_for_migration_to_clear(&node_context).await;
-            let Some(before_ring) = departed_ring.or_else(|| newest_parked_baseline(&node_context))
-            else {
-                return;
-            };
-            run_superseding_rereplication(
-                node_context,
-                turn,
-                before_ring,
-                current,
-                replication,
-                addresses,
-                tokens,
-                stop_rx,
-            )
-            .await;
-        });
+        let task: RereplicationTask = Box::pin(rerun_stopped_rereplication(
+            self.node_context.clone(),
+            self.node_context.discovery_addr.clone(),
+            Arc::clone(&self.current),
+            self.stop_rx.clone(),
+            Some(self.roster.clone()),
+        ));
         if self.node_context.rereplication_tx.send(task).await.is_err() {
             eprintln_unless_stderr_is_closed!(
                 "WARN decommission: could not queue the re-replication still owed for an earlier \
@@ -11670,9 +11624,9 @@ impl OwedRereplication<'_> {
             .filter(|key| {
                 !rereplication_targets_since(
                     baselines,
-                    &self.current,
+                    &self.current.ring,
                     hasher.hash(key),
-                    self.replication,
+                    self.current.replication,
                     &self.node_context.name,
                 )
                 .is_empty()
@@ -11683,7 +11637,7 @@ impl OwedRereplication<'_> {
     }
 }
 
-fn adopted_ring(node_context: &NodeContext) -> Option<Arc<HashRing>> {
+fn ring_before_unconfirmed_join(node_context: &NodeContext) -> Option<Arc<HashRing>> {
     let before_unconfirmed_join = node_context
         .active_migration
         .lock()
@@ -12161,8 +12115,7 @@ async fn ask_to_close_join_window(node_context: &NodeContext, addr: &str) -> boo
 
 /// Issue #2289: the leave behind the write fence (see `LeaveFence`).
 /// Holds new client writes, waits for the ones already taken to queue
-/// their forwards and for the queues to the entrants and to the owners a
-/// re-replication window mirrors to to drain, sends the leave,
+/// their forwards and for the entrants' queues to drain, sends the leave,
 /// and from then on refuses every keyed client request. Holding lasts at
 /// most `LEAVE_FENCE_HOLD` (less if the drain budget has less left), and
 /// a second shutdown signal ends it at once: either way the writes are let
@@ -12189,7 +12142,7 @@ async fn fence_and_leave(
             fence.wait_idle().await;
             // Read after the writes past the fence are done: the first
             // write for an entrant is what opens its connection.
-            let mut forward_queue_ids: Vec<usize> = node_context
+            let entrant_queues: Vec<usize> = node_context
                 .leaving
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -12204,22 +12157,7 @@ async fn fence_and_leave(
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(window) = node_context
-                .rereplication_forward
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-            {
-                forward_queue_ids.extend(
-                    window
-                        .connections
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .values()
-                        .map(|connection| Arc::as_ptr(connection) as usize),
-                );
-            }
-            forward_queues.wait_drained(&forward_queue_ids).await;
+            forward_queues.wait_drained(&entrant_queues).await;
         }) => flushed.is_ok(),
     };
     if !flushed {
@@ -12544,13 +12482,6 @@ async fn send_handoff_set(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "handoff transfer timed out"))?
 }
 
-#[derive(Debug)]
-struct LeaveRoster {
-    members: Vec<(String, String, String)>,
-    replication: usize,
-    from_primary: bool,
-}
-
 /// Issue #124: a roster-with-addresses fetch for the decommission —
 /// `known_ring` holds names only, and the drain needs addresses to dial
 /// entrants. Issue #295: also needs every survivor's own membership
@@ -12561,7 +12492,7 @@ async fn fetch_roster_for_leave(
     node_context: &NodeContext,
     discovery_addrs: &[String],
     deadline: Instant,
-) -> io::Result<LeaveRoster> {
+) -> io::Result<(Vec<(String, String, String)>, usize)> {
     // A promoted node was a member, so a failed fetch is discovery not
     // being ready for it yet (issue #1281): restarted and in its startup
     // grace (`B`), or not yet holding this node's re-registration (the `T`
@@ -12607,19 +12538,13 @@ async fn fetch_roster_round(
     node_context: &NodeContext,
     discovery_addrs: &[String],
     deadline: Instant,
-) -> io::Result<LeaveRoster> {
+) -> io::Result<(Vec<(String, String, String)>, usize)> {
     let mut last_error = io::Error::other("no discovery replicas configured");
 
     for addr in discovery_addrs {
         let bound = OUTBOUND_IO_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
         match timeout(bound, fetch_joined_roster(node_context, addr)).await {
-            Ok(Ok((members, replication))) => {
-                return Ok(LeaveRoster {
-                    members,
-                    replication,
-                    from_primary: *addr == node_context.discovery_addr,
-                });
-            }
+            Ok(Ok(roster)) => return Ok(roster),
             Ok(Err(error)) => last_error = error,
             Err(_) => {
                 last_error = io::Error::new(
@@ -13141,11 +13066,10 @@ fn take_over_rereplication_slot(
 /// comment on why every producer goes through the same channel into
 /// `send_heartbeats`'s `JoinSet` rather than spawning directly.
 ///
-/// Three callers, all of which bring the address map themselves and wait out
+/// Two callers, both of which fetch the address map themselves and wait out
 /// any join migration in progress first: `spawn_or_supersede_rereplication`
 /// (a ring change that dropped a member, adopted from a heartbeat or by
-/// `run_migration`'s join flip), `rerun_stopped_rereplication` and the
-/// decommission drain (`OwedRereplication`).
+/// `run_migration`'s join flip) and `rerun_stopped_rereplication`.
 ///
 /// Issue #1522: a run it aborted before that run had considered every key
 /// leaves its starting ring in `ActiveRereplication::unfinished_baselines`.
@@ -13271,16 +13195,21 @@ async fn run_superseding_rereplication(
             before: sorted_members(&before_ring),
             after: sorted_members(&after_ring),
         });
-        *node_context
+        let mut window = node_context
             .rereplication_forward
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(RereplicationForward {
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let connections = window
+            .as_ref()
+            .map(|earlier| earlier.connections_to_the_same(&addresses, &tokens))
+            .unwrap_or_default();
+        *window = Some(RereplicationForward {
             before_ring: Arc::clone(&before_ring),
             after_ring: Arc::clone(&after_ring),
             replication,
             addresses: addresses.clone(),
             tokens: tokens.clone(),
-            connections: Mutex::new(HashMap::new()),
+            connections: Mutex::new(connections),
             revoked: node_context
                 .discovery_contact
                 .forwards_revoked_by_next_reset(),
@@ -13540,6 +13469,10 @@ fn spawn_or_supersede_rereplication(
 /// parked run: a pass that took it over is running or has finished, and a
 /// node that started over (`reset_to_fresh_joiner`) emptied it.
 ///
+/// The decommission drain runs the pass it owes through this too
+/// (`OwedRereplication`), and hands in the roster it fetched itself
+/// (`roster_if_fetch_fails`): with that, a failed fetch does not stop it.
+///
 /// Like `spawn_or_supersede_rereplication`, it takes both as the future is
 /// made, and a rerun queued before the node started over does
 /// nothing more once it sees the count moved.
@@ -13548,6 +13481,7 @@ fn rerun_stopped_rereplication(
     discovery_addr: String,
     current: Arc<Membership>,
     mut shutdown_rx: watch::Receiver<bool>,
+    roster_if_fetch_fails: Option<RereplicationRoster>,
 ) -> impl Future<Output = ()> + Send + 'static {
     let turn = node_context.discovery_contact.queue_pass();
     let generation = turn.generation;
@@ -13555,22 +13489,23 @@ fn rerun_stopped_rereplication(
         if newest_parked_baseline(&node_context).is_none() {
             return;
         }
-        let (addresses, tokens) =
-            match fetch_rereplication_roster(&node_context, &discovery_addr).await {
-                Ok(roster) => roster,
-                Err(error) => {
-                    if node_context.discovery_contact.first_rerun_fetch_failure() {
-                        write_failure_line(format!(
-                            "WARN re-replication: fetching the roster with addresses from \
+        let fetched = fetch_rereplication_roster(&node_context, &discovery_addr).await;
+        let (addresses, tokens) = match fetched.or_else(|error| roster_if_fetch_fails.ok_or(error))
+        {
+            Ok(roster) => roster,
+            Err(error) => {
+                if node_context.discovery_contact.first_rerun_fetch_failure() {
+                    write_failure_line(format!(
+                        "WARN re-replication: fetching the roster with addresses from \
                              {discovery_addr} {error} — the pass stopped for a silence from \
                              discovery runs again after the next acknowledged heartbeat \
                              (further fetch failures are not logged until one succeeds)"
-                        ));
-                    }
-                    flag_stopped_pass_again(&node_context, generation);
-                    return;
+                    ));
                 }
-            };
+                flag_stopped_pass_again(&node_context, generation);
+                return;
+            }
+        };
         turn.wait(&mut shutdown_rx).await;
         wait_for_migration_to_clear(&node_context).await;
 
@@ -13594,13 +13529,15 @@ fn rerun_stopped_rereplication(
     }
 }
 
+type RereplicationRoster = (HashMap<String, String>, HashMap<String, String>);
+
 /// The roster a re-replication pass sends by: name → address and name →
 /// membership token for every registered node. The error says why the
 /// fetch failed, for the caller's log line.
 async fn fetch_rereplication_roster(
     node_context: &NodeContext,
     discovery_addr: &str,
-) -> Result<(HashMap<String, String>, HashMap<String, String>), String> {
+) -> Result<RereplicationRoster, String> {
     #[cfg(test)]
     if node_context
         .gates
@@ -16715,11 +16652,20 @@ fn leave_clear_targets(node_context: &NodeContext) -> Vec<ForwardTarget> {
 /// the owners expired it instead, and the SDK read a miss from the
 /// primary it had been handed on to). The adopted ring is never older
 /// than the window's own `after_ring`: both triggers of a pass adopt the
-/// ring first (`adopt_membership`, the join flip in `run_migration`).
+/// ring first (`adopt_membership`, the join flip in `run_migration`). A
+/// drain's pass is the exception: it runs towards the roster the drain
+/// fetched, which the node does not adopt, so an owner under that one is a
+/// target as well.
 fn rereplication_targets_for_hashed(
     node_context: &NodeContext,
     key_hash: KeyHash,
 ) -> Vec<ForwardTarget> {
+    let drained_from = node_context
+        .leaving
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|leave| (Arc::clone(&leave.before_ring), leave.replication));
     let mut slot = node_context
         .rereplication_forward
         .lock()
@@ -16752,7 +16698,9 @@ fn rereplication_targets_for_hashed(
             membership
                 .ring
                 .is_owner_hashed(key_hash, name, membership.replication)
-        })
+        }) || drained_from
+            .as_ref()
+            .is_some_and(|(ring, replication)| ring.is_owner_hashed(key_hash, name, *replication))
     })
     .filter_map(|name| window.forward_target(name))
     .collect()
@@ -34444,10 +34392,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_drain_sends_what_it_owes_whatever_kept_its_roster_from_being_adopted() {
+    async fn a_drain_sends_and_mirrors_what_it_owes_for_a_departure_it_had_not_adopted() {
         for hindrance in [
-            "newer heartbeat",
+            "no heartbeat since",
             "unconfirmed join",
+            "unconfirmed join past its window",
             "standby",
             "stale standby",
         ] {
@@ -34461,23 +34410,17 @@ mod tests {
             };
             let mut drain = DrainAfterADeparture::start(peer_addr, listed).await;
             drain.adopt(&["leaver", "gone", "peer"]);
+            let join = |grace| {
+                let after = ring_of(&["leaver", "peer", "joiner"]);
+                let mut slot = completed_slot_for("joiner", "127.0.0.1:1", after, grace, false);
+                slot.pre_completion_ring = Some(membership_of(&["leaver", "gone", "peer"], 2));
+                *drain.node_context.active_migration.lock().unwrap() = Some(slot);
+                drain.adopt(&["leaver", "peer", "joiner"]);
+            };
             match hindrance {
-                "newer heartbeat" => {
-                    *drain
-                        .node_context
-                        .roster_refresh
-                        .received_at
-                        .lock()
-                        .unwrap() = Some(Instant::now() + Duration::from_millis(500));
-                }
-                "unconfirmed join" => {
-                    let after = ring_of(&["leaver", "peer", "joiner"]);
-                    let grace = Duration::from_secs(60);
-                    let mut slot = completed_slot_for("joiner", "127.0.0.1:1", after, grace, false);
-                    slot.pre_completion_ring = Some(membership_of(&["leaver", "gone", "peer"], 2));
-                    *drain.node_context.active_migration.lock().unwrap() = Some(slot);
-                    drain.adopt(&["leaver", "peer", "joiner"]);
-                }
+                "no heartbeat since" => {}
+                "unconfirmed join" => join(Duration::from_secs(60)),
+                "unconfirmed join past its window" => join(Duration::ZERO),
                 "standby" => drain.node_context.discovery_addr = "127.0.0.1:1".to_string(),
                 _ => {
                     drain.node_context.discovery_addr = "127.0.0.1:1".to_string();
@@ -34490,13 +34433,120 @@ mod tests {
                 }
             }
 
-            drain.drain(Duration::from_secs(6)).await;
+            drain.node_context.gates.pass.hold();
+            let write_during_the_pass = async {
+                let window = &drain.node_context.rereplication_forward;
+                while window.lock().unwrap().is_none() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                let mirrored = drain.owed.iter().filter(|name| {
+                    handoff_targets_for(&drain.node_context, &key(name.as_bytes()))
+                        .iter()
+                        .any(|target| target.name == "peer")
+                });
+                let mirrored = mirrored.count();
+                drain.node_context.gates.pass.release();
+                mirrored
+            };
+            let ((), mirrored) =
+                tokio::join!(drain.drain(Duration::from_secs(6)), write_during_the_pass);
 
             assert_eq!(drain.delivered(&frames), drain.owed.len(), "{hindrance}");
+            assert_eq!(mirrored, drain.owed.len(), "{hindrance}");
             assert_eq!(drain.reported(), 0, "{hindrance}");
             peer.abort();
             drain.stop();
         }
+    }
+
+    async fn route_connections_in_turn(routes: Vec<String>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            for route in routes {
+                let (mut inbound, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(route).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_goes_on_with_its_first_roster_when_discovery_answers_no_more() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let (frames, peer) = spawn_recording_peer(listener);
+        let mut drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "peer"]);
+        drain.discovery_addr = route_connections_in_turn(vec![drain.discovery_addr; 2]).await;
+        drain.node_context.discovery_addr = "127.0.0.1:1".to_string();
+
+        drain.drain(Duration::from_secs(6)).await;
+
+        assert_eq!(drain.delivered(&frames), drain.owed.len());
+        peer.abort();
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drain_repeats_its_pass_at_the_address_discovery_lists_by_then() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap().to_string();
+        let (frames, peer) = spawn_recording_peer(listener);
+        let old_address = "127.0.0.1:1".to_string();
+        let earlier = DrainAfterADeparture::start(old_address, &["leaver", "peer"]).await;
+        let mut drain = DrainAfterADeparture::start(peer_addr, &["leaver", "peer"]).await;
+        drain.adopt(&["leaver", "gone", "peer"]);
+        let mut routes = vec![earlier.discovery_addr.clone(); 3];
+        routes.extend(vec![drain.discovery_addr.clone(); 20]);
+        drain.discovery_addr = route_connections_in_turn(routes).await;
+        drain.node_context.discovery_addr = drain.discovery_addr.clone();
+
+        drain.drain(Duration::from_secs(16)).await;
+
+        assert_eq!(drain.delivered(&frames), drain.owed.len());
+        assert_eq!(drain.reported(), 0);
+        peer.abort();
+        earlier.stop();
+        drain.stop();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_repeated_pass_mirrors_writes_behind_the_ones_already_queued() {
+        let unreachable = "127.0.0.1:1".to_string();
+        let drain = DrainAfterADeparture::start(unreachable, &["leaver", "peer"]).await;
+        let node_context = &drain.node_context;
+        drain.adopt(&["leaver", "peer"]);
+        let owed_ring = ring_of(&["leaver", "gone", "peer"]);
+        assert!(park_rereplication_baseline(node_context, owed_ring, 0));
+        let owed_key = key(drain.owed[0].as_bytes());
+        let mut queues = Vec::new();
+        for token in ["tok-peer", "tok-peer", "tok-restarted-peer"] {
+            let roster = (
+                HashMap::from([("peer".to_string(), "127.0.0.1:1".to_string())]),
+                HashMap::from([("peer".to_string(), token.to_string())]),
+            );
+            rerun_stopped_rereplication(
+                node_context.clone(),
+                "127.0.0.1:1".to_string(),
+                membership_of(&["leaver", "peer"], 2),
+                watch::channel(false).1,
+                Some(roster),
+            )
+            .await;
+            queues.push(
+                handoff_targets_for(node_context, &owed_key)
+                    .remove(0)
+                    .connection,
+            );
+        }
+        assert!(Arc::ptr_eq(&queues[0], &queues[1]));
+        assert!(!Arc::ptr_eq(&queues[1], &queues[2]));
+        drain.stop();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -34904,11 +34954,7 @@ mod tests {
         let task = spawn_pending_joiner_discovery(listener, false);
         let context = roster_fetch_context(&addr, true);
 
-        let LeaveRoster {
-            members,
-            replication,
-            ..
-        } = fetch_roster_for_leave(
+        let (members, replication) = fetch_roster_for_leave(
             &context,
             std::slice::from_ref(&addr),
             Instant::now() + Duration::from_secs(20),
@@ -35042,11 +35088,7 @@ mod tests {
             let context = roster_fetch_context(&addr, true);
 
             let started = Instant::now();
-            let LeaveRoster {
-                members,
-                replication,
-                ..
-            } = fetch_roster_for_leave(
+            let (members, replication) = fetch_roster_for_leave(
                 &context,
                 std::slice::from_ref(&addr),
                 Instant::now() + Duration::from_secs(20),
@@ -35878,6 +35920,7 @@ mod tests {
                 node_context.discovery_addr.clone(),
                 adopted,
                 node_context.shutdown_rx.clone(),
+                None,
             )
             .await;
         }
@@ -37670,7 +37713,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_leave_fence_waits_for_the_forwards_of_a_rereplication_window() {
+    async fn a_leave_fence_is_not_held_up_by_an_owner_only_a_rereplication_window_mirrors_to() {
         let (node_context, _after_ring, _pre_completion_ring) = completed_unconfirmed_context(&[]);
         let promoted = "promoted".to_string();
         let window = RereplicationForward {
@@ -37694,7 +37737,7 @@ mod tests {
         let mut shutdown_rx = watch::channel(false).1;
         let deadline = started + Duration::from_secs(60);
         fence_and_leave(&node_context, &[], &queues, deadline, &mut shutdown_rx).await;
-        assert!(started.elapsed() >= LEAVE_FENCE_HOLD);
+        assert!(started.elapsed() < LEAVE_FENCE_HOLD);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -42632,6 +42675,7 @@ mod tests {
             UNREACHABLE_DISCOVERY_ADDR.to_string(),
             current,
             watch::channel(false).1,
+            None,
         )
         .await;
         let slot = node_context.active_rereplication.lock().unwrap();
@@ -42684,6 +42728,7 @@ mod tests {
                 UNREACHABLE_DISCOVERY_ADDR.to_string(),
                 Arc::clone(&current),
                 watch::channel(false).1,
+                None,
             )
             .await;
         }
@@ -43318,6 +43363,7 @@ mod tests {
             UNREACHABLE_DISCOVERY_ADDR.to_string(),
             Arc::clone(&current),
             watch::channel(false).1,
+            None,
         )
         .await;
         spawn_or_supersede_rereplication(
@@ -45171,6 +45217,7 @@ mod tests {
             discovery_addr,
             before,
             node_context.shutdown_rx.clone(),
+            None,
         ));
         let (mut fetch, _) = discovery.accept().await.unwrap();
         let mut request = [0u8; 256];
