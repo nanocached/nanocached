@@ -2,6 +2,7 @@ import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { createServer, Socket, type Server } from "node:net";
+import { inspect } from "node:util";
 import {
   AlreadyClosedError,
   AuthenticationError,
@@ -285,6 +286,28 @@ describe("NanocachedClient against a single node", () => {
       } finally {
         await client.close();
       }
+    } finally {
+      await node.close();
+    }
+  });
+
+  it("keeps the secret out of a logged client", async () => {
+    const node = await startMockNode({ requiredSecret: "s3cret" });
+    try {
+      const client = await NanocachedClient.connect({
+        addresses: [{ host: "127.0.0.1", port: node.port }],
+        authSecret: "s3cret",
+      });
+      const print = (value: unknown): string => inspect(value, { depth: Infinity });
+      try {
+        assert.match(print(client), /NanocachedClient/);
+        assert.doesNotMatch(print(client), /s3cret/);
+        assert.doesNotMatch(print({ store: { client } }), /s3cret/);
+        assert.doesNotMatch(print(Object.assign({}, client)), /s3cret/);
+      } finally {
+        await client.close();
+      }
+      assert.doesNotMatch(print(client), /s3cret/);
     } finally {
       await node.close();
     }
@@ -857,6 +880,28 @@ describe("NanocachedClient reconnect-on-use", () => {
 
         assert.equal(await client.get("k"), "v");
         assert.equal(node.connectionCount(), 2);
+      } finally {
+        await client.close();
+      }
+    } finally {
+      await node.close();
+    }
+  });
+
+  it("authenticates again when the client is used through a Proxy", async () => {
+    const node = await startMockNode({ requiredSecret: "s3cret" });
+    try {
+      const client = await NanocachedClient.connect({
+        addresses: [{ host: "127.0.0.1", port: node.port }],
+        authSecret: "s3cret",
+      });
+      try {
+        node.dropConnections();
+        await waitFor(() => singleConnectionClosed(client), "the client to see the FIN");
+
+        const wrapped = new Proxy(client, {});
+        await wrapped.set("k", "v");
+        assert.equal(await wrapped.get("k"), "v");
       } finally {
         await client.close();
       }
