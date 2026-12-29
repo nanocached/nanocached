@@ -510,6 +510,15 @@ with its language's adapters.
   the pinned toolchain installed by `rustup` in the container, and the build
   names the platform of the image it wants. (#2705)
 
+- `nanocached-node`: a node stopped (SIGTERM) shortly after another member was
+  evicted or left could lose entries for good. The keys whose only remaining
+  copy it held were still being sent to the owner that took over, and the
+  drain neither waited for that nor counted them: it reported `handed off 0`
+  and left. It now finishes sending them before it leaves, within
+  `--drain-timeout`, also when it learns of the eviction only as the drain
+  begins or when an earlier attempt had failed, and logs a `WARN` with the
+  number of entries at risk if the budget runs out first. (#2708)
+
 ## [0.7.0] - 2026-12-01
 
 ### Changed

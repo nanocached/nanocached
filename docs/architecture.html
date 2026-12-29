@@ -218,7 +218,9 @@ eviction while a third drains — can therefore leave keys transiently
 below R: each leaver picks entrants from a roster that still lists the
 other, so a key whose owners included both comes out of the double-leave
 one handoff short, and that double-leave case never arises when scale-in
-retires one node at a time. A put-if-absent handoff cannot overwrite a
+retires one node at a time. An eviction or a leave that discovery published
+before the drain began is not such a case: the leaver finishes the
+re-replication it owes for it, within the drain budget, before it leaves. A put-if-absent handoff cannot overwrite a
 newer value that the receiver already holds, so reads keep landing on
 the surviving copies, and a key that does lose its last copy is a cache
 miss. But the handoff carries no version either: if two survivors hold
