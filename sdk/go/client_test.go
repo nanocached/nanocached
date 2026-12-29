@@ -2130,6 +2130,29 @@ func TestConfigJSONRedactsAuthSecret(t *testing.T) {
 	}
 }
 
+func TestFormattingAClientHidesItsSecret(t *testing.T) {
+	node := startMockNode(t, []byte("s3cret"))
+	client, err := Connect(Config{Addresses: []Address{addr(node.address())}, AuthSecret: "s3cret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	for verb, secret := range map[string]string{
+		"%v":  "115 51 99 114 101 116",
+		"%+v": "115 51 99 114 101 116",
+		"%#v": "0x73, 0x33, 0x63, 0x72, 0x65, 0x74",
+		"%s":  "s3cret",
+		"%q":  "s3cret",
+		"%x":  "733363726574",
+		"%d":  "115 51 99 114 101 116",
+	} {
+		if rendered := fmt.Sprintf(verb, client); strings.Contains(rendered, secret) {
+			t.Errorf("%s shows the secret: %s", verb, rendered)
+		}
+	}
+}
+
 // TestTLSConnectionRoundTripsAndAppliesNoDelay is issue #301 (Go):
 // open()'s TLS branch used to return tls.DialWithDialer's *tls.Conn
 // directly, so the SetNoDelay(true) the plaintext branch applies via a
@@ -3157,8 +3180,8 @@ func TestAnAbruptCloseSurfacesAsErrConnectionLostNotErrProtocol(t *testing.T) {
 }
 
 func TestTransparentlyReconnectsAfterAServerFin(t *testing.T) {
-	node := startMockNode(t, nil)
-	client, err := Connect(Config{Addresses: []Address{addr(node.address())}})
+	node := startMockNode(t, []byte("s3cret"))
+	client, err := Connect(Config{Addresses: []Address{addr(node.address())}, AuthSecret: "s3cret"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3168,7 +3191,7 @@ func TestTransparentlyReconnectsAfterAServerFin(t *testing.T) {
 		t.Fatal(err)
 	}
 	node.dropConnections()
-	time.Sleep(50 * time.Millisecond) // let the FIN land
+	waitFor(t, func() bool { return client.single.isClosed() }, "the client to see the FIN")
 
 	value, ok, err := client.Get("k")
 	if err != nil || !ok || value != "v" {

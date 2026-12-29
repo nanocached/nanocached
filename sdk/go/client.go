@@ -517,7 +517,7 @@ type Client struct {
 	stats clientStats
 
 	addresses  []Address
-	authSecret []byte
+	authSecret func() []byte
 	tlsConfig  *tls.Config
 
 	compress             bool
@@ -710,7 +710,13 @@ func Connect(config Config) (*Client, error) {
 		reconnectCooldown = defaultReconnectCooldown
 	}
 
+	var authSecret []byte
+	if config.AuthSecret != "" {
+		authSecret = []byte(config.AuthSecret)
+	}
+
 	client := &Client{
+		authSecret:            func() []byte { return authSecret },
 		redialGates:           map[string]*sync.Mutex{},
 		reconnectCooldown:     reconnectCooldown,
 		redialCooldowns:       map[string]redialCooldown{},
@@ -731,9 +737,6 @@ func Connect(config Config) (*Client, error) {
 		readRepair:            config.ReadRepair,
 		readHedgeAfter:        config.ReadHedgeAfter,
 		viaProxy:              config.ViaProxy,
-	}
-	if config.AuthSecret != "" {
-		client.authSecret = []byte(config.AuthSecret)
 	}
 
 	if config.ViaProxy {
@@ -769,7 +772,7 @@ func Connect(config Config) (*Client, error) {
 					"still open — was close() forgotten?\n", key)
 		}
 
-		result, err := connectAndIdentify(key, client.authSecret, client.tlsConfig)
+		result, err := connectAndIdentify(key, client.authSecret(), client.tlsConfig)
 		if err != nil {
 			lastError = err
 			continue
@@ -900,7 +903,7 @@ func (c *Client) openCluster(result *identified) error {
 		go func(i int, address string) {
 			defer wg.Done()
 			defer func() { <-slots }()
-			ident, err := connectAndIdentify(address, c.authSecret, c.tlsConfig)
+			ident, err := connectAndIdentify(address, c.authSecret(), c.tlsConfig)
 			outcomes[i] = clusterDialOutcome{result: ident, err: err}
 		}(i, node.Address)
 	}
@@ -982,7 +985,7 @@ func (c *Client) connectViaProxy() error {
 	var lastError error
 	for index, seed := range c.addresses {
 		key := seed.String()
-		result, err := connectAndIdentifyProxies(key, c.authSecret, c.tlsConfig)
+		result, err := connectAndIdentifyProxies(key, c.authSecret(), c.tlsConfig)
 		if err != nil {
 			lastError = err
 			continue
@@ -1048,7 +1051,7 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 			return nil, "", ErrClosed
 		}
 		candidate := proxies[i].Address
-		result, dialErr := connectAndIdentify(candidate, c.authSecret, c.tlsConfig)
+		result, dialErr := connectAndIdentify(candidate, c.authSecret(), c.tlsConfig)
 		if dialErr != nil {
 			lastError = dialErr
 			lastDialed = candidate
@@ -1082,7 +1085,7 @@ func (c *Client) dialRandomProxy(proxies []discoveredNode) (conn *connection, ad
 // refresh uses: either way the roster this client routes with is stale.
 func (c *Client) fetchProxyList() ([]discoveredNode, bool) {
 	for index, addr := range c.addressesFromLastAnswered() {
-		result, err := connectAndIdentifyProxies(addr.String(), c.authSecret, c.tlsConfig)
+		result, err := connectAndIdentifyProxies(addr.String(), c.authSecret(), c.tlsConfig)
 		if err != nil {
 			continue
 		}
@@ -4155,7 +4158,7 @@ func (c *Client) retainRedialCooldowns(roster []discoveredNode) {
 }
 
 func (c *Client) openNodeConnection(address string) (*connection, error) {
-	result, err := connectAndIdentify(address, c.authSecret, c.tlsConfig)
+	result, err := connectAndIdentify(address, c.authSecret(), c.tlsConfig)
 	if err != nil {
 		return nil, handshakeFailureAsLost(address, err)
 	}
@@ -4380,7 +4383,7 @@ func (c *Client) refreshNodeList() {
 // means keep the last-known list.
 func (c *Client) fetchNodeList() ([]discoveredNode, int, bool) {
 	for index, addr := range c.addressesFromLastAnswered() {
-		result, err := connectAndIdentify(addr.String(), c.authSecret, c.tlsConfig)
+		result, err := connectAndIdentify(addr.String(), c.authSecret(), c.tlsConfig)
 		if err != nil {
 			continue
 		}
