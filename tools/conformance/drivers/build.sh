@@ -9,5 +9,6 @@ echo "== java"; rm -rf "$HERE/java/classes"; javac --release 17 -d "$HERE/java/c
 echo "== dotnet"; (cd "$HERE/dotnet" && dotnet publish -c Release -o bin >/dev/null) && (cd "$HERE/dotnet-scenario" && dotnet publish -c Release -o bin >/dev/null)
 echo "== rust (in a container, cargo caches kept in volumes)"
 source "$HERE/rust/image.sh"
-docker run --rm -v "$REPO:/repo" -v conf-cargo-registry:/usr/local/cargo/registry -v conf-cargo-target:/target -e CARGO_TARGET_DIR=/target \
-  -w /repo/tools/conformance/drivers/rust "$RUST_IMAGE" sh -c 'cargo build --release 2>&1 | tail -3 && cp /target/release/conformance /target/release/scenario /repo/tools/conformance/drivers/rust/'
+docker run --rm --platform "linux/$GOARCH" -v "$REPO:/repo" -v conf-cargo-registry:/usr/local/cargo/registry -v conf-cargo-target:/target -e CARGO_TARGET_DIR=/target \
+  -e RUSTUP_TOOLCHAIN="$RUST_CHANNEL" -w /repo/tools/conformance/drivers/rust "$RUST_IMAGE" \
+  sh -c 'rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update >/dev/null && cargo build --release 2>&1 | tail -3 && cp /target/release/conformance /target/release/scenario /repo/tools/conformance/drivers/rust/'

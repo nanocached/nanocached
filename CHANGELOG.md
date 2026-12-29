@@ -481,6 +481,13 @@ with its language's adapters.
   commit of `main` with a green CI run, even when a later commit was merged
   meanwhile. Re-running the failed jobs of an older publish can no longer
   move `:main` back. (#2539)
+- `ci`: the nightly `hostile-conformance` workflow failed every night after
+  `rust-toolchain.toml` moved to a Rust release whose `rust:<version>` image
+  Docker Hub had not published for amd64 yet: first the tag was missing, then
+  the amd64 runner pulled the 386 image in its place and its 32-bit `rustup`
+  panicked. The Rust conformance driver is now built and run in `rust:1`, with
+  the pinned toolchain installed by `rustup` in the container, and the build
+  names the platform of the image it wants. (#2705)
 
 ## [0.7.0] - 2026-12-01
 
