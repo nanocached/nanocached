@@ -5260,8 +5260,8 @@ fn soften(
 /// `slot` is this request's place in the connection's order
 /// (`ConnectionOrder`, issue #1659); the default for a request nothing
 /// waits on. Its signal fires when the request is out of this function —
-/// its initial enqueues are done — except for a write whose primary was not
-/// dialed (`RerouteRegistration`) and for `i`/`k`/`x`, which hand the
+/// its initial enqueues are done — except for a write with a backend that
+/// was not dialed (`RerouteRegistration`) and for `i`/`k`/`x`, which hand the
 /// slot to their completion: the result's replica frames are an enqueue the
 /// next request on the key has to come after, and (`OrderSlot::after`) one
 /// that comes after the result of the `i`/`k`/`x` dispatched inline before.
@@ -5323,9 +5323,17 @@ async fn dispatch_request(
                 enqueue_write(&context, &ring, &namespace, &key, Some((&value, ttl))).await;
             enqueued.roster_fetches_ended_when_read = slot.roster_fetches_ended_when_read;
             let signal = signal_held_through_a_reroute(
-                &mut enqueued,
+                enqueued
+                    .pending
+                    .first_mut()
+                    .is_some_and(failed_before_a_dial),
                 slot.signal,
-                (&namespace, &key),
+                || Request::Set {
+                    namespace: namespace.clone(),
+                    key: key.clone(),
+                    value: Bytes::new(),
+                    ttl,
+                },
                 &mut reroute,
             );
             tokio::spawn(async move {
@@ -5381,9 +5389,17 @@ async fn dispatch_request(
                 slot.signal
             } else {
                 signal_held_through_a_reroute(
-                    &mut enqueued,
+                    enqueued
+                        .pending
+                        .first_mut()
+                        .is_some_and(failed_before_a_dial),
                     slot.signal,
-                    (&namespace, &key),
+                    || Request::Touch {
+                        namespace: namespace.clone(),
+                        key: key.clone(),
+                        ttl,
+                        get,
+                    },
                     &mut reroute,
                 )
             };
@@ -5563,10 +5579,21 @@ async fn dispatch_request(
                     frame_multi_set(&namespace, &group_keys, &group_values, ttl),
                 )
             });
-            let pending = context
+            let mut pending = context
                 .backends
                 .enqueue_each(&context, requests, Expect::MultiAck)
                 .await;
+            let held_through_the_retry = signal_held_through_a_reroute(
+                pending.iter_mut().any(failed_before_a_dial),
+                slot.signal,
+                || Request::MultiSet {
+                    namespace: namespace.clone(),
+                    keys: keys.clone(),
+                    values: Vec::new(),
+                    ttl,
+                },
+                &mut reroute,
+            );
 
             tokio::spawn(async move {
                 let result = finish_multi_set(
@@ -5583,6 +5610,7 @@ async fn dispatch_request(
                     tag,
                 )
                 .await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
@@ -5610,13 +5638,24 @@ async fn dispatch_request(
             let requests = groups
                 .iter()
                 .map(|group| (group.addr.as_str(), group.frame.clone(), group.expect));
-            let pending = context.backends.enqueue_mixed(&context, requests).await;
+            let mut pending = context.backends.enqueue_mixed(&context, requests).await;
             // As for `t` (issues #1847, #1865): only an expiring batch
             // enqueues frames after its primaries answer.
-            let signal = if expires_at_once(ttl) {
-                slot.signal
+            let (signal, held_through_the_retry) = if expires_at_once(ttl) {
+                (slot.signal, None)
             } else {
-                None
+                let held = signal_held_through_a_reroute(
+                    pending.iter_mut().any(failed_before_a_dial),
+                    slot.signal,
+                    || Request::MultiTouch {
+                        namespace: namespace.clone(),
+                        keys: keys.clone(),
+                        ttl,
+                        get,
+                    },
+                    &mut reroute,
+                );
+                (None, held)
             };
 
             tokio::spawn(async move {
@@ -5635,20 +5674,41 @@ async fn dispatch_request(
                     signal,
                 )
                 .await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
         Request::Clear { namespace } => {
-            let pending = enqueue_clear(&context, &ring, Some(&namespace)).await;
+            let mut pending = enqueue_clear(&context, &ring, Some(&namespace)).await;
+            let held_through_the_retry = signal_held_through_a_reroute(
+                pending
+                    .iter_mut()
+                    .any(|(_, reply)| failed_before_a_dial(reply)),
+                slot.signal,
+                || Request::Clear {
+                    namespace: namespace.clone(),
+                },
+                &mut reroute,
+            );
             tokio::spawn(async move {
                 let result = finish_clear(&context, Some(namespace), pending, tag).await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
         Request::ClearAll => {
-            let pending = enqueue_clear(&context, &ring, None).await;
+            let mut pending = enqueue_clear(&context, &ring, None).await;
+            let held_through_the_retry = signal_held_through_a_reroute(
+                pending
+                    .iter_mut()
+                    .any(|(_, reply)| failed_before_a_dial(reply)),
+                slot.signal,
+                || Request::ClearAll,
+                &mut reroute,
+            );
             tokio::spawn(async move {
                 let result = finish_clear(&context, None, pending, tag).await;
+                drop(held_through_the_retry);
                 let _ = result_tx.send(soften(result, retry_capable, tag, &context));
             });
         }
@@ -8050,10 +8110,9 @@ async fn dispatch_primary_evaluated(
             command.expect(),
         )
         .await;
-    let reroute = failed_before_a_dial(&mut pending).then(|| RerouteRegistration {
+    let reroute = failed_before_a_dial(&mut pending).then(|| RerouteRegistration::InlinePrimary {
         namespace_hash: order_hash(&namespace),
         key_hash: order_hash(&key),
-        unregistered: None,
     });
     tokio::spawn(async move {
         let result = finish_primary_evaluated(
@@ -9234,38 +9293,33 @@ impl Pending {
     }
 }
 
-/// Issue #2710: a write that registered nothing (`ConnectionOrder::admit`)
-/// and whose primary was then not dialed. Its driver sends it again once it
-/// knows the key's primary, which is an enqueue a later request on the key
-/// has to come after: sent before, a pipelined delete was applied first and
-/// the write brought the key back.
-struct RerouteRegistration {
-    namespace_hash: u64,
-    key_hash: u64,
-    /// `None` for an `i`/`k`/`x`, which is registered already: only what
+/// Issue #2710: a write or clear with a backend that was not dialed. Its
+/// driver sends it again once it knows the owners, which is an enqueue a
+/// later request on its keys has to come after: sent before, a pipelined
+/// delete was applied first and the write brought the key back.
+enum RerouteRegistration {
+    /// `scope` is a request of the kind and keys of the one to register;
+    /// it carries no value.
+    Unregistered { scope: Request, wait: OrderWait },
+    /// An `i`/`k`/`x`, which is registered already: only what
     /// `Registration::inline_primary` allowed has to end.
-    unregistered: Option<OrderWait>,
+    InlinePrimary { namespace_hash: u64, key_hash: u64 },
 }
 
 fn signal_held_through_a_reroute(
-    enqueued: &mut EnqueuedWrite,
+    a_backend_was_not_dialed: bool,
     registered: Option<OrderSignal>,
-    (namespace, key): (&[u8], &[u8]),
+    scope: impl FnOnce() -> Request,
     reroute: &mut Option<RerouteRegistration>,
 ) -> Option<OrderSignal> {
-    let primary_not_dialed = enqueued
-        .pending
-        .first_mut()
-        .is_some_and(failed_before_a_dial);
-    if !primary_not_dialed {
+    if !a_backend_was_not_dialed {
         return None;
     }
     registered.or_else(|| {
         let (signal, wait) = order_signal();
-        *reroute = Some(RerouteRegistration {
-            namespace_hash: order_hash(namespace),
-            key_hash: order_hash(key),
-            unregistered: Some(wait),
+        *reroute = Some(RerouteRegistration::Unregistered {
+            scope: scope(),
+            wait,
         });
         Some(signal)
     })
@@ -9565,29 +9619,22 @@ impl ConnectionOrder {
     }
 
     fn register_reroute(&mut self, reroute: RerouteRegistration) {
-        self.registered += 1;
-        let keys = &mut self
-            .namespaces
-            .entry(reroute.namespace_hash)
-            .or_default()
-            .keys;
-        let Some(wait) = reroute.unregistered else {
-            if let Some(registered) = keys.get_mut(&reroute.key_hash) {
-                registered.inline_primary = false;
+        match reroute {
+            RerouteRegistration::Unregistered { scope, wait } => {
+                self.register_gated(&scope, wait, false, None);
             }
-            return;
-        };
-        let gates = Registration::carried_gates(None, keys.get(&reroute.key_hash), true);
-        keys.insert(
-            reroute.key_hash,
-            Registration {
-                wait,
-                inline_primary: false,
-                gates,
-            },
-        );
-        if self.registered >= self.sweep_after {
-            self.sweep();
+            RerouteRegistration::InlinePrimary {
+                namespace_hash,
+                key_hash,
+            } => {
+                let registered = self
+                    .namespaces
+                    .get_mut(&namespace_hash)
+                    .and_then(|order| order.keys.get_mut(&key_hash));
+                if let Some(registered) = registered {
+                    registered.inline_primary = false;
+                }
+            }
         }
     }
 
@@ -19808,10 +19855,9 @@ mod tests {
     fn an_incr_behind_one_whose_primary_was_not_dialed_is_deferred() {
         let mut order = ConnectionOrder::new();
         let _undialed = order.admit(&order_request("incr", "k"));
-        order.register_reroute(RerouteRegistration {
+        order.register_reroute(RerouteRegistration::InlinePrimary {
             namespace_hash: order_hash(b""),
             key_hash: order_hash(b"k"),
-            unregistered: None,
         });
 
         let later = order.admit(&order_request("incr", "k"));
@@ -19824,10 +19870,9 @@ mod tests {
         let mut order = ConnectionOrder::new();
         assert!(order.admit(&order_request("set", "k")).signal.is_none());
         let (signal, wait) = order_signal();
-        order.register_reroute(RerouteRegistration {
-            namespace_hash: order_hash(b""),
-            key_hash: order_hash(b"k"),
-            unregistered: Some(wait),
+        order.register_reroute(RerouteRegistration::Unregistered {
+            scope: order_request("set", "k"),
+            wait,
         });
 
         let later = order.admit(&order_request("get", "k"));
@@ -21497,6 +21542,14 @@ mod tests {
                 "t then D",
                 "t 0 {len} 30 1\n{key}",
                 "S 1",
+                "D {len} 2\n{key}",
+                "D 2",
+                None,
+            ),
+            (
+                "o then D",
+                "o 0 1 {len} 2 1\n{key}20",
+                "O 1 S 1",
                 "D {len} 2\n{key}",
                 "D 2",
                 None,
