@@ -876,7 +876,7 @@ struct NodeInfo {
     /// was in contact across that moment is `contact_breaks`.
     joined_at: Instant,
     /// The gaps of `CONTACT_BREAK` or more between two consecutive contacts
-    /// of this `Joined` node, as `(previous_last_heartbeat, heard_again_at)`,
+    /// of this `Joined` node, as `(previous_last_contact, heard_again_at)`,
     /// oldest first: at least one heartbeat did not arrive in between and the
     /// node was out of contact. A node cut off across another node's
     /// eviction saw no roster without it and took nothing over, so it does
@@ -1152,6 +1152,7 @@ struct Departed {
     /// node. Such a node may re-register at once (`earns_rejoin`).
     unreliable: FxHashSet<String>,
     without_witness: BTreeSet<(Instant, String)>,
+    turned_away: FxHashMap<String, Instant>,
 }
 
 impl Departed {
@@ -1205,6 +1206,19 @@ impl Departed {
             self.without_witness.remove(&(at, name.to_string()));
         }
         self.unreliable.remove(name);
+        self.turned_away.remove(name);
+    }
+
+    fn note_turned_away(&mut self, name: &str, now: Instant) {
+        if self.at.contains_key(name) {
+            self.turned_away.insert(name.to_string(), now);
+        }
+    }
+
+    fn spared(&self, name: &str, now: Instant, retried_within: Duration) -> bool {
+        self.turned_away
+            .get(name)
+            .is_some_and(|at| now.duration_since(*at) < retried_within)
     }
 
     fn mark_witnessed(&mut self, contact: ContactSpan) {
@@ -1838,15 +1852,14 @@ fn apply_announce_to_existing(
 /// since a pause of discovery is not a break on the node's side, and leaves
 /// `last_contact` alone, since the node did not speak.
 fn note_contact(info: &mut NodeInfo, name: &str, now: Instant) {
-    let previous = info.last_heartbeat;
-    let gap = now.duration_since(previous);
+    let gap = now.duration_since(info.last_heartbeat);
     if info.state == NodeState::Joined && gap >= CONTACT_BREAK {
         info.contact_breaks
             .retain(|(_, end)| now.duration_since(*end) < DEPARTED_RETENTION);
         if info.contact_breaks.len() >= MAX_CONTACT_BREAKS {
             info.contact_breaks.remove(0);
         }
-        info.contact_breaks.push((previous, now));
+        info.contact_breaks.push((info.last_contact, now));
         println_unless_stdout_is_closed!(
             "INFO node heard from again after {}s without a heartbeat: {name}",
             gap.as_secs()
@@ -1878,7 +1891,10 @@ impl ContactSpan {
 /// which was answered with that roster. Once the member has then stayed in
 /// contact for `settled_after` (the liveness timeout), it has taken the keys
 /// over and been written to, so the stretch reaches back over every break
-/// before it. Until then the break stands, so that the nodes evicted while a
+/// before it. Only contact the member confirmed by speaking counts toward
+/// that, not the time since its last word, so a verdict once reached does
+/// not change back when the member turns out to have gone silent. Until then
+/// the break stands, so that the nodes evicted while a
 /// whole fleet was cut off are not sent back by the survivors' first
 /// heartbeats (issue #1479). The last stretch ends at the member's last
 /// contact when that is `CONTACT_BREAK` or more ago: the heartbeat that ends
@@ -1904,7 +1920,8 @@ fn unbroken_contact(info: &NodeInfo, now: Instant, settled_after: Duration) -> V
         .chain(std::iter::once(heard_until));
     let mut spans: Vec<ContactSpan> = Vec::with_capacity(info.contact_breaks.len() + 1);
     for (after, until) in starts.zip(ends) {
-        if until.duration_since(after) >= settled_after {
+        let confirmed_until = until.min(info.last_contact);
+        if confirmed_until.duration_since(after) >= settled_after {
             spans.clear();
             spans.push(ContactSpan {
                 after: info.joined_at,
@@ -2831,7 +2848,9 @@ fn pending_joiner_verdict(registry: &Registry, joiner: &str) -> &'static [u8] {
 /// That lasts until such a member has been back in contact for the liveness
 /// timeout: the heartbeat that ended its break was answered with the roster
 /// without `name`, and from then on it takes `name`'s keys over and is
-/// written to, so a node announcing later than that starts over.
+/// written to, so a node announcing later than that starts over. A node
+/// whose announce came in time and was turned away for the moment keeps that
+/// verdict while it retries (`Departed::spared`).
 /// A break that began after the eviction does not count: that node had
 /// already been served the roster without `name` (issue #1523). A break is
 /// only recorded when the node is heard from again, so that this does not
@@ -2853,7 +2872,7 @@ fn announce_needs_rejoin_at(registry: &Registry, name: &str, now: Instant) -> bo
             .departed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !departed.earns_rejoin(name) {
+        if !departed.earns_rejoin(name) || departed.spared(name, now, registry.liveness_timeout) {
             return false;
         }
         if departed.was_witnessed(name) {
@@ -7146,6 +7165,11 @@ async fn handle_connection(
                 let newly_admitted = match rejection {
                     Ok(newly_admitted) => newly_admitted,
                     Err(reason) => {
+                        registry
+                            .departed
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .note_turned_away(&name, Instant::now());
                         return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                     }
                 };
@@ -9837,6 +9861,7 @@ mod tests {
             let mut guard = lock(registry);
             let survivor = guard.get_mut("node-b").unwrap();
             survivor.last_heartbeat = Instant::now() - CONTACT_BREAK;
+            survivor.last_contact = survivor.last_heartbeat;
             note_contact(survivor, "node-b", Instant::now());
         })
         .await;
@@ -9855,6 +9880,7 @@ mod tests {
             let mut guard = lock(registry);
             let survivor = guard.get_mut("node-b").unwrap();
             survivor.last_heartbeat = Instant::now() - (CONTACT_BREAK - Duration::from_secs(1));
+            survivor.last_contact = survivor.last_heartbeat;
             note_contact(survivor, "node-b", Instant::now());
         })
         .await;
@@ -9904,6 +9930,7 @@ mod tests {
             CONTACT_BREAK - Duration::from_millis(1),
         ] {
             info.last_heartbeat = now - gap;
+            info.last_contact = info.last_heartbeat;
             note_contact(&mut info, "node", now);
             assert!(info.contact_breaks.is_empty(), "gap {gap:?}");
             assert_eq!(info.last_heartbeat, now);
@@ -9917,6 +9944,7 @@ mod tests {
         ] {
             info.contact_breaks.clear();
             info.last_heartbeat = now - gap;
+            info.last_contact = info.last_heartbeat;
             note_contact(&mut info, "node", now);
             assert_eq!(info.contact_breaks, vec![(now - gap, now)], "gap {gap:?}");
             assert_eq!(info.last_heartbeat, now);
@@ -9958,6 +9986,7 @@ mod tests {
         ];
         let heard_again = start + short + DEPARTED_RETENTION + CONTACT_BREAK;
         info.last_heartbeat = heard_again - CONTACT_BREAK;
+        info.last_contact = info.last_heartbeat;
         note_contact(&mut info, "node", heard_again);
         assert_eq!(
             info.contact_breaks,
@@ -9978,6 +10007,7 @@ mod tests {
         let first = info.contact_breaks[1];
         let last = start + Duration::from_secs(2100);
         info.last_heartbeat = last;
+        info.last_contact = info.last_heartbeat;
         note_contact(&mut info, "node", last + CONTACT_BREAK);
         assert_eq!(info.contact_breaks.len(), MAX_CONTACT_BREAKS);
         assert_eq!(info.contact_breaks[0], first);
@@ -9998,6 +10028,7 @@ mod tests {
         info.contact_breaks = vec![(start, start + Duration::from_secs(1))];
         let heard_again = start + Duration::from_secs(1) + DEPARTED_RETENTION;
         info.last_heartbeat = heard_again - CONTACT_BREAK;
+        info.last_contact = info.last_heartbeat;
         note_contact(&mut info, "node", heard_again);
         assert_eq!(
             info.contact_breaks,
@@ -10219,6 +10250,159 @@ mod tests {
             "the survivor took the evicted node's keys over once its gap ended"
         );
         assert!(!registered);
+    }
+
+    #[test]
+    fn the_time_since_a_survivors_last_word_does_not_count_toward_the_liveness_timeout() {
+        let back_at = Instant::now();
+        let registry = registry_with_liveness_timeout(DEFAULT_LIVENESS_TIMEOUT);
+        let last_word = back_at + Duration::from_secs(10);
+        survivor_cut_off_across_the_eviction(&registry, back_at, last_word);
+        let due = back_at + DEFAULT_LIVENESS_TIMEOUT;
+        assert!(
+            !announce_needs_rejoin_at(&registry, "node-a", due),
+            "node-b last spoke 10 s after it was back"
+        );
+        assert!(
+            !announce_needs_rejoin_at(&registry, "node-a", last_word + CONTACT_BREAK),
+            "the verdict must not change without a word from node-b"
+        );
+
+        heartbeat_at(&registry, "node-b", due);
+        assert!(announce_needs_rejoin_at(&registry, "node-a", due));
+        assert!(
+            announce_needs_rejoin_at(&registry, "node-a", due + CONTACT_BREAK),
+            "node-b going silent later does not undo it"
+        );
+    }
+
+    #[test]
+    fn a_liveness_window_refreshed_by_the_stall_guard_does_not_count_as_contact_after_a_gap() {
+        let evicted_at = Instant::now();
+        let at = |secs: u64| evicted_at + Duration::from_secs(secs);
+        let registry = registry_with_liveness_timeout(DEFAULT_LIVENESS_TIMEOUT);
+        insert_member(
+            &registry,
+            "node-b",
+            evicted_at,
+            evicted_at - Duration::from_secs(8),
+        );
+        depart_at(&registry, "node-a", evicted_at);
+        heartbeat_at(&registry, "node-b", at(2));
+        heartbeat_at(&registry, "node-b", at(7));
+        lock(&registry).get_mut("node-b").unwrap().last_heartbeat = at(26);
+        heartbeat_at(&registry, "node-b", at(36));
+
+        assert_eq!(
+            lock(&registry)["node-b"].contact_breaks,
+            vec![
+                (evicted_at - Duration::from_secs(8), at(2)),
+                (at(7), at(36))
+            ]
+        );
+        assert!(
+            !announce_needs_rejoin_at(&registry, "node-a", at(37)),
+            "node-b was in contact for 5 s between its two gaps"
+        );
+    }
+
+    #[test]
+    fn an_announce_turned_away_for_the_moment_keeps_its_verdict_while_the_node_retries() {
+        let back_at = Instant::now();
+        let at = |secs: u64| back_at + Duration::from_secs(secs);
+        let registry = registry_with_liveness_timeout(DEFAULT_LIVENESS_TIMEOUT);
+        survivor_cut_off_across_the_eviction(&registry, back_at, at(40));
+        let turn_away = |when: Instant| {
+            registry
+                .departed
+                .lock()
+                .unwrap()
+                .note_turned_away("node-a", when)
+        };
+
+        assert!(!announce_needs_rejoin_at(&registry, "node-a", at(3)));
+        turn_away(at(3));
+        for retry in [8, 13, 18] {
+            assert!(
+                !announce_needs_rejoin_at(&registry, "node-a", at(retry)),
+                "retry {retry} s after node-b was back"
+            );
+            turn_away(at(retry));
+        }
+        assert!(
+            !announce_needs_rejoin_at(&registry, "node-a", at(20)),
+            "node-a first announced before node-b had been back for the liveness timeout"
+        );
+        assert!(
+            announce_needs_rejoin_at(&registry, "node-a", at(18) + DEFAULT_LIVENESS_TIMEOUT),
+            "node-a stopped retrying for the liveness timeout"
+        );
+
+        depart_at(&registry, "node-a", at(34));
+        assert!(
+            announce_needs_rejoin_at(&registry, "node-a", at(35)),
+            "a new eviction is judged anew"
+        );
+
+        turn_away(at(35));
+        registry
+            .departed
+            .lock()
+            .unwrap()
+            .note_turned_away("never-departed", at(35));
+        assert!(
+            !registry
+                .departed
+                .lock()
+                .unwrap()
+                .turned_away
+                .contains_key("never-departed")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_announce_refused_by_the_announce_limiter_is_remembered_as_turned_away() {
+        let registry: Registry = Arc::new(RegistryState::default());
+        let now = Instant::now();
+        survivor_cut_off_across_the_eviction(&registry, now, now);
+        let limiter: AnnounceLimiter = Arc::new(Mutex::new(FxHashMap::default()));
+        let localhost = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        while announce_insert_allowed(&limiter, localhost, AnnounceKind::Node) {}
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (mut client, server) = tcp_pair().await;
+        let connection = tokio::spawn(handle_connection(
+            MaybeTls::Plain(server),
+            localhost,
+            Arc::clone(&registry),
+            Arc::new(Mutex::new(None)),
+            ConnectionConfig {
+                idle_timeout: Duration::from_secs(5),
+                list_ready_at: Instant::now(),
+                replication: 2,
+                auth_secret: None,
+                tls_acceptor: None,
+                tls_connector: None,
+                announce_limiter: limiter,
+            },
+            shutdown_rx,
+            Arc::new(std::sync::Mutex::new(None)),
+        ));
+        client
+            .write_all(b"P 6 2222 9 G\nnode-atk-node-a")
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        assert!(connection.await.unwrap().is_err());
+
+        assert!(!reply.starts_with(b"R\n") && !reply.starts_with(b"G\n"));
+        assert!(!lock(&registry).contains_key("node-a"));
+        assert!(registry.departed.lock().unwrap().spared(
+            "node-a",
+            Instant::now(),
+            DEFAULT_LIVENESS_TIMEOUT
+        ));
     }
 
     #[test]
