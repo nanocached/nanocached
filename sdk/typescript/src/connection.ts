@@ -79,6 +79,7 @@ interface Waiter {
   /** echoed response tags: the tag this request was sent with, which its response
    * must echo — `undefined` on untagged connections. */
   tag?: number;
+  unrepeatable: boolean;
 }
 
 // `Buffer.from(uint8array)` copies its input, and every caller here
@@ -274,6 +275,12 @@ function sleep(ms: number): Promise<void> {
 // second — mirrors the other five SDKs' identical bounded-retry policy.
 const RETRYABLE_RETRY_DELAYS_MS = [50, 100];
 
+function mayHaveBeenApplied(response: ParsedResponse): boolean {
+  if (response.kind === "wrongNode" || response.kind === "retryable") return false;
+  const roster = response.touchEntries ?? response.entries ?? [];
+  return roster.length === 0 || roster.some((entry) => entry.kind !== "wrongNode");
+}
+
 /**
  * One already-identified (see `identify.ts`) connection to a single
  * nanocached-node. Requests are pipelined onto one TCP (or TLS) connection
@@ -305,6 +312,8 @@ export class Connection {
    * writing — see `whenWritable`. */
   private writeGate: Promise<void> = Promise.resolve();
   private closed = false;
+  private retired = false;
+  private unrepeatableRepliesAwaited = 0;
   private lastError: Error | null = null;
   private lastUsed = performance.now();
   /** The progress-based request deadline (issue #42): armed when the
@@ -377,8 +386,9 @@ export class Connection {
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
     admit?: Admission,
+    unrepeatable = false,
   ): Promise<boolean> {
-    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, false, tag, namespace), admit);
+    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, false, tag, namespace), admit, unrepeatable);
     if (response.kind === "stored") return true;
     if (response.kind === "notFound") return false;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -393,8 +403,9 @@ export class Connection {
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
     admit?: Admission,
+    unrepeatable = false,
   ): Promise<Buffer | null> {
-    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, true, tag, namespace), admit);
+    const response = await this.send((tag) => encodeTouch(toBytes(key), ttlSeconds, true, tag, namespace), admit, unrepeatable);
     if (response.kind === "value") return response.value ?? Buffer.alloc(0);
     if (response.kind === "notFound") return null;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -446,7 +457,7 @@ export class Connection {
     delta: number,
     namespace: Uint8Array = EMPTY_NAMESPACE,
   ): Promise<{ value: number; raw: Buffer; ttlSeconds?: number } | null> {
-    const response = await this.send((tag) => encodeIncr(toBytes(key), delta, tag, namespace));
+    const response = await this.send((tag) => encodeIncr(toBytes(key), delta, tag, namespace), undefined, true);
     if (response.kind === "incremented") {
       const raw = response.value ?? Buffer.alloc(0);
       // Strict decimal-ASCII-with-optional-leading-minus grammar (issue
@@ -483,8 +494,13 @@ export class Connection {
     cond: CasCondition,
     ttlSeconds = 0,
     namespace: Uint8Array = EMPTY_NAMESPACE,
+    unrepeatable = true,
   ): Promise<boolean> {
-    const response = await this.send((tag) => encodeCas(toBytes(key), value, cond, ttlSeconds, tag, namespace));
+    const response = await this.send(
+      (tag) => encodeCas(toBytes(key), value, cond, ttlSeconds, tag, namespace),
+      undefined,
+      unrepeatable,
+    );
     if (response.kind === "stored") return true;
     if (response.kind === "notFound") return false;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -499,7 +515,7 @@ export class Connection {
    * primitive; `NanocachedClient` forwards a successful primary delete to
    * replicas as an ordinary `delete`, never replaying `x` there. */
   async casDelete(key: string | Uint8Array, digest: string, namespace: Uint8Array = EMPTY_NAMESPACE): Promise<boolean> {
-    const response = await this.send((tag) => encodeCasDelete(toBytes(key), digest, tag, namespace));
+    const response = await this.send((tag) => encodeCasDelete(toBytes(key), digest, tag, namespace), undefined, true);
     if (response.kind === "deleted") return true;
     if (response.kind === "notFound") return false;
     if (response.kind === "wrongNode") throw new WrongNodeError();
@@ -580,8 +596,9 @@ export class Connection {
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
     admit?: Admission,
+    unrepeatable = false,
   ): Promise<MultiTouchEntry[]> {
-    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, false, tag, namespace), admit);
+    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, false, tag, namespace), admit, unrepeatable);
     if (response.kind !== "multiTouch" || response.touchEntries === undefined) throw this.mismatch(response);
     if (response.touchEntries.length !== keys.length) {
       throw this.desynced(
@@ -601,8 +618,9 @@ export class Connection {
     ttlSeconds: number | null,
     namespace: Uint8Array = EMPTY_NAMESPACE,
     admit?: Admission,
+    unrepeatable = false,
   ): Promise<MultiEntry[]> {
-    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, true, tag, namespace), admit);
+    const response = await this.send((tag) => encodeMultiTouch(keys, ttlSeconds, true, tag, namespace), admit, unrepeatable);
     if (response.kind !== "multi" || response.entries === undefined) throw this.mismatch(response);
     if (response.entries.length !== keys.length) {
       throw this.desynced(
@@ -669,6 +687,18 @@ export class Connection {
     this.poison(new ConnectionLostError("nanocached: connection closed"));
   }
 
+  closeAfterUnrepeatableReplies(): void {
+    if (this.closed || this.retired) return;
+    this.retired = true;
+    const error = new ConnectionLostError("nanocached: connection closed");
+    for (const waiter of this.pending.drain()) {
+      if (waiter.unrepeatable) this.unrepeatableRepliesAwaited++;
+      else waiter.reject(error);
+      this.pending.push(waiter);
+    }
+    if (this.unrepeatableRepliesAwaited === 0) this.close();
+  }
+
   /** Resolves once the socket's native `"close"` event has fired — i.e.
    * after every listener registered on it (including the per-target
    * open-connection bookkeeping in `client.ts`) has run. `destroy()` only
@@ -705,21 +735,25 @@ export class Connection {
    * retry re-sends the request fresh (a new tag in tagged mode), same as
    * calling `sendOnce` again — the protocol has no concept of resuming a
    * specific prior attempt. */
-  private async send(build: (tag: number | undefined) => Buffer, admit?: Admission): Promise<ParsedResponse> {
-    let response = await this.sendOnce(build, admit);
+  private async send(
+    build: (tag: number | undefined) => Buffer,
+    admit?: Admission,
+    unrepeatable = false,
+  ): Promise<ParsedResponse> {
+    let response = await this.sendOnce(build, admit, unrepeatable);
     for (let attempt = 0; response.kind === "retryable"; attempt++) {
       this.onTransientRetry?.();
       if (attempt >= RETRYABLE_RETRY_DELAYS_MS.length) {
         throw new RetryableError();
       }
       await sleep(RETRYABLE_RETRY_DELAYS_MS[attempt]);
-      response = await this.sendOnce(build, admit);
+      response = await this.sendOnce(build, admit, unrepeatable);
     }
     return response;
   }
 
-  private sendOnce(build: (tag: number | undefined) => Buffer, admit?: Admission): Promise<ParsedResponse> {
-    if (this.closed) {
+  private sendOnce(build: (tag: number | undefined) => Buffer, admit?: Admission, unrepeatable = false): Promise<ParsedResponse> {
+    if (this.closed || this.retired) {
       // Issue #225: nothing was ever written for *this* call — this
       // branch returns before ever building a frame or touching the
       // socket — so it's always safe to replay, regardless of what
@@ -746,7 +780,7 @@ export class Connection {
       // node stalled. Requests are gated in call order, so queue order
       // still equals wire order.
       const start = (): void => {
-        if (this.closed) {
+        if (this.closed || this.retired) {
           // Nothing was written for this call: see the check at entry.
           const cause = this.lastError;
           reject(
@@ -778,7 +812,7 @@ export class Connection {
           }
           this.lastUsed = performance.now();
         }
-        const waiter: Waiter = { resolve, reject, tag };
+        const waiter: Waiter = { resolve, reject, tag, unrepeatable };
         this.pending.push(waiter);
         // Armed only on the empty→non-empty transition: arming on *every*
         // request would let a continuous stream of new requests push the
@@ -1007,7 +1041,15 @@ export class Connection {
         return;
       }
 
-      waiter.resolve(parsed.response);
+      if (this.retired && waiter.unrepeatable && mayHaveBeenApplied(parsed.response)) {
+        waiter.reject(new ConnectionLostError("nanocached: connection closed"));
+      } else {
+        waiter.resolve(parsed.response);
+      }
+      if (this.retired && waiter.unrepeatable && --this.unrepeatableRepliesAwaited === 0) {
+        this.close();
+        return;
+      }
     }
   }
 

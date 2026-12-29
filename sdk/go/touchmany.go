@@ -370,7 +370,8 @@ func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte,
 	// #901). A frame none of whose keys has this slot as primary (replicaOnly)
 	// decides nothing and keeps the plain resend.
 	apply := c.applyReconnecting
-	if ttlSeconds == 0 && !replicaOnly {
+	unrepeatable := ttlSeconds == 0 && !replicaOnly
+	if unrepeatable {
 		apply = c.applyExpiring
 	}
 	budget := maxRequestBytes - len(namespace) - multiFrameHeaderSlack
@@ -396,9 +397,9 @@ func (c *Client) multiTouchChunked(slot string, namespace []byte, keys [][]byte,
 		err := apply(slot, func(conn *connection) error {
 			var opErr error
 			if get {
-				chunkEntries, opErr = conn.multiGetAndTouchNS(namespace, chunkKeys, ttlSeconds, admission.admits(chunkKeys))
+				chunkEntries, opErr = conn.multiGetAndTouchNS(namespace, chunkKeys, ttlSeconds, unrepeatable, admission.admits(chunkKeys))
 			} else {
-				chunkEntries, opErr = conn.multiTouchNS(namespace, chunkKeys, ttlSeconds, admission.admits(chunkKeys))
+				chunkEntries, opErr = conn.multiTouchNS(namespace, chunkKeys, ttlSeconds, unrepeatable, admission.admits(chunkKeys))
 			}
 			return opErr
 		})

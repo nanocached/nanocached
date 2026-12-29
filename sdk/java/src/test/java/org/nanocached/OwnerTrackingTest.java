@@ -488,18 +488,27 @@ class OwnerTrackingTest {
     @ParameterizedTest
     @MethodSource("expiringTouches")
     void anExpiringTouchReachesThePromotedOwnerWhenARefreshDropsThePrimaryMidCall(Round round) throws Exception {
-        Dropping drop = new Dropping();
-        for (MockNode node : drop.nodes) node.store.put(drop.key, bytes("v"));
-        drop.nodes.get(0).goSilentAfterHandshake();
-        CompletableFuture<Void> call = inBackground(() -> {
-            round.earlier.apply(client, drop.key);
-            return null;
-        });
-        waitFor(() -> !drop.nodes.get(0).touchFrames.isEmpty(), "the call to reach the old primary");
-        drop.dropFirst(1);
-        assertConnectionLost(call);
-        assertNull(valueOn(drop.nodes.get(1), drop.key), "the new primary still holds the expired value");
-        assertNull(valueOn(drop.nodes.get(2), drop.key), "the new replica still holds the expired value");
+        long previous = Connection.requestTimeoutMillis;
+        Connection.requestTimeoutMillis = 300;
+        try {
+            Dropping drop = new Dropping();
+            for (MockNode node : drop.nodes) node.store.put(drop.key, bytes("v"));
+            drop.nodes.get(0).goSilentAfterHandshake();
+            CompletableFuture<Void> call = inBackground(() -> {
+                round.earlier.apply(client, drop.key);
+                return null;
+            });
+            waitFor(() -> !drop.nodes.get(0).touchFrames.isEmpty(), "the call to reach the old primary");
+            drop.dropFirst(1);
+            ExecutionException error = assertThrows(ExecutionException.class, () -> call.get(5, TimeUnit.SECONDS));
+            NanocachedException.ConnectionLost lost =
+                    assertInstanceOf(NanocachedException.ConnectionLost.class, error.getCause());
+            assertTrue(lost.timedOut(), "the call did not end with the dropped primary's request timeout");
+            assertNull(valueOn(drop.nodes.get(1), drop.key), "the new primary still holds the expired value");
+            assertNull(valueOn(drop.nodes.get(2), drop.key), "the new replica still holds the expired value");
+        } finally {
+            Connection.requestTimeoutMillis = previous;
+        }
     }
 
     @Test

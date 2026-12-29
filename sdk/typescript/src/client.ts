@@ -1251,6 +1251,7 @@ export class NanocachedClient {
    * cluster mode, "" in single mode) — concurrent requests that all find
    * the same dead connection share one reconnect instead of dialing N
    * times. See routedConnection. */
+  private retiring: Connection[] = [];
   private readonly reconnects = new Map<string, Promise<Connection>>();
   /** Per-address reconnect cooldown (see `NanocachedClientOptions.reconnectCooldownMs`):
    * the address of the most recently failed dial, and how long it stays
@@ -1754,6 +1755,11 @@ export class NanocachedClient {
       member.connection.close();
       closed.push(member.connection);
     }
+    for (const connection of this.retiring) {
+      connection.close();
+      closed.push(connection);
+    }
+    this.retiring = [];
     return closed;
   }
 
@@ -1954,7 +1960,7 @@ export class NanocachedClient {
           }
           try {
             const connection = await this.memberConnection(primaryName);
-            await connection.cas(repair.key, repair.value!, { kind: "absent" }, READ_REPAIR_TTL_SECONDS, namespace);
+            await connection.cas(repair.key, repair.value!, { kind: "absent" }, READ_REPAIR_TTL_SECONDS, namespace, false);
           } catch (error) {
             // Swallowed by design — see the doc comment.
             if (!isSwallowable(error)) throw error;
@@ -2422,13 +2428,13 @@ export class NanocachedClient {
                 call,
                 key,
                 namespace,
+                (connection, bytes, admit) => connection.touch(bytes.key, ttlSeconds, namespace, admit, expiring),
                 (connection, bytes, admit) => connection.touch(bytes.key, ttlSeconds, namespace, admit),
-                undefined,
                 expiring,
                 expiring,
               )
             : this.dialForWrite(() => this.connectionForSingleTarget()).then((connection) =>
-                connection.touch(key, ttlSeconds, namespace),
+                connection.touch(key, ttlSeconds, namespace, undefined, expiring),
               ),
         { nonIdempotent: expiring },
       );
@@ -2481,13 +2487,13 @@ export class NanocachedClient {
                 call,
                 key,
                 namespace,
-                (connection, bytes, admit) => connection.getAndTouch(bytes.key, ttlSeconds, namespace, admit),
+                (connection, bytes, admit) => connection.getAndTouch(bytes.key, ttlSeconds, namespace, admit, expiring),
                 (connection, bytes, admit) => connection.touch(bytes.key, ttlSeconds, namespace, admit),
                 expiring,
                 expiring,
               )
             : this.dialForWrite(() => this.connectionForSingleTarget()).then((connection) =>
-                connection.getAndTouch(key, ttlSeconds, namespace),
+                connection.getAndTouch(key, ttlSeconds, namespace, undefined, expiring),
               ),
         { nonIdempotent: expiring },
       );
@@ -2583,6 +2589,8 @@ export class NanocachedClient {
         keyBytes,
         ttlSeconds,
         get,
+        {},
+        ttlSeconds === 0,
       );
       const collectAnswered = () =>
         collect(new Map(entries.flatMap((entry, i) => (entry.kind === "wrongNode" ? [] : [[i, entry] as const]))), true);
@@ -2761,6 +2769,7 @@ export class NanocachedClient {
     ttlSeconds: number | null,
     get: boolean,
     admission: { leg?: BatchLeg; admit?: Admission } = {},
+    unrepeatable = false,
   ): Promise<{ entries: TouchAnswer[]; resolved: number; sentEnd: number; error: unknown }> {
     const entries: TouchAnswer[] = [];
     for (let start = 0; start < keyBytes.length;) {
@@ -2784,8 +2793,8 @@ export class NanocachedClient {
             connected = true;
             const chunk = positions.map((i) => keyBytes[i]);
             return get
-              ? connection.multiGetAndTouch(chunk, ttlSeconds, namespace, admit)
-              : connection.multiTouch(chunk, ttlSeconds, namespace, admit);
+              ? connection.multiGetAndTouch(chunk, ttlSeconds, namespace, admit, unrepeatable)
+              : connection.multiTouch(chunk, ttlSeconds, namespace, admit, unrepeatable);
           },
         );
         for (const entry of answers) entries.push(entry.kind === "miss" ? { kind: "missing" } : entry);
@@ -2868,10 +2877,10 @@ export class NanocachedClient {
         // A touch that expires the keys is resent only if never sent (issue
         // #901): a frame none of whose keys has this node as primary decides
         // nothing and keeps the plain path.
-        const exchange: Exchange =
-          ttlSeconds === 0 && holdsPrimary
-            ? (request) => this.dialForWrite(() => this.memberConnection(leg.name)).then(request)
-            : this.memberExchange(leg.name);
+        const resentOnlyIfNeverSent = ttlSeconds === 0 && holdsPrimary;
+        const exchange: Exchange = resentOnlyIfNeverSent
+          ? (request) => this.dialForWrite(() => this.memberConnection(leg.name)).then(request)
+          : this.memberExchange(leg.name);
         const { entries, resolved, sentEnd, error } = await this.multiTouchChunked(
           exchange,
           namespace,
@@ -2879,6 +2888,7 @@ export class NanocachedClient {
           ttlSeconds,
           leg.get,
           { leg: state.followUp.call.batchLegTo(leg.name, namespace) },
+          resentOnlyIfNeverSent,
         );
         // A failure after the frame was written (requestWasSent) of a touch
         // that expires: the node may have applied it, and a resend would
@@ -4672,14 +4682,12 @@ export class NanocachedClient {
 
   /** Issue #2332: whether a replica leg to `name` that failed with `error`
    * is followed up like one answered `W`. A refresh that drops a member
-   * closes its connection, failing the legs in flight on it; the member had
-   * left, so it would have answered `W`. The refresh installs the new list
-   * before it closes the departed connections, and their waiters are
-   * rejected later still, from the socket's `close` event, so such a leg
-   * always finds its member gone here. Only a connection error counts (not
-   * a node's `En`), and only once the list no longer names the member: a
-   * leg to a member still listed (a dead node discovery has not dropped
-   * yet) is left short, as before. */
+   * fails the legs in flight on its connection; the member had left, so it
+   * would have answered `W`. The refresh installs the new list before it
+   * fails them, so such a leg always finds its member gone here. Only a
+   * connection error counts (not a node's `En`), and only once the list no
+   * longer names the member: a leg to a member still listed (a dead node
+   * discovery has not dropped yet) is left short, as before. */
   private async leftTheList(name: string, error: unknown): Promise<boolean> {
     if (!isConnectionError(error) || wasRejectedByServer(error)) return false;
     if (this.nodeListRefresh !== null && this.nodeListIsStale()) {
@@ -5735,7 +5743,12 @@ export class NanocachedClient {
     // one that finishes later finds the member gone (memberConnection) and
     // closes itself. `null` just means this member never had a live
     // connection (issue #67) — nothing to close.
-    for (const member of departed) member.connection?.close();
+    this.retiring = this.retiring.filter((connection) => !connection.isClosed());
+    for (const member of departed) {
+      if (member.connection === null) continue;
+      member.connection.closeAfterUnrepeatableReplies();
+      if (!member.connection.isClosed()) this.retiring.push(member.connection);
+    }
 
     // A departed node's address is never reused (names/addresses are
     // per-process), so its per-address cooldown entry would otherwise linger

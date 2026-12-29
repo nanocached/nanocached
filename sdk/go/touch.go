@@ -127,7 +127,7 @@ func (c *Client) touchNS(namespace []byte, key string, ttlSeconds int64) (existe
 	retry, applyPrimary := c.touchRetryPolicy(ttlSeconds)
 	err = retry(func() error {
 		return c.writeWith(call, namespace, keyBytes, func(conn *connection, primary bool, admit func() bool) error {
-			e, opErr := conn.touchNS(namespace, keyBytes, ttlSeconds, admit)
+			e, opErr := conn.touchNS(namespace, keyBytes, ttlSeconds, primary && ttlSeconds == 0, admit)
 			// Only the primary's answer decides, and only the primary leg
 			// may write `existed` — see deleteNS.
 			if primary {
@@ -173,7 +173,7 @@ func (c *Client) expireOtherOwnersAfterLostPrimary(call *writeCall, namespace, k
 		return
 	}
 	c.sendToOtherOwnersAfterLostPrimary(call, namespace, key, func(conn *connection, admit func() bool) error {
-		_, err := conn.touchNS(namespace, key, 0, admit)
+		_, err := conn.touchNS(namespace, key, 0, false, admit)
 		return err
 	})
 }
@@ -200,10 +200,10 @@ func (c *Client) getAndTouchBytesNS(namespace []byte, key string, ttlSeconds int
 				// A replica is sent the plain touch: it has no value to
 				// return, and `G` there would only move the value over the
 				// wire for nothing.
-				_, opErr := conn.touchNS(namespace, keyBytes, ttlSeconds, admit)
+				_, opErr := conn.touchNS(namespace, keyBytes, ttlSeconds, false, admit)
 				return opErr
 			}
-			v, found, opErr := conn.getAndTouchNS(namespace, keyBytes, ttlSeconds, admit)
+			v, found, opErr := conn.getAndTouchNS(namespace, keyBytes, ttlSeconds, ttlSeconds == 0, admit)
 			value, ok = v, found
 			return opErr
 		}, applyPrimary, ttlSeconds == 0)

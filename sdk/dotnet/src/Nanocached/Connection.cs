@@ -118,7 +118,10 @@ internal sealed class Connection
     // _writeGate critical section — never touched concurrently, so no
     // Interlocked ceremony is needed here the way _closedFlag needs one.
     private uint _nextTag;
-    private readonly ConcurrentQueue<(TaskCompletionSource<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> Tcs, uint? Tag)> _pending = new();
+    private readonly ConcurrentQueue<(TaskCompletionSource<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> Tcs, uint? Tag, bool Unrepeatable)> _pending = new();
+    private readonly object _retireGate = new();
+    private volatile bool _retired;
+    private int _unrepeatablePending;
     private readonly Stopwatch _sinceLastUse = Stopwatch.StartNew();
     private readonly Action? _onClosed;
     // 0 = open, 1 = closed. An int (not a bool) so Close() can gate on it
@@ -273,6 +276,32 @@ internal sealed class Connection
     /// read) also routes through here, so this is the single place
     /// draining ever happens.</summary>
     internal void Close() => CloseWithReason(new ConnectionLostException("nanocached: connection closed"));
+
+    internal void CloseAfterUnrepeatableReplies()
+    {
+        var closed = new ConnectionLostException("nanocached: connection closed");
+        bool closeNow;
+        lock (_retireGate)
+        {
+            if (_retired) return;
+            _retired = true;
+            foreach (var pending in _pending)
+            {
+                if (!pending.Unrepeatable) FailWaiter(pending.Tcs, closed);
+            }
+            closeNow = _unrepeatablePending == 0;
+        }
+        if (closeNow) Close();
+    }
+
+    private bool AcceptsNoRequest => IsClosed || _retired;
+
+    private static bool MayHaveBeenApplied(byte marker, List<MultiEntry>? entries)
+    {
+        if (marker == (byte)'W' || marker == (byte)'R') return false;
+        if (entries is null || entries.Count == 0) return true;
+        return entries.Exists(entry => !entry.WrongNode);
+    }
 
     /// <summary>Same idempotency as <see cref="Close"/>, but drains every
     /// still-pending request with <paramref name="reason"/> instead of the
@@ -429,7 +458,7 @@ internal sealed class Connection
     /// counter drift from the primary's).</para></summary>
     internal async Task<(long Value, long TtlSeconds)?> IncrAsync(byte[] namespaceBytes, byte[] key, long delta)
     {
-        var (marker, value, ttlSeconds, _) = await RequestAsync(tag =>
+        var (marker, value, ttlSeconds, _) = await RequestUnrepeatableAsync(tag =>
             Frame(IncrHeader(namespaceBytes, key.Length, delta, tag), namespaceBytes, key, null))
             .ConfigureAwait(false);
         switch (marker)
@@ -464,10 +493,10 @@ internal sealed class Connection
     /// predates the command answers <c>En</c>; that surfaces as
     /// <see cref="ServerTooOldException"/>.</summary>
     internal async Task<bool> TouchAsync(
-        byte[] namespaceBytes, byte[] key, long? ttlSeconds, Func<bool>? admit = null)
+        byte[] namespaceBytes, byte[] key, long? ttlSeconds, Func<bool>? admit = null, bool unrepeatable = false)
     {
-        var (marker, _, _, _) = await RequestTouchAsync(namespaceBytes, key, ttlSeconds, withValue: false, admit)
-            .ConfigureAwait(false);
+        var (marker, _, _, _) = await RequestTouchAsync(
+            namespaceBytes, key, ttlSeconds, withValue: false, admit, unrepeatable).ConfigureAwait(false);
         return marker switch
         {
             (byte)'S' => true,
@@ -481,10 +510,10 @@ internal sealed class Connection
     /// flag — also returns the value (<c>null</c> on a miss). The reply's
     /// own TTL field (the TTL now in effect) is parsed and not surfaced.</summary>
     internal async Task<byte[]?> GetAndTouchAsync(
-        byte[] namespaceBytes, byte[] key, long? ttlSeconds, Func<bool>? admit = null)
+        byte[] namespaceBytes, byte[] key, long? ttlSeconds, Func<bool>? admit = null, bool unrepeatable = false)
     {
-        var (marker, value, _, _) = await RequestTouchAsync(namespaceBytes, key, ttlSeconds, withValue: true, admit)
-            .ConfigureAwait(false);
+        var (marker, value, _, _) = await RequestTouchAsync(
+            namespaceBytes, key, ttlSeconds, withValue: true, admit, unrepeatable).ConfigureAwait(false);
         return marker switch
         {
             (byte)'V' => value,
@@ -495,13 +524,13 @@ internal sealed class Connection
     }
 
     private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> RequestTouchAsync(
-        byte[] namespaceBytes, byte[] key, long? ttlSeconds, bool withValue, Func<bool>? admit = null)
+        byte[] namespaceBytes, byte[] key, long? ttlSeconds, bool withValue, Func<bool>? admit, bool unrepeatable)
     {
         try
         {
-            return await RequestAsync(tag =>
-                Frame(TouchHeader(namespaceBytes, key.Length, ttlSeconds, withValue, tag), namespaceBytes, key, null), admit)
-                .ConfigureAwait(false);
+            return await RequestAsync(
+                tag => Frame(TouchHeader(namespaceBytes, key.Length, ttlSeconds, withValue, tag), namespaceBytes, key, null),
+                admit, unrepeatable).ConfigureAwait(false);
         }
         catch (ServerRejectedException rejected)
         {
@@ -609,11 +638,18 @@ internal sealed class Connection
     /// sending <c>k</c> to a replica (which could let a replica evaluate
     /// <paramref name="cond"/> against its own possibly-different copy and
     /// reach a different outcome than the primary just did).</para></summary>
-    internal async Task<bool> CasAsync(byte[] namespaceBytes, byte[] key, byte[] value, string cond, long ttlSeconds)
+    internal Task<bool> CasAsync(byte[] namespaceBytes, byte[] key, byte[] value, string cond, long ttlSeconds) =>
+        CasMarkedAsync(namespaceBytes, key, value, cond, ttlSeconds, unrepeatable: true);
+
+    internal Task<bool> ReadRepairAsync(byte[] namespaceBytes, byte[] key, byte[] value, long ttlSeconds) =>
+        CasMarkedAsync(namespaceBytes, key, value, NanocachedClient.CondAbsent, ttlSeconds, unrepeatable: false);
+
+    private async Task<bool> CasMarkedAsync(
+        byte[] namespaceBytes, byte[] key, byte[] value, string cond, long ttlSeconds, bool unrepeatable)
     {
-        var (marker, _, _, _) = await RequestAsync(tag =>
-            Frame(CasHeader(namespaceBytes, key.Length, value.Length, cond, ttlSeconds, tag), namespaceBytes, key, value))
-            .ConfigureAwait(false);
+        var (marker, _, _, _) = await RequestAsync(
+            tag => Frame(CasHeader(namespaceBytes, key.Length, value.Length, cond, ttlSeconds, tag), namespaceBytes, key, value),
+            admit: null, unrepeatable).ConfigureAwait(false);
         return marker switch
         {
             (byte)'S' => true,
@@ -637,7 +673,7 @@ internal sealed class Connection
     /// <c>x</c>).</summary>
     internal async Task<bool> RemoveIfMatchesAsync(byte[] namespaceBytes, byte[] key, string digest)
     {
-        var (marker, _, _, _) = await RequestAsync(tag =>
+        var (marker, _, _, _) = await RequestUnrepeatableAsync(tag =>
             Frame(RemoveIfMatchesHeader(namespaceBytes, key.Length, digest, tag), namespaceBytes, key, null))
             .ConfigureAwait(false);
         return marker switch
@@ -761,7 +797,8 @@ internal sealed class Connection
     /// predates the command answers <c>En</c> and closes the connection,
     /// which surfaces as <see cref="ServerTooOldException"/>.</summary>
     internal async Task<List<MultiEntry>> MultiTouchAsync(
-        byte[] namespaceBytes, IReadOnlyList<byte[]> keys, long? ttlSeconds, bool withValue, Func<bool>? admit = null)
+        byte[] namespaceBytes, IReadOnlyList<byte[]> keys, long? ttlSeconds, bool withValue, Func<bool>? admit = null,
+        bool unrepeatable = false)
     {
         string fields =
             (ttlSeconds is long seconds ? $" {seconds.ToString(CultureInfo.InvariantCulture)}" : "")
@@ -769,7 +806,7 @@ internal sealed class Connection
         try
         {
             var (marker, _, _, entries) = await RequestAsync(tag =>
-                KeysFrame('y', namespaceBytes, keys, fields, tag), admit).ConfigureAwait(false);
+                KeysFrame('y', namespaceBytes, keys, fields, tag), admit, unrepeatable).ConfigureAwait(false);
             if (marker != (withValue ? (byte)'M' : (byte)'Y')) throw Mismatch(marker);
             if (entries!.Count != keys.Count)
             {
@@ -936,12 +973,16 @@ internal sealed class Connection
     /// attempt, so a tagged connection claims a fresh tag per attempt —
     /// see <see cref="SendOnceAsync"/>'s own doc comment for what it does
     /// with it.</summary>
+    private Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> RequestUnrepeatableAsync(
+        Func<uint?, byte[]> buildFrame) => RequestAsync(buildFrame, admit: null, unrepeatable: true);
+
     private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> RequestAsync(
-        Func<uint?, byte[]> buildFrame, Func<bool>? admit = null)
+        Func<uint?, byte[]> buildFrame, Func<bool>? admit = null, bool unrepeatable = false)
     {
         for (int attempt = 1; ; attempt++)
         {
-            (byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries) response = await SendOnceAsync(buildFrame, admit).ConfigureAwait(false);
+            (byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries) response =
+                await SendOnceAsync(buildFrame, admit, unrepeatable).ConfigureAwait(false);
             if (response.Marker != (byte)'R')
             {
                 return response;
@@ -984,10 +1025,13 @@ internal sealed class Connection
     /// attempt, whether the frame may still go out; when it says no,
     /// nothing is sent, the connection stays usable and
     /// <see cref="NotAdmittedException"/> is thrown.</param>
+    /// <param name="unrepeatable">The request must not be sent twice, so
+    /// <see cref="CloseAfterUnrepeatableReplies"/> lets it wait for its
+    /// reply.</param>
     private async Task<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> SendOnceAsync(
-        Func<uint?, byte[]> buildFrame, Func<bool>? admit = null)
+        Func<uint?, byte[]> buildFrame, Func<bool>? admit, bool unrepeatable)
     {
-        if (IsClosed)
+        if (AcceptsNoRequest)
         {
             // issue #225: known dead before this call ever tried to send
             // anything — nothing was written, so replaying this exact
@@ -1006,7 +1050,7 @@ internal sealed class Connection
         await _writeGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (IsClosed)
+            if (AcceptsNoRequest)
             {
                 // issue #225: same reasoning as the pre-gate check above —
                 // this call still hasn't written anything.
@@ -1020,7 +1064,15 @@ internal sealed class Connection
             // queue/wire order.
             uint? tag = _tagged ? ClaimTag() : null;
             byte[] frame = buildFrame(tag);
-            _pending.Enqueue((tcs, tag));
+            lock (_retireGate)
+            {
+                if (_retired)
+                {
+                    throw new ConnectionLostException("nanocached: connection is closed", requestNotSent: true);
+                }
+                _pending.Enqueue((tcs, tag, unrepeatable));
+                if (unrepeatable) _unrepeatablePending++;
+            }
             // Armed only on the 0→1 transition: arming on *every* request
             // would let a continuous stream of new requests push the
             // deadline forever ahead of a server that has stopped
@@ -1206,7 +1258,19 @@ internal sealed class Connection
             // never completed by Close()'s drain either (a caller awaiting
             // forever). Every other SDK does this under the write lock;
             // here the single TryDequeue is the atomic step.
-            bool dispatched = _pending.TryDequeue(out var pending);
+            bool dispatched;
+            (TaskCompletionSource<(byte Marker, byte[]? Value, long TtlSeconds, List<MultiEntry>? Entries)> Tcs, uint? Tag, bool Unrepeatable) pending;
+            bool lastUnrepeatableOfRetired = false;
+            bool answeredAfterRetiring = false;
+            lock (_retireGate)
+            {
+                dispatched = _pending.TryDequeue(out pending);
+                if (dispatched && pending.Unrepeatable)
+                {
+                    answeredAfterRetiring = _retired;
+                    lastUnrepeatableOfRetired = --_unrepeatablePending == 0 && _retired;
+                }
+            }
 
             // Progress-based deadline (see RequestAsync): a dispatched
             // response is progress, so the next-oldest request gets a
@@ -1271,7 +1335,19 @@ internal sealed class Connection
                 return;
             }
 
-            pending.Tcs.TrySetResult((response.Marker, response.Value, response.TtlSeconds, response.Entries));
+            if (answeredAfterRetiring && MayHaveBeenApplied(response.Marker, response.Entries))
+            {
+                FailWaiter(pending.Tcs, new ConnectionLostException("nanocached: connection closed"));
+            }
+            else
+            {
+                pending.Tcs.TrySetResult((response.Marker, response.Value, response.TtlSeconds, response.Entries));
+            }
+            if (lastUnrepeatableOfRetired)
+            {
+                Close();
+                return;
+            }
         }
     }
 

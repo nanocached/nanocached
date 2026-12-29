@@ -942,6 +942,7 @@ class NanocachedClient:
         self._single: Connection | None = None
         self._single_address: str | None = None
         self._members: dict[str, _Member] = {}
+        self._retiring: list[Connection] = []
         self._ring: HashRing | None = None
         self._replication = 1
         self._addresses: list[tuple[str, int]] = []
@@ -1634,7 +1635,7 @@ class NanocachedClient:
                     try:
                         connection = await self._member_connection(primary)
                         await connection.cas_set(
-                            key, value, CAS_ABSENT, _READ_REPAIR_TTL, namespace
+                            key, value, CAS_ABSENT, _READ_REPAIR_TTL, namespace, False
                         )
                     except _SWALLOWABLE_ERRORS as error:
                         # Swallowed by design — see the docstring.
@@ -1825,14 +1826,22 @@ class NanocachedClient:
         _check_touch_ttl(ttl_seconds)
         await self._before_touch(ttl_seconds)
 
-        def op(connection: Connection, admit: Admit) -> Awaitable[bool]:
+        def replica_op(connection: Connection, admit: Admit) -> Awaitable[bool]:
             return connection.touch(key_bytes, ttl_seconds, namespace, admit)
+
+        def op(connection: Connection, admit: Admit) -> Awaitable[bool]:
+            return connection.touch(key_bytes, ttl_seconds, namespace, admit, ttl_seconds == 0)
 
         with self._write_call(namespace, [key_bytes], writes=ttl_seconds == 0) as call:
             try:
                 return await self._with_wrong_node_retry(
                     lambda: self._write(
-                        namespace, key_bytes, op, call, primary_first=ttl_seconds == 0
+                        namespace,
+                        key_bytes,
+                        op,
+                        call,
+                        replica_op=replica_op,
+                        primary_first=ttl_seconds == 0,
                     ),
                     replay_safe=ttl_seconds != 0,
                 )
@@ -1891,7 +1900,7 @@ class NanocachedClient:
                         namespace,
                         key_bytes,
                         lambda connection, admit: connection.get_and_touch(
-                            key_bytes, ttl_seconds, namespace, admit
+                            key_bytes, ttl_seconds, namespace, admit, ttl_seconds == 0
                         ),
                         replica_op=lambda connection, admit: connection.touch(
                             key_bytes, ttl_seconds, namespace, admit
@@ -3227,6 +3236,7 @@ class NanocachedClient:
         admit: Admit = None,
         on_chunk: Callable[[int, Sequence[object]], None] | None = None,
         leg: BatchLeg | None = None,
+        unrepeatable: bool = False,
     ) -> tuple[list[object], BaseException | None, int, int]:
         """_multi_get_chunked's twin for ``y``: one or more sub-frames
         against ``connection_getter`` for ``keys`` (already grouped to one
@@ -3252,7 +3262,9 @@ class NanocachedClient:
             connection: Connection, positions: list[int], admit: Admit
         ) -> Awaitable[Sequence[object]]:
             touch = connection.multi_get_and_touch if get else connection.multi_touch
-            return touch([keys[pos] for pos in positions], ttl_seconds, namespace, admit)
+            return touch(
+                [keys[pos] for pos in positions], ttl_seconds, namespace, admit, unrepeatable
+            )
 
         for start, end in bounds:
             try:
@@ -3350,6 +3362,7 @@ class NanocachedClient:
                     get_form,
                     on_chunk=on_chunk,
                     leg=call.batch_leg_to(name),
+                    unrepeatable=ttl_seconds == 0 and any(is_primary),
                 )
                 departed = await self._left_the_list(name, error)
             except asyncio.CancelledError:
@@ -4123,6 +4136,10 @@ class NanocachedClient:
             if member.connection is not None:
                 member.connection.close()
                 connections.append(member.connection)
+        for retiring in self._retiring:
+            retiring.close()
+            connections.append(retiring)
+        self._retiring = []
         # Reap each connection's read-loop task (issue #412), the same
         # way close() already reaps _keepalive_task/_refresh_task/
         # _redials/_background_replica_writes/_hedged_reads just above —
@@ -4821,8 +4838,8 @@ class NanocachedClient:
     async def _left_the_list(self, name: str, error: BaseException | None) -> bool:
         """Issue #2332: whether a replica leg to ``name`` that failed with
         ``error`` is followed up like one answered ``W``. A refresh that
-        drops a member closes its connection, failing the legs in flight
-        on it; the member had left, so it would have answered ``W``. Only
+        drops a member fails the replica legs in flight on its connection;
+        the member had left, so it would have answered ``W``. Only
         a connection error counts (not a node's ``En``), and only once the
         list no longer names the member: a leg to a member still listed
         (a dead node discovery has not dropped yet) is left short, as
@@ -5372,11 +5389,14 @@ class NanocachedClient:
         # took (up to the connect timeout), failing those requests with
         # "no connection". Until this point the old members and the old
         # ring stay consistent with each other and keep serving.
+        self._retiring = [retiring for retiring in self._retiring if not retiring.closed]
         for name in list(self._members):
             if name not in by_name:
                 stale = self._members[name].connection
                 if stale is not None:
-                    stale.close()
+                    stale.close_after_unrepeatable_replies()
+                    if not stale.closed:
+                        self._retiring.append(stale)
                 del self._members[name]
 
         for node, outcome in outcomes:

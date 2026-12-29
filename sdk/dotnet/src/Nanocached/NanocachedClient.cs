@@ -485,6 +485,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     private Connection? _single;
     private string? _singleAddress;
     private readonly Dictionary<string, Member> _members = new();
+    private readonly List<Connection> _retiring = new();
     private HashRing? _ring;
     private int _replication = 1;
     // A Stopwatch timestamp, not a DateTime: on a monotonic clock a
@@ -1425,8 +1426,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                     {
                         await ResendOnceIfNotSentAsync(
                             primary,
-                            connection => connection.CasAsync(
-                                repairNamespace, repairKey, repairValue, CondAbsent, ReadRepairTtlSeconds))
+                            connection => connection.ReadRepairAsync(
+                                repairNamespace, repairKey, repairValue, ReadRepairTtlSeconds))
                             .ConfigureAwait(false);
                     }
                     catch (Exception error) when (error is NanocachedException or IOException
@@ -2312,6 +2313,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 call,
                 () => WriteAsync(
                     call, namespaceBytes, key,
+                    (connection, admit) => connection.TouchAsync(
+                        namespaceBytes, key, ttlSeconds, admit, unrepeatable: !replaySafe),
                     (connection, admit) => connection.TouchAsync(namespaceBytes, key, ttlSeconds, admit),
                     replaySafe: replaySafe, primaryFirst: !replaySafe))
                 .ConfigureAwait(false);
@@ -2420,7 +2423,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             raw = await SettlingClusterRetryAsync(call, () => WriteAsync(
                 call, namespaceBytes, key,
-                (connection, admit) => connection.GetAndTouchAsync(namespaceBytes, key, ttlSeconds, admit),
+                (connection, admit) => connection.GetAndTouchAsync(
+                    namespaceBytes, key, ttlSeconds, admit, unrepeatable: !replaySafe),
                 // A replica is sent the plain touch: it has no value to return,
                 // and `G` there would only move the value over the wire for nothing.
                 (connection, admit) => connection.TouchAsync(namespaceBytes, key, ttlSeconds, admit),
@@ -2923,7 +2927,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
             Exception? failure = null;
             try
             {
-                entries = (await MultiTouchChunkedAsync(null, namespaceBytes, keyBytes, ttlSeconds, get)
+                entries = (await MultiTouchChunkedAsync(null, namespaceBytes, keyBytes, ttlSeconds, get, holdsPrimaryKeys: true)
                     .ConfigureAwait(false)).Select(entry => (Connection.MultiEntry?)entry).ToList();
             }
             catch (ChunkedBatchInterruptedException partial)
@@ -3093,11 +3097,12 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
     /// <see cref="MultiKeysChunkedAsync"/>).</summary>
     private Task<List<Connection.MultiEntry>> MultiTouchChunkedAsync(
         string? slot, byte[] namespaceBytes, byte[][] keys, long? ttlSeconds, bool get,
-        WriteOrder.BatchAdmission? admission = null) =>
+        WriteOrder.BatchAdmission? admission = null, bool holdsPrimaryKeys = false) =>
         MultiKeysChunkedAsync(
             slot, namespaceBytes, keys,
             (connection, chunk) => connection.MultiTouchAsync(
-                namespaceBytes, chunk, ttlSeconds, get, admission is null ? null : () => admission.Check(chunk)),
+                namespaceBytes, chunk, ttlSeconds, get, admission is null ? null : () => admission.Check(chunk),
+                unrepeatable: holdsPrimaryKeys && ttlSeconds == 0),
             expiring: ttlSeconds == 0, maxKeys: MaxKeysPerNamespaceFrame(namespaceBytes.Length), admission);
 
     /// <summary>One pass of <see cref="MultiTouchAsync"/>'s cluster
@@ -3266,7 +3271,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         try
         {
             entries = (await MultiTouchChunkedAsync(
-                leg.Owner, namespaceBytes, groupKeys, ttlSeconds, leg.Get, state.Call.BatchLegTo(leg.Owner, namespaceBytes))
+                leg.Owner, namespaceBytes, groupKeys, ttlSeconds, leg.Get, state.Call.BatchLegTo(leg.Owner, namespaceBytes),
+                holdsPrimaryKeys: leg.IsPrimary.Contains(true))
                 .ConfigureAwait(false)).Select(entry => (Connection.MultiEntry?)entry).ToList();
         }
         catch (ChunkedBatchInterruptedException partial)
@@ -4241,7 +4247,7 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         return Convert.ToHexString(hash, 0, 16).ToLowerInvariant();
     }
 
-    private const string CondAbsent = "A";
+    internal const string CondAbsent = "A";
     private const string CondPresent = "P";
 
     public Task<bool> PutIfAbsentAsync(string key, string value, long ttlSeconds = 0, CancellationToken cancellationToken = default) =>
@@ -4867,6 +4873,8 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
         {
             _single?.Close();
             foreach (Member member in _members.Values) member.Connection?.Close();
+            foreach (Connection retiring in _retiring) retiring.Close();
+            _retiring.Clear();
         }
     }
 
@@ -5866,16 +5874,16 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
 
     /// <summary>Issue #2332: whether a replica leg to <paramref name="name"/>
     /// that failed with <paramref name="error"/> is followed up like one
-    /// answered <c>W</c>. A refresh that drops a member closes its
-    /// connection, failing the legs in flight on it (and their redial finds
+    /// answered <c>W</c>. A refresh that drops a member fails the legs in
+    /// flight on its connection that may be resent (and their redial finds
     /// the member gone); the member had left, so it would have answered
     /// <c>W</c>. Only a connection-level failure counts, not a node's
     /// <c>En</c> or other answer, and only once the list no longer names the
     /// member: a leg to a member still listed (a dead node discovery has not
     /// dropped yet) is left short, as before. Read under
-    /// <see cref="_stateLock"/>: the refresh closes a departed member's
-    /// connection and removes it in one hold of that lock, so a leg failed by
-    /// that close cannot see the member still listed here.</summary>
+    /// <see cref="_stateLock"/>: the refresh fails those legs and removes
+    /// the departed member in one hold of that lock, so a leg it failed
+    /// cannot see the member still listed here.</summary>
     private async Task<bool> LeftTheListAsync(string name, Exception error)
     {
         if (error is not (ConnectionLostException and not ServerRejectedException
@@ -6624,10 +6632,15 @@ public sealed class NanocachedClient : IDisposable, IAsyncDisposable
                 return;
             }
 
+            _retiring.RemoveAll(retiring => retiring.IsClosed);
             foreach (string name in _members.Keys.Where(name => !byName.ContainsKey(name)).ToList())
             {
                 Member departed = _members[name];
-                departed.Connection?.Close();
+                if (departed.Connection is { } leaving)
+                {
+                    leaving.CloseAfterUnrepeatableReplies();
+                    if (!leaving.IsClosed) _retiring.Add(leaving);
+                }
                 _members.Remove(name);
                 // Node names are per-process UUIDs; a departed node's
                 // redial gate would otherwise leak forever (issue #12).

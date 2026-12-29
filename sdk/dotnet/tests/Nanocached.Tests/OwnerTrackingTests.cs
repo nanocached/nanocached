@@ -603,18 +603,29 @@ public sealed class OwnerTrackingTests : IDisposable
     [InlineData("expiring get and touch")]
     public async Task AnExpiringTouchReachesThePromotedOwnerWhenARefreshDropsThePrimaryMidCall(string call)
     {
-        Ranked cluster = await StartThreeRankedNodesAsync();
-        foreach ((_, MockNode node) in cluster.Nodes) Store(node, Key, "v");
-        MockNode dropped = cluster.Nodes[0].Node;
-        dropped.GoSilentAfterHandshake();
-        Task touch = Writes[call](cluster.Client, Key, "");
-        await WaitForAsync(() => dropped.TouchFrames.Count == 1, "the touch to reach the old primary");
+        TimeSpan defaultTimeout = Connection.RequestTimeout;
+        Connection.RequestTimeout = TimeSpan.FromMilliseconds(600);
+        try
+        {
+            Ranked cluster = await StartThreeRankedNodesAsync();
+            foreach ((_, MockNode node) in cluster.Nodes) Store(node, Key, "v");
+            MockNode dropped = cluster.Nodes[0].Node;
+            dropped.GoSilentAfterHandshake();
+            Task touch = Writes[call](cluster.Client, Key, "");
+            await WaitForAsync(() => dropped.TouchFrames.Count == 1, "the touch to reach the old primary");
 
-        await cluster.DropFirstAsync(1);
+            await cluster.DropFirstAsync(1);
 
-        await Assert.ThrowsAsync<ConnectionLostException>(() => touch.WaitAsync(TimeSpan.FromSeconds(5)));
-        Assert.Null(ValueOn(cluster.Nodes[1].Node, Key));
-        Assert.Null(ValueOn(cluster.Nodes[2].Node, Key));
+            ConnectionLostException lost = await Assert.ThrowsAsync<ConnectionLostException>(
+                () => touch.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(lost.TimedOut, $"want the request timeout of the dropped primary, got: {lost.Message}");
+            Assert.Null(ValueOn(cluster.Nodes[1].Node, Key));
+            Assert.Null(ValueOn(cluster.Nodes[2].Node, Key));
+        }
+        finally
+        {
+            Connection.RequestTimeout = defaultTimeout;
+        }
     }
 
     [Fact]

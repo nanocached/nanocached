@@ -6,8 +6,9 @@ import unittest
 from unittest import mock
 
 from mock_servers import MockDiscovery, MockNode
-from nanocached import NanocachedClient
+from nanocached import ConnectionLostError, NanocachedClient
 from nanocached import _client as client_module
+from nanocached import _connection as connection_module
 from nanocached._client import _FORCED_REFRESH_MIN_INTERVAL, _MultiSetTracker, _ReplicaFanout
 from nanocached._hashring import HashRing
 
@@ -431,11 +432,15 @@ class MidCallRefreshTests(unittest.IsolatedAsyncioTestCase):
                 cluster, (dropped, *others) = await self.cluster()
                 cluster.store_everywhere(self.key, b"v")
                 dropped.go_silent_after_handshake()
-                call = asyncio.ensure_future(getattr(cluster.client, name)(self.key, 0))
-                await wait_until(lambda node=dropped: node.touches, "the old primary's touch")
-                await cluster.refresh_to(self.ranked[1:])
-                with self.assertRaises(ConnectionError):
-                    await asyncio.wait_for(call, 5)
+                with mock.patch.object(connection_module, "_REQUEST_TIMEOUT", 0.3):
+                    call = asyncio.ensure_future(getattr(cluster.client, name)(self.key, 0))
+                    await wait_until(lambda node=dropped: node.touches, "the old primary's touch")
+                    await cluster.refresh_to(self.ranked[1:])
+                    with self.assertRaises(ConnectionLostError) as raised:
+                        await asyncio.wait_for(call, 5)
+                self.assertIsInstance(
+                    raised.exception.__cause__, connection_module._RequestTimedOutError
+                )
                 for node in others:
                     self.assertNotIn(self.key.encode(), node.store)
 

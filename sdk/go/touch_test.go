@@ -508,7 +508,7 @@ func TestApplyExpiringTreatsAFailedDialAsNotSent(t *testing.T) {
 	nodes[dead].close()
 	time.Sleep(50 * time.Millisecond)
 	err = client.applyExpiring(dead, func(conn *connection) error {
-		_, opErr := conn.touchNS(nil, []byte("k"), 0)
+		_, opErr := conn.touchNS(nil, []byte("k"), 0, true)
 		return opErr
 	})
 	if !errors.Is(err, ErrConnectionLost) || !errors.Is(err, errRequestNotSent) {

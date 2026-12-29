@@ -257,8 +257,14 @@ existed, err := client.Delete("greeting")</code></pre>
   once its passes are over, for each key whose primary answered it, and a
   fire-and-forget leg in the background, leaving out the keys the client has
   written again since. A replica leg that fails because a refresh dropped its node
-  (the refresh closes that node&rsquo;s connection) is followed up the same
-  way; one to a node the list still names is not.</li>
+  (the refresh fails the requests in flight on that node&rsquo;s connection
+  that can be sent again) is followed up the same
+  way; one to a node the list still names is not. The connection of a
+  dropped node is closed at once unless a request that cannot be sent twice
+  (<code>incr</code>/<code>decr</code>, compare-and-set, a touch with TTL 0)
+  still waits on it: then it stays open, for no new request, until the last
+  of those has its reply (the <code>W</code> of a node that is leaving sends
+  the call to the new owner) or the request timeout ends it.</li>
   <li><b>Namespaces</b> — <code>client.namespace("users")</code>
   (<code>Namespace(...)</code> in .NET) returns a handle with the same
   <code>get</code>/<code>set</code>/<code>delete</code> operations scoped to

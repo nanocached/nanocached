@@ -130,7 +130,24 @@ impl From<Error> for SlotError {
 struct PendingSlot {
     tag: Option<u32>,
     queued_ms: u64,
-    tx: RawResponseSender,
+    unrepeatable: bool,
+    tx: Option<RawResponseSender>,
+}
+
+impl PendingSlot {
+    fn answer(&mut self, answer: std::result::Result<RawResponse, SlotError>) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(answer);
+        }
+    }
+}
+
+tokio::task_local! {
+    static UNREPEATABLE: ();
+}
+
+pub(crate) async fn unrepeatable<T>(request: impl std::future::Future<Output = T>) -> T {
+    UNREPEATABLE.scope((), request).await
 }
 
 struct WriteState {
@@ -162,6 +179,7 @@ struct Shared {
     /// held across an `.await`.
     pending: std::sync::Mutex<VecDeque<PendingSlot>>,
     closed: AtomicBool,
+    retired: AtomicBool,
     /// Set (before `closed` wakes the read task) when the connection was
     /// closed because a request's deadline expired, so the read loop's
     /// drain fails every request queued with it as timed out too (issue
@@ -443,6 +461,7 @@ impl Connection {
             }),
             pending: std::sync::Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             timed_out: AtomicBool::new(false),
             last_used_ms: AtomicU64::new(0),
             last_response_ms: AtomicU64::new(0),
@@ -485,6 +504,7 @@ impl Connection {
                 }),
                 pending: std::sync::Mutex::new(VecDeque::new()),
                 closed: AtomicBool::new(true),
+                retired: AtomicBool::new(false),
                 timed_out: AtomicBool::new(false),
                 last_used_ms: AtomicU64::new(0),
                 last_response_ms: AtomicU64::new(0),
@@ -507,6 +527,27 @@ impl Connection {
 
     pub(crate) fn close(&self) {
         self.shared.mark_closed(&self.shutdown);
+    }
+
+    pub(crate) fn close_after_unrepeatable_replies(&self) {
+        let awaited = {
+            let mut pending = self.shared.pending.lock().unwrap();
+            if self.shared.retired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let awaited = pending
+                .iter()
+                .rposition(|slot| slot.unrepeatable)
+                .map_or(0, |last| last + 1);
+            for slot in pending.iter_mut().filter(|slot| !slot.unrepeatable) {
+                slot.answer(Err(self.shared.closed_error().into()));
+            }
+            pending.truncate(awaited);
+            awaited
+        };
+        if awaited == 0 {
+            self.close();
+        }
     }
 
     pub(crate) fn idle(&self) -> Duration {
@@ -1030,11 +1071,20 @@ impl Connection {
             };
             let frame = build(tag);
 
-            self.shared
-                .pending
-                .lock()
-                .unwrap()
-                .push_back(PendingSlot { tag, queued_ms, tx });
+            {
+                let mut pending = self.shared.pending.lock().unwrap();
+                if self.shared.retired.load(Ordering::SeqCst) {
+                    return Err(Error::ConnectionLost(
+                        "nanocached: connection is closed".to_string(),
+                    ));
+                }
+                pending.push_back(PendingSlot {
+                    tag,
+                    queued_ms,
+                    unrepeatable: UNREPEATABLE.try_with(|_| ()).is_ok(),
+                    tx: Some(tx),
+                });
+            }
             let write_half = state.write_half.as_mut().expect("checked above");
 
             let mut guard = WriteGuard {
@@ -1553,8 +1603,8 @@ async fn read_loop(
                 if matches!(&error, Error::Protocol(message) if message == SERVER_REJECTED_MESSAGE)
                 {
                     let oldest = shared.pending.lock().unwrap().pop_front();
-                    if let Some(slot) = oldest {
-                        let _ = slot.tx.send(Err(error.into()));
+                    if let Some(mut slot) = oldest {
+                        slot.answer(Err(error.into()));
                     }
                     drain_pending(
                         &shared,
@@ -1571,13 +1621,18 @@ async fn read_loop(
             }
         };
 
-        let (was_empty, slot) = {
+        let (was_empty, slot, last_of_retired, outcome_unknown) = {
             // Not `write_state`: a request blocked mid-write holds that,
             // and must not stall dispatching the responses already read.
             let mut pending = shared.pending.lock().unwrap();
             let was_empty = pending.is_empty();
             let slot = if was_empty { None } else { pending.pop_front() };
-            (was_empty, slot)
+            let retired = shared.retired.load(Ordering::SeqCst);
+            let last_of_retired = slot.is_some() && pending.is_empty() && retired;
+            let outcome_unknown = retired
+                && slot.as_ref().is_some_and(|slot| slot.unrepeatable)
+                && reply_may_follow_an_applied_request(marker, entries.as_deref());
+            (was_empty, slot, last_of_retired, outcome_unknown)
         };
 
         // An unsolicited "busy" response means the server hit its
@@ -1589,7 +1644,7 @@ async fn read_loop(
             drain_pending(&shared, None).await;
             return;
         }
-        let Some(slot) = slot else {
+        let Some(mut slot) = slot else {
             // Unsolicited and not the known busy case — desync.
             shared.mark_closed(&shutdown_tx);
             drain_pending(&shared, None).await;
@@ -1604,9 +1659,7 @@ async fn read_loop(
         if marker == b'B' {
             let message = "nanocached: server is at its connection limit (busy)".to_string();
             shared.mark_closed(&shutdown_tx);
-            let _ = slot
-                .tx
-                .send(Err(Error::ConnectionLost(message.clone()).into()));
+            slot.answer(Err(Error::ConnectionLost(message.clone()).into()));
             drain_pending(&shared, Some(Error::ConnectionLost(message).into())).await;
             return;
         }
@@ -1628,9 +1681,7 @@ async fn read_loop(
             // misaligned, so it gets the same "desynced" error rather
             // than the generic "connection closed" drain_pending would
             // otherwise give it.
-            let _ = slot
-                .tx
-                .send(Err(Error::ConnectionLost(message.clone()).into()));
+            slot.answer(Err(Error::ConnectionLost(message.clone()).into()));
             drain_pending(&shared, Some(Error::ConnectionLost(message).into())).await;
             return;
         }
@@ -1654,9 +1705,7 @@ async fn read_loop(
             shared.mark_closed(&shutdown_tx);
             // Issue #2163: a connection loss after the send, as for a reply
             // that cannot be parsed (see `poisoned`).
-            let _ = slot
-                .tx
-                .send(Err(Error::ConnectionLost(message.clone()).into()));
+            slot.answer(Err(Error::ConnectionLost(message.clone()).into()));
             drain_pending(&shared, Some(Error::ConnectionLost(message).into())).await;
             return;
         }
@@ -1664,7 +1713,16 @@ async fn read_loop(
         // An Err here just means the caller abandoned this request after
         // its write completed (see `Connection::request`) — nothing to
         // do, the queue position was already correctly consumed above.
-        let _ = slot.tx.send(Ok((marker, value, ttl_seconds, entries)));
+        if outcome_unknown {
+            slot.answer(Err(shared.closed_error().into()));
+        } else {
+            slot.answer(Ok((marker, value, ttl_seconds, entries)));
+        }
+        if last_of_retired {
+            shared.mark_closed(&shutdown_tx);
+            drain_pending(&shared, None).await;
+            return;
+        }
     }
 }
 
@@ -1714,12 +1772,12 @@ async fn drain_pending(shared: &Shared, first_error: Option<SlotError>) {
 
 fn reject_pending(shared: &Shared, first_error: Option<&SlotError>) {
     let pending: Vec<PendingSlot> = shared.pending.lock().unwrap().drain(..).collect();
-    for slot in pending {
+    for mut slot in pending {
         let error = match first_error {
             Some(error) => error.clone(),
             None => shared.closed_error().into(),
         };
-        let _ = slot.tx.send(Err(error));
+        slot.answer(Err(error));
     }
 }
 
@@ -2080,6 +2138,18 @@ fn split_header_fields(line: &str) -> Option<Vec<&str>> {
 /// before. The read loop gives it to the oldest pending request only
 /// (issue #1873) and the touch methods map it to `ServerTooOld`.
 const SERVER_REJECTED_MESSAGE: &str = "nanocached: unexpected response from server: E";
+
+fn reply_may_follow_an_applied_request(marker: u8, entries: Option<&[MultiEntry]>) -> bool {
+    if marker == b'W' || marker == b'R' {
+        return false;
+    }
+    match entries {
+        Some(entries) if !entries.is_empty() => entries
+            .iter()
+            .any(|entry| !matches!(entry, MultiEntry::WrongNode)),
+        _ => true,
+    }
+}
 
 pub(crate) fn may_have_been_applied(error: &Error) -> bool {
     match error {

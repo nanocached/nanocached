@@ -13,7 +13,7 @@ import (
 // `E`, an `En` that must arrive while another request is pipelined behind
 // it). It acknowledges the `A` handshake itself and hands the script each
 // connection after that, with a reader for the data frames the client then
-// sends (G, t, y and o only).
+// sends (G, t, i, y and o only).
 type scriptedNode struct {
 	listener net.Listener
 	mu       sync.Mutex
@@ -65,7 +65,7 @@ func startScriptedNode(t *testing.T, script func(connIndex int, conn net.Conn, n
 					switch fields[0] {
 					case "G":
 						mustRead(reader, atoiOrPanic(fields[1]))
-					case "t":
+					case "t", "i":
 						mustRead(reader, atoiOrPanic(fields[1])+atoiOrPanic(fields[2]))
 					case "y":
 						// y <ns-len> <n> <key-len-1> ... <key-len-n> [<ttl>] [G] [<tag>]
