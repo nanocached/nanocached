@@ -5,7 +5,7 @@
 # liveness-timeout corpse), finish in-flight requests, exit 0; clients
 # on it reconnect transparently to the survivor.
 # PASS: proxy exit code 0 (not 137), Q roster 2 -> 1 within seconds of
-# the SIGTERM, load shows 0 corrupt, post-drain verify of all 10k keys
+# the SIGTERM, load shows 0 miss / 0 corrupt, post-drain verify of all 10k keys
 # shows 0 miss / 0 corrupt. err_total is printed, not asserted — the
 # drained proxy closing its client connections costs at most one
 # reconnect per connection.
@@ -66,5 +66,7 @@ echo "=== discovery"; docker logs $P-disc 2>&1 | grep -i "proxy\|warn\|error" | 
 [ "$rc" = 0 ] || { echo "FAIL: proxy exit code $rc"; fail=1; }
 echo "$check" | grep -q '"miss": 0, "corrupt": 0, "err": 0' || { echo "FAIL: post-drain verify not clean"; fail=1; }
 echo "$load" | grep -q '"corrupt": 0' || { echo "FAIL: load saw corrupt reads"; fail=1; }
+# Pre-seeded keyspace and no node leaves: a proxy going away must not turn a read into a miss.
+echo "$load" | grep -q '"miss": 0,' || { echo "FAIL: load saw misses"; fail=1; }
 ops=$(load_ops "$load"); [ "${ops:-0}" -ge $(( LOAD_SECS * ${MIN_OPS_S:-10} )) ] || { echo "FAIL: load completed only ${ops:-0} ops in ${LOAD_SECS}s (want >= ${MIN_OPS_S:-10}/s: it did not run for the whole scenario)"; fail=1; }
 if [ $fail = 0 ]; then T "DONE (PASS)"; else T "DONE (FAIL)"; exit 1; fi
