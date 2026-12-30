@@ -24,7 +24,7 @@ push to `main` and every pull request that changes a file the layer reads
 | Membership matrix | `tools/conformance/member.sh` | a writing command losing or resurrecting a value across a join, leave or eviction on a real cluster | nightly |
 | Chaos run with oracles | `tests/e2e/chaos.sh` | data loss, stale values and resurrections under rounds of join, decommission and kill-restart with mixed load | nightly; the release criteria are in `e2e/README.md` |
 | Hostile load | `tests/e2e/hostile/` | unbounded memory under hostile input on the real binaries | nightly |
-| Docker scenarios | `tests/e2e/` | one cluster-level behaviour each, reproduced on demand | by hand |
+| Docker scenarios | `tests/e2e/` | one cluster-level behaviour each: a node or proxy leaving, killed or restarted under load, a lost heartbeat, an abandoned join | nightly; the long soak (`lr.sh`) by hand |
 
 ## Where a new test goes
 

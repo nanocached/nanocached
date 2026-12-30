@@ -4,12 +4,13 @@ Docker-based end-to-end scenarios used to reproduce and regression-check
 cluster-level behaviour (data loss on join/eviction, slow-node tail latency,
 SDK shutdown/leak behaviour, hostile-peer resource exhaustion).
 
-**These are not run in CI** — except `chaos.sh` and the hostile-load memory
-suite (`hostile/`, below), which have nightly workflows. Several take minutes
+**No push or pull request runs these.** All but `lr.sh` run nightly: `chaos.sh`
+and the hostile-load memory suite (`hostile/`) in workflows of their own, the
+others in *E2E scenarios* (all below). Several take minutes
 to an hour and need Docker, multiple containers, `NET_ADMIN` (netem), and
-published images. CI only *lints* the scripts (shell syntax + `shellcheck`,
-Python `py_compile`) so they stay runnable; it never executes them. Run them
-by hand when investigating or verifying a fix.
+published images. On a push CI only *lints* the scripts
+(shell syntax + `shellcheck`, Python `py_compile`) so they stay runnable. Run
+them by hand when investigating or verifying a fix.
 
 Script arguments, environment variables and output formats here may change in
 any release; nothing under `tests/` or `tools/` carries a compatibility
@@ -47,6 +48,16 @@ scenario ran, not that the behaviour is right, so read what they print.
 | `proxykill.sh` | via-proxy load (2 proxies, 3 nodes, R=2) while a node is killed, evicted and started again on the same IP. Asserts 0 miss / 0 corrupt (with a minimum number of ops, so a loader that never ran cannot pass) and 0 loss on the untouched range; the `RetryableError`s in the load are the proxy's `R` for a dead primary until eviction. Exits non-zero on any FAIL. Needs `PROXY=...` as well. |
 | `hbloss.sh` | one heartbeat left unanswered on a live connection (no ack, no FIN, no RST) must not cost the node its membership or its cache. 3 nodes, R=2, `--liveness-timeout 15`, hedged load; each round (`ROUNDS`, default 3, one node each) blackholes that node's established heartbeat connection to discovery by source port in a `NET_ADMIN` sidecar for `HOLD` s (25) while new connections pass. Asserts per round that the node opened a new connection to discovery while the rule held (otherwise the fault did not land) and that discovery evicted nobody, and over the run no "dropping the cache and joining again" on any node, membership back at 3, load 0 miss / 0 corrupt (with a minimum number of ops), untouched range clean. Exits non-zero on any FAIL. With the ack read under a 10 s timeout and a full interval's wait before the redial, every round evicts the node at about 15 s and it clears its cache on the `G`; the load's misses stay 0 then (R=2 and hedging hide the wipe), so the eviction and cache-drop counts are what catch it. About 2.5 min. `NODE=... DISC=... CLIENT=... ./hbloss.sh` |
 | `restart.sh` + `load_diag.py` + `analyze_restart.py` | kill a node and start it again on the same IP the moment it is evicted, under a loader that prints the client's ring and routed owners on every miss; `analyze_restart.py <logdir>` classifies the misses against the node and discovery logs. Must be 0 misses: before the fix a client whose bootstrap dial to the dead member was still pending connected to the restarted process under the dead name and read `N` from it before promotion (150-870 per run). Exits non-zero on a miss, a membership step that timed out, a load that did not finish or did fewer than `MIN_OPS_S` (10) ops per second, a seed that failed or timed out, or an untouched key range (`k20000`..`k29999`) that does not read back clean. `NEWIP=1` blocks the old IP, `DELAY=n` delays the restart. `PROBE_MAX=0 NODE=... DISC=... ./restart.sh` |
+
+## E2E scenarios nightly
+
+`.github/workflows/e2e-scenarios.yaml` runs `scalein.sh`, `proxydrain.sh`,
+`proxykill.sh`, `restart.sh`, `hbloss.sh` and `abandon.sh` once a night, each
+on a runner of its own, on images built from the commit. By hand,
+`gh workflow run e2e-scenarios.yaml -f runs=3` runs each of them three times.
+A run that ends INCONCLUSIVE (`abandon.sh`, exit 3: the fault did not land)
+fails its job too, since nothing was checked. It reports and does not gate
+tagging; the logs are kept for 14 days.
 
 ## Hostile-load memory suite (`hostile/`)
 
@@ -182,14 +193,13 @@ judged by their own test suites.
   read that returns any other bytes is counted as `corrupt`; the scripts
   that assert on the load also require `ops` >= `MIN_OPS_S` (10) per second),
   `stats.sh` + `memtrend.py` (RSS sampling + slope).
-- `CLIENT=<image>` overrides the `e2e-client` image name in `cl.sh` and
-  `chaos.sh` (the other scenarios still use the literal name).
+- `CLIENT=<image>` overrides the `e2e-client` image name in every scenario.
 
-## Scenario catalogue
+## Past verification rounds
 
-[`SCENARIOS.md`](SCENARIOS.md) is the full catalogue — every scenario across
-all rounds (single-node, cluster, long-run, the v0.2.0→v0.3.0 verification
-rounds, and the post-v0.3.0 review reproductions) with its measured result.
+[`SCENARIOS.md`](SCENARIOS.md) records the v0.2.0 and v0.3.0 verification
+rounds, each scenario with its measured result. It is not a list of the
+scripts here: that is the table above.
 
 ## History
 

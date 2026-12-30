@@ -32,14 +32,14 @@ NETTOOLS=${NETTOOLS:-e2e-nettools:abandon}
 T(){ echo "### $(date +%T.%N | cut -c1-12) [$P] $*"; }
 tmo(){ perl -e 'alarm shift; exec @ARGV' "$@"; }  # bounds a command to N seconds
 cleanup(){ docker unpause $P-c >/dev/null 2>&1; docker rm -f $(docker ps -aq --filter "name=^/$P-") >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; }
-trap cleanup EXIT  # Ctrl-C or a failed step must not leave the run's containers behind
+trap 'save_logs $P "$L"; cleanup' EXIT  # Ctrl-C or a failed step must not leave the run's containers behind
 client(){ tmo 300 docker run --rm --network $NET -v "$E:/w" -w /w $CLIENT python "$@"; }
 # iptables in the joiner's netns (a sidecar sharing it, NET_ADMIN)
 jnet(){ tmo 60 docker run --rm --net container:$P-j --cap-add NET_ADMIN $NETTOOLS sh -c "$1"; }
 # "migration completed" lines in a node's log (one per join it handed off to)
 done_count(){ docker logs $1 2>&1 | grep -c "migration completed"; }
 ent(){ for n in "$@"; do printf "%s=%s " $n "$(docker run --rm --network $NET $CLIENT python -c "import urllib.request;b=urllib.request.urlopen('http://$P-$n:9100/metrics',timeout=5).read().decode().splitlines();print([l.split()[1] for l in b if l.startswith('nanocached_node_entries ')][0])" 2>/dev/null || echo '?')"; done; echo; }
-inconclusive(){ T "INCONCLUSIVE: $*"; for c in disc a b c j; do docker logs -t $P-$c > "$L/$c.log" 2>&1; done; cleanup; exit 3; }
+inconclusive(){ T "INCONCLUSIVE: $*"; for c in disc a b c j; do docker logs -t $P-$c > "$L/$c.log" 2>&1; done; exit 3; }
 docker image inspect $NETTOOLS >/dev/null 2>&1 || printf 'FROM alpine:3.24\nRUN apk add --no-cache iptables iproute2\n' | docker build -q -t $NETTOOLS - >/dev/null || { T "FAIL: could not build $NETTOOLS"; exit 1; }
 RUN=${RUN:-$(date +%H%M%S)}; L="$E/logs/abandon-$RUN"; mkdir -p "$L"
 cleanup; docker network create $NET >/dev/null
@@ -49,10 +49,10 @@ t_start=$(date +%s); fail=0
 # timeout (startup grace), so the bootstrap is waited for as a whole.
 disc_up $P-disc --replication-factor 2 --liveness-timeout 120; sleep 1
 for n in a b c; do node_up $P-$n $D --drain-timeout 5 --metrics-port 9100; sleep 2; done
-wait_members 3 $D 200 || { T "FAIL: bootstrap"; cleanup; exit 1; }
-client reclaim970.py seed $D "$N" || { T "FAIL: reclaim970.py seed failed or timed out (300s)"; cleanup; exit 1; }
+wait_members 3 $D 200 || { T "FAIL: bootstrap"; exit 1; }
+client reclaim970.py seed $D "$N" || { T "FAIL: reclaim970.py seed failed or timed out (300s)"; exit 1; }
 seed=$(client verify.py seed --addr $D,$D --start 100000 --n 20000 --size 256 | tail -1); echo "=== seed untouched: $seed"
-echo "$seed" | grep -q '"err": 0' || { T "FAIL: verify.py seed not clean"; cleanup; exit 1; }
+echo "$seed" | grep -q '"err": 0' || { T "FAIL: verify.py seed not clean"; exit 1; }
 before_a=$(done_count $P-a); before_b=$(done_count $P-b)
 T "pause c (its share of the handoff stays pending), start joiner j"; docker pause $P-c >/dev/null
 node_up $P-j $D --drain-timeout 5 --metrics-port 9100
@@ -64,7 +64,7 @@ T "a and b completed their share after $(( $(date +%s)-t0 ))s; entries: $(ent a 
 docker logs $P-disc 2>&1 | grep -q "join abandoned" && inconclusive "a join was abandoned before the cut"
 dip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $P-disc)
 T "cut j <-> discovery ($dip:8357) until discovery abandons the join"
-jnet "iptables -I OUTPUT -p tcp -d $dip --dport 8357 -j DROP && iptables -I INPUT -p tcp -s $dip --sport 8357 -j DROP" || { T "FAIL: iptables in j's netns"; cleanup; exit 1; }
+jnet "iptables -I OUTPUT -p tcp -d $dip --dport 8357 -j DROP && iptables -I INPUT -p tcp -s $dip --sport 8357 -j DROP" || { T "FAIL: iptables in j's netns"; exit 1; }
 t0=$(date +%s)
 until docker logs $P-disc 2>&1 | grep -q "join abandoned"; do
   [ $(( $(date +%s)-t0 )) -gt 75 ] && { docker unpause $P-c >/dev/null 2>&1; inconclusive "no 'join abandoned' in the discovery log within 75s of the cut"; }
@@ -91,6 +91,5 @@ echo "$untouched" | grep -q '"miss": 0, "corrupt": 0, "err": 0' || { T "FAIL: un
 for c in disc a b c j; do docker logs -t $P-$c > "$L/$c.log" 2>&1; done; echo "$check" > "$L/check.json"
 echo "=== discovery"; docker logs $P-disc 2>&1 | grep -i -E "abandon|clear what|join" | cut -c1-200 | tail -8
 echo "=== j"; docker logs $P-j 2>&1 | grep -i -E "WARN|joined" | grep -v "accepted connection" | cut -c1-200 | sort | uniq -c | sort -rn | head -8
-cleanup
 T "wall $(( $(date +%s)-t_start ))s"
 if [ $fail = 0 ]; then T "DONE (PASS)"; else T "DONE (FAIL)"; exit 1; fi

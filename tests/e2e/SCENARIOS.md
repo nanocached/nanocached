@@ -1,4 +1,6 @@
-# nanocached v0.2.0 ローカル検証シナリオ一覧
+# nanocached v0.2.0〜v0.3.0 検証記録
+
+当時の検証ラウンドの記録で、現在のシナリオの一覧ではない（一覧は `README.md` の表）。ここに出てくるスクリプトには、削除済みのものがある。
 
 対象資産: `ghcr.io/nanocached/nanocached-node:0.2.0` / `nanocached-discovery:0.2.0`、PyPI `nanocached==0.2.0`。環境: Docker Desktop for Mac。
 結果の詳細は `nanocached-e2e-report-v0.2.0.md` を参照。
