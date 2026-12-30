@@ -2067,7 +2067,6 @@ func TestConfigStringAndGoStringRedactAuthSecret(t *testing.T) {
 	}
 	for _, rendered := range []string{
 		fmt.Sprintf("%v", cfg),
-		//lint:ignore S1025 the %s verb itself is under test: it must not reach AuthSecret.
 		fmt.Sprintf("%s", cfg),
 		fmt.Sprintf("%#v", cfg),
 	} {
@@ -2082,6 +2081,54 @@ func TestConfigStringAndGoStringRedactAuthSecret(t *testing.T) {
 	cfg.AuthSecret = ""
 	if got := cfg.String(); strings.Contains(got, "REDACTED") {
 		t.Fatalf("Config.String() redacted an unset AuthSecret: %s", got)
+	}
+}
+
+func TestConfigHidesAuthSecretFromEveryFormatVerb(t *testing.T) {
+	cfg := Config{
+		Addresses:  []Address{addr("127.0.0.1:8357")},
+		AuthSecret: "s3cret",
+		TLS:        true,
+	}
+	type wrapper struct{ Config Config }
+	for _, verb := range []string{"%d", "%+d", "%t", "%c", "%e", "%o", "%U", "%z"} {
+		for name, value := range map[string]any{"value": cfg, "pointer": &cfg, "field": wrapper{cfg}} {
+			rendered := fmt.Sprintf(verb, value)
+			if strings.Contains(rendered, "s3cret") {
+				t.Errorf("%s of a Config %s leaked AuthSecret: %s", verb, name, rendered)
+			}
+			if !strings.Contains(rendered, "REDACTED") {
+				t.Errorf("%s of a Config %s did not show a set AuthSecret as REDACTED: %s", verb, name, rendered)
+			}
+			if !strings.Contains(rendered, "127.0.0.1") {
+				t.Errorf("%s of a Config %s lost the other fields: %s", verb, name, rendered)
+			}
+		}
+	}
+
+	text := "Config{Addresses:[127.0.0.1:8357] AuthSecret:REDACTED TLS:true CA:\"\" Compress:false " +
+		"CompressionThreshold:0 FireAndForgetReplicas:false ReadRepair:false ReadHedgeAfter:0s " +
+		"ReconnectCooldown:0s ViaProxy:false}"
+	for format, want := range map[string]string{
+		"%v":    text,
+		"%+v":   text,
+		"%#v":   text,
+		"%s":    text,
+		"%q":    strconv.Quote(text),
+		"%x":    hex.EncodeToString([]byte(text)),
+		"%X":    strings.ToUpper(hex.EncodeToString([]byte(text))),
+		"%.6s":  "Config",
+		"%300s": strings.Repeat(" ", 300-len(text)) + text,
+	} {
+		if got := fmt.Sprintf(format, cfg); got != want {
+			t.Errorf("%s of a Config: got %q, want %q", format, got, want)
+		}
+	}
+
+	cfg.AuthSecret = ""
+	decimal := "%d"
+	if rendered := fmt.Sprintf(decimal, cfg); strings.Contains(rendered, "REDACTED") {
+		t.Errorf("%%d of a Config showed an unset AuthSecret as REDACTED: %s", rendered)
 	}
 }
 

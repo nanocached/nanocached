@@ -208,9 +208,7 @@ func (c Config) String() string {
 		c.FireAndForgetReplicas, c.ReadRepair, c.ReadHedgeAfter, c.ReconnectCooldown, c.ViaProxy)
 }
 
-// GoString implements fmt.GoStringer so %#v also redacts AuthSecret —
-// without this, %#v bypasses String() entirely and would print the
-// secret in plain text.
+// GoString implements fmt.GoStringer, returning what String returns.
 func (c Config) GoString() string {
 	return c.String()
 }
@@ -219,11 +217,31 @@ func (c Config) GoString() string {
 // "REDACTED", as String does. This also covers a Config logged through
 // slog.JSONHandler. Reading a Config from JSON is unaffected.
 func (c Config) MarshalJSON() ([]byte, error) {
-	type fields Config
+	return json.Marshal(c.secretRedacted())
+}
+
+// Format implements fmt.Formatter so that no verb shows AuthSecret. %v, %s,
+// %q, %x and %X format what String returns; every other verb formats the
+// fields one by one, as fmt does for a struct, with a set AuthSecret
+// replaced by "REDACTED".
+func (c Config) Format(state fmt.State, verb rune) {
+	var formatted any = c.secretRedacted()
+	switch verb {
+	case 'v':
+		verb, formatted = 's', c.String()
+	case 's', 'q', 'x', 'X':
+		formatted = c.String()
+	}
+	fmt.Fprintf(state, fmt.FormatString(state, verb), formatted)
+}
+
+type configFields Config
+
+func (c Config) secretRedacted() configFields {
 	if c.AuthSecret != "" {
 		c.AuthSecret = "REDACTED"
 	}
-	return json.Marshal(fields(c))
+	return configFields(c)
 }
 
 // defaultCompressionThreshold is the CompressionThreshold used when
