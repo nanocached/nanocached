@@ -105,7 +105,9 @@ for cls in "kn":
         ttl, ok = primary_ttl(key, live)
         if not ok: continue
         if cls == "k":
-            since = now - st["last_ack"][i]; lo = st["ttl"] - since - 2
+            # Taken per key, right after its TTL was read: the keys are read one
+            # by one, and over a few thousand of them that takes longer than the 2 s allowed.
+            since = time.time() - st["last_ack"][i]; lo = st["ttl"] - since - 2
             if ttl is None: bump("k_ttl_missing_on_primary"); ex("k_ttl_missing", key.decode())
             elif ttl > st["ttl"] or ttl < lo: bump("k_ttl_out_of_band"); ex("k_ttl_out_of_band", key.decode(), ttl, round(since, 1))
             else: bump("k_ttl_in_band")

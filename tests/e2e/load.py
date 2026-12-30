@@ -1,5 +1,6 @@
-"""load.py --addr host:port --conns N --duration S --keyspace K --value-size B --get-ratio F --label L [--think S] [--reconnect-on-error] [--hedge S]"""
-import argparse,asyncio,collections,json,random,time
+"""load.py --addr host:port --conns N --duration S --keyspace K --value-size B --get-ratio F --label L [--think S] [--reconnect-on-error] [--hedge S]
+Runs for --duration seconds, or until SIGTERM: the summary line is printed either way, with the seconds it ran in "secs"."""
+import argparse,asyncio,collections,json,random,signal,time
 from nanocached import NanocachedClient
 ap=argparse.ArgumentParser()
 ap.add_argument("--addr",required=True); ap.add_argument("--conns",type=int,default=8); ap.add_argument("--duration",type=float,default=30)
@@ -14,6 +15,10 @@ def val(k):
     # already hold exactly this value.
     return (f"{k}|1|"+"x"*a.value_size).encode()[:max(a.value_size,10)]
 res=dict(ops=0,get=0,set=0,miss=0,corrupt=0,err_total=0,errors=collections.Counter(),lat=[],samples=[],sdk_stats=[])
+stopping=False
+def on_term():
+    global stopping
+    stopping=True
 async def worker(idx):
     kw={}
     if a.hedge>0: kw["read_hedge_after"]=a.hedge
@@ -21,7 +26,7 @@ async def worker(idx):
     c=await NanocachedClient.connect(addrs, **kw)
     try:
         end=time.time()+a.duration
-        while time.time()<end:
+        while time.time()<end and not stopping:
             k=f"k{random.randrange(a.keyspace)}"
             try:
                 if random.random()<a.get_ratio:
@@ -49,8 +54,9 @@ async def reporter():
         now=res["ops"]; print(json.dumps(dict(t=int(time.time()-t0), ops_s=int((now-last)/a.report_every), p50_ms=0, p99_ms=0, err=res["err_total"], miss=res["miss"], corrupt=res["corrupt"], stale=0)), flush=True)
         last=now
 async def main():
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, on_term); t0=time.time()
     rep=asyncio.ensure_future(reporter())
     await asyncio.gather(*[worker(i) for i in range(a.conns)])
-    rep.cancel()
-    print(json.dumps(dict(label=a.label, ops=res["ops"], ops_s=int(res["ops"]/a.duration), get=res["get"], set=res["set"], miss=res["miss"], corrupt=res["corrupt"], err_total=res["err_total"], errors=dict(res["errors"]), samples=[], sdk_stats=res["sdk_stats"][:1])))
+    rep.cancel(); secs=max(time.time()-t0,0.001)
+    print(json.dumps(dict(label=a.label, ops=res["ops"], secs=int(secs), ops_s=int(res["ops"]/secs), get=res["get"], set=res["set"], miss=res["miss"], corrupt=res["corrupt"], err_total=res["err_total"], errors=dict(res["errors"]), samples=[], sdk_stats=res["sdk_stats"][:1])))
 asyncio.run(main())
