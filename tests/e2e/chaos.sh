@@ -8,7 +8,7 @@
 # decommission/kill), so with R=2 every key keeps at least one live copy
 # through a kill and gets re-homed by the following join/decommission —
 # provided the cluster has healed from the previous fault. The drain
-# budget (--drain-timeout 20 here) is a soft limit: a leaver that runs out
+# budget (--drain-timeout, DRAIN_TIMEOUT, 20 s) is a soft limit: a leaver that runs out
 # of it leaves the undelivered keys at R=1 and says so (its drain is
 # printed per round: handoff time against the budget, entries left
 # behind), and the survivors' re-replication pass for the leave is what
@@ -159,6 +159,11 @@ case $SCHEDULE in
   roll) HEAL_ROUNDS=0 ;;
   *) echo "SCHEDULE must be cycle or roll, got '$SCHEDULE'" >&2; exit 2 ;;
 esac
+# The nodes' --drain-timeout. More ROUNDS mean more keys to hand off, so a long
+# run wants a larger budget; a leaver uses nearly all of it (the forwarding
+# window takes what the handoff left), and docker stop -t 40 must not cut it off.
+DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-20}
+[ "$DRAIN_TIMEOUT" -le 35 ] || { echo "DRAIN_TIMEOUT must be at most 35 (docker stop -t 40), got '$DRAIN_TIMEOUT'" >&2; exit 2; }
 # How long the load goes on after the last round. A node drops the copies it
 # no longer owns 120 to 150 s after a membership change (RECLAIM_GRACE and
 # RECLAIM_INTERVAL in src/server.rs), so the default lets that pass run for the
@@ -183,7 +188,7 @@ disc_up $P-disc --replication-factor 2; sleep 1
 live=()   # container names of live nodes, oldest first
 seq_no=0
 # Sets $spawned (no command substitution: a subshell would lose live/seq_no).
-spawn(){ seq_no=$((seq_no+1)); spawned=$P-n$seq_no; node_up $spawned $D --drain-timeout 20 --metrics-port 9100; live+=("$spawned"); echo "$spawned $(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" $spawned)" >> "$L/ipmap.txt"; }
+spawn(){ seq_no=$((seq_no+1)); spawned=$P-n$seq_no; node_up $spawned $D --drain-timeout $DRAIN_TIMEOUT --metrics-port 9100; live+=("$spawned"); echo "$spawned $(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" $spawned)" >> "$L/ipmap.txt"; }
 for _ in 1 2 3; do spawn; wait_members ${#live[@]} $D 120 || { T "FAIL: bootstrap member $spawned"; cleanup; exit 1; }; done
 # BOOT_SETTLE (0 by default): seconds to wait before seeding and starting
 # the loads. The bootstrap grows the ring one node at a time, and the second

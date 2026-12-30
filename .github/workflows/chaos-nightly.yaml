@@ -143,6 +143,9 @@ jobs:
           NENV: "-e NANOCACHED_TRACE_PREFIX=is,cp"
           # A cycle round takes about 20 s, a rolling one about 110 s (ROLL_SETTLE).
           ROUNDS: ${{ matrix.cell.schedule == 'roll' && '6' || '18' }}
+          # The keys grow with ROUNDS: at 18 rounds a runner needs about 15 s to
+          # hand off a node's 60,000 entries, and up to 20 s and more.
+          DRAIN_TIMEOUT: ${{ matrix.cell.schedule == 'roll' && '20' || '30' }}
           SCHEDULE: ${{ matrix.cell.schedule }}
           ROLL_SETTLE: ${{ matrix.cell.schedule == 'roll' && '75' || '0' }}
           BOOT_SETTLE: ${{ matrix.cell.schedule == 'roll' && '70' || '0' }}
