@@ -1,0 +1,138 @@
+name: E2E scenarios
+
+# The single-behaviour scenarios under tests/e2e that assert: a node leaving
+# (scalein), a proxy leaving (proxydrain), a node killed behind proxies
+# (proxykill), a node restarted on its old address (restart), a heartbeat lost
+# on a live connection (hbloss) and a join abandoned mid-handoff (abandon), on
+# the real binaries in Docker. chaos.sh and hostile/ have their own workflows.
+#
+# Not per push: each builds four images and runs for two to four minutes. Each
+# runs on a runner of its own, because the load is timed against the fault. A
+# nightly run finds a regression while the commits that could have caused it
+# are few.
+#
+# It reports; it does not gate release tagging.
+
+on:
+  schedule:
+    # UTC; 02:19 in Japan.
+    - cron: "19 17 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "How many times to run each scenario, one runner each (1 to 5)"
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      runs: ${{ steps.plan.outputs.runs }}
+    steps:
+      - name: List the runs
+        id: plan
+        env:
+          RUNS: ${{ inputs.runs }}
+        run: |
+          # The schedule trigger has no inputs: one run of each.
+          n="${RUNS:-1}"
+          case "$n" in [1-5]) ;; *) echo "runs must be 1 to 5, got '$n'" >&2; exit 1;; esac
+          echo "runs=[$(seq -s, 1 "$n")]" >> "$GITHUB_OUTPUT"
+
+  scenario:
+    needs: plan
+    name: ${{ matrix.scenario }} ${{ matrix.run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [scalein, proxydrain, proxykill, restart, hbloss, abandon]
+        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the node image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: node
+          load: true
+          tags: nanocached-node:e2e
+          cache-from: type=gha,scope=node
+          cache-to: type=gha,mode=max,scope=node
+
+      - name: Build the discovery image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: discovery
+          load: true
+          tags: nanocached-discovery:e2e
+          cache-from: type=gha,scope=discovery
+          cache-to: type=gha,mode=max,scope=discovery
+
+      - name: Build the proxy image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: proxy
+          load: true
+          tags: nanocached-proxy:e2e
+          cache-from: type=gha,scope=proxy
+          cache-to: type=gha,mode=max,scope=proxy
+
+      # The loaders import the SDK of this commit, as in chaos-nightly.yaml.
+      - name: Build the client image
+        run: |
+          docker build -t e2e-client:e2e -f - sdk/python <<'EOF'
+          FROM python:3.12-slim
+          COPY . /sdk
+          RUN pip install --no-cache-dir /sdk
+          WORKDIR /w
+          EOF
+
+      - name: Run the scenario
+        # Each script bounds its own waits; this is the outer bound for the step.
+        env:
+          NODE: nanocached-node:e2e
+          DISC: nanocached-discovery:e2e
+          PROXY: nanocached-proxy:e2e
+          CLIENT: e2e-client:e2e
+          RUN: ci
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -o pipefail
+          timeout 900 "tests/e2e/$SCENARIO.sh" 2>&1 | tee scenario.log
+
+      - name: Summarise the run
+        if: always()
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          {
+            echo "### $SCENARIO"
+            echo '```'
+            grep -E "DONE|FAIL|INCONCLUSIVE|TIMEOUT|^=== (load|check|untouched|RESULT)" scenario.log | cut -c1-500 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the run's logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.scenario }}-${{ matrix.run }}
+          path: |
+            scenario.log
+            tests/e2e/logs/
+          if-no-files-found: warn
+          retention-days: 14

@@ -29,3 +29,8 @@ load_ops(){ echo "$1" | grep -oE '"ops": [0-9]+' | head -1 | grep -oE '[0-9]+'; 
 # "secs" of the same line: how long the load really ran (a load stopped with
 # SIGTERM runs shorter than its --duration).
 load_secs(){ echo "$1" | grep -oE '"secs": [0-9]+' | head -1 | grep -oE '[0-9]+'; }
+# Saves the log of every container whose name starts with "$1-" to directory
+# $2, except the ones already there. For an EXIT trap, before the cleanup, so
+# a run that stops early leaves its logs too.
+save_logs(){ local c n; mkdir -p "$2"
+  for c in $(docker ps -aq --filter "name=^/$1-"); do n=$(docker inspect -f '{{.Name}}' $c | tr -d /); [ -f "$2/$n.log" ] || docker logs -t $c > "$2/$n.log" 2>&1; done; }

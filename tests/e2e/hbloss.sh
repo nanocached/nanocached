@@ -27,7 +27,7 @@ P=nhb; D=$P-disc:8357
 ROUNDS=${ROUNDS:-3}; HOLD=${HOLD:-25}; SETTLE=${SETTLE:-8}
 T(){ echo "### $(date -u +%T.%N | cut -c1-12) [$P] $*"; }
 cleanup(){ docker rm -f $(docker ps -aq --filter "name=^/$P-") >/dev/null 2>&1; docker network rm $NET >/dev/null 2>&1; }
-trap cleanup EXIT  # Ctrl-C or a failed step must not leave the run's containers behind
+trap 'save_logs $P "$L"; cleanup' EXIT  # Ctrl-C or a failed step must not leave the run's containers behind
 tmo(){ perl -e 'alarm shift; exec @ARGV' "$@"; }  # bounds a command to N seconds
 RUN=${RUN:-$(date +%H%M%S)}; L="$E/logs/hbloss-$RUN"; mkdir -p "$L"
 cleanup; docker network create $NET >/dev/null

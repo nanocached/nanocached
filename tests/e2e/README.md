@@ -4,12 +4,13 @@ Docker-based end-to-end scenarios used to reproduce and regression-check
 cluster-level behaviour (data loss on join/eviction, slow-node tail latency,
 SDK shutdown/leak behaviour, hostile-peer resource exhaustion).
 
-**These are not run in CI** — except `chaos.sh` and the hostile-load memory
-suite (`hostile/`, below), which have nightly workflows. Several take minutes
+**No push or pull request runs these.** All but `lr.sh` run nightly: `chaos.sh`
+and the hostile-load memory suite (`hostile/`) in workflows of their own, the
+others in *E2E scenarios* (all below). Several take minutes
 to an hour and need Docker, multiple containers, `NET_ADMIN` (netem), and
-published images. CI only *lints* the scripts (shell syntax + `shellcheck`,
-Python `py_compile`) so they stay runnable; it never executes them. Run them
-by hand when investigating or verifying a fix.
+published images. On a push CI only *lints* the scripts
+(shell syntax + `shellcheck`, Python `py_compile`) so they stay runnable. Run
+them by hand when investigating or verifying a fix.
 
 Script arguments, environment variables and output formats here may change in
 any release; nothing under `tests/` or `tools/` carries a compatibility
@@ -34,7 +35,7 @@ scenario ran, not that the behaviour is right, so read what they print.
 |---|---|
 | `lr.sh` | 1-hour soak/churn long-run (kill/restart rounds, dual Python+.NET load, memory-trend analysis). **No verdict:** it prints what it measured and exits 0 (1 only if its setup did not come up); read the output. |
 | `scalein.sh` | graceful node scale-in under load: R=2, 3 nodes, SIGTERM one mid-load → decommission (handoff, immediate leave, forwarding window), exit 0, membership 3 → 2 within 30 s of the exit. Asserts zero misses/corruption in the load (and that it completed a minimum number of ops, so a loader that never ran cannot pass) and zero loss on an untouched key range. Needs `:dev` images built from a post-v0.3.0 commit (see the script header). |
-| `proxydrain.sh` | graceful proxy scale-in under via-proxy load: 2 proxies, SIGTERM one → immediate `Q` deregistration (the roster must show 1 proxy within 30 s of the SIGTERM, else FAIL), in-flight finish, exit 0, clients reconnect to the survivor. Same corruption/minimum-ops/zero-loss assertions. Mounts the repo's Python SDK for `via_proxy`. |
+| `proxydrain.sh` | graceful proxy scale-in under via-proxy load: 2 proxies, SIGTERM one → immediate `Q` deregistration (the roster must show 1 proxy within 30 s of the SIGTERM, else FAIL), in-flight finish, exit 0, clients reconnect to the survivor. Same miss/corruption/minimum-ops/zero-loss assertions. Mounts the repo's Python SDK for `via_proxy`. |
 | `chaos.sh` | join → decommission → kill/restart rounds under hedged Python load (R=2, 3 nodes). Asserts leaver exit 0, load 0 miss / 0 corrupt (with a minimum number of ops, so a loader that never ran cannot pass), and 0 loss on an untouched key range. Asserts too that discovery evicted exactly the nodes the run killed (a live node evicted on top loses its cache, which R=2 and hedging hide from the load), that no node nor discovery logged a panic, and that the versioned writer's keys are neither missing nor corrupt (stale ones are printed). The load runs until `LOAD_TAIL` seconds (180 by default, past the reclaim pass that follows a membership change) after the last round, and the run fails if it had already ended when the last round finished (the last rounds would have run without it); the oracles' key counts grow with `ROUNDS`, so a round's share stays the same, and `DRAIN_TIMEOUT` (20 s by default, 30 in the nightly's 18-round cells) sets the nodes' drain budget; an `EXIT` trap removes the containers on Ctrl-C. Must **PASS**: the loss it was written to expose (an eviction never re-replicating) is fixed — it has passed since, with 0 miss / 0 corrupt / 0 err on the untouched range — and the two other bugs it exposed on the way are fixed too. A failure here is a real regression, never a known loss. After each decommission it prints the leaver's drain (handoff time against the budget, entries left behind at R=1) and waits for every survivor's re-replication pass before the next round, so the next fault lands on a healed cluster. Also runs `touchload.py` next to the load and asserts its oracle (below); `DELETE_ORACLE=1` adds the delete oracle. `SCHEDULE=roll` runs a rolling upgrade instead: every round SIGTERMs the oldest node, starts a new one and goes on once the new node's `/readyz` answers 200, plus `ROLL_SETTLE` seconds (0 by default), waiting for neither the membership nor the survivors' re-replication, as an orchestrator gated on readiness does not; `ROUNDS=3` replaces every starting node once. `BOOT_SETTLE=70` waits out the bootstrap joins' forwarding windows (the second node's join displaces nobody, so the first node forwards for its whole window) before the loads start, so the first round's results are not mixed with that window. `ROUNDS=6 NODE=... DISC=... ./chaos.sh` |
 | `abandon.sh` | a join abandoned after the joiner got part of its handoff, then the same joiner joining again: it must not keep that attempt's copies (the next handoff is put-if-absent, so a kept copy beats the owners' newer value and a key deleted in between comes back). R=2, 3 nodes; `c` paused so only `a` and `b` complete their share to joiner `j`; `j`'s discovery connection cut with iptables until discovery's keepalive fails it (~25 s) and the join is abandoned; through the SDK every `r` key expired, `e` key deleted, `k` key rewritten (`reclaim970.py`, 2,000 each); the cut lifted, `j` joins again and is promoted; every key read raw from every node. Asserts 0 keys in every class, `j` serving at least a quarter of the `k` keys at v2 (so a joiner answering nothing cannot pass), and 0 miss / 0 corrupt / 0 err on an untouched range. Exits 3 (INCONCLUSIVE, neither pass nor fail) when discovery's log has no `join abandoned` within 75 s of the cut. Needs `NET_ADMIN` (builds a small `e2e-nettools:abandon` image with iptables). With the fix reverted, `j` serves about 1,000 keys of each class stale. About 3 min, 2 of them discovery's startup grace. `NODE=... DISC=... ./abandon.sh` |
 | `touchload.py` + `touchcheck.py` | the touch workload (`t` / `y`: touch, get-and-touch, batched forms, 0 / short / removed TTLs) with an oracle, run by `chaos.sh` so every form crosses join, decommission and kill-restart windows (the scenario sends the loader `SIGUSR1` as each round starts; one round's share of the expiring and TTL-removing turns then lands in that window). Three key classes, every value the key's index in decimal: keep-alive keys touched every pass with the same TTL (a touch answering `False` or a get-and-touch missing is a lost copy); keys shortened to a TTL and then touched to no TTL (a copy that missed the removal expires and is missing at the end); keys expired by a touch (a copy that missed it lingers). The last two kinds of failure are printed, not asserted: a touch that reached one owner only is not repaired by re-replication, accepted behaviour (`n_miss`, `n_missing_on_owner`, `x_present`, `x_lingering_keys`); lost copies of the keep-alive keys, a wrong primary TTL and corrupt values are asserted. `touchload.py` reports through the SDK after a settle (anomalies are also printed as they happen, timestamped, to line up with the round log); `touchcheck.py` then reads every key from every live node raw: owners (`G`, a non-owner answers `W`), the primary's remaining TTL (a delta-0 `i`, which never changes it), lingering copies of expired keys. Both are also usable standalone against any cluster. |
@@ -47,6 +48,16 @@ scenario ran, not that the behaviour is right, so read what they print.
 | `proxykill.sh` | via-proxy load (2 proxies, 3 nodes, R=2) while a node is killed, evicted and started again on the same IP. Asserts 0 miss / 0 corrupt (with a minimum number of ops, so a loader that never ran cannot pass) and 0 loss on the untouched range; the `RetryableError`s in the load are the proxy's `R` for a dead primary until eviction. Exits non-zero on any FAIL. Needs `PROXY=...` as well. |
 | `hbloss.sh` | one heartbeat left unanswered on a live connection (no ack, no FIN, no RST) must not cost the node its membership or its cache. 3 nodes, R=2, `--liveness-timeout 15`, hedged load; each round (`ROUNDS`, default 3, one node each) blackholes that node's established heartbeat connection to discovery by source port in a `NET_ADMIN` sidecar for `HOLD` s (25) while new connections pass. Asserts per round that the node opened a new connection to discovery while the rule held (otherwise the fault did not land) and that discovery evicted nobody, and over the run no "dropping the cache and joining again" on any node, membership back at 3, load 0 miss / 0 corrupt (with a minimum number of ops), untouched range clean. Exits non-zero on any FAIL. With the ack read under a 10 s timeout and a full interval's wait before the redial, every round evicts the node at about 15 s and it clears its cache on the `G`; the load's misses stay 0 then (R=2 and hedging hide the wipe), so the eviction and cache-drop counts are what catch it. About 2.5 min. `NODE=... DISC=... CLIENT=... ./hbloss.sh` |
 | `restart.sh` + `load_diag.py` + `analyze_restart.py` | kill a node and start it again on the same IP the moment it is evicted, under a loader that prints the client's ring and routed owners on every miss; `analyze_restart.py <logdir>` classifies the misses against the node and discovery logs. Must be 0 misses: before the fix a client whose bootstrap dial to the dead member was still pending connected to the restarted process under the dead name and read `N` from it before promotion (150-870 per run). Exits non-zero on a miss, a membership step that timed out, a load that did not finish or did fewer than `MIN_OPS_S` (10) ops per second, a seed that failed or timed out, or an untouched key range (`k20000`..`k29999`) that does not read back clean. `NEWIP=1` blocks the old IP, `DELAY=n` delays the restart. `PROBE_MAX=0 NODE=... DISC=... ./restart.sh` |
+
+## E2E scenarios nightly
+
+`.github/workflows/e2e-scenarios.yaml` runs `scalein.sh`, `proxydrain.sh`,
+`proxykill.sh`, `restart.sh`, `hbloss.sh` and `abandon.sh` once a night, each
+on a runner of its own, on images built from the commit. By hand,
+`gh workflow run e2e-scenarios.yaml -f runs=3` runs each of them three times.
+A run that ends INCONCLUSIVE (`abandon.sh`, exit 3: the fault did not land)
+fails its job too, since nothing was checked. It reports and does not gate
+tagging; the logs are kept for 14 days.
 
 ## Hostile-load memory suite (`hostile/`)
 
@@ -182,14 +193,13 @@ judged by their own test suites.
   read that returns any other bytes is counted as `corrupt`; the scripts
   that assert on the load also require `ops` >= `MIN_OPS_S` (10) per second),
   `stats.sh` + `memtrend.py` (RSS sampling + slope).
-- `CLIENT=<image>` overrides the `e2e-client` image name in `cl.sh` and
-  `chaos.sh` (the other scenarios still use the literal name).
+- `CLIENT=<image>` overrides the `e2e-client` image name in every scenario.
 
-## Scenario catalogue
+## Past verification rounds
 
-[`SCENARIOS.md`](SCENARIOS.md) is the full catalogue — every scenario across
-all rounds (single-node, cluster, long-run, the v0.2.0→v0.3.0 verification
-rounds, and the post-v0.3.0 review reproductions) with its measured result.
+[`SCENARIOS.md`](SCENARIOS.md) records the v0.2.0 and v0.3.0 verification
+rounds, each scenario with its measured result. It is not a list of the
+scripts here: that is the table above.
 
 ## History
 
