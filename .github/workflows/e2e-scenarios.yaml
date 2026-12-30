@@ -17,6 +17,8 @@ on:
   schedule:
     # UTC; 02:19 in Japan.
     - cron: "19 17 * * *"
+  push:
+    branches: [e2e-scenarios-nightly]
   workflow_dispatch:
     inputs:
       runs:
@@ -39,7 +41,7 @@ jobs:
           RUNS: ${{ inputs.runs }}
         run: |
           # The schedule trigger has no inputs: one run of each.
-          n="${RUNS:-1}"
+          n="${RUNS:-3}"
           case "$n" in [1-5]) ;; *) echo "runs must be 1 to 5, got '$n'" >&2; exit 1;; esac
           echo "runs=[$(seq -s, 1 "$n")]" >> "$GITHUB_OUTPUT"
 
