@@ -4,6 +4,8 @@
 // its member (and closed that member's connection).
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
+import v8 from "node:v8";
+import { runInNewContext } from "node:vm";
 import { NanocachedClient, ServerTooOldError, WrongNodeError } from "../src/index.js";
 import { HashRing } from "../src/hashRing.js";
 import { startMockDiscovery, startMockNode, type MockDiscovery, type MockNode } from "./mockServers.js";
@@ -42,7 +44,7 @@ async function drainBackground(client: NanocachedClient): Promise<void> {
   const drain = (async () => {
     while (writes.size > 0) await Promise.allSettled(writes);
   })();
-  await Promise.race([drain, delay(5000).then(() => Promise.reject(new Error("background writes did not drain in 5 s")))]);
+  await within(drain, "the background writes' drain");
 }
 
 /** `promise`, failing the test if it has not settled in 5 s. */
@@ -58,6 +60,13 @@ async function within<T>(promise: Promise<T>, what: string): Promise<T> {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function livePromises(): number {
+  v8.setFlagsFromString("--expose-gc");
+  const collectGarbage = runInNewContext("gc") as () => void;
+  collectGarbage();
+  return v8.queryObjects(Promise, { format: "count" });
 }
 
 async function closeBounded(client: NanocachedClient): Promise<void> {
@@ -232,6 +241,25 @@ describe("a replica's W sends the write to the owner the refreshed list adds (is
 
     await client.set(key, "v");
     await waitFor(() => added.store.has(key), "the detached leg's follow-up");
+  });
+
+  it("refused fire-and-forget legs retain nothing once they have followed up (issue #2734)", async () => {
+    const [key] = keysWithPrimaryZero(1);
+    const client = await connect(true);
+    const refusedSets = async (count: number): Promise<void> => {
+      for (let i = 0; i < count; i++) {
+        replica.answerWrongNodeOnSetOnce();
+        await client.set(key, "v");
+        await drainBackground(client);
+      }
+    };
+    await refusedSets(50);
+    const before = livePromises();
+
+    await refusedSets(200);
+    const grown = livePromises() - before;
+    assert.ok(grown < 100, `200 refused legs left ${grown} more promises alive`);
+    assert.equal(client.stats().replicaWriteFailures, 250);
   });
 
   it("a refused fire-and-forget batched set follows up in the background", async () => {

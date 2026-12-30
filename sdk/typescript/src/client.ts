@@ -1332,16 +1332,8 @@ export class NanocachedClient {
   private readonly backgroundReplicaWrites = new Set<Promise<void>>();
   private readonly waitingFollowUps = new Set<Promise<void>>();
   private readonly writeOrder = new WriteOrder();
-  /** Resolves `closing`; called by close(). Declared first: a field
-   * initializer below assigns it. */
-  private signalClosing!: () => void;
   private readonly closeSignal = new AbortController();
-  /** Resolved by close() (issue #2342): a detached replica follow-up still
-   * waiting for its primary's answer, or for a later call to its keys to be
-   * answered, stops waiting and sends nothing. */
-  private readonly closing = new Promise<void>((resolve) => {
-    this.signalClosing = resolve;
-  });
+  private readonly wakeOnClose = new Set<() => void>();
 
   /** Hedged reads (issue #64): legs still in flight after a read has
    * already returned (the losers) — never cancelled, just left to finish
@@ -1716,7 +1708,7 @@ export class NanocachedClient {
       return;
     }
     this.closed = true;
-    this.signalClosing();
+    for (const wake of this.wakeOnClose) wake();
     this.closeSignal.abort();
 
     if (this.keepAliveTimer !== null) {
@@ -4698,7 +4690,7 @@ export class NanocachedClient {
   private async leftTheList(name: string, error: unknown): Promise<boolean> {
     if (!isConnectionError(error) || wasRejectedByServer(error)) return false;
     if (this.nodeListRefresh !== null && this.nodeListIsStale()) {
-      await Promise.race([this.nodeListRefresh.catch(() => {}), this.closing]);
+      await this.closeStartedOrAnySettled(this.nodeListRefresh);
     }
     return this.target.kind === "cluster" && !this.target.members.has(name);
   }
@@ -4740,8 +4732,23 @@ export class NanocachedClient {
    * resolved and close() has not started — a closing client does not
    * refresh, so the follow-up would send nothing anyway. */
   private async settledUnlessClosed(settled: Promise<void>): Promise<boolean> {
-    const done = await Promise.race([settled.then(() => true), this.closing.then(() => false)]);
-    return done && !this.closed;
+    await this.closeStartedOrAnySettled(settled);
+    return !this.closed;
+  }
+
+  private closeStartedOrAnySettled(...waits: (Promise<unknown> | undefined)[]): Promise<void> {
+    return new Promise<void>((resolve) => {
+      if (this.closed) {
+        resolve();
+        return;
+      }
+      const wake = (): void => {
+        this.wakeOnClose.delete(wake);
+        resolve();
+      };
+      this.wakeOnClose.add(wake);
+      for (const wait of waits) Promise.resolve(wait).then(wake, wake);
+    });
   }
 
   /** Issue #2308's follow-up to the awaited replica legs of `fan`, once the
@@ -4848,7 +4855,7 @@ export class NanocachedClient {
             this.replicaWriteFailures += blocked.length;
             return;
           }
-          await Promise.race([settled, this.closing, giveUp]);
+          await this.closeStartedOrAnySettled(settled, giveUp);
         }
         if (remaining.length === 0 || this.closed) return;
         if (timedOut) {
