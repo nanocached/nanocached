@@ -8,7 +8,7 @@
 # decommission/kill), so with R=2 every key keeps at least one live copy
 # through a kill and gets re-homed by the following join/decommission —
 # provided the cluster has healed from the previous fault. The drain
-# budget (--drain-timeout 20 here) is a soft limit: a leaver that runs out
+# budget (--drain-timeout, DRAIN_TIMEOUT, 20 s) is a soft limit: a leaver that runs out
 # of it leaves the undelivered keys at R=1 and says so (its drain is
 # printed per round: handoff time against the budget, entries left
 # behind), and the survivors' re-replication pass for the leave is what
@@ -21,10 +21,12 @@
 # keyspace, no deletes), and the untouched range k20000..k29999 verifies
 # with 0 miss / 0 corrupt / 0 err at the end. err_total is printed, not
 # asserted (in-flight ops on a killed node's connections fail once).
+# Discovery evicted exactly the nodes this run killed, and no node nor
+# discovery logged a panic.
 # Printed, not asserted (#563 / #565 / #582): a versioned writer
 # (stalewrite.py, s0..s19999) is stopped the moment the last round ends and
 # reports how many keys read back older than their last acknowledged
-# write ("stale"), and every node's nanocached_node_entries is sampled
+# write ("stale"; a missing or corrupt key is asserted), and every node's nanocached_node_entries is sampled
 # after each round into $L/entries.txt (a displaced node holding far more
 # than its share is #563's leftover copies).
 # Asserted as well: touchload.py runs t/y next to the load (keep-alive touches
@@ -129,7 +131,9 @@ source "$E/cl.sh"
 P=nch; D=$P-disc:8357
 ROUNDS=${ROUNDS:-6}
 # Generous per-round budget: join migration of ~30k keys plus a drain or an
-# eviction wait. The load runs for the whole schedule plus a tail.
+# eviction wait. A round usually takes a small part of it, so the load is not
+# timed: it is stopped (SIGTERM) LOAD_TAIL seconds after the last round, and
+# LOAD_SECS is only its upper bound.
 ROUND_BUDGET=${ROUND_BUDGET:-150}
 # Every decommission round (rounds 2, 5, ...) also waits up to HEAL_BUDGET for the
 # survivors' re-replication pass, on top of its ROUND_BUDGET; the load must still
@@ -155,7 +159,21 @@ case $SCHEDULE in
   roll) HEAL_ROUNDS=0 ;;
   *) echo "SCHEDULE must be cycle or roll, got '$SCHEDULE'" >&2; exit 2 ;;
 esac
-LOAD_SECS=$(( ROUNDS * ROUND_BUDGET + HEAL_ROUNDS * HEAL_BUDGET + 30 ))
+# The nodes' --drain-timeout. More ROUNDS mean more keys to hand off, so a long
+# run wants a larger budget; a leaver uses nearly all of it (the forwarding
+# window takes what the handoff left), and docker stop -t 40 must not cut it off.
+DRAIN_TIMEOUT=${DRAIN_TIMEOUT:-20}
+[ "$DRAIN_TIMEOUT" -le 35 ] || { echo "DRAIN_TIMEOUT must be at most 35 (docker stop -t 40), got '$DRAIN_TIMEOUT'" >&2; exit 2; }
+# How long the load goes on after the last round. A node drops the copies it
+# no longer owns 120 to 150 s after a membership change (RECLAIM_GRACE and
+# RECLAIM_INTERVAL in src/server.rs), so the default lets that pass run for the
+# last round too before the untouched keys are checked.
+LOAD_TAIL=${LOAD_TAIL:-180}
+LOAD_SECS=$(( ROUNDS * (ROUND_BUDGET + ROLL_SETTLE) + HEAL_ROUNDS * HEAL_BUDGET + LOAD_TAIL + 30 ))
+# Keys per oracle class and clear cycles, in proportion to ROUNDS: most turns
+# are taken once per key, so a fixed number would thin out each round's share
+# as ROUNDS grows. 2,000 keys and 600 cycles at ROUNDS=6.
+ORACLE_N=$(( (ROUNDS * 2000 + 5) / 6 )); CLEAR_CYCLES=$(( ROUNDS * 100 ))
 T(){ echo "### $(date +%T.%N | cut -c1-12) [$P] $*"; }
 # Portable `timeout` (macOS has none): kill the command after N seconds.
 tmo(){ perl -e 'alarm shift; exec @ARGV' "$@"; }
@@ -170,7 +188,7 @@ disc_up $P-disc --replication-factor 2; sleep 1
 live=()   # container names of live nodes, oldest first
 seq_no=0
 # Sets $spawned (no command substitution: a subshell would lose live/seq_no).
-spawn(){ seq_no=$((seq_no+1)); spawned=$P-n$seq_no; node_up $spawned $D --drain-timeout 20 --metrics-port 9100; live+=("$spawned"); echo "$spawned $(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" $spawned)" >> "$L/ipmap.txt"; }
+spawn(){ seq_no=$((seq_no+1)); spawned=$P-n$seq_no; node_up $spawned $D --drain-timeout $DRAIN_TIMEOUT --metrics-port 9100; live+=("$spawned"); echo "$spawned $(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" $spawned)" >> "$L/ipmap.txt"; }
 for _ in 1 2 3; do spawn; wait_members ${#live[@]} $D 120 || { T "FAIL: bootstrap member $spawned"; cleanup; exit 1; }; done
 # BOOT_SETTLE (0 by default): seconds to wait before seeding and starting
 # the loads. The bootstrap grows the ring one node at a time, and the second
@@ -187,48 +205,48 @@ T "start the versioned writer (4 workers over s0..s19999; stopped when the last 
 docker run -d --name $P-swriter --network $NET -v "$E:/w" -w /w $CLIENT python stalewrite.py --addr $D --n 20000 --workers 4 --prefix s --size 256 --settle 15 --report-every 30 >/dev/null
 for _ in $(seq 1 120); do docker logs $P-swriter 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
 docker logs $P-swriter 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: versioned writer did not finish seeding"; fail=1; }
-T "start the touch workload (touchload.py: tk/tn/tx 2000 keys each, one burst of turns per round on SIGUSR1; stopped with the writer)"
-docker run -d --name $P-touch --network $NET -v "$E:/w" -w /w $CLIENT python touchload.py --addr $D --n 2000 --workers 4 --ttl 60 --pass-secs 4 --n-short 40 --n-gap 6 --bursts $ROUNDS --burst-secs 15 --short 30 --settle 50 --report-every 30 --state logs/chaos-$RUN/touchstate.json >/dev/null
+T "start the touch workload (touchload.py: tk/tn/tx $ORACLE_N keys each, one burst of turns per round on SIGUSR1; stopped with the writer)"
+docker run -d --name $P-touch --network $NET -v "$E:/w" -w /w $CLIENT python touchload.py --addr $D --n $ORACLE_N --workers 4 --ttl 60 --pass-secs 4 --n-short 40 --n-gap 6 --bursts $ROUNDS --burst-secs 15 --short 30 --settle 50 --report-every 30 --state logs/chaos-$RUN/touchstate.json >/dev/null
 for _ in $(seq 1 120); do docker logs $P-touch 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
 docker logs $P-touch 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: touch workload did not finish seeding"; fail=1; }
 if [ "${DELETE_ORACLE:-0}" = 1 ]; then
-  T "start the delete workload (delload.py: dx/dr 2000 keys each, one burst of turns per round on SIGUSR1; stopped with the writer)"
-  docker run -d --name $P-del --network $NET -v "$E:/w" -w /w $CLIENT python delload.py --addr $D --n 2000 --workers 4 --bursts $ROUNDS --burst-secs 15 --gap-min 1 --gap-max 6 --settle 30 --report-every 30 --state logs/chaos-$RUN/delstate.json >/dev/null
+  T "start the delete workload (delload.py: dx/dr $ORACLE_N keys each, one burst of turns per round on SIGUSR1; stopped with the writer)"
+  docker run -d --name $P-del --network $NET -v "$E:/w" -w /w $CLIENT python delload.py --addr $D --n $ORACLE_N --workers 4 --bursts $ROUNDS --burst-secs 15 --gap-min 1 --gap-max 6 --settle 30 --report-every 30 --state logs/chaos-$RUN/delstate.json >/dev/null
   for _ in $(seq 1 120); do docker logs $P-del 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
   docker logs $P-del 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: delete workload did not finish seeding"; fail=1; }
 fi
 if [ "${TTL_ORACLE:-0}" = 1 ]; then
-  T "start the set-with-TTL workload (ttlload.py: ts/tp 2000 keys each, TTL 20/40 s, one burst of turns per round on SIGUSR1; stopped with the writer)"
-  docker run -d --name $P-ttl --network $NET -v "$E:/w" -w /w $CLIENT python ttlload.py --addr $D --n 2000 --workers 4 --ttl-short 20 --ttl-long 40 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/ttlstate.json >/dev/null
+  T "start the set-with-TTL workload (ttlload.py: ts/tp $ORACLE_N keys each, TTL 20/40 s, one burst of turns per round on SIGUSR1; stopped with the writer)"
+  docker run -d --name $P-ttl --network $NET -v "$E:/w" -w /w $CLIENT python ttlload.py --addr $D --n $ORACLE_N --workers 4 --ttl-short 20 --ttl-long 40 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/ttlstate.json >/dev/null
   for _ in $(seq 1 120); do docker logs $P-ttl 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
   docker logs $P-ttl 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: set-with-TTL workload did not finish seeding"; fail=1; }
 fi
 if [ "${CAS_ORACLE:-0}" = 1 ]; then
-  T "start the compare-and-set workload (casload.py: cc/cp 2000 keys each, two clients, one burst of turns per round on SIGUSR1; stopped with the writer)"
-  docker run -d --name $P-cas --network $NET -v "$E:/w" -w /w $CLIENT python casload.py --addr $D --n 2000 --workers 4 --turns 3 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/casstate.json --oplog logs/chaos-$RUN/casops.json >/dev/null
+  T "start the compare-and-set workload (casload.py: cc/cp $ORACLE_N keys each, two clients, one burst of turns per round on SIGUSR1; stopped with the writer)"
+  docker run -d --name $P-cas --network $NET -v "$E:/w" -w /w $CLIENT python casload.py --addr $D --n $ORACLE_N --workers 4 --turns 3 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/casstate.json --oplog logs/chaos-$RUN/casops.json >/dev/null
   for _ in $(seq 1 120); do docker logs $P-cas 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
   docker logs $P-cas 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: compare-and-set workload did not finish seeding"; fail=1; }
 fi
 if [ "${INCR_ORACLE:-0}" = 1 ]; then
-  T "start the INCR workload (incrload.py: ia/is 2000 counters each, two clients, one burst of turns per round on SIGUSR1; stopped with the writer)"
-  docker run -d --name $P-incr --network $NET -v "$E:/w" -w /w $CLIENT python incrload.py --addr $D --n 2000 --workers 4 --turns 3 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/incrstate.json >/dev/null
+  T "start the INCR workload (incrload.py: ia/is $ORACLE_N counters each, two clients, one burst of turns per round on SIGUSR1; stopped with the writer)"
+  docker run -d --name $P-incr --network $NET -v "$E:/w" -w /w $CLIENT python incrload.py --addr $D --n $ORACLE_N --workers 4 --turns 3 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/incrstate.json >/dev/null
   for _ in $(seq 1 120); do docker logs $P-incr 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
   docker logs $P-incr 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: INCR workload did not finish seeding"; fail=1; }
 fi
 if [ "${MULTI_ORACLE:-0}" = 1 ]; then
-  T "start the multi-set workload (multiload.py: md/mn 2000 keys each, batches of 10, one burst of batches per round on SIGUSR1; stopped with the writer)"
-  docker run -d --name $P-multi --network $NET -v "$E:/w" -w /w $CLIENT python multiload.py --addr $D --n 2000 --workers 4 --batch 10 --turns 3 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/multistate.json ${MULTI_ARGS:-} >/dev/null
+  T "start the multi-set workload (multiload.py: md/mn $ORACLE_N keys each, batches of 10, one burst of batches per round on SIGUSR1; stopped with the writer)"
+  docker run -d --name $P-multi --network $NET -v "$E:/w" -w /w $CLIENT python multiload.py --addr $D --n $ORACLE_N --workers 4 --batch 10 --turns 3 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/multistate.json ${MULTI_ARGS:-} >/dev/null
   for _ in $(seq 1 120); do docker logs $P-multi 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
   docker logs $P-multi 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: multi-set workload did not finish seeding"; fail=1; }
 fi
 if [ "${CLEAR_ORACLE:-0}" = 1 ]; then
-  T "start the clear workload (clearload.py: 600 cycles of 20 sets, clear, 20 sets, one burst of cycles per round on SIGUSR1; stopped with the writer)"
-  docker run -d --name $P-clear --network $NET -v "$E:/w" -w /w $CLIENT python clearload.py --addr $D --cycles 600 --k 20 --workers 4 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/clearstate.json >/dev/null
+  T "start the clear workload (clearload.py: $CLEAR_CYCLES cycles of 20 sets, clear, 20 sets, one burst of cycles per round on SIGUSR1; stopped with the writer)"
+  docker run -d --name $P-clear --network $NET -v "$E:/w" -w /w $CLIENT python clearload.py --addr $D --cycles $CLEAR_CYCLES --k 20 --workers 4 --bursts $ROUNDS --burst-secs 15 --settle 30 --report-every 30 --state logs/chaos-$RUN/clearstate.json >/dev/null
   for _ in $(seq 1 120); do docker logs $P-clear 2>&1 | grep -q '"phase": "seeded"' && break; sleep 1; done
   docker logs $P-clear 2>&1 | grep -q '"phase": "seeded"' || { T "FAIL: clear workload did not finish seeding"; fail=1; }
 fi
 entries_snapshot seeded
-T "start ${LOAD_SECS}s mixed load (8 conns, get 70%, hedge 10ms, reconnect on error)"
+T "start the mixed load, until ${LOAD_TAIL}s after the last round, at most ${LOAD_SECS}s (8 conns, get 70%, hedge 10ms, reconnect on error)"
 load_t0=$(date +%s)
 docker run -d --name $P-load --network $NET -v "$E:/w" -w /w $CLIENT python ${LOADER:-load.py} --addr $D --conns 8 --duration $LOAD_SECS --keyspace 20000 --value-size 256 --label chaos --reconnect-on-error --hedge 0.01 --report-every 30 >/dev/null
 sleep 5
@@ -339,7 +357,8 @@ PY
   T "round $r done in $(( $(date +%s)-t0 ))s; live=[${live[*]}]"
   entries_snapshot "round$r-$a"
 done
-# The load runs for a fixed LOAD_SECS: it must still be running now, or the last round(s) ran without it.
+rounds_end=$(date +%s)
+# LOAD_SECS bounds the load: it must still be running now, or the last round(s) ran without it.
 if [ "$(docker inspect -f '{{.State.Running}}' $P-load 2>/dev/null)" = true ]; then
   T "load still running after the last round ($(( $(date +%s)-load_t0 ))s of ${LOAD_SECS}s)"
 else
@@ -412,8 +431,10 @@ if [ "${MULTI_ORACLE:-0}" = 1 ]; then
   mcheck=$(tmo 600 docker run --rm --network $NET -v "$E:/w" -w /w $CLIENT python multicheck.py --state logs/chaos-$RUN/multistate.json --nodes $nodes | tail -1)
   echo "=== multi (owners): ${mcheck:-NO RESULT}"
 fi
-T "waiting for the load to finish (<= $LOAD_SECS s total)"
-tmo $(( LOAD_SECS + 60 )) docker wait $P-load >/dev/null || { T "FAIL: load did not finish in time"; fail=1; docker kill $P-load >/dev/null 2>&1; }
+tail_left=$(( LOAD_TAIL - ($(date +%s) - rounds_end) ))
+if [ "$tail_left" -gt 0 ]; then T "keep the load running ${tail_left}s more (LOAD_TAIL=${LOAD_TAIL}s after the last round)"; sleep "$tail_left"; fi
+T "stop the load"
+tmo 120 docker stop -t 60 $P-load >/dev/null || { T "FAIL: load did not stop in time"; fail=1; docker kill $P-load >/dev/null 2>&1; }
 load=$(docker logs $P-load 2>/dev/null | grep '^{"label"' | tail -1)
 echo "=== load: $load"
 docker logs $P-load > "$L/load.log" 2>&1
@@ -422,13 +443,26 @@ check=$(tmo 300 docker run --rm --name $P-check --network $NET -v "$E:/w" -w /w 
 echo "=== check: $check"
 [ -n "$check" ] || { T "FAIL: verify.py check gave no result (failed or timed out after 300s)"; fail=1; }
 entries_snapshot end
-echo "=== discovery: abandoned=$(docker logs $P-disc 2>&1 | grep -c 'join abandoned') evicted=$(docker logs $P-disc 2>&1 | grep -ci 'evict')"
+evicted=$(docker logs $P-disc 2>&1 | grep -c 'WARN node evicted'); kills=$(grep -c . "$L/killed.txt" 2>/dev/null)
+echo "=== discovery: abandoned=$(docker logs $P-disc 2>&1 | grep -c 'join abandoned') evicted=$evicted kills=${kills:-0}"
+# Every eviction must be one of this run's kills. A live node evicted on top
+# rejoins with an empty cache, and R=2 and hedged reads hide that from the load.
+[ "$evicted" = "${kills:-0}" ] || { T "FAIL: discovery evicted $evicted node(s), this run killed ${kills:-0}"; fail=1; }
 warns $P-disc "${live[@]}"
 for f in "$L"/"$P"-n*.log; do [ -f "$f" ] && { echo "== $(basename "$f")"; grep -i "warn\|error\|panic" "$f" | sed 's/[0-9.]*:[0-9]*/X/g' | sort | uniq -c | sort -rn | head -5; }; done
 echo "$check" | grep -q '"miss": 0, "corrupt": 0, "err": 0' || { T "FAIL: untouched-range verify not clean"; fail=1; }
 echo "$load" | grep -q '"corrupt": 0' || { T "FAIL: load saw corrupt reads"; fail=1; }
-ops=$(load_ops "$load"); [ "${ops:-0}" -ge $(( LOAD_SECS * ${MIN_OPS_S:-10} )) ] || { T "FAIL: load completed only ${ops:-0} ops in ${LOAD_SECS}s (want >= ${MIN_OPS_S:-10}/s: it did not run for the whole scenario)"; fail=1; }
+ops=$(load_ops "$load"); secs=$(load_secs "$load"); [ "${ops:-0}" -ge $(( ${secs:-$LOAD_SECS} * ${MIN_OPS_S:-10} )) ] || { T "FAIL: load completed only ${ops:-0} ops in ${secs:-?}s (want >= ${MIN_OPS_S:-10}/s: it did not run for the whole scenario)"; fail=1; }
 echo "$load" | grep -q '"miss": 0' || { T "FAIL: load saw misses"; fail=1; }
+# Versioned writer: a stale key is accepted (printed above), a missing or corrupt one is not.
+vbad=$(python3 -c "
+import json,sys
+v=json.loads(sys.argv[1]) if sys.argv[1].startswith('{') else {}
+if not v: print('no result')
+for k in ('miss','corrupt','read_err'):
+  if v.get(k): print(f'{k}={v[k]}')
+" "$versioned")
+[ -z "$vbad" ] || { T "FAIL: versioned writer: $(echo $vbad | tr '\n' ' ')"; fail=1; }
 # Touch oracle: lost copies, lingering copies of expired keys, a primary TTL other than the one touched.
 tbad=$(python3 -c "
 import json,sys
@@ -539,6 +573,11 @@ if sdk.get('read_err'): print('sdk read_err', sdk['read_err'])
   echo "$msdk $mcheck" | grep -oE '"(md_stale|mn_stale|md_ok|mn_ok|md_stale_on_owner|mn_stale_on_owner|md_stale_on_primary|md_stale_on_replica|md_stale_keys|mn_stale_on_primary|mn_stale_on_replica|mn_stale_keys|md_owners_differ|mn_owners_differ|batches|keys_acked|partial|wrong_node|other_err)": [0-9]+' | tr '\n' ' ' | sed 's/^/=== multi accepted (printed, not asserted): /'; echo
 fi
 for c in $(docker ps -aq --filter "name=^/$P-"); do n=$(docker inspect -f "{{.Name}}" $c | tr -d /); ip=$(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}" $c); echo "$n $ip" >> "$L/ipmap.txt"; [ -f "$L/$n.log" ] || docker logs -t $c > "$L/$n.log" 2>&1; done
+# A panicking task does not end the process, so the only sign of one is its line in the log.
+for f in "$L"/"$P"-n*.log "$L/$P-disc.log"; do
+  [ -f "$f" ] || { T "FAIL: no log at $f"; fail=1; continue; }
+  p=$(grep -c 'panicked at' "$f"); [ "$p" = 0 ] || { T "FAIL: $p panic(s) in $(basename "$f"): $(grep -m1 'panicked at' "$f" | cut -c1-300)"; fail=1; }
+done
 # With a trace-built node (NENV="-e NANOCACHED_TRACE_PREFIX=is"), every
 # applied increment of a serial key is a TRACE line in some node's log; now
 # that every log is saved, count them against what the loader saw

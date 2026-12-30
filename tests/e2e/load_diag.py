@@ -9,6 +9,7 @@ re-read after PROBE_DELAY seconds through the same client (did the key come
 back?). Reports every --report-every seconds like load.py.
 """
 import argparse, asyncio, collections, json, random, time
+import signal
 from datetime import datetime, timezone
 from nanocached import NanocachedClient
 
@@ -59,6 +60,14 @@ async def _logged_refresh(self):
 NanocachedClient._refresh_node_list = _logged_refresh
 
 
+stopping = False
+
+
+def on_term():
+    global stopping
+    stopping = True
+
+
 async def worker(idx):
     global probes_left
     kw = {}
@@ -68,7 +77,7 @@ async def worker(idx):
     print("RING", now(), json.dumps(dict(client=id(c) % 100000, members=members_of(c), new=True)), flush=True)
     try:
         end = time.time() + a.duration
-        while time.time() < end:
+        while time.time() < end and not stopping:
             k = f"k{random.randrange(a.keyspace)}"
             try:
                 if random.random() < a.get_ratio:
@@ -121,10 +130,11 @@ async def reporter():
 
 
 async def main():
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, on_term); t0 = time.time()
     rep = asyncio.ensure_future(reporter())
     await asyncio.gather(*[worker(i) for i in range(a.conns)])
-    rep.cancel()
-    print(json.dumps(dict(label=a.label, ops=res["ops"], ops_s=int(res["ops"] / a.duration), get=res["get"], set=res["set"],
+    rep.cancel(); secs = max(time.time() - t0, 0.001)
+    print(json.dumps(dict(label=a.label, ops=res["ops"], secs=int(secs), ops_s=int(res["ops"] / secs), get=res["get"], set=res["set"],
                           miss=res["miss"], corrupt=0, err_total=res["err_total"], errors=dict(res["errors"]),
                           samples=[], sdk_stats=res["sdk_stats"][:1])))
 

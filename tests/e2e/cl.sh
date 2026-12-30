@@ -26,3 +26,6 @@ warns(){ for c in "$@"; do echo "== $c"; docker logs $c 2>&1 | grep -v "accepted
 # scripts assert it is at least MIN_OPS_S (10) per second of load, so a loader
 # that never started or died early cannot pass on "miss": 0 / "corrupt": 0.
 load_ops(){ echo "$1" | grep -oE '"ops": [0-9]+' | head -1 | grep -oE '[0-9]+'; }
+# "secs" of the same line: how long the load really ran (a load stopped with
+# SIGTERM runs shorter than its --duration).
+load_secs(){ echo "$1" | grep -oE '"secs": [0-9]+' | head -1 | grep -oE '[0-9]+'; }
