@@ -1333,6 +1333,7 @@ export class NanocachedClient {
   private readonly waitingFollowUps = new Set<Promise<void>>();
   private readonly writeOrder = new WriteOrder();
   private readonly closeSignal = new AbortController();
+  private readonly wakeOnClose = new Set<() => void>();
 
   /** Hedged reads (issue #64): legs still in flight after a read has
    * already returned (the losers) — never cancelled, just left to finish
@@ -1707,6 +1708,7 @@ export class NanocachedClient {
       return;
     }
     this.closed = true;
+    for (const wake of this.wakeOnClose) wake();
     this.closeSignal.abort();
 
     if (this.keepAliveTimer !== null) {
@@ -4735,17 +4737,16 @@ export class NanocachedClient {
   }
 
   private closeStartedOrAnySettled(...waits: (Promise<unknown> | undefined)[]): Promise<void> {
-    const { signal } = this.closeSignal;
     return new Promise<void>((resolve) => {
-      if (signal.aborted) {
+      if (this.closed) {
         resolve();
         return;
       }
       const wake = (): void => {
-        signal.removeEventListener("abort", wake);
+        this.wakeOnClose.delete(wake);
         resolve();
       };
-      signal.addEventListener("abort", wake);
+      this.wakeOnClose.add(wake);
       for (const wait of waits) Promise.resolve(wait).then(wake, wake);
     });
   }
