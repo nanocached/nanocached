@@ -1534,6 +1534,9 @@ enum ForwardedResult {
 ///   `run`'s own loop via `forward_tx` (mirroring the `M` handler, which
 ///   uses `migration_tx`), not awaited inline — see
 ///   `forward_with_retries`'s own doc comment for why.
+/// * The joiner of a join that was unconfirmed when this node took the write
+///   (`taken_under`), also when it has been confirmed since — see
+///   `UnconfirmedJoin`.
 /// * The key's post-leave entrant of a decommission in flight (issue #124),
 ///   or the owner an eviction promoted — see `handoff_targets_for`. As a
 ///   `U`/`u`, not a plain `S`/`D`: until the post-leave roster publishes
@@ -1546,18 +1549,21 @@ enum ForwardedResult {
 /// `enqueue_forwards`, and a handoff frame this node received (`U`, `u`)
 /// follows its own rules (`unconfirmed_join_target_for`, and an
 /// `if_absent` that is passed on).
-async fn forward_result(config: &ConnectionConfig, key: &Key, result: ForwardedResult) {
+async fn forward_result(
+    config: &ConnectionConfig,
+    key: &Key,
+    taken_under: Option<&UnconfirmedJoin>,
+    result: ForwardedResult,
+) {
     let Some(node_context) = &config.node_context else {
         return;
     };
+    let join_targets = join_targets_for_hashed(node_context, taken_under, KeyHash::of(key));
     #[cfg(test)]
     if node_context.observer.watches(key) {
         node_context.observer.record(Observed::Routed {
             key: key.name.clone(),
-            forwards: migration_targets_for(node_context, key)
-                .iter()
-                .map(|t| t.addr.clone())
-                .collect(),
+            forwards: join_targets.iter().map(|t| t.addr.clone()).collect(),
             mirrors: handoff_targets_for(node_context, key)
                 .iter()
                 .map(|t| t.addr.clone())
@@ -1572,7 +1578,7 @@ async fn forward_result(config: &ConnectionConfig, key: &Key, result: ForwardedR
             ForwardedResult::Set { value, .. } => crate::trace::name(&value[..value.len().min(24)]),
             ForwardedResult::Delete => "<delete>".to_string(),
         },
-        migration_targets_for(node_context, key)
+        join_targets
             .iter()
             .map(|t| t.addr.clone())
             .collect::<Vec<_>>(),
@@ -1589,7 +1595,7 @@ async fn forward_result(config: &ConnectionConfig, key: &Key, result: ForwardedR
         ForwardedResult::Delete => None,
     };
 
-    for target in migration_targets_for(node_context, key) {
+    for target in join_targets {
         let write = match &result {
             ForwardedResult::Set { value, .. } => OwnedForwardedWrite::Set {
                 key: key.clone(),
@@ -5528,6 +5534,7 @@ async fn serve_connection(
                     None => vec![false; keys.len()],
                 };
                 drop(hashes);
+                let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
 
                 for (position, (name, value)) in keys.into_iter().zip(values).enumerate() {
                     if wrong[position] {
@@ -5620,7 +5627,11 @@ async fn serve_connection(
                             let key_hash = hasher.hash(&key);
 
                             // Staged node join — see `migration_targets_for`.
-                            for target in migration_targets_for_hashed(node_context, key_hash) {
+                            for target in join_targets_for_hashed(
+                                node_context,
+                                taken_under.as_ref(),
+                                key_hash,
+                            ) {
                                 ForwardBatch::add(
                                     &mut join_batches,
                                     target,
@@ -5737,6 +5748,7 @@ async fn serve_connection(
                             address,
                             crate::trace::name(&value[..value.len().min(24)])
                         );
+                        let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
                         let response = execute_command(
                             &request_tx,
                             Command::Set {
@@ -5746,7 +5758,13 @@ async fn serve_connection(
                             },
                         )
                         .await?;
-                        forward_result(&config, &key, ForwardedResult::Set { value, ttl }).await;
+                        forward_result(
+                            &config,
+                            &key,
+                            taken_under.as_ref(),
+                            ForwardedResult::Set { value, ttl },
+                        )
+                        .await;
                         drop(fences);
                         io::Result::Ok(response)
                     })
@@ -5830,6 +5848,7 @@ async fn serve_connection(
                 // — the case the reclaim pass's handoff pause exists for.
                 // One it already owns is, to that pass, a client write.
                 let ahead_of_ring = !owns_under_known_ring(&node_context, &key);
+                let taken_under = unconfirmed_join(&node_context);
                 let response = execute_command(
                     &request_tx,
                     Command::HandoffSet {
@@ -5907,7 +5926,8 @@ async fn serve_connection(
                 // so that case is stored and relayed as before.
                 if let Some(node_context) = &config.node_context
                     && (!if_absent || matches!(response, Response::Stored))
-                    && let Some(target) = unconfirmed_join_target_for(node_context, &key)
+                    && let Some(target) =
+                        unconfirmed_join_target_for(node_context, taken_under, &key)
                     && !target.is_node(&handoff_sender)
                 {
                     let forward = if if_absent {
@@ -6007,6 +6027,7 @@ async fn serve_connection(
                 // Issue #124: a decommissioning peer forwarding a client's
                 // delete for a key this node is about to own — applied
                 // without the wrong-node check, same reasoning as `U`.
+                let taken_under = unconfirmed_join(&node_context);
                 let response = execute_command(
                     &request_tx,
                     Command::HandoffDelete {
@@ -6020,7 +6041,8 @@ async fn serve_connection(
                 // propagate there — and only there, see
                 // `unconfirmed_join_target_for`.
                 if let Some(node_context) = &config.node_context
-                    && let Some(target) = unconfirmed_join_target_for(node_context, &key)
+                    && let Some(target) =
+                        unconfirmed_join_target_for(node_context, taken_under, &key)
                     && !target.is_node(&handoff_sender)
                 {
                     spawn_forward(
@@ -6073,10 +6095,17 @@ async fn serve_connection(
                             drop(fences);
                             return Ok(Response::WrongNode);
                         }
+                        let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
                         let response =
                             execute_command(&request_tx, Command::Delete { key: key.clone() })
                                 .await?;
-                        forward_result(&config, &key, ForwardedResult::Delete).await;
+                        forward_result(
+                            &config,
+                            &key,
+                            taken_under.as_ref(),
+                            ForwardedResult::Delete,
+                        )
+                        .await;
                         drop(fences);
                         io::Result::Ok(response)
                     })
@@ -6119,6 +6148,7 @@ async fn serve_connection(
                     tag
                 );
 
+                let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
                 let response = execute_command(
                     &request_tx,
                     Command::Incr {
@@ -6147,7 +6177,7 @@ async fn serve_connection(
                         value: value.clone(),
                         ttl,
                     };
-                    forward_result(&config, &key, result).await;
+                    forward_result(&config, &key, taken_under.as_ref(), result).await;
                 }
 
                 drop(fences.take());
@@ -6173,6 +6203,7 @@ async fn serve_connection(
                     continue;
                 }
 
+                let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
                 let response = execute_command(
                     &request_tx,
                     Command::CasSet {
@@ -6188,7 +6219,13 @@ async fn serve_connection(
                 // `NotFound` (mismatch) changed nothing (see
                 // `Cache::cas_set`'s doc comment).
                 if matches!(response, Response::Stored) {
-                    forward_result(&config, &key, ForwardedResult::Set { value, ttl }).await;
+                    forward_result(
+                        &config,
+                        &key,
+                        taken_under.as_ref(),
+                        ForwardedResult::Set { value, ttl },
+                    )
+                    .await;
                 }
 
                 drop(fences.take());
@@ -6212,6 +6249,7 @@ async fn serve_connection(
                     continue;
                 }
 
+                let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
                 let response = execute_command(
                     &request_tx,
                     Command::CasDelete {
@@ -6222,7 +6260,8 @@ async fn serve_connection(
                 .await?;
                 // Same rule as `CasSet`: only a delete that happened.
                 if matches!(response, Response::Deleted) {
-                    forward_result(&config, &key, ForwardedResult::Delete).await;
+                    forward_result(&config, &key, taken_under.as_ref(), ForwardedResult::Delete)
+                        .await;
                 }
 
                 drop(fences.take());
@@ -6260,6 +6299,7 @@ async fn serve_connection(
                     None => vec![false; keys.len()],
                 };
                 drop(hashes);
+                let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
 
                 for (position, name) in keys.into_iter().enumerate() {
                     if wrong[position] {
@@ -6319,7 +6359,11 @@ async fn serve_connection(
                             let key = Key::new(namespace.clone(), name);
                             let key_hash = hasher.hash(&key);
 
-                            let join_targets = migration_targets_for_hashed(node_context, key_hash);
+                            let join_targets = join_targets_for_hashed(
+                                node_context,
+                                taken_under.as_ref(),
+                                key_hash,
+                            );
                             let leave_targets = handoff_targets_for_hashed(node_context, key_hash);
                             if join_targets.is_empty() && leave_targets.is_empty() {
                                 continue;
@@ -6446,6 +6490,7 @@ async fn serve_connection(
                     continue;
                 }
 
+                let taken_under = config.node_context.as_ref().and_then(unconfirmed_join);
                 let response = execute_command(
                     &request_tx,
                     Command::Touch {
@@ -6468,7 +6513,7 @@ async fn serve_connection(
                     value: value.clone(),
                     ttl: remaining_ttl,
                 };
-                forward_result(&config, &key, result).await;
+                forward_result(&config, &key, taken_under.as_ref(), result).await;
                 drop(fences.take());
 
                 if get {
@@ -16418,6 +16463,7 @@ fn owned_before_unconfirmed_join(
 /// to also propagate a client's `S`/`D` for that key there, so the
 /// joining node doesn't end up serving a stale value once promoted (see
 /// the staged-join handoff design).
+#[cfg(test)]
 fn migration_targets_for(node_context: &NodeContext, key: &Key) -> Vec<ForwardTarget> {
     migration_targets_for_hashed(node_context, KeyHash::of(key))
 }
@@ -16432,8 +16478,46 @@ fn migration_targets_for(node_context: &NodeContext, key: &Key) -> Vec<ForwardTa
 /// through its entrant's relay and overwrote the newer write it held
 /// meanwhile). The unconfirmed joiner is the one node no roster names
 /// yet, and the one this node must cover.
-fn unconfirmed_join_target_for(node_context: &NodeContext, key: &Key) -> Option<ForwardTarget> {
-    let key_hash = KeyHash::of(key);
+///
+/// "Not confirmed" is judged when this node took the frame (`taken_under`):
+/// its sender worked from a roster older than that.
+fn unconfirmed_join_target_for(
+    node_context: &NodeContext,
+    taken_under: Option<UnconfirmedJoin>,
+    key: &Key,
+) -> Option<ForwardTarget> {
+    taken_under
+        .or_else(|| unconfirmed_join(node_context))?
+        .target_for(KeyHash::of(key))
+}
+
+/// The join a write was taken under: the slot's, while discovery has not
+/// confirmed it. Read in the same poll as the wrong-node check, before the
+/// write goes to the cache.
+///
+/// The join can be confirmed while the cache applies the write.
+/// `migration_targets_for_hashed` then no longer names the joiner, but this
+/// node took the write as an owner from before the join, so neither a `W`
+/// nor a direct write brings it to the joiner. It is still forwarded there:
+/// closing the join's window waits for the writes taken before the
+/// confirmation (`LeaveFence::wait_for_writes_past`) and for the joiner's
+/// queue, and the joiner holds direct client writes until then, so the
+/// forward cannot replace a newer one.
+struct UnconfirmedJoin {
+    ring: Arc<HashRing>,
+    replication: usize,
+    target: ForwardTarget,
+}
+
+impl UnconfirmedJoin {
+    fn target_for(&self, key_hash: KeyHash) -> Option<ForwardTarget> {
+        self.ring
+            .is_owner_hashed(key_hash, &self.target.name, self.replication)
+            .then(|| self.target.duplicate())
+    }
+}
+
+fn unconfirmed_join(node_context: &NodeContext) -> Option<UnconfirmedJoin> {
     let mut slot = node_context
         .active_migration
         .lock()
@@ -16442,25 +16526,43 @@ fn unconfirmed_join_target_for(node_context: &NodeContext, key: &Key) -> Option<
         *slot = None;
     }
     let active = slot.as_ref()?;
-    if active.confirmed
-        || !active.forwarding_open()
-        || !active
-            .after_ring
-            .is_owner_hashed(key_hash, &active.joining_name, active.replication)
-    {
+    if active.confirmed || !active.forwarding_open() {
         return None;
     }
-    Some(ForwardTarget {
-        name: active.joining_name.clone(),
-        addr: active.joining_addr.clone(),
-        connection: Arc::clone(&active.forward_connection),
-        token: active.joining_token.clone(),
-        revoked: Arc::clone(&active.forward_revoked),
-        sender_started_over: node_context
-            .discovery_contact
-            .forwards_revoked_by_next_reset(),
-        as_handoff: true,
+    Some(UnconfirmedJoin {
+        ring: Arc::clone(&active.after_ring),
+        replication: active.replication,
+        target: ForwardTarget {
+            name: active.joining_name.clone(),
+            addr: active.joining_addr.clone(),
+            connection: Arc::clone(&active.forward_connection),
+            token: active.joining_token.clone(),
+            revoked: Arc::clone(&active.forward_revoked),
+            sender_started_over: node_context
+                .discovery_contact
+                .forwards_revoked_by_next_reset(),
+            as_handoff: true,
+        },
     })
+}
+
+/// The joiners a client write goes to: the ones owed a forward now
+/// (`migration_targets_for_hashed`, read after the write because a join can
+/// start during it) and the one it was taken under (`UnconfirmedJoin`).
+fn join_targets_for_hashed(
+    node_context: &NodeContext,
+    taken_under: Option<&UnconfirmedJoin>,
+    key_hash: KeyHash,
+) -> Vec<ForwardTarget> {
+    let mut targets = migration_targets_for_hashed(node_context, key_hash);
+    if let Some(target) = taken_under.and_then(|join| join.target_for(key_hash))
+        && !targets
+            .iter()
+            .any(|known| Arc::ptr_eq(&known.connection, &target.connection))
+    {
+        targets.push(target);
+    }
+    targets
 }
 
 /// Issue #975: whether the join handoff this node is running — in flight,
@@ -25042,7 +25144,7 @@ mod tests {
             route_clear(&node_context, &scope),
             ClearRoute::Forward(_)
         ));
-        let target = unconfirmed_join_target_for(&node_context, &a_key)
+        let target = unconfirmed_join_target_for(&node_context, None, &a_key)
             .expect("a handoff relays to the unconfirmed joiner");
         assert_eq!(target.addr, "127.0.0.1:9");
         assert_eq!(target.token, "tok-joiner-0");
@@ -25061,7 +25163,7 @@ mod tests {
             route_clear(&node_context, &scope),
             ClearRoute::Forward(_)
         ));
-        assert!(unconfirmed_join_target_for(&node_context, &a_key).is_none());
+        assert!(unconfirmed_join_target_for(&node_context, None, &a_key).is_none());
         assert_eq!(migration_targets_for(&node_context, &a_key).len(), 1);
 
         // Unconfirmed again, but the window closed: nothing.
@@ -25075,7 +25177,7 @@ mod tests {
             route_clear(&node_context, &scope),
             ClearRoute::None
         ));
-        assert!(unconfirmed_join_target_for(&node_context, &a_key).is_none());
+        assert!(unconfirmed_join_target_for(&node_context, None, &a_key).is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -37363,6 +37465,186 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             JoinWindowClose::Closed
+        );
+    }
+
+    /// Sends `frame` (given the key) to an old owner whose join to `joiner-0`
+    /// is confirmed while the cache holds the command (`confirm_during`) or
+    /// once the reply is out, and returns how many frames the joiner got.
+    async fn frames_to_a_joiner_confirmed_around(
+        frame: &dyn Fn(&str) -> String,
+        cache_reply: Response,
+        primary_only: bool,
+        confirm_during: bool,
+    ) -> usize {
+        let (mut node_context, after_ring, _) = completed_unconfirmed_context(&[]);
+        let joiner = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        node_context
+            .active_migration
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .joining_addr = joiner.local_addr().unwrap().to_string();
+        let (frames, _joiner_task) = spawn_recording_peer(joiner);
+        // A key the join took from this node, or for a primary-only command
+        // one whose first place it took.
+        let owned_after = |name: &String, node: &str, owners: usize| {
+            after_ring.is_owner(&key(name.as_bytes()), node, owners)
+        };
+        let name = (0u32..1000)
+            .map(|index| format!("key-{index}"))
+            .find(|name| {
+                owned_after(name, "ready-node", 2) == primary_only
+                    && owned_after(name, "joiner-0", if primary_only { 1 } else { 2 })
+            })
+            .expect("a key the join took");
+
+        let (request_tx, mut requests) = mpsc::channel::<CacheRequest>(16);
+        node_context.request_tx = request_tx.clone();
+        let slot = Arc::clone(&node_context.active_migration);
+        let confirm = || slot.lock().unwrap().as_mut().unwrap().confirm();
+        let (mut client, server) = tcp_pair().await;
+        let (forward_tx, mut forward_rx) = mpsc::channel::<MigrationTask>(16);
+        tokio::spawn(async move {
+            while let Some(task) = forward_rx.recv().await {
+                tokio::spawn(task);
+            }
+        });
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(handle_connection(
+            ServerStream::Plain(server),
+            test_client_addr(),
+            request_tx,
+            ConnectionConfig {
+                idle_timeout: Duration::from_secs(60),
+                auth_secret: None,
+                tls_acceptor: None,
+                node_context: Some(node_context),
+                migration_tx: mpsc::channel(1).0,
+                forward_tx,
+                forward_queues: Arc::default(),
+                in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
+            },
+            shutdown_rx,
+        ));
+        client.write_all(frame(&name).as_bytes()).await.unwrap();
+        let request = timeout(Duration::from_secs(2), requests.recv())
+            .await
+            .expect("the write is taken, not refused")
+            .unwrap();
+        if confirm_during {
+            confirm();
+        }
+        request.response_tx.send(cache_reply).ok().unwrap();
+        let mut reply = [0u8; 1];
+        timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(!matches!(&reply, b"W" | b"E"), "{:?}", reply[0] as char);
+        confirm();
+        // The forward is queued before the reply; only its delivery is left.
+        for _ in 0..50 {
+            if !frames.lock().unwrap().is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let count = frames.lock().unwrap().len();
+        count
+    }
+
+    #[tokio::test]
+    async fn a_write_taken_before_a_join_is_confirmed_reaches_the_joiner() {
+        let value = || Bytes::from_static(b"1");
+        let token = "tk-ready-node";
+        type Case<'a> = (
+            &'a str,
+            bool,
+            Box<dyn Fn(&str) -> String + 'a>,
+            Box<dyn Fn() -> Response + 'a>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "S",
+                false,
+                Box::new(|k| format!("S {} 1\n{k}1", k.len())),
+                Box::new(|| Response::Stored),
+            ),
+            (
+                "D",
+                false,
+                Box::new(|k| format!("D {}\n{k}", k.len())),
+                Box::new(|| Response::Deleted),
+            ),
+            (
+                "t",
+                false,
+                Box::new(|k| format!("t 0 {} 60\n{k}", k.len())),
+                Box::new(|| Response::Touched(value(), Some(Duration::from_secs(60)))),
+            ),
+            (
+                "o",
+                false,
+                Box::new(|k| format!("o 0 1 {} 1\n{k}1", k.len())),
+                Box::new(|| Response::MultiAck(vec![MultiAckEntry::Stored])),
+            ),
+            (
+                "y",
+                false,
+                Box::new(|k| format!("y 0 1 {} 60\n{k}", k.len())),
+                Box::new(|| Response::Multi(vec![MultiEntry::Value(value())])),
+            ),
+            (
+                "i",
+                true,
+                Box::new(|k| format!("i 0 {} 1\n{k}", k.len())),
+                Box::new(|| Response::Incremented(value(), None)),
+            ),
+            (
+                "k",
+                true,
+                Box::new(|k| format!("k 0 {} 1 A\n{k}1", k.len())),
+                Box::new(|| Response::Stored),
+            ),
+            (
+                "x",
+                true,
+                Box::new(|k| format!("x 0 {} {}\n{k}", k.len(), "0".repeat(32))),
+                Box::new(|| Response::Deleted),
+            ),
+            (
+                "U",
+                false,
+                Box::new(|k| format!("U 0 {} 1 {}\n{token}{k}1", k.len(), token.len())),
+                Box::new(|| Response::Stored),
+            ),
+            (
+                "u",
+                false,
+                Box::new(|k| format!("u 0 {} {}\n{token}{k}", k.len(), token.len())),
+                Box::new(|| Response::Deleted),
+            ),
+        ];
+        let mut missed = Vec::new();
+        for (name, primary_only, frame, reply) in &cases {
+            for confirm_during in [false, true] {
+                let frames = frames_to_a_joiner_confirmed_around(
+                    frame,
+                    reply(),
+                    *primary_only,
+                    confirm_during,
+                )
+                .await;
+                if frames != 1 {
+                    missed.push((*name, confirm_during, frames));
+                }
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "(frame, confirmed during the write, frames the joiner got): {missed:?}"
         );
     }
 
