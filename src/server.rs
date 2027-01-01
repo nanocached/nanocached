@@ -16560,6 +16560,8 @@ fn join_targets_for_hashed(
     with_join_taken_under(now, taken_under, key_hash)
 }
 
+/// The join taken under comes first: queueing for a target can wait for room
+/// (`ForwardQueues::push`), and that joiner's fence is the one waiting.
 fn with_join_taken_under(
     mut targets: Vec<ForwardTarget>,
     taken_under: Option<&UnconfirmedJoin>,
@@ -16570,7 +16572,7 @@ fn with_join_taken_under(
             .iter()
             .any(|known| Arc::ptr_eq(&known.connection, &target.connection))
     {
-        targets.push(target);
+        targets.insert(0, target);
     }
     targets
 }
@@ -37588,6 +37590,50 @@ mod tests {
             sleep(Duration::from_millis(10)).await;
         }
         frames.lock().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_write_goes_first_to_the_joiner_it_was_taken_under() {
+        let (node_context, _, _) = completed_unconfirmed_context(&[]);
+        let taken_under = unconfirmed_join(&node_context);
+        let next_ring = Arc::new(HashRing::new(
+            ["ready-node", "other-node", "joiner-0", "joiner-1"]
+                .map(String::from)
+                .to_vec(),
+        ));
+        {
+            let mut slot = node_context.active_migration.lock().unwrap();
+            let active = slot.as_mut().unwrap();
+            active.forward_connection = Arc::new(AsyncMutex::new(None));
+            active.joining_name = "joiner-1".to_string();
+            active.after_ring = Arc::clone(&next_ring);
+        }
+        let key = (0u32..1000)
+            .map(|index| key(format!("key-{index}").as_bytes()))
+            .find(|key| next_ring.owners(key, 2) == ["joiner-1", "joiner-0"])
+            .expect("a key both joiners own");
+        let names = |targets: Vec<ForwardTarget>| {
+            targets
+                .into_iter()
+                .map(|target| target.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(unconfirmed_join_targets_for(
+                &node_context,
+                taken_under.as_ref(),
+                &key
+            )),
+            ["joiner-0", "joiner-1"]
+        );
+        assert_eq!(
+            names(join_targets_for_hashed(
+                &node_context,
+                taken_under.as_ref(),
+                KeyHash::of(&key)
+            )),
+            ["joiner-0", "joiner-1"]
+        );
     }
 
     #[tokio::test]
