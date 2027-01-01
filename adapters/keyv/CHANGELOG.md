@@ -10,6 +10,8 @@ the [compatibility page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Fixed
 
 - A stored value that is not valid UTF-8 (an entry another application left in the same namespace, such as a Python pickle or a Java-serialized object) made the store's `get` reject with a `TypeError`. Under keyv 6 that turned a batch read (`get([...])`, `getMany`) holding one such key into a miss for every key, losing the good values next to it. The store's `get` now resolves `undefined` for such an entry, a miss for that key only, and leaves it in place. As a consequence Keyv no longer emits an `error` event for such an entry (keyv 6 did on `get`, `has` and batch reads, keyv 5 on `has`), and a single `get` that used to reject (keyv 6 with no `error` listener, keyv 5 with `throwOnErrors`) resolves `undefined`: an application that watched the event to notice foreign data in its namespace no longer sees it, and neither does a store with `compress` off reading a value that a store with `compress` on wrote. With `compress` on nothing changes: an entry that was not written with `compress` on is still rejected by the SDK with a `DecompressionError`. (#2729)

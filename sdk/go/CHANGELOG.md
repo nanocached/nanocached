@@ -12,6 +12,8 @@ was a server-only release.
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Changed
 
 - With `Compress`, compressor and decompressor state is reused between values instead of being allocated for each one: about 1 MB per value compressed and 40 KB per value decompressed. The stored bytes are the same. (#2527)

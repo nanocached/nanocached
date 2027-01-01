@@ -11,6 +11,8 @@ them, an SDK always together with its language's adapters. There is no
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Changed
 
 - The 30-second staleness refresh of the node list runs in the background: the operation that finds the list stale starts it and goes on with the list it has, instead of waiting for discovery. After a long idle period the first operations are therefore routed by the old list; a node that no longer owns the key answers `W`, which refreshes and retries as before. `ClearAsync` and `ClearAllAsync` still wait for the refresh, as do the operations that cannot be sent twice (`IncrAsync`/`DecrAsync`, the compare-and-set calls and a touch with TTL 0). (#2518)
@@ -758,7 +760,8 @@ changes ship without a deprecation cycle and are listed below.
   pipeline-validation releases (see the repository release history for
   earlier changes).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.7.0...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.8.0...HEAD
+[0.8.0]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.7.0...sdk/dotnet/v0.8.0
 [0.7.0]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.2...sdk/dotnet/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.1...sdk/dotnet/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/sdk/dotnet/v0.6.0...sdk/dotnet/v0.6.1

@@ -6,6 +6,8 @@ follow the `sdk/rust/vX.Y.Z` tags.
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Changed
 
 - With `compress(true)`, `set_many`, `get_many` and `get_many_and_touch` (and their `_bytes` and namespace forms) no longer allocate compressor or decompressor state for each value: about 350 KB per value compressed and 43 KB per value decompressed. A write reuses one state for the whole call, a read one for each node's answer. Nothing is held after the call, and the stored bytes are the same. (#2582)

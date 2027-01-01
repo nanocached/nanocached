@@ -11,6 +11,8 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Fixed
 
 - A cached value that is or contains a `java.lang.reflect.Proxy` with a non-public interface failed every hit with `IllegalStateException` caused by `ClassNotFoundException` when the serializer's class loader was a child of the loader that defines that interface (the Boot starter passes the application context's loader; with devtools, library classes are in its parent). `JdkCacheValueSerializer` defined the proxy class in its own class loader, and a proxy of a non-public interface can only be defined by that interface's loader. It now defines such a proxy there, as a plain `ObjectInputStream` does; the interfaces are still resolved with the serializer's class loader and checked by its `ObjectInputFilter`, and a proxy that was read back before is read back the same way. One read that succeeded now fails: a value whose class wrote such a proxy as data it never reads back (a custom `writeObject`, or a field the class no longer has) was read because the proxy could not be resolved and was skipped; the proxy is now resolved, so when the `ObjectInputFilter` rejects one of its interfaces or the generated proxy class the whole value fails with `IllegalStateException` caused by `InvalidClassException`, as with a plain `ObjectInputStream`. (#2679)
@@ -21,7 +23,7 @@ page](https://nanocached.org/compatibility.html).
 
 ## [0.7.0] - 2026-12-01
 
-Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
+Never published to Maven Central: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. The changes below reach Maven Central with 0.8.0, which follows 0.6.2 there.
 
 ### Fixed
 
