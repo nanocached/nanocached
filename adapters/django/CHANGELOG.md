@@ -11,6 +11,8 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Fixed
 
 - `shutdown()` (or `close()` with `OPTIONS["CLOSE_ON_REQUEST"]`) could block other threads forever: it stopped the loop without waiting for the operations still running on it, so one that was sleeping before a retry (the node had answered with a retryable error) was never resumed. `shutdown()` now waits for the operations in flight, which fail with a `ConnectionError` or the SDK's `AlreadyClosedError` as soon as they resume on the closed client. (#2526)

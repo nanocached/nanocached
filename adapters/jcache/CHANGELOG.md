@@ -11,6 +11,8 @@ page](https://nanocached.org/compatibility.html).
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Fixed
 
 - `CachingProvider.close()` could drop a manager that another caller's `getCacheManager` created while the close was still running: the manager stayed open with its connections, a later `close()` did not close it, and `getCacheManager` returned a different manager for the same URI and class loader. Such a manager is now either closed by that `close()` or stays the one the provider returns, so the next `close()` closes it. (#2616)
@@ -25,7 +27,7 @@ page](https://nanocached.org/compatibility.html).
 
 ## [0.7.0] - 2026-12-01
 
-Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
+Never published to Maven Central: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. The changes below reach Maven Central with 0.8.0, which follows 0.6.2 there.
 
 ### Changed
 

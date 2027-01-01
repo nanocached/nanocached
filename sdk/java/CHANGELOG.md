@@ -13,6 +13,8 @@ server-only release.
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Changed
 
 - The 30-second staleness refresh of the node list runs in the background: the operation that finds the list stale starts it and goes on with the list it has, instead of waiting for discovery. After a long idle period the first operations are therefore routed by the old list; a node that no longer owns the key answers `W`, which refreshes and retries as before. `clear` and `clearAll` still wait for the refresh, as do the operations that cannot be sent twice (`incr`/`decr`, the compare-and-set calls and a touch with TTL 0). (#2518)
@@ -48,7 +50,7 @@ server-only release.
 
 ## [0.7.0] - 2026-12-01
 
-Not on Maven Central yet: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. It is planned for January 2027; until then the newest version on Maven Central is 0.6.2.
+Never published to Maven Central: the Central Portal refused the 0.7.0 deployment on 2026-12-01 because the organization's monthly release limit was used up. The changes below reach Maven Central with 0.8.0, which follows 0.6.2 there.
 
 ### Changed
 
@@ -756,7 +758,8 @@ without a deprecation cycle and are listed below.
 - First tag-driven release of the aligned SDK line (see the repository
   release history for earlier changes).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.7.0...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.8.0...HEAD
+[0.8.0]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.7.0...sdk/java/v0.8.0
 [0.7.0]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.2...sdk/java/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.1...sdk/java/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/sdk/java/v0.6.0...sdk/java/v0.6.1

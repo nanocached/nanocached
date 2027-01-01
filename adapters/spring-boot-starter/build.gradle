@@ -5,7 +5,7 @@ plugins {
 }
 
 group = 'org.nanocached'
-version = '0.7.0'
+version = '0.8.0'
 
 mavenPublishing {
     // The release does not use this task: CI publishes the four Maven
@@ -94,7 +94,7 @@ dependencies {
     // A starter is a dependency aggregator: pulling this in is meant to be
     // the only nanocached-related dependency a Boot app needs, so both the
     // adapter and Boot's own autoconfigure/base starter are `api`.
-    api 'org.nanocached:nanocached-spring:0.7.0'
+    api 'org.nanocached:nanocached-spring:0.8.0'
     // The oldest supported line, at its newest patch, and no published
     // spring-boot-dependencies platform: a Gradle consumer resolves to the
     // highest version requested, so either a newer version or a platform here

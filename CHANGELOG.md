@@ -14,6 +14,8 @@ with its language's adapters.
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-01
+
 ### Added
 
 - `nanocached-node`, `nanocached-discovery`, `nanocached-proxy`: a counter of
@@ -3369,7 +3371,8 @@ without a deprecation cycle and are listed here.
 - Container images for `nanocached-node` and `nanocached-discovery`
   (separate Dockerfile targets).
 
-[Unreleased]: https://github.com/nanocached/nanocached/compare/server/v0.7.0...HEAD
+[Unreleased]: https://github.com/nanocached/nanocached/compare/server/v0.8.0...HEAD
+[0.8.0]: https://github.com/nanocached/nanocached/compare/server/v0.7.0...server/v0.8.0
 [0.7.0]: https://github.com/nanocached/nanocached/compare/server/v0.6.2...server/v0.7.0
 [0.6.2]: https://github.com/nanocached/nanocached/compare/server/v0.6.1...server/v0.6.2
 [0.6.1]: https://github.com/nanocached/nanocached/compare/server/v0.6.0...server/v0.6.1
