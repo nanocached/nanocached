@@ -1595,7 +1595,7 @@ async fn forward_result(
         ForwardedResult::Delete => None,
     };
 
-    for target in join_targets {
+    forward_to_each(join_targets.into_iter().map(|target| {
         let write = match &result {
             ForwardedResult::Set { value, .. } => OwnedForwardedWrite::Set {
                 key: key.clone(),
@@ -1604,8 +1604,9 @@ async fn forward_result(
             },
             ForwardedResult::Delete => OwnedForwardedWrite::Delete { key: key.clone() },
         };
-        spawn_forward(config, node_context.clone(), target, write).await;
-    }
+        spawn_forward(config, node_context.clone(), target, write)
+    }))
+    .await;
 
     for target in handoff_targets_for(node_context, key) {
         let write = match &result {
@@ -1619,6 +1620,24 @@ async fn forward_result(
         };
         spawn_forward(config, node_context.clone(), target, write).await;
     }
+}
+
+/// Runs `forwards`, one per target, at the same time and waits for all of
+/// them. Queueing for a target can wait for room in its queue
+/// (`ForwardQueues::push`); one after the other, a joiner that has stopped
+/// answering held up the write for the other, where a newer write to the key
+/// could then go first.
+async fn forward_to_each<F: Future<Output = ()>>(forwards: impl IntoIterator<Item = F>) {
+    let mut pending: Vec<_> = forwards.into_iter().map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        pending.retain_mut(|forward| forward.as_mut().poll(cx).is_pending());
+        if pending.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// `spawn_forward` for many writes to one target, under a single hold of
@@ -5665,7 +5684,7 @@ async fn serve_connection(
                         // sent after its wait for room (issue #1534).
                         let ttl = ForwardTtl::stamp(ttl);
                         for (batches, handoff) in [(join_batches, false), (leave_batches, true)] {
-                            for batch in batches {
+                            forward_to_each(batches.into_iter().map(|batch| {
                                 let writes = batch.items.into_iter().map(|(name, value)| {
                                     let key = Key::new(namespace.clone(), name);
                                     if handoff {
@@ -5685,8 +5704,8 @@ async fn serve_connection(
                                     batch.target,
                                     writes,
                                 )
-                                .await;
-                            }
+                            }))
+                            .await;
                         }
                     }
 
@@ -5925,27 +5944,31 @@ async fn serve_connection(
                 // does not refuse the handoff (`handoff_set_if_absent_at`),
                 // so that case is stored and relayed as before.
                 if !if_absent || matches!(response, Response::Stored) {
-                    for target in
-                        unconfirmed_join_targets_for(&node_context, taken_under.as_ref(), &key)
+                    let targets =
+                        unconfirmed_join_targets_for(&node_context, taken_under.as_ref(), &key);
+                    forward_to_each(
+                        targets
                             .into_iter()
                             .filter(|target| !target.is_node(&handoff_sender))
-                    {
-                        let forward = if if_absent {
-                            OwnedForwardedWrite::HandoffSet {
-                                key: key.clone(),
-                                value: value.clone(),
-                                ttl: relay_ttl,
-                                if_absent: true,
-                            }
-                        } else {
-                            OwnedForwardedWrite::Set {
-                                key: key.clone(),
-                                value: value.clone(),
-                                ttl: relay_ttl,
-                            }
-                        };
-                        spawn_forward(&config, node_context.clone(), target, forward).await;
-                    }
+                            .map(|target| {
+                                let forward = if if_absent {
+                                    OwnedForwardedWrite::HandoffSet {
+                                        key: key.clone(),
+                                        value: value.clone(),
+                                        ttl: relay_ttl,
+                                        if_absent: true,
+                                    }
+                                } else {
+                                    OwnedForwardedWrite::Set {
+                                        key: key.clone(),
+                                        value: value.clone(),
+                                        ttl: relay_ttl,
+                                    }
+                                };
+                                spawn_forward(&config, node_context.clone(), target, forward)
+                            }),
+                    )
+                    .await;
                 }
 
                 // And to the entrant of a decommission this node is
@@ -6041,19 +6064,22 @@ async fn serve_connection(
                 // If this node has a join still unconfirmed for the key,
                 // propagate there — and only there, see
                 // `unconfirmed_join_targets_for`.
-                for target in
-                    unconfirmed_join_targets_for(&node_context, taken_under.as_ref(), &key)
+                let targets =
+                    unconfirmed_join_targets_for(&node_context, taken_under.as_ref(), &key);
+                forward_to_each(
+                    targets
                         .into_iter()
                         .filter(|target| !target.is_node(&handoff_sender))
-                {
-                    spawn_forward(
-                        &config,
-                        node_context.clone(),
-                        target,
-                        OwnedForwardedWrite::Delete { key: key.clone() },
-                    )
-                    .await;
-                }
+                        .map(|target| {
+                            spawn_forward(
+                                &config,
+                                node_context.clone(),
+                                target,
+                                OwnedForwardedWrite::Delete { key: key.clone() },
+                            )
+                        }),
+                )
+                .await;
 
                 // Decommission mirror, as for `U` above and the `D` arm
                 // below: a delete that lands after this node's drain
@@ -6403,36 +6429,39 @@ async fn serve_connection(
                         // sent after its wait for room (issue #1534).
                         let ttl = ForwardTtl::stamp(ttl);
                         for (batches, handoff) in [(join_batches, false), (leave_batches, true)] {
-                            for batch in batches {
-                                // Issue #2042: queued a run at a time, unlike
-                                // an `o`'s batch: the values are the cache's,
-                                // not the frame's, so nothing else bounds
-                                // what one push copies (see
-                                // `MAX_FORWARD_RUN_BYTES`).
-                                let (target, runs) = batch.into_runs(MAX_FORWARD_RUN_BYTES);
-                                for run in runs {
-                                    let writes = run.into_iter().map(|(name, value)| {
-                                        let key = Key::new(namespace.clone(), name);
-                                        if handoff {
-                                            OwnedForwardedWrite::HandoffSet {
-                                                key,
-                                                value,
-                                                ttl,
-                                                if_absent: false,
+                            forward_to_each(batches.into_iter().map(
+                                async |batch: ForwardBatch| {
+                                    // Issue #2042: queued a run at a time, unlike
+                                    // an `o`'s batch: the values are the cache's,
+                                    // not the frame's, so nothing else bounds
+                                    // what one push copies (see
+                                    // `MAX_FORWARD_RUN_BYTES`).
+                                    let (target, runs) = batch.into_runs(MAX_FORWARD_RUN_BYTES);
+                                    for run in runs {
+                                        let writes = run.into_iter().map(|(name, value)| {
+                                            let key = Key::new(namespace.clone(), name);
+                                            if handoff {
+                                                OwnedForwardedWrite::HandoffSet {
+                                                    key,
+                                                    value,
+                                                    ttl,
+                                                    if_absent: false,
+                                                }
+                                            } else {
+                                                OwnedForwardedWrite::Set { key, value, ttl }
                                             }
-                                        } else {
-                                            OwnedForwardedWrite::Set { key, value, ttl }
-                                        }
-                                    });
-                                    enqueue_forwards(
-                                        &config,
-                                        node_context.clone(),
-                                        target.duplicate(),
-                                        writes,
-                                    )
-                                    .await;
-                                }
-                            }
+                                        });
+                                        enqueue_forwards(
+                                            &config,
+                                            node_context.clone(),
+                                            target.duplicate(),
+                                            writes,
+                                        )
+                                        .await;
+                                    }
+                                },
+                            ))
+                            .await;
                         }
                     }
 
@@ -16560,8 +16589,6 @@ fn join_targets_for_hashed(
     with_join_taken_under(now, taken_under, key_hash)
 }
 
-/// The join taken under comes first: queueing for a target can wait for room
-/// (`ForwardQueues::push`), and that joiner's fence is the one waiting.
 fn with_join_taken_under(
     mut targets: Vec<ForwardTarget>,
     taken_under: Option<&UnconfirmedJoin>,
@@ -16572,7 +16599,7 @@ fn with_join_taken_under(
             .iter()
             .any(|known| Arc::ptr_eq(&known.connection, &target.connection))
     {
-        targets.insert(0, target);
+        targets.push(target);
     }
     targets
 }
@@ -37489,10 +37516,15 @@ mod tests {
         Confirmed,
         /// Abandoned, with the next join (`joiner-1`) in its place.
         Replaced,
+        /// Confirmed, with the next join in its place, and nothing more fits
+        /// in the queue for `joiner-0`.
+        ReplacedWithTheOldStalled,
+        /// The same with the queue for `joiner-1` full.
+        ReplacedWithTheNewStalled,
     }
 
     /// Sends `frame` (given the key) to an old owner of a key both joiners
-    /// take, and returns how many frames the one that joins got.
+    /// take, and returns how many frames the joiner that can take them got.
     async fn frames_to_the_joiner_of_a_join_changed_during_a_write(
         frame: &dyn Fn(&str) -> String,
         cache_reply: Response,
@@ -37502,7 +37534,11 @@ mod tests {
         let (mut node_context, after_ring, _) = completed_unconfirmed_context(&[]);
         let joiner = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let joiner_addr = joiner.local_addr().unwrap().to_string();
-        if during != DuringTheWrite::Replaced {
+        let to_the_new_one = matches!(
+            during,
+            DuringTheWrite::Replaced | DuringTheWrite::ReplacedWithTheOldStalled
+        );
+        if !to_the_new_one {
             let mut slot = node_context.active_migration.lock().unwrap();
             slot.as_mut().unwrap().joining_addr = joiner_addr.clone();
         }
@@ -37529,6 +37565,8 @@ mod tests {
 
         let (request_tx, mut requests) = mpsc::channel::<CacheRequest>(16);
         node_context.request_tx = request_tx.clone();
+        let sender = node_context.clone();
+        let forward_queues = Arc::new(ForwardQueues::default());
         let slot = Arc::clone(&node_context.active_migration);
         let confirm = || slot.lock().unwrap().as_mut().unwrap().confirm();
         let (mut client, server) = tcp_pair().await;
@@ -37550,7 +37588,7 @@ mod tests {
                 node_context: Some(node_context),
                 migration_tx: mpsc::channel(1).0,
                 forward_tx,
-                forward_queues: Arc::default(),
+                forward_queues: Arc::clone(&forward_queues),
                 in_flight_bytes: InFlightBudget::new(DEFAULT_MAX_IN_FLIGHT_BYTES),
             },
             shutdown_rx,
@@ -37563,26 +37601,60 @@ mod tests {
         match during {
             DuringTheWrite::Nothing => {}
             DuringTheWrite::Confirmed => confirm(),
-            DuringTheWrite::Replaced => {
-                let mut slot = slot.lock().unwrap();
-                let active = slot.as_mut().unwrap();
-                active.forward_revoked.store(true, Ordering::SeqCst);
-                active.forward_revoked = Arc::default();
-                active.forward_connection = Arc::new(AsyncMutex::new(None));
-                active.joining_name = "joiner-1".to_string();
-                active.joining_addr = joiner_addr;
-                active.after_ring = next_ring;
+            DuringTheWrite::Replaced
+            | DuringTheWrite::ReplacedWithTheOldStalled
+            | DuringTheWrite::ReplacedWithTheNewStalled => {
+                let old = unconfirmed_join(&sender).expect("unconfirmed so far");
+                {
+                    let mut slot = slot.lock().unwrap();
+                    let active = slot.as_mut().unwrap();
+                    active
+                        .forward_revoked
+                        .store(during == DuringTheWrite::Replaced, Ordering::SeqCst);
+                    active.forward_revoked = Arc::default();
+                    active.forward_connection = Arc::new(AsyncMutex::new(None));
+                    active.joining_name = "joiner-1".to_string();
+                    active.joining_addr = if to_the_new_one {
+                        joiner_addr
+                    } else {
+                        "127.0.0.1:9".to_string()
+                    };
+                    active.after_ring = next_ring;
+                }
+                let new = unconfirmed_join(&sender).expect("the next join");
+                let stalled = match during {
+                    DuringTheWrite::ReplacedWithTheOldStalled => Some(old),
+                    DuringTheWrite::ReplacedWithTheNewStalled => Some(new),
+                    _ => None,
+                };
+                if let Some(stalled) = stalled {
+                    let filler = OwnedForwardedWrite::Set {
+                        key: key(b"filler"),
+                        value: Bytes::from(vec![0; MAX_FORWARD_QUEUE_BYTES]),
+                        ttl: None,
+                    };
+                    let drainer = forward_queues.push(&sender, stalled.target, [filler]).await;
+                    assert!(
+                        drainer.is_some(),
+                        "left without a drainer, so it stays full"
+                    );
+                }
             }
         }
         request.response_tx.send(cache_reply).ok().unwrap();
-        let mut reply = [0u8; 1];
-        timeout(Duration::from_secs(2), client.read_exact(&mut reply))
-            .await
-            .expect("an answer")
-            .unwrap();
-        assert!(!matches!(&reply, b"W" | b"E"), "{:?}", reply[0] as char);
-        confirm();
-        // The forward is queued before the reply; only its delivery is left.
+        // Behind a full queue the reply waits for room, as it should.
+        if !matches!(
+            during,
+            DuringTheWrite::ReplacedWithTheOldStalled | DuringTheWrite::ReplacedWithTheNewStalled
+        ) {
+            let mut reply = [0u8; 1];
+            timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+                .await
+                .expect("an answer")
+                .unwrap();
+            assert!(!matches!(&reply, b"W" | b"E"), "{:?}", reply[0] as char);
+            confirm();
+        }
         for _ in 0..50 {
             if !frames.lock().unwrap().is_empty() {
                 break;
@@ -37590,50 +37662,6 @@ mod tests {
             sleep(Duration::from_millis(10)).await;
         }
         frames.lock().unwrap().len()
-    }
-
-    #[tokio::test]
-    async fn a_write_goes_first_to_the_joiner_it_was_taken_under() {
-        let (node_context, _, _) = completed_unconfirmed_context(&[]);
-        let taken_under = unconfirmed_join(&node_context);
-        let next_ring = Arc::new(HashRing::new(
-            ["ready-node", "other-node", "joiner-0", "joiner-1"]
-                .map(String::from)
-                .to_vec(),
-        ));
-        {
-            let mut slot = node_context.active_migration.lock().unwrap();
-            let active = slot.as_mut().unwrap();
-            active.forward_connection = Arc::new(AsyncMutex::new(None));
-            active.joining_name = "joiner-1".to_string();
-            active.after_ring = Arc::clone(&next_ring);
-        }
-        let key = (0u32..1000)
-            .map(|index| key(format!("key-{index}").as_bytes()))
-            .find(|key| next_ring.owners(key, 2) == ["joiner-1", "joiner-0"])
-            .expect("a key both joiners own");
-        let names = |targets: Vec<ForwardTarget>| {
-            targets
-                .into_iter()
-                .map(|target| target.name)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            names(unconfirmed_join_targets_for(
-                &node_context,
-                taken_under.as_ref(),
-                &key
-            )),
-            ["joiner-0", "joiner-1"]
-        );
-        assert_eq!(
-            names(join_targets_for_hashed(
-                &node_context,
-                taken_under.as_ref(),
-                KeyHash::of(&key)
-            )),
-            ["joiner-0", "joiner-1"]
-        );
     }
 
     #[tokio::test]
@@ -37714,6 +37742,8 @@ mod tests {
                 DuringTheWrite::Nothing,
                 DuringTheWrite::Confirmed,
                 DuringTheWrite::Replaced,
+                DuringTheWrite::ReplacedWithTheOldStalled,
+                DuringTheWrite::ReplacedWithTheNewStalled,
             ] {
                 let frames = frames_to_the_joiner_of_a_join_changed_during_a_write(
                     frame,
