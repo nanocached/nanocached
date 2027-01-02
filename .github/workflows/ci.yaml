@@ -18,11 +18,18 @@ concurrency:
 jobs:
   # A pull request runs only the jobs whose inputs it changes; a push to main
   # runs all of them. tools/changed-areas.sh lists the paths each job reads.
+  #
+  # A job that runs tests every version this repository supports of its
+  # language and framework, except that the older Spring Boot lines are tested
+  # on Java 17 only. The versions are written out, not resolved (`lts/*`,
+  # `3.x`): a name that moves on to a new release stops testing the one before.
+  # When a release line comes out or reaches its end, change the lists here.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       server: ${{ steps.filter.outputs.server }}
+      kani: ${{ steps.filter.outputs.kani }}
       tla: ${{ steps.filter.outputs.tla }}
       tla_traces: ${{ steps.filter.outputs.tla_traces }}
       lean: ${{ steps.filter.outputs.lean }}
@@ -40,6 +47,9 @@ jobs:
       go: ${{ steps.filter.outputs.go }}
       rust_sdk: ${{ steps.filter.outputs.rust_sdk }}
       e2e_scripts: ${{ steps.filter.outputs.e2e_scripts }}
+      bulkbench: ${{ steps.filter.outputs.bulkbench }}
+      tools: ${{ steps.filter.outputs.tools }}
+      workflows: ${{ steps.filter.outputs.workflows }}
 
     steps:
       # A pull request is checked out as its merge into the base branch, so
@@ -88,6 +98,24 @@ jobs:
 
       - name: Run tests
         run: make test
+
+  # `rust-version` in Cargo.toml: the oldest toolchain the server builds with.
+  server-msrv:
+    needs: changes
+    if: needs.changes.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTUP_TOOLCHAIN: 1.96.0
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check that the binaries compile
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo check --locked --bins
 
   tla:
     needs: changes
@@ -182,7 +210,7 @@ jobs:
 
   kani:
     needs: changes
-    if: needs.changes.outputs.server == 'true'
+    if: needs.changes.outputs.kani == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -207,10 +235,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The supported floor (22), the current LTS line the package is
-        # developed on (24), and whatever `lts/*` is today. A pull request
-        # runs the floor only; a push to main runs all three.
-        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[22]' || '[22, 24, "lts/*"]') }}
+        node-version: [22, 24, 26]
 
     steps:
       - name: Check out repository
@@ -263,11 +288,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The floor declared in sdk/python/pyproject.toml (requires-python
-        # >=3.11) and the newest CPython release, which `3.x` resolves at run
-        # time so the job does not stay on an old one. A pull request runs
-        # the floor only; a push to main runs both.
-        python-version: ${{ fromJSON(github.event_name == 'pull_request' && '["3.11"]' || '["3.11", "3.x"]') }}
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
       - name: Check out repository
@@ -310,6 +331,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21, 25, 27]
+
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -318,7 +344,12 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: corretto
-          java-version: "21"
+          # 17 compiles the code, the last one runs Gradle, and the matrix's
+          # one runs the tests.
+          java-version: |
+            17
+            ${{ matrix.java }}
+            21
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
 
@@ -327,13 +358,18 @@ jobs:
 
       - name: Check (format, lint, tests)
         working-directory: sdk/java
-        run: ./gradlew check
+        run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
 
   spring-adapter:
     needs: changes
     if: needs.changes.outputs.spring == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21, 25, 27]
 
     steps:
       - name: Check out repository
@@ -343,7 +379,12 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: corretto
-          java-version: "21"
+          # 17 compiles the code, the last one runs Gradle, and the matrix's
+          # one runs the tests.
+          java-version: |
+            17
+            ${{ matrix.java }}
+            21
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
 
@@ -352,13 +393,18 @@ jobs:
 
       - name: Check (format, lint, tests)
         working-directory: adapters/spring
-        run: ./gradlew check
+        run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
 
   spring-boot-starter:
     needs: changes
     if: needs.changes.outputs.spring_boot_starter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21, 25, 27]
 
     steps:
       - name: Check out repository
@@ -368,7 +414,12 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: corretto
-          java-version: "21"
+          # 17 compiles the code, the last one runs Gradle, and the matrix's
+          # one runs the tests.
+          java-version: |
+            17
+            ${{ matrix.java }}
+            21
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
 
@@ -377,7 +428,7 @@ jobs:
 
       - name: Check (format, lint, tests)
         working-directory: adapters/spring-boot-starter
-        run: ./gradlew check
+        run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
 
   # The two jobs above test on the newest Spring Boot line, the one in
   # build.gradle; this one covers the older lines the READMEs promise.
@@ -393,8 +444,7 @@ jobs:
       fail-fast: false
       matrix:
         adapter: [spring, spring-boot-starter]
-        # A pull request runs the oldest line only; a push to main runs both.
-        spring-boot: ${{ fromJSON(github.event_name == 'pull_request' && '["4.0.11"]' || '["4.0.11", "4.1.4"]') }}
+        spring-boot: ["4.0.11", "4.1.4"]
 
     steps:
       - name: Check out repository
@@ -421,6 +471,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [17, 21, 25, 27]
+
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -429,7 +484,12 @@ jobs:
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: corretto
-          java-version: "21"
+          # 17 compiles the code, the last one runs Gradle, and the matrix's
+          # one runs the tests.
+          java-version: |
+            17
+            ${{ matrix.java }}
+            21
           # The newest release of the line, not the runner's cached JDK (#1960).
           check-latest: true
 
@@ -438,13 +498,18 @@ jobs:
 
       - name: Check (format, lint, tests)
         working-directory: adapters/jcache
-        run: ./gradlew check
+        run: ./gradlew check -PtestJavaVersion=${{ matrix.java }}
 
   dotnet-adapter:
     needs: changes
     if: needs.changes.outputs.dotnet_adapter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        dotnet: [10, 11]
 
     steps:
       - name: Check out repository
@@ -454,6 +519,7 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+          dotnet-version: ${{ matrix.dotnet }}.0.x
 
       - name: Check formatting, code style and analyzers
         working-directory: adapters/dotnet
@@ -461,9 +527,18 @@ jobs:
           dotnet format src/Nanocached.Caching --verify-no-changes
           dotnet format tests/Nanocached.Caching.Tests --verify-no-changes
 
+      # The libraries target .NET 10; an application on a newer .NET loads the
+      # same build, which is what rolling forward does here.
       - name: Run tests
+        env:
+          DOTNET_ROLL_FORWARD: ${{ matrix.dotnet == 10 && 'Minor' || 'LatestMajor' }}
         working-directory: adapters/dotnet
-        run: dotnet test tests/Nanocached.Caching.Tests -v q --logger "console;verbosity=normal"
+        # The last command: the runner image may hold a newer .NET, and the tests
+        # would pass on that one.
+        shell: bash
+        run: |
+          dotnet test tests/Nanocached.Caching.Tests -v q --logger "console;verbosity=normal" | tee "$RUNNER_TEMP/test.log"
+          grep -F '(64-bit .NET ${{ matrix.dotnet }}.' "$RUNNER_TEMP/test.log"
 
   django-adapter:
     needs: changes
@@ -474,16 +549,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The floor pinned in adapters/django/pyproject.toml (5.2 LTS) on the
-        # floor Python (3.11), and the current line on the newest Python —
-        # Django 6 needs 3.12+, so the floors pair up. Pinning Django here
-        # means the floor is actually exercised rather than whatever
-        # `Django>=` happens to resolve to. A pull request runs the floor
-        # pair only; a push to main runs both.
-        include: >-
-          ${{ fromJSON(github.event_name == 'pull_request'
-          && '[{"python-version": "3.11", "django": "Django~=5.2.0"}]'
-          || '[{"python-version": "3.11", "django": "Django~=5.2.0"}, {"python-version": "3.x", "django": "Django>=6.0"}]') }}
+        # Every pair that Django itself supports, from Python 3.11 on.
+        django: ["5.2", "6.0", "6.1"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        exclude:
+          - { django: "5.2", python-version: "3.15" }
+          - { django: "6.0", python-version: "3.11" }
+          - { django: "6.0", python-version: "3.15" }
+          - { django: "6.1", python-version: "3.11" }
 
     steps:
       - name: Check out repository
@@ -504,7 +577,7 @@ jobs:
         run: |
           python -m pip install --upgrade "pip>=26.2.2"
           python -m pip install --group dev
-          python -m pip install "${{ matrix.django }}"
+          python -m pip install "Django~=${{ matrix.django }}.0"
 
       - name: Check formatting
         working-directory: adapters/django
@@ -533,10 +606,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The supported floor (22), the current LTS line the package is
-        # developed on (24), and whatever `lts/*` is today. A pull request
-        # runs the floor only; a push to main runs all three.
-        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[22]' || '[22, 24, "lts/*"]') }}
+        node-version: [22, 24, 26]
 
     steps:
       - name: Check out repository
@@ -588,10 +658,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The supported floor (22), the current LTS line the package is
-        # developed on (24), and whatever `lts/*` is today. A pull request
-        # runs the floor only; a push to main runs all three.
-        node-version: ${{ fromJSON(github.event_name == 'pull_request' && '[22]' || '[22, 24, "lts/*"]') }}
+        node-version: [22, 24, 26]
 
     steps:
       - name: Check out repository
@@ -674,27 +741,37 @@ jobs:
           cargo check --no-default-features --features compression
           cargo test --no-default-features
 
-      - name: Install MSRV toolchain (1.88.0)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (unreleased; no tags to pin instead)
-        with:
-          toolchain: 1.88.0
+  # `rust-version` in sdk/rust/Cargo.toml: the oldest supported toolchain. The
+  # variable is needed: the repo-root `rust-toolchain.toml`, which pins the
+  # server's toolchain, would win over an installed one.
+  rust-sdk-msrv:
+    needs: changes
+    if: needs.changes.outputs.rust_sdk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: 1.88.0
 
-      # The repo-root `rust-toolchain.toml` pins the server's toolchain, which shadows any
-      # toolchain requested here unless overridden — without this, the
-      # steps above never actually exercise the crate's declared
-      # `rust-version = "1.88"` (Cargo.toml), so it could silently drift
-      # from what's checked here.
-      - name: Check MSRV compiles
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run tests
         working-directory: sdk/rust
-        env:
-          RUSTUP_TOOLCHAIN: 1.88.0
-        run: cargo check --all-features
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo test --all-features
 
   dotnet-sdk:
     needs: changes
     if: needs.changes.outputs.dotnet == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        dotnet: [10, 11]
 
     steps:
       - name: Check out repository
@@ -704,6 +781,7 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: global.json
+          dotnet-version: ${{ matrix.dotnet }}.0.x
 
       - name: Check formatting, code style and analyzers
         working-directory: sdk/dotnet
@@ -711,9 +789,18 @@ jobs:
           dotnet format src/Nanocached --verify-no-changes
           dotnet format tests/Nanocached.Tests --verify-no-changes
 
+      # The libraries target .NET 10; an application on a newer .NET loads the
+      # same build, which is what rolling forward does here.
       - name: Run tests
+        env:
+          DOTNET_ROLL_FORWARD: ${{ matrix.dotnet == 10 && 'Minor' || 'LatestMajor' }}
         working-directory: sdk/dotnet
-        run: dotnet test tests/Nanocached.Tests -v q --logger "console;verbosity=normal"
+        # The last command: the runner image may hold a newer .NET, and the tests
+        # would pass on that one.
+        shell: bash
+        run: |
+          dotnet test tests/Nanocached.Tests -v q --logger "console;verbosity=normal" | tee "$RUNNER_TEMP/test.log"
+          grep -F '(64-bit .NET ${{ matrix.dotnet }}.' "$RUNNER_TEMP/test.log"
 
   go-sdk:
     needs: changes
@@ -724,11 +811,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Go supports the two most recent release lines; the floor in
-        # sdk/go/go.mod is the older of the two. Both are resolved at run
-        # time so the job does not drift onto an unsupported toolchain. A
-        # pull request runs the floor only; a push to main runs both.
-        go-version: ${{ fromJSON(github.event_name == 'pull_request' && '["oldstable"]' || '["oldstable", "stable"]') }}
+        # Go supports the two most recent release lines.
+        go-version: ["1.26", "1.27"]
 
     steps:
       - name: Check out repository
@@ -738,6 +822,7 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ matrix.go-version }}
+          check-latest: true
           # Stdlib-only SDK; the only go.sum is the tools module's, and
           # building staticcheck from it takes seconds: nothing to cache.
           cache: false
@@ -844,3 +929,61 @@ jobs:
       - name: Membership checker self-test
         working-directory: tools/conformance
         run: python member_selftest.py
+
+  # The checks of tools/run-changed.sh that no job above makes.
+  repository-checks:
+    needs: changes
+    if: >-
+      needs.changes.outputs.tools == 'true' || needs.changes.outputs.workflows == 'true'
+      || needs.changes.outputs.bulkbench == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint the scripts in tools, the workflows and bulkbench
+        run: AREAS="tools workflows bulkbench" tools/run-changed.sh check
+
+  # The one check that a merge into main requires: every job passed, or was
+  # left out because the pull request changes nothing it reads.
+  ci-ok:
+    if: always()
+    needs:
+      - changes
+      - check-and-test
+      - server-msrv
+      - tla
+      - tla-traces
+      - lean
+      - kani
+      - typescript-client
+      - python-sdk
+      - java-sdk
+      - spring-adapter
+      - spring-boot-starter
+      - spring-boot-older-lines
+      - jcache-adapter
+      - dotnet-adapter
+      - django-adapter
+      - cache-manager-adapter
+      - keyv-adapter
+      - rust-sdk
+      - rust-sdk-msrv
+      - dotnet-sdk
+      - go-sdk
+      - staged-join-e2e
+      - e2e-scripts
+      - repository-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Every job passed or was not needed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<<"$NEEDS" | sort
+          jq -e '.changes.result == "success"
+            and all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS"

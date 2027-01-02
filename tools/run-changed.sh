@@ -169,11 +169,17 @@ check_e2e_scripts() {
   PYTHONPYCACHEPREFIX=$work/pycache python3 -m py_compile tests/e2e/*.py tests/e2e/hostile/*.py
 }
 check_tools() { need shellcheck https://www.shellcheck.net; shellcheck tools/*.sh; }
+check_bulkbench() { cd tools/bulkbench; cargo_check; }
 check_tla() { need shellcheck https://www.shellcheck.net; shellcheck spec/tla/check.sh; }
 check_workflows() {
   need docker https://docs.docker.com/get-docker/
   docker run --rm -v "$root:/repo:ro" -w /repo rhysd/actionlint:1.7.12 -no-color \
     -ignore 'SC2035' -ignore 'unexpected key "queue" for "concurrency"'
+  # A job that `ci-ok` does not need could fail without blocking a merge.
+  local jobs needed
+  jobs=$(sed -n '/^jobs:/,$ s/^  \([^ #:][^ :]*\):.*/\1/p' .github/workflows/ci.yaml | grep -vx ci-ok | sort)
+  needed=$(sed -n '/^  ci-ok:/,/^    runs-on:/ s/^      - //p' .github/workflows/ci.yaml | sort)
+  diff <(echo "$jobs") <(echo "$needed") || { echo 'ci-ok must need every other job of ci.yaml'; return 1; }
 }
 
 # --- tests, one function per area
@@ -333,11 +339,13 @@ test_kani() {
   local module modules=() others
   others=$(tools/changed-areas.sh <<<"$(grep -vE '^src/' <<<"$files")")
   if [[ -n $files ]] && ! grep -qx kani <<<"$others"; then
-    for module in command hash_ring response; do
-      if grep -qE "^src/$module(\.rs|/)" <<<"$files"; then
-        modules+=(--harness "$module::verification")
-      fi
-    done
+    if ! grep -qE '^src/cache(\.rs|/)' <<<"$files"; then
+      for module in command hash_ring response; do
+        if grep -qE "^src/$module(\.rs|/)" <<<"$files"; then
+          modules+=(--harness "$module::verification")
+        fi
+      done
+    fi
   fi
   cargo kani --bin nanocached-node -j --output-format terse ${modules[@]+"${modules[@]}"}
 }
@@ -395,7 +403,7 @@ run_lanes() { # <lane>...
 }
 
 languages=(server rust_sdk "typescript cache_manager keyv" "python django"
-  "java spring spring_boot_starter jcache" "dotnet dotnet_adapter" go e2e_scripts tools workflows)
+  "java spring spring_boot_starter jcache" "dotnet dotnet_adapter" go e2e_scripts bulkbench tools workflows)
 
 for area in $areas; do
   case " ${languages[*]} tla tla_traces kani lean " in
