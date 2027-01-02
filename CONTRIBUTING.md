@@ -46,6 +46,7 @@ These work for the whole repository, the SDKs and adapters included:
 make fix-changed     # format and lint what is not committed yet
 make check-changed   # the same, without rewriting files
 make test-changed    # test everything the branch changes against origin/main
+make test-linux      # the same for the SDKs and adapters, in Linux containers
 ```
 
 `make test-changed` runs the server's tests in a Linux container (Docker), and
@@ -53,6 +54,10 @@ the TLA+, Lean and Kani checks when the change affects them. Each language's
 tests run on one version; CI covers the others. A tool that is missing is
 reported by name. `AREAS="go python" make test-changed` picks the areas
 yourself; `tools/changed-areas.sh` lists them.
+
+CI runs on Linux, where socket buffers, timing and the error of a broken
+connection differ from macOS. On a Mac, run `make test-linux` before pushing an
+SDK or adapter change that touches any of these. It needs only Docker.
 
 To have every commit checked, install [lefthook](https://lefthook.dev) and run
 `lefthook install` once per clone.
