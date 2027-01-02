@@ -122,7 +122,7 @@ check_jcache() { gradle_check adapters/jcache; }
 
 # Homebrew keeps an older .NET out of PATH when a newer one is installed.
 dotnet_env() {
-  export DOTNET_CLI_UI_LANGUAGE=en
+  export DOTNET_CLI_UI_LANGUAGE=en MSBUILDTERMINALLOGGER=off
   need dotnet https://dotnet.microsoft.com/download/dotnet/10.0
   if ! dotnet --list-runtimes | grep '^Microsoft.NETCore.App 10\.' >/dev/null; then
     local keg
