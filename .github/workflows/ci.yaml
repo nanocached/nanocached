@@ -54,15 +54,15 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
+          all=$(tools/changed-areas.sh --all)
+          areas=$all
           if [[ $EVENT == pull_request ]]; then
-            files=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            files=$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)
             echo "Changed files:"
             echo "$files"
             areas=$(tools/changed-areas.sh <<<"$files")
-          else
-            areas=$(tools/changed-areas.sh --all)
           fi
-          for area in $(tools/changed-areas.sh --all); do
+          for area in $all; do
             if grep -qx "$area" <<<"$areas"; then
               echo "$area=true"
             else

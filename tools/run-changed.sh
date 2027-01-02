@@ -7,6 +7,7 @@
 # `check` and `fix` look at what is not committed yet (`--staged`: at what the
 # commit will contain); `test` looks at everything that origin/main lacks.
 # AREAS="go python" overrides the choice. Logs are kept in target/changed/.
+# A second run of the same kind in this checkout waits for the first one.
 set -euo pipefail
 
 mode=${1:?usage: tools/run-changed.sh check [--staged] | fix | test}
@@ -14,22 +15,30 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 unset GIT_DIR GIT_WORK_TREE
 
+# `|| return`: errexit is off inside the command substitution that calls this.
 changed_files() {
+  local paths=(git -c core.quotePath=false) base=HEAD
   if [[ ${2:-} == --staged ]]; then
-    git diff --cached --no-renames --name-only
+    "${paths[@]}" diff --cached --no-renames --name-only
     return
   fi
-  local base=HEAD
   if [[ $mode == test ]]; then
-    base=$(git merge-base origin/main HEAD)
+    base=$(git merge-base origin/main HEAD) || return
   fi
-  git diff --no-renames --name-only "$base"
-  git ls-files --others --exclude-standard
+  "${paths[@]}" diff --no-renames --name-only "$base" || return
+  "${paths[@]}" ls-files --others --exclude-standard
 }
 
 files=
 if [[ -n ${AREAS:-} ]]; then
   areas=$(tr ' ' '\n' <<<"$AREAS")
+  known=$(tools/changed-areas.sh --all)
+  for area in $areas; do
+    if ! grep -qx "$area" <<<"$known"; then
+      echo "unknown area: $area (known: ${known//$'\n'/ })" >&2
+      exit 2
+    fi
+  done
 else
   files=$(changed_files "$@")
   areas=
@@ -39,8 +48,15 @@ else
 fi
 unset GIT_INDEX_FILE
 
-work=$root/target/changed
+case $mode in
+  check | fix) kind=check ;;
+  test) kind='test' ;;
+  *) echo "unknown mode: $mode" >&2; exit 2 ;;
+esac
+work=$root/target/changed/$kind
 mkdir -p "$work"
+exec 9>"$work/lock"
+perl -MFcntl=:flock -e 'open my $lock, ">&=9" or die $!; flock $lock, LOCK_EX or die $!'
 cores=$(getconf _NPROCESSORS_ONLN)
 
 has() { grep -qx "$1" <<<"$areas"; }
@@ -104,6 +120,7 @@ check_jcache() { gradle_check adapters/jcache; }
 
 # Homebrew keeps an older .NET out of PATH when a newer one is installed.
 dotnet_env() {
+  export DOTNET_CLI_UI_LANGUAGE=en
   need dotnet https://dotnet.microsoft.com/download/dotnet/10.0
   if ! dotnet --list-runtimes | grep '^Microsoft.NETCore.App 10\.' >/dev/null; then
     local keg
@@ -167,23 +184,26 @@ test_server() {
   rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
   image=nanocached-test:$rust
   volume=nanocached-test-$(git hash-object --stdin <<<"$root" | cut -c1-12)
-  docker build --quiet --tag "$image" --build-arg "RUST=$rust" - <<'DOCKERFILE'
+  image=$(docker build --quiet --tag "$image" --build-arg "RUST=$rust" - <<'DOCKERFILE'
 ARG RUST
 FROM rust:$RUST
-RUN case $(uname -m) in aarch64) os=linux-arm ;; *) os=linux ;; esac \
+RUN if [ "$(uname -m)" = aarch64 ]; then os=linux-arm; else os=linux; fi \
   && curl -LsSf "https://get.nexte.st/0.9.155/$os" | tar xz -C /usr/local/cargo/bin
 DOCKERFILE
+  )
   docker run --rm --init -v "$root:/src:ro" -w /src \
     -v "$volume:/target" -e CARGO_TARGET_DIR=/target \
     -v nanocached-test-registry:/usr/local/cargo/registry \
     "$image" bash -euc '
       cargo build --locked --bins
       cargo nextest run --locked --no-run
+      code=0
       timeout 600 /target/debug/verify-staged-join >/tmp/staged-join.log 2>&1 &
       cargo nextest run --locked --no-fail-fast --test-threads 32 --status-level fail \
-        -E "not test(sim::discovery::)"
-      wait $! || { cat /tmp/staged-join.log; exit 1; }
-      tail -1 /tmp/staged-join.log'
+        -E "not test(sim::discovery::)" || code=1
+      wait $! || { echo "--- failed: verify-staged-join"; code=1; }
+      cat /tmp/staged-join.log
+      exit "$code"'
 }
 
 test_rust_sdk() {
@@ -200,10 +220,14 @@ test_cache_manager() { pnpm_test adapters/cache-manager; }
 test_keyv() { pnpm_test adapters/keyv; }
 
 # Reads shard arguments, one shard per line, and runs them at the same time.
-# A shard that fails prints its output.
+# A shard that fails, or that selects no test, prints its output.
 shards() { # <command that takes the shard as its last argument>...
+  # shellcheck disable=SC2016 # the inner shell expands these
   tr '\n' '\0' | xargs -0 -P 8 -n 1 bash -c '
-    out=$("$@" 2>&1) || { printf "%s\n" "$out" "--- failed: ${!#}"; exit 1; }
+    if ! out=$("$@" 2>&1) || grep -qE "^Ran 0 tests|No test matches" <<<"$out"; then
+      printf "%s\n" "$out" "--- failed: ${!#}"
+      exit 1
+    fi
     tail -3 <<<"$out"' _ "$@"
 }
 test_python() {
@@ -221,7 +245,7 @@ test_django() {
 gradle_test() { # <directory> [gradle argument...]
   cd "$1"
   shift
-  ./gradlew --quiet test "$@"
+  ./gradlew test "$@"
 }
 test_java() { gradle_test sdk/java -PtestForks=6; }
 test_spring() { gradle_test adapters/spring; }
@@ -275,8 +299,9 @@ tlc() {
   export TLA2TOOLS
   local sum=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
   if ! shasum -a 256 -c <<<"$sum  $TLA2TOOLS" >/dev/null 2>&1; then
-    curl -sSfL -o "$TLA2TOOLS" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-    shasum -a 256 -c <<<"$sum  $TLA2TOOLS"
+    curl -sSfL -o "$TLA2TOOLS.part" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+    shasum -a 256 -c <<<"$sum  $TLA2TOOLS.part"
+    mv "$TLA2TOOLS.part" "$TLA2TOOLS"
   fi
 }
 test_tla() { tlc; TLC_JOBS=$(((cores + 1) / 2)) TLC_WORKERS=2 spec/tla/check.sh "$TLA2TOOLS"; }
@@ -313,15 +338,26 @@ test_kani() {
 # The areas of one lane share build output, so they run one after another;
 # lanes run at the same time, three at most: with more, tests that measure how
 # fast a reply comes start to fail.
-run_lanes() { # <check|test> <lane>...
-  local kind=$1 lane pids=() pid failed=0
-  shift
+lanes=()
+stop_lanes() {
+  local pid
+  for pid in ${lanes[@]+"${lanes[@]}"}; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  exit 130
+}
+trap stop_lanes INT TERM
+
+run_lanes() { # <lane>...
+  local lane pid failed=0
+  lanes=()
   rm -f "$work/slots"
   mkfifo "$work/slots"
   exec 3<>"$work/slots"
   printf '\n\n\n' >&3
+  # A process group for each lane, so that stop_lanes reaches what it started.
+  set -m
   for lane in "$@"; do
     (
+      set +m
       read -r -u 3
       trap 'echo >&3' EXIT
       failed=0
@@ -337,30 +373,40 @@ run_lanes() { # <check|test> <lane>...
         if [[ $code == 0 ]]; then
           echo "ok   $kind $area ($((SECONDS - start))s)"
         else
-          printf '%s\n' "FAIL $kind $area ($((SECONDS - start))s), log: $log" "$(tail -60 "$log")"
+          printf '%s\n' "FAIL $kind $area ($((SECONDS - start))s), log: $log" "$(tail -60 "$log")" \
+            "$(grep -- '^--- failed' "$log" || true)"
           failed=1
         fi
       done
       exit "$failed"
-    ) &
-    pids+=($!)
+    ) 9>&- </dev/null &
+    lanes+=($!)
   done
-  for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  set +m
+  for pid in "${lanes[@]}"; do wait "$pid" || failed=1; done
   return "$failed"
 }
 
 languages=(server rust_sdk "typescript cache_manager keyv" "python django"
   "java spring spring_boot_starter jcache" "dotnet dotnet_adapter" go e2e_scripts tools workflows)
 
-case $mode in
-  check | fix) run_lanes check "${languages[@]}" tla ;;
-  test)
-    status=0
-    run_lanes test "${languages[@]}" || status=1
-    # After the tests: these keep every core busy, which the timeouts in the
-    # tests do not tolerate.
-    run_lanes test "tla tla_traces" kani lean || status=1
-    exit "$status"
-    ;;
-  *) echo "unknown mode: $mode" >&2; exit 2 ;;
-esac
+for area in $areas; do
+  case " ${languages[*]} tla tla_traces kani lean " in
+    *" $area "*) ;;
+    *) echo "no lane runs the area $area" >&2; exit 1 ;;
+  esac
+done
+
+if [[ $kind == check ]]; then
+  run_lanes "${languages[@]}" tla
+else
+  # Not `run_lanes || ...`: bash would ignore every `set -e` inside it.
+  set +e
+  run_lanes "${languages[@]}"
+  tests=$?
+  # After the tests: these keep every core busy, which the timeouts in the
+  # tests do not tolerate.
+  run_lanes "tla tla_traces" kani lean
+  proofs=$?
+  exit $((tests | proofs))
+fi

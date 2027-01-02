@@ -52,8 +52,10 @@ export -f check
 export jar dir workers meta expected
 
 status=0
+# shellcheck disable=SC2016 # the inner shell expands $1
 # In reverse, so that Membership.tla's configurations, the slowest, start early.
-printf '%s\0' "$dir"/*.cfg | sort -rz | xargs -0 -P "$jobs" -I{} bash -c 'check "$1"' _ {} || status=1
+printf '%s\0' "$dir"/*.cfg | sort -rz |
+  xargs -0 -P "$jobs" -n 1 bash -c 'check "$1"' _ || status=1
 
 while IFS=$'\t' read -r name _ _; do
   if [[ ! -f "$dir/$name.cfg" ]]; then

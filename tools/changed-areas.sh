@@ -24,9 +24,13 @@ every='^(\.github/workflows/ci\.yaml|tools/changed-areas\.sh|\.editorconfig)$'
 server='^(src/|tests/[^/]+\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|clippy\.toml$|\.cargo/|Makefile$|docs/protocol\.html$|spec/lean/hrw-vectors\.tsv$)'
 
 area() { # <name> <pattern of the paths it reads>
-  if $all || grep -qE "$every|$2" <<<"$files"; then
-    echo "$1"
-  fi
+  local code=0
+  $all || grep -qE "$every|$2" <<<"$files" || code=$?
+  case $code in
+    0) echo "$1" ;;
+    1) ;;
+    *) return "$code" ;;
+  esac
 }
 
 area server "$server"
