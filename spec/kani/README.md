@@ -11,8 +11,8 @@ code that calls these functions.
 
 ## Running
 
-With Kani 0.68.0
-(`cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`),
+With Kani 0.69.0
+(`cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup`),
 every harness in parallel (what CI runs on every push to `main` and on every
 pull request that changes the server):
 
