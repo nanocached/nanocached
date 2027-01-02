@@ -36,6 +36,8 @@
 # The checks are functions so that they can be tried in a scratch repository:
 # `source tools/release-all.sh` defines them and runs nothing else.
 
+tools_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # No modified, staged or untracked (not ignored) file.
 check_clean_tree() {
     local dirty
@@ -73,8 +75,8 @@ check_head_is_origin_main() { # <version>
 # a version starts one.
 check_ci_green() { # <sha>
     command -v gh >/dev/null || { echo "error: gh is needed to check CI for $1" >&2; return 1; }
-    "$(dirname "${BASH_SOURCE[0]}")/full-ci-passed.sh" "$1" >&2 || {
-        echo "error: could not confirm a full CI run that passed on $1; wait for it, or start one with: gh workflow run ci.yaml --ref main" >&2
+    "$tools_dir/full-ci-passed.sh" "$1" >&2 || {
+        echo "error: could not confirm a full CI run that passed on $1; wait for it, rerun the run named above (gh run rerun <id>), or, when this is the tip of main, start one: gh workflow run ci.yaml --ref main" >&2
         return 1
     }
 }

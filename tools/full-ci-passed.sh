@@ -16,7 +16,7 @@ repo=${GITHUB_REPOSITORY:-'{owner}/{repo}'}
 runs=$(gh api "repos/$repo/actions/workflows/ci.yaml/runs?head_sha=$sha&branch=main&per_page=100" --jq '
   [.workflow_runs[] | select(.head_branch == "main")
     | select(.event == "push" or .event == "schedule" or .event == "workflow_dispatch")]
-  | sort_by(.run_number) | reverse | .[] | [.id, .status, .conclusion // "none"] | @tsv') || exit 2
+  | sort_by(.run_started_at) | reverse | .[] | [.id, .status, .conclusion // "none"] | @tsv') || exit 2
 
 while IFS=$'\t' read -r id status conclusion; do
   [[ -n $id ]] || break

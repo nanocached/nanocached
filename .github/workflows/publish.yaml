@@ -45,7 +45,7 @@ jobs:
             esac
           done
           if [ -z "$sha" ]; then
-            echo "::notice::no full CI run on main has passed; nothing to publish"
+            echo "::notice::none of the last 100 commits of main passed a full CI run; nothing to publish"
           elif docker buildx imagetools inspect "$IMAGE:sha-${sha:0:12}" > /dev/null 2>&1; then
             echo "::notice::sha-${sha:0:12} is already published"
             sha=
