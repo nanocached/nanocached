@@ -3,14 +3,16 @@
 #   tools/run-changed.sh check [--staged]   # formatting and lints
 #   tools/run-changed.sh fix                # the same, rewriting the formatting
 #   tools/run-changed.sh test               # the tests, and the proofs in spec/
+#   tools/run-changed.sh linux              # the SDKs' and adapters' tests, in Docker
 #
 # `check` and `fix` look at what is not committed yet (`--staged`: at what the
-# commit will contain); `test` looks at everything that origin/main lacks.
+# commit will contain); `test` and `linux` look at everything that origin/main
+# lacks. `test` already runs the server's tests in Linux.
 # AREAS="go python" overrides the choice. Logs are kept in target/changed/.
 # A second run of the same kind in this checkout waits for the first one.
 set -euo pipefail
 
-mode=${1:?usage: tools/run-changed.sh check [--staged] | fix | test}
+mode=${1:?usage: tools/run-changed.sh check [--staged] | fix | test | linux}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 unset GIT_DIR GIT_WORK_TREE
@@ -24,7 +26,7 @@ changed_files() {
     "${paths[@]}" diff --cached --no-renames --name-only
     return
   fi
-  if [[ $mode == test ]]; then
+  if [[ $mode == test || $mode == linux ]]; then
     base=$(git merge-base origin/main HEAD) || return
   fi
   "${paths[@]}" diff --no-renames --name-only "$base" || return
@@ -53,6 +55,7 @@ unset GIT_INDEX_FILE
 case $mode in
   check | fix) kind=check ;;
   test) kind='test' ;;
+  linux) kind=linux ;;
   *) echo "unknown mode: $mode" >&2; exit 2 ;;
 esac
 work=$root/target/changed/$kind
@@ -185,14 +188,17 @@ check_workflows() {
 
 # --- tests, one function per area
 
+rust_version() { sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml; }
+checkout_id() { git hash-object --stdin <<<"$root" | cut -c1-12; }
+
 # In Linux, where the server runs and CI tests it. The target directory is a
 # volume of this checkout's own: cargo takes another checkout's build for its own.
 test_server() {
   need docker https://docs.docker.com/get-docker/
   local rust image volume
-  rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+  rust=$(rust_version)
   image=nanocached-test:$rust
-  volume=nanocached-test-$(git hash-object --stdin <<<"$root" | cut -c1-12)
+  volume=nanocached-test-$(checkout_id)
   image=$(docker build --quiet --tag "$image" --build-arg "RUST=$rust" - <<'DOCKERFILE'
 ARG RUST
 FROM rust:$RUST
@@ -307,6 +313,41 @@ test_e2e_scripts() {
   (cd tools/conformance && python3 member_selftest.py)
 }
 
+# --- the same tests in Linux, one function per area
+
+# The container gets a copy of the files, so that it neither reads what was
+# built for this machine nor writes to the checkout. Downloads and Cargo's
+# output stay in a volume of this checkout's own. LOG_TAIL: the container's
+# log goes away with it, so a failure prints all of it into the log here.
+in_linux() { # <stage of linux-test.Dockerfile> <area>
+  need docker https://docs.docker.com/get-docker/
+  local image pnpm
+  pnpm=$(sed -n 's/.*"packageManager": "pnpm@\([^"]*\)".*/\1/p' sdk/typescript/package.json)
+  image=$(docker build --quiet --target "$1" --tag "nanocached-test-$1" \
+    --build-arg "RUST=$(rust_version)" --build-arg "PNPM=$pnpm" - <tools/linux-test.Dockerfile)
+  git ls-files -z --cached --others --exclude-standard |
+    perl -0ne 'chomp; print "$_\0" if -e || -l' |
+    COPYFILE_DISABLE=1 tar -c --no-xattrs --null -T - -f - |
+    docker run --rm --init --interactive -w /work -e "AREAS=$2" -e LOG_TAIL=+1 \
+      -v "nanocached-test-$(checkout_id)-$1:/cache" -e HOME=/cache -e CARGO_TARGET_DIR=/cache/target \
+      -e GRADLE_USER_HOME=/cache/gradle -e pnpm_config_store_dir=/cache/pnpm-store \
+      -v nanocached-test-registry:/usr/local/cargo/registry \
+      "$image" bash -euc 'tar -xf - && git init --quiet && exec tools/run-changed.sh test </dev/null'
+}
+linux_rust_sdk() { in_linux rust rust_sdk; }
+linux_typescript() { in_linux node typescript; }
+linux_cache_manager() { in_linux node cache_manager; }
+linux_keyv() { in_linux node keyv; }
+linux_python() { in_linux python python; }
+linux_django() { in_linux python django; }
+linux_java() { in_linux java java; }
+linux_spring() { in_linux java spring; }
+linux_spring_boot_starter() { in_linux java spring_boot_starter; }
+linux_jcache() { in_linux java jcache; }
+linux_dotnet() { in_linux dotnet dotnet; }
+linux_dotnet_adapter() { in_linux dotnet dotnet_adapter; }
+linux_go() { in_linux go go; }
+
 # --- proofs and models
 
 tlc() {
@@ -389,7 +430,7 @@ run_lanes() { # <lane>...
         if [[ $code == 0 ]]; then
           echo "ok   $kind $area ($((SECONDS - start))s)"
         else
-          printf '%s\n' "FAIL $kind $area ($((SECONDS - start))s), log: $log" "$(tail -60 "$log")" \
+          printf '%s\n' "FAIL $kind $area ($((SECONDS - start))s), log: $log" "$(tail -n "${LOG_TAIL:-60}" "$log")" \
             "$(grep -- '^--- failed' "$log" || true)"
           failed=1
         fi
@@ -415,6 +456,14 @@ done
 
 if [[ $kind == check ]]; then
   run_lanes "${languages[@]}" tla
+elif [[ $kind == linux ]]; then
+  for area in $areas; do
+    if declare -F "linux_$area" >/dev/null; then
+      run_lanes "${languages[@]}"
+      exit
+    fi
+  done
+  echo 'the changes affect no SDK or adapter (make test-changed tests the server in Linux)'
 else
   # Not `run_lanes || ...`: bash would ignore every `set -e` inside it.
   set +e

@@ -1,4 +1,4 @@
-.PHONY: test mutants mutants-diff check check-changed fix-changed test-changed
+.PHONY: test mutants mutants-diff check check-changed fix-changed test-changed test-linux
 
 MUTANTS_BASE ?= HEAD
 MUTANTS_JOBS ?= 4
@@ -27,3 +27,6 @@ check:
 
 check-changed fix-changed test-changed:
 	tools/run-changed.sh $(@:-changed=)
+
+test-linux:
+	tools/run-changed.sh linux
