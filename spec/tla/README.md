@@ -44,7 +44,8 @@ its Spec column and fails when an outcome differs from the Expected column
 below, or when a configuration and this table do not match one to one. CI runs
 it on every push to `main` and on every pull request that changes `spec/tla`.
 TLC uses every core; `TLC_WORKERS=<count>` sets another number of worker
-threads.
+threads, and `TLC_JOBS=<count>` checks that many configurations at a time
+(default 1).
 
 ## Trace validation
 

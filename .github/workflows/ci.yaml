@@ -17,10 +17,7 @@ concurrency:
 
 jobs:
   # A pull request runs only the jobs whose inputs it changes; a push to main
-  # runs all of them. Each pattern below names what its job reads: an
-  # adapter's job also reads the SDK it builds against, and the server's tests
-  # include docs/protocol.html and spec/lean/hrw-vectors.tsv. A job that
-  # starts reading a new path needs that path added here.
+  # runs all of them. tools/changed-areas.sh lists the paths each job reads.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -57,41 +54,21 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
         run: |
-          files=
           if [[ $EVENT == pull_request ]]; then
-            files=$(git diff --name-only HEAD^1 HEAD)
+            files=$(git diff --no-renames --name-only HEAD^1 HEAD)
             echo "Changed files:"
             echo "$files"
+            areas=$(tools/changed-areas.sh <<<"$files")
+          else
+            areas=$(tools/changed-areas.sh --all)
           fi
-          # Read by every job: this file, and the formatting rules several
-          # of the format checks take from the repository root.
-          every='^(\.github/workflows/ci\.yaml|\.editorconfig)$'
-          job() { # <output> <pattern of the paths the job reads>
-            if [[ $EVENT != pull_request ]] || grep -qE "$every|$2" <<<"$files"; then
-              echo "$1=true"
+          for area in $(tools/changed-areas.sh --all); do
+            if grep -qx "$area" <<<"$areas"; then
+              echo "$area=true"
             else
-              echo "$1=false"
-            fi | tee -a "$GITHUB_OUTPUT"
-          }
-          server='^(src/|tests/[^/]+\.rs$|Cargo\.(toml|lock)$|rust-toolchain\.toml$|clippy\.toml$|\.cargo/|Makefile$|docs/protocol\.html$|spec/lean/hrw-vectors\.tsv$)'
-          job server "$server"
-          job tla '^spec/tla/'
-          job tla_traces "$server|^spec/tla/"
-          job lean '^spec/lean/'
-          job typescript '^sdk/typescript/'
-          job cache_manager '^(sdk/typescript|adapters/cache-manager)/'
-          job keyv '^(sdk/typescript|adapters/keyv)/'
-          job python '^sdk/python/'
-          job django '^(sdk/python|adapters/django)/'
-          job java '^sdk/java/'
-          job spring '^(sdk/java|adapters/spring)/'
-          job spring_boot_starter '^(sdk/java|adapters/spring|adapters/spring-boot-starter)/'
-          job jcache '^(sdk/java|adapters/jcache)/'
-          job dotnet '^(sdk/dotnet/|global\.json$)'
-          job dotnet_adapter '^(sdk/dotnet/|adapters/dotnet/|global\.json$)'
-          job go '^sdk/go/'
-          job rust_sdk '^(sdk/rust/|rust-toolchain\.toml$)'
-          job e2e_scripts '^(tests/e2e|tools/conformance)/'
+              echo "$area=false"
+            fi
+          done | tee -a "$GITHUB_OUTPUT"
 
   check-and-test:
     needs: changes
