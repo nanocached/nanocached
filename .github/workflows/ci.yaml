@@ -47,6 +47,7 @@ jobs:
       go: ${{ steps.filter.outputs.go }}
       rust_sdk: ${{ steps.filter.outputs.rust_sdk }}
       e2e_scripts: ${{ steps.filter.outputs.e2e_scripts }}
+      version_badges: ${{ steps.filter.outputs.version_badges }}
       bulkbench: ${{ steps.filter.outputs.bulkbench }}
       tools: ${{ steps.filter.outputs.tools }}
       workflows: ${{ steps.filter.outputs.workflows }}
@@ -936,6 +937,7 @@ jobs:
     if: >-
       needs.changes.outputs.tools == 'true' || needs.changes.outputs.workflows == 'true'
       || needs.changes.outputs.bulkbench == 'true'
+      || needs.changes.outputs.version_badges == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -943,8 +945,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Lint the scripts in tools, the workflows and bulkbench
-        run: AREAS="tools workflows bulkbench" tools/run-changed.sh check
+      - name: Lint the scripts in tools, the workflows and bulkbench, and check the version badges
+        run: AREAS="tools workflows bulkbench version_badges" tools/run-changed.sh check
 
   # The one check that a merge into main requires: every job passed, or was
   # left out because the pull request changes nothing it reads.

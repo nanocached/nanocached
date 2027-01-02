@@ -170,6 +170,7 @@ check_e2e_scripts() {
 }
 check_tools() { need shellcheck https://www.shellcheck.net; shellcheck tools/*.sh; }
 check_bulkbench() { cd tools/bulkbench; cargo_check; }
+check_version_badges() { tools/check-version-badges.sh; }
 check_tla() { need shellcheck https://www.shellcheck.net; shellcheck spec/tla/check.sh; }
 check_workflows() {
   need docker https://docs.docker.com/get-docker/
@@ -403,7 +404,7 @@ run_lanes() { # <lane>...
 }
 
 languages=(server rust_sdk "typescript cache_manager keyv" "python django"
-  "java spring spring_boot_starter jcache" "dotnet dotnet_adapter" go e2e_scripts bulkbench tools workflows)
+  "java spring spring_boot_starter jcache" "dotnet dotnet_adapter" go e2e_scripts version_badges bulkbench tools workflows)
 
 for area in $areas; do
   case " ${languages[*]} tla tla_traces kani lean " in
