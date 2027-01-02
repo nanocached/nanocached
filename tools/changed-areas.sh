@@ -34,7 +34,8 @@ area() { # <name> <pattern of the paths it reads>
 }
 
 area server "$server"
-area kani '^(src/(command|hash_ring|response)\.rs|src/(command|hash_ring)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$)'
+# src/cache.rs: the harnesses in command.rs build its types.
+area kani '^(src/(cache|command|hash_ring|response)\.rs|src/(cache|command|hash_ring)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$)'
 area tla '^spec/tla/'
 area tla_traces "$server|^spec/tla/"
 area lean '^spec/lean/'

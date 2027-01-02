@@ -177,7 +177,7 @@ check_workflows() {
     -ignore 'SC2035' -ignore 'unexpected key "queue" for "concurrency"'
   # A job that `ci-ok` does not need could fail without blocking a merge.
   local jobs needed
-  jobs=$(sed -n '/^jobs:/,$ s/^  \([a-z0-9-]*\):$/\1/p' .github/workflows/ci.yaml | grep -vx ci-ok | sort)
+  jobs=$(sed -n '/^jobs:/,$ s/^  \([^ #:][^ :]*\):.*/\1/p' .github/workflows/ci.yaml | grep -vx ci-ok | sort)
   needed=$(sed -n '/^  ci-ok:/,/^    runs-on:/ s/^      - //p' .github/workflows/ci.yaml | sort)
   diff <(echo "$jobs") <(echo "$needed") || { echo 'ci-ok must need every other job of ci.yaml'; return 1; }
 }
@@ -339,11 +339,13 @@ test_kani() {
   local module modules=() others
   others=$(tools/changed-areas.sh <<<"$(grep -vE '^src/' <<<"$files")")
   if [[ -n $files ]] && ! grep -qx kani <<<"$others"; then
-    for module in command hash_ring response; do
-      if grep -qE "^src/$module(\.rs|/)" <<<"$files"; then
-        modules+=(--harness "$module::verification")
-      fi
-    done
+    if ! grep -qE '^src/cache(\.rs|/)' <<<"$files"; then
+      for module in command hash_ring response; do
+        if grep -qE "^src/$module(\.rs|/)" <<<"$files"; then
+          modules+=(--harness "$module::verification")
+        fi
+      done
+    fi
   fi
   cargo kani --bin nanocached-node -j --output-format terse ${modules[@]+"${modules[@]}"}
 }

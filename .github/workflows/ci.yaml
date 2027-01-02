@@ -20,7 +20,8 @@ jobs:
   # runs all of them. tools/changed-areas.sh lists the paths each job reads.
   #
   # A job that runs tests every version this repository supports of its
-  # language and framework. The versions are written out, not resolved (`lts/*`,
+  # language and framework, except that the older Spring Boot lines are tested
+  # on Java 17 only. The versions are written out, not resolved (`lts/*`,
   # `3.x`): a name that moves on to a new release stops testing the one before.
   # When a release line comes out or reaches its end, change the lists here.
   changes:
@@ -532,7 +533,12 @@ jobs:
         env:
           DOTNET_ROLL_FORWARD: ${{ matrix.dotnet == 10 && 'Minor' || 'LatestMajor' }}
         working-directory: adapters/dotnet
-        run: dotnet test tests/Nanocached.Caching.Tests -v q --logger "console;verbosity=normal"
+        # The last command: the runner image may hold a newer .NET, and the tests
+        # would pass on that one.
+        shell: bash
+        run: |
+          dotnet test tests/Nanocached.Caching.Tests -v q --logger "console;verbosity=normal" | tee "$RUNNER_TEMP/test.log"
+          grep -F '(64-bit .NET ${{ matrix.dotnet }}.' "$RUNNER_TEMP/test.log"
 
   django-adapter:
     needs: changes
@@ -789,7 +795,12 @@ jobs:
         env:
           DOTNET_ROLL_FORWARD: ${{ matrix.dotnet == 10 && 'Minor' || 'LatestMajor' }}
         working-directory: sdk/dotnet
-        run: dotnet test tests/Nanocached.Tests -v q --logger "console;verbosity=normal"
+        # The last command: the runner image may hold a newer .NET, and the tests
+        # would pass on that one.
+        shell: bash
+        run: |
+          dotnet test tests/Nanocached.Tests -v q --logger "console;verbosity=normal" | tee "$RUNNER_TEMP/test.log"
+          grep -F '(64-bit .NET ${{ matrix.dotnet }}.' "$RUNNER_TEMP/test.log"
 
   go-sdk:
     needs: changes
