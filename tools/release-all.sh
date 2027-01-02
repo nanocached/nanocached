@@ -73,7 +73,7 @@ check_head_is_origin_main() { # <version>
 # a version starts one.
 check_ci_green() { # <sha>
     command -v gh >/dev/null || { echo "error: gh is needed to check CI for $1" >&2; return 1; }
-    tools/full-ci-passed.sh "$1" >&2 || {
+    "$(dirname "${BASH_SOURCE[0]}")/full-ci-passed.sh" "$1" >&2 || {
         echo "error: could not confirm a full CI run that passed on $1; wait for it, or start one with: gh workflow run ci.yaml --ref main" >&2
         return 1
     }

@@ -12,9 +12,9 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request replaces the run of the older one. A push to
-# main gets a group of its own: every merge is checked, and the release
-# script and the nightly image publish read that run's result.
+# A newer push to a pull request replaces the run of the older one. Any other
+# run gets a group of its own, so that nothing cancels it: a release and the
+# nightly images need the result of a full one.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true

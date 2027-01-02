@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
-      checks: read
       contents: read
     outputs:
       sha: ${{ steps.pick.outputs.sha }}
@@ -34,8 +33,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ghcr.io/${{ github.repository }}-proxy
         run: |
-          candidates=$(gh run list --workflow ci.yaml --branch main --status success \
-            --limit 200 --json headSha --jq '.[].headSha' | awk '!seen[$0]++')
+          candidates=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=main&per_page=100" --jq '.[].sha')
           sha=
           for candidate in $candidates; do
             code=0
