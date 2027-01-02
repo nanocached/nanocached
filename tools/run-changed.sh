@@ -14,6 +14,8 @@ mode=${1:?usage: tools/run-changed.sh check [--staged] | fix | test}
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 unset GIT_DIR GIT_WORK_TREE
+# A lane is in the background: a prompt would stop it, not ask anybody.
+export GIT_TERMINAL_PROMPT=0
 
 # `|| return`: errexit is off inside the command substitution that calls this.
 changed_files() {
@@ -201,8 +203,13 @@ DOCKERFILE
       timeout 600 /target/debug/verify-staged-join >/tmp/staged-join.log 2>&1 &
       cargo nextest run --locked --no-fail-fast --test-threads 32 --status-level fail \
         -E "not test(sim::discovery::)" || code=1
-      wait $! || { echo "--- failed: verify-staged-join"; code=1; }
-      cat /tmp/staged-join.log
+      if wait $!; then
+        tail -1 /tmp/staged-join.log
+      else
+        cat /tmp/staged-join.log
+        echo "--- failed: verify-staged-join"
+        code=1
+      fi
       exit "$code"'
 }
 
@@ -220,11 +227,13 @@ test_cache_manager() { pnpm_test adapters/cache-manager; }
 test_keyv() { pnpm_test adapters/keyv; }
 
 # Reads shard arguments, one shard per line, and runs them at the same time.
-# A shard that fails, or that selects no test, prints its output.
+# A shard that fails, or whose output (unittest, VSTest, Go) does not say that
+# it ran a test, prints its output.
 shards() { # <command that takes the shard as its last argument>...
   # shellcheck disable=SC2016 # the inner shell expands these
   tr '\n' '\0' | xargs -0 -P 8 -n 1 bash -c '
-    if ! out=$("$@" 2>&1) || grep -qE "^Ran 0 tests|No test matches" <<<"$out"; then
+    if ! out=$("$@" 2>&1) || grep -q "no tests to run" <<<"$out" ||
+      ! grep -qE "^Ran [1-9]|^Passed!|^PASS" <<<"$out"; then
       printf "%s\n" "$out" "--- failed: ${!#}"
       exit 1
     fi
@@ -338,17 +347,15 @@ test_kani() {
 # The areas of one lane share build output, so they run one after another;
 # lanes run at the same time, three at most: with more, tests that measure how
 # fast a reply comes start to fail.
-lanes=()
 stop_lanes() {
   local pid
-  for pid in ${lanes[@]+"${lanes[@]}"}; do kill -TERM -- "-$pid" 2>/dev/null || true; done
+  for pid in $(jobs -rp); do kill -TERM -- "-$pid" 2>/dev/null || true; done
   exit 130
 }
-trap stop_lanes INT TERM
+trap stop_lanes INT TERM HUP
 
 run_lanes() { # <lane>...
-  local lane pid failed=0
-  lanes=()
+  local lane lanes=() pid failed=0
   rm -f "$work/slots"
   mkfifo "$work/slots"
   exec 3<>"$work/slots"
