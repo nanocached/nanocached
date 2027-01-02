@@ -1,6 +1,7 @@
 # The images in which `make test-linux` (tools/run-changed.sh linux) runs the
 # tests of the SDKs and adapters: one stage per language, each on the oldest
-# version that CI tests. No stage holds a file of the repository.
+# version that CI tests, except that Rust is the one in rust-toolchain.toml.
+# No stage holds a file of the repository.
 
 ARG RUST
 FROM rust:$RUST AS rust

@@ -317,7 +317,8 @@ test_e2e_scripts() {
 
 # The container gets a copy of the files, so that it neither reads what was
 # built for this machine nor writes to the checkout. Downloads and Cargo's
-# output stay in a volume of this checkout's own.
+# output stay in a volume of this checkout's own. LOG_TAIL: the container's
+# log goes away with it, so a failure prints all of it into the log here.
 in_linux() { # <stage of linux-test.Dockerfile> <area>
   need docker https://docs.docker.com/get-docker/
   local image pnpm
@@ -326,10 +327,10 @@ in_linux() { # <stage of linux-test.Dockerfile> <area>
     --build-arg "RUST=$(rust_version)" --build-arg "PNPM=$pnpm" - <tools/linux-test.Dockerfile)
   git ls-files -z --cached --others --exclude-standard |
     perl -0ne 'chomp; print "$_\0" if -e || -l' |
-    COPYFILE_DISABLE=1 tar -c --null -T - -f - |
-    docker run --rm --init --interactive -w /work -e "AREAS=$2" \
+    COPYFILE_DISABLE=1 tar -c --no-xattrs --null -T - -f - |
+    docker run --rm --init --interactive -w /work -e "AREAS=$2" -e LOG_TAIL=+1 \
       -v "nanocached-test-$(checkout_id)-$1:/cache" -e HOME=/cache -e CARGO_TARGET_DIR=/cache/target \
-      -e GRADLE_USER_HOME=/cache/gradle \
+      -e GRADLE_USER_HOME=/cache/gradle -e pnpm_config_store_dir=/cache/pnpm-store \
       -v nanocached-test-registry:/usr/local/cargo/registry \
       "$image" bash -euc 'tar -xf - && git init --quiet && exec tools/run-changed.sh test </dev/null'
 }
@@ -429,7 +430,7 @@ run_lanes() { # <lane>...
         if [[ $code == 0 ]]; then
           echo "ok   $kind $area ($((SECONDS - start))s)"
         else
-          printf '%s\n' "FAIL $kind $area ($((SECONDS - start))s), log: $log" "$(tail -60 "$log")" \
+          printf '%s\n' "FAIL $kind $area ($((SECONDS - start))s), log: $log" "$(tail -n "${LOG_TAIL:-60}" "$log")" \
             "$(grep -- '^--- failed' "$log" || true)"
           failed=1
         fi
