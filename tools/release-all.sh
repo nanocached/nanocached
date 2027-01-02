@@ -49,7 +49,7 @@ check_clean_tree() {
 
 # Is any release tag of <version> on origin at <sha>?
 release_tag_on_origin_at() {
-    git ls-remote --tags origin "refs/tags/*/v$1" "refs/tags/*/*/v$1" | cut -f1 | grep -qx "$2"
+    git ls-remote --tags origin "refs/tags/*/v$1" "refs/tags/*/*/v$1" | cut -f1 | grep -x "$2" >/dev/null
 }
 
 # HEAD must be origin/main as just fetched. The one exception is resuming a

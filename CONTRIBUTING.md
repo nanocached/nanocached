@@ -38,6 +38,25 @@ Run the test suite with cargo-nextest:
 make test
 ```
 
+## Checking and testing only what you changed
+
+These work for the whole repository, the SDKs and adapters included:
+
+```sh
+make fix-changed     # format and lint what is not committed yet
+make check-changed   # the same, without rewriting files
+make test-changed    # test everything the branch changes against origin/main
+```
+
+`make test-changed` runs the server's tests in a Linux container (Docker), and
+the TLA+, Lean and Kani checks when the change affects them. Each language's
+tests run on one version; CI covers the others. A tool that is missing is
+reported by name. `AREAS="go python" make test-changed` picks the areas
+yourself; `tools/changed-areas.sh` lists them.
+
+To have every commit checked, install [lefthook](https://lefthook.dev) and run
+`lefthook install` once per clone.
+
 ## Mutation tests
 
 Run mutation tests for the entire codebase or for a specific source file:

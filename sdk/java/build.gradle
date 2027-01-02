@@ -115,6 +115,7 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    maxParallelForks = providers.gradleProperty('testForks').getOrElse('1') as int
     testLogging {
         events 'failed'
         exceptionFormat = 'full'

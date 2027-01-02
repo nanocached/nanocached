@@ -1,4 +1,4 @@
-.PHONY: test mutants mutants-diff check
+.PHONY: test mutants mutants-diff check check-changed fix-changed test-changed
 
 MUTANTS_BASE ?= HEAD
 MUTANTS_JOBS ?= 4
@@ -24,3 +24,6 @@ mutants-diff:
 check:
 	cargo fmt --check
 	cargo clippy --all-targets --all-features -- -D clippy::all
+
+check-changed fix-changed test-changed:
+	tools/run-changed.sh $(@:-changed=)
