@@ -42,7 +42,7 @@ tree.
 `check.sh /path/to/tla2tools.jar` runs every configuration against the spec in
 its Spec column and fails when an outcome differs from the Expected column
 below, or when a configuration and this table do not match one to one. CI runs
-it on every push to `main` and on every pull request that changes `spec/tla`.
+it every night, for a release, and on every pull request that changes `spec/tla`.
 TLC uses every core; `TLC_WORKERS=<count>` sets another number of worker
 threads, and `TLC_JOBS=<count>` checks that many configurations at a time
 (default 1).
@@ -128,7 +128,7 @@ TLA2TOOLS=/path/to/tla2tools.jar SIM_TRACE_SEED=<seed> SIM_TRACES=<count> \
   -- --ignored --nocapture
 ```
 
-CI runs them on every push to `main` and on every pull request that changes
+CI runs them every night, for a release, and on every pull request that changes
 the server or `spec/tla`, with 16 fixed seeds of each generator; nightly
 jobs run 800 new seeds of each. Each scenario is aimed at a fix whose bug leaves a
 trace the model cannot explain: an abandoned joiner joining again with the
@@ -157,7 +157,7 @@ TLA2TOOLS=/path/to/tla2tools.jar \
   cargo test --bin nanocached-proxy order_trace:: -- --ignored
 ```
 
-CI runs them on the same pushes and pull requests. Their scenarios include a
+CI runs them on the same occasions. Their scenarios include a
 plain touch pipelined behind an `i`/`k`/`x`, which fails if the touch keeps
 the key until
 its owners have answered, and a delete pipelined behind an `i`/`k`/`x` result

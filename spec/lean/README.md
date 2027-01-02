@@ -20,7 +20,7 @@ lake exe proxy-order-states 1 2 | diff proxy-order-states.txt -
 `cache get` with module names fetches the prebuilt Mathlib modules these
 files import and their dependencies (about 1 GB under `.lake/`); a module
 imported later and not named there is built from source instead. CI runs
-the same on every push to `main` and on every pull request that changes
+the same every night, for a release, and on every pull request that changes
 `spec/lean`. Warnings are errors, so a proof left as `sorry` fails
 the build.
 

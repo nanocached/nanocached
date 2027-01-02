@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # UTC; 00:03 in Japan.
+    - cron: "3 15 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,8 +20,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # A pull request runs only the jobs whose inputs it changes; a push to main
-  # runs all of them. tools/changed-areas.sh lists the paths each job reads.
+  # A pull request runs only the jobs whose inputs it changes;
+  # tools/changed-areas.sh lists the paths each job reads. A push to main runs
+  # none, because the pull request did, unless it changes a released version:
+  # then it runs all of them, as do the nightly run, which finds what two pull
+  # requests break only together, and a run started by hand.
   #
   # A job that runs tests every version this repository supports of its
   # language and framework, except that the older Spring Boot lines are tested
@@ -28,6 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      full: ${{ steps.filter.outputs.full }}
       server: ${{ steps.filter.outputs.server }}
       kani: ${{ steps.filter.outputs.kani }}
       tla: ${{ steps.filter.outputs.tla }}
@@ -64,15 +72,28 @@ jobs:
         id: filter
         env:
           EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
           all=$(tools/changed-areas.sh --all)
-          areas=$all
-          if [[ $EVENT == pull_request ]]; then
-            files=$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)
-            echo "Changed files:"
-            echo "$files"
-            areas=$(tools/changed-areas.sh <<<"$files")
+          case $EVENT in
+            pull_request)
+              full=false
+              files=$(git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD)
+              echo "Changed files:"
+              echo "$files"
+              areas=$(tools/changed-areas.sh <<<"$files")
+              ;;
+            push)
+              git fetch --quiet --depth=1 origin "$BEFORE"
+              full=$(tools/is-release.sh "$BEFORE" HEAD)
+              areas=
+              ;;
+            *) full=true ;;
+          esac
+          if [[ $full == true ]]; then
+            areas=$all
           fi
+          echo "full=$full" | tee -a "$GITHUB_OUTPUT"
           for area in $all; do
             if grep -qx "$area" <<<"$areas"; then
               echo "$area=true"
@@ -949,7 +970,8 @@ jobs:
         run: AREAS="tools workflows bulkbench version_badges" tools/run-changed.sh check
 
   # The one check that a merge into main requires: every job passed, or was
-  # left out because the pull request changes nothing it reads.
+  # left out because the pull request changes nothing it reads. In a full run
+  # no job may be left out.
   ci-ok:
     if: always()
     needs:
@@ -985,7 +1007,24 @@ jobs:
       - name: Every job passed or was not needed
         env:
           NEEDS: ${{ toJSON(needs) }}
+          FULL: ${{ needs.changes.outputs.full }}
         run: |
           jq -r 'to_entries[] | "\(.value.result)\t\(.key)"' <<<"$NEEDS" | sort
-          jq -e '.changes.result == "success"
-            and all(.[]; .result == "success" or .result == "skipped")' <<<"$NEEDS"
+          jq -e --arg full "$FULL" '.changes.result == "success"
+            and all(.[]; .result == "success" or ($full == "false" and .result == "skipped"))' <<<"$NEEDS"
+
+  # Reports only on a run with every job. A release and the nightly images need
+  # it (tools/full-ci-passed.sh): `ci-ok` also passes when no job ran.
+  full-ci-ok:
+    if: always() && needs.changes.outputs.full == 'true'
+    needs: [changes, ci-ok]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Every job passed
+        env:
+          RESULT: ${{ needs.ci-ok.result }}
+        run: |
+          echo "ci-ok: $RESULT"
+          [[ $RESULT == success ]]

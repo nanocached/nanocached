@@ -12,7 +12,7 @@ permissions:
   packages: write
 
 jobs:
-  # The newest commit of main whose CI run passed, or nothing when its images
+  # The newest commit of main that a full CI run passed, or nothing when its images
   # are already published. The proxy's image is the last one the publish job
   # tags, so its tag says that all three are there.
   pick:
@@ -20,20 +20,34 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      checks: read
+      contents: read
     outputs:
       sha: ${{ steps.pick.outputs.sha }}
 
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Find the commit to publish
         id: pick
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ghcr.io/${{ github.repository }}-proxy
         run: |
-          sha=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yaml --branch main \
-            --event push --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
+          candidates=$(gh run list --workflow ci.yaml --branch main --status success \
+            --limit 200 --json headSha --jq '.[].headSha' | awk '!seen[$0]++')
+          sha=
+          for candidate in $candidates; do
+            code=0
+            tools/full-ci-passed.sh "$candidate" || code=$?
+            case $code in
+              0) sha=$candidate; break ;;
+              1) ;;
+              *) exit "$code" ;;
+            esac
+          done
           if [ -z "$sha" ]; then
-            echo "::notice::no CI run on main has passed; nothing to publish"
+            echo "::notice::no full CI run on main has passed; nothing to publish"
           elif docker buildx imagetools inspect "$IMAGE:sha-${sha:0:12}" > /dev/null 2>&1; then
             echo "::notice::sha-${sha:0:12} is already published"
             sha=
@@ -132,7 +146,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # `:main` is the newest commit of main with a green CI run; `:sha-<id>`
+      # `:main` is the newest commit of main that a full CI run passed; `:sha-<id>`
       # pins one such build. `:latest` is the last release and is moved
       # only by the release workflow, for all three images at once.
       - name: Tag the multi-platform images

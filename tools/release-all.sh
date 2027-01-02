@@ -29,7 +29,7 @@
 # Portal deployment; their own tags publish nothing.)
 #
 # Releases only a commit that is already the tip of origin/main, in a clean
-# tree (untracked files count), and whose CI run on main is green: a tag push
+# tree (untracked files count), and which a full CI run passed: a tag push
 # publishes to the registries, and a tag on a commit that is not on a pushed
 # branch, or that CI has not passed, publishes something nobody reviewed.
 
@@ -69,19 +69,14 @@ check_head_is_origin_main() { # <version>
     return 1
 }
 
-# The newest CI run (push event) on <sha> must have completed successfully.
+# The newest full CI run on <sha> must have passed. A push to main that changes
+# a version starts one.
 check_ci_green() { # <sha>
-    local res
     command -v gh >/dev/null || { echo "error: gh is needed to check CI for $1" >&2; return 1; }
-    res="$(gh run list --workflow ci.yaml --commit "$1" --event push --limit 20 --json status,conclusion \
-            --jq 'if length == 0 then "none" else "\(.[0].status) \(.[0].conclusion)" end')" \
-        || { echo "error: could not list CI runs for $1" >&2; return 1; }
-    case "$res" in
-        "completed success") return 0 ;;
-        none) echo "error: no CI run found for $1 (has it been pushed to main?)" >&2 ;;
-        *)    echo "error: the newest CI run on $1 is '$res', not 'completed success'" >&2 ;;
-    esac
-    return 1
+    tools/full-ci-passed.sh "$1" >&2 || {
+        echo "error: could not confirm a full CI run that passed on $1; wait for it, or start one with: gh workflow run ci.yaml --ref main" >&2
+        return 1
+    }
 }
 
 [ "${BASH_SOURCE[0]}" = "$0" ] || return 0

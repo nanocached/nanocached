@@ -178,7 +178,7 @@ check_workflows() {
     -ignore 'SC2035' -ignore 'unexpected key "queue" for "concurrency"'
   # A job that `ci-ok` does not need could fail without blocking a merge.
   local jobs needed
-  jobs=$(sed -n '/^jobs:/,$ s/^  \([^ #:][^ :]*\):.*/\1/p' .github/workflows/ci.yaml | grep -vx ci-ok | sort)
+  jobs=$(sed -n '/^jobs:/,$ s/^  \([^ #:][^ :]*\):.*/\1/p' .github/workflows/ci.yaml | grep -vxE '(full-)?ci-ok' | sort)
   needed=$(sed -n '/^  ci-ok:/,/^    runs-on:/ s/^      - //p' .github/workflows/ci.yaml | sort)
   diff <(echo "$jobs") <(echo "$needed") || { echo 'ci-ok must need every other job of ci.yaml'; return 1; }
 }

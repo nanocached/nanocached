@@ -1,8 +1,8 @@
 name: Properties nightly
 
 # The proptest properties (`properties` modules in src/) with many more cases
-# and a new seed each run. Every push runs them through `make test` with the
-# default 256 cases and a fixed seed, so every push draws the same cases;
+# and a new seed each run. CI runs them through `make test` with the
+# default 256 cases and a fixed seed, so it always draws the same cases;
 # this run is where new cases are drawn.
 #
 # A failure prints the shrunk input. To reproduce it, rerun the step's command
