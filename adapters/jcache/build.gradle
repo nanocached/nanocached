@@ -107,6 +107,9 @@ dependencies {
 
 test {
     useJUnitPlatform()
+    javaLauncher = javaToolchains.launcherFor {
+        languageVersion = JavaLanguageVersion.of(providers.gradleProperty('testJavaVersion').getOrElse('17') as int)
+    }
     testLogging {
         events 'failed'
         exceptionFormat = 'full'
