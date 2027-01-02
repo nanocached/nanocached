@@ -13,7 +13,7 @@ code that calls these functions.
 
 With Kani 0.69.0
 (`cargo install --locked kani-verifier --version 0.69.0 && cargo kani setup`),
-every harness in parallel (what CI runs on every push to `main` and on every
+every harness in parallel (what CI runs every night, for a release, and on every
 pull request that changes a file with harnesses, `src/cache.rs`, `Cargo.toml`,
 `Cargo.lock` or the pinned toolchain):
 

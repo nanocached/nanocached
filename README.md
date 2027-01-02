@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/nanocached/nanocached/actions/workflows/ci.yaml"><img src="https://github.com/nanocached/nanocached/actions/workflows/ci.yaml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/nanocached/nanocached/actions/workflows/ci.yaml"><img src="https://github.com/nanocached/nanocached/actions/workflows/ci.yaml/badge.svg?branch=main&event=schedule" alt="CI (nightly, every job)"></a>
   <a href="https://github.com/nanocached/nanocached/actions/workflows/chaos-nightly.yaml"><img src="https://github.com/nanocached/nanocached/actions/workflows/chaos-nightly.yaml/badge.svg?branch=main" alt="Chaos nightly"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/nanocached/nanocached" alt="License: MIT"></a>
   <a href="https://crates.io/crates/nanocached"><img src="https://img.shields.io/crates/v/nanocached?label=crates.io" alt="crates.io"></a>
@@ -44,7 +44,7 @@ Full documentation is at <https://nanocached.org>.
 
 Images of the latest release are published to GitHub Container Registry as
 `:latest` and `:<version>`. Once a night the newest `main` commit that
-passes CI is also published as `:main` and `:sha-<commit>`, for trying
+passes a full CI run is also published as `:main` and `:sha-<commit>`, for trying
 unreleased changes.
 [Compatibility](https://nanocached.org/compatibility.html) says
 what each tag promises; pin `:<version>`, not `:latest`, in production.
