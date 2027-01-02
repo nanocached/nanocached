@@ -9,9 +9,11 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
@@ -61,6 +63,21 @@ class StaleRefreshTest {
 
     private static void resolveEverythingToLoopback() {
         Identify.hostResolver = host -> InetAddress.getByAddress(host, new byte[] {127, 0, 0, 1});
+    }
+
+    /**
+     * A lookup that lasts until its caller is interrupted: with one that returns at once, the
+     * caller may find the result ready and never notice the interrupt.
+     */
+    private static void resolveNothingUntilInterrupted() {
+        Identify.hostResolver = host -> {
+            try {
+                new CountDownLatch(1).await();
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            }
+            throw new UnknownHostException(host);
+        };
     }
 
     @Test
@@ -120,10 +137,12 @@ class StaleRefreshTest {
             client.set("k", "v");
             ((Connection) field("single").get(client)).close();
 
+            resolveNothingUntilInterrupted();
             Thread.currentThread().interrupt();
             assertThrows(NanocachedException.class, () -> client.get("k"));
             assertTrue(Thread.interrupted(), "the interrupt status is kept");
 
+            resolveEverythingToLoopback();
             assertEquals("v", client.get("k").orElseThrow());
         }
     }
@@ -134,12 +153,14 @@ class StaleRefreshTest {
         try (MockNode node = new MockNode();
                 MockDiscovery discovery = new MockDiscovery(List.of(new DiscoveredNode("n1", node.address())), 1);
                 NanocachedClient client = connect("my-discovery.test", discovery.port())) {
+            resolveNothingUntilInterrupted();
             Thread.currentThread().interrupt();
             forceRefresh(client);
             assertTrue(Thread.interrupted(), "the interrupt status is kept");
             assertEquals(1, discovery.connectionCount.get());
             assertEquals(0, client.stats().refreshFailures());
 
+            resolveEverythingToLoopback();
             forceRefresh(client);
             assertEquals(2, discovery.connectionCount.get(), "the next caller refreshes at once");
         }
