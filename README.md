@@ -200,12 +200,15 @@ routing with replication. See the [SDK overview](https://nanocached.org/sdks.htm
 
 | Language | Package | Requires | README |
 |---|---|---|---|
-| TypeScript / Node.js | npm `nanocached` | Node.js 22+ | [`sdk/typescript`](sdk/typescript/README.md) |
-| Python | PyPI `nanocached` | Python 3.11+, no runtime dependencies | [`sdk/python`](sdk/python/README.md) |
-| Java | Maven `org.nanocached:nanocached` | Java 17+, no runtime dependencies | [`sdk/java`](sdk/java/README.md) |
-| Rust | crates.io `nanocached` | Rust 1.88+; `tls` and `compression` are default features | [`sdk/rust`](sdk/rust/README.md) |
-| .NET | NuGet `Nanocached` | .NET 10+, no dependencies | [`sdk/dotnet`](sdk/dotnet/README.md) |
-| Go | `github.com/nanocached/nanocached/sdk/go` | Go 1.26+, standard library only | [`sdk/go`](sdk/go/README.md) |
+| TypeScript / Node.js | npm `nanocached` | Node.js 22+<br>[![Node.js 22, 24, 26](https://img.shields.io/badge/Node.js-22%20%7C%2024%20%7C%2026-5FA04E?logo=nodedotjs&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml) | [`sdk/typescript`](sdk/typescript/README.md) |
+| Python | PyPI `nanocached` | Python 3.11+, no runtime dependencies<br>[![Python 3.11, 3.12, 3.13, 3.14, 3.15](https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-3776AB?logo=python&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml) | [`sdk/python`](sdk/python/README.md) |
+| Java | Maven `org.nanocached:nanocached` | Java 17+, no runtime dependencies<br>[![Java 17, 21, 25, 27](https://img.shields.io/badge/Java-17%20%7C%2021%20%7C%2025%20%7C%2027-ED8B00?logo=openjdk&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml) | [`sdk/java`](sdk/java/README.md) |
+| Rust | crates.io `nanocached` | Rust 1.88+; `tls` and `compression` are default features<br>[![Rust 1.88+](https://img.shields.io/badge/Rust-1.88%2B-000000?logo=rust&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml) | [`sdk/rust`](sdk/rust/README.md) |
+| .NET | NuGet `Nanocached` | .NET 10+, no dependencies<br>[![.NET 10, 11](https://img.shields.io/badge/.NET-10%20%7C%2011-512BD4?logo=dotnet&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml) | [`sdk/dotnet`](sdk/dotnet/README.md) |
+| Go | `github.com/nanocached/nanocached/sdk/go` | Go 1.26+, standard library only<br>[![Go 1.26, 1.27](https://img.shields.io/badge/Go-1.26%20%7C%201.27-00ADD8?logo=go&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml) | [`sdk/go`](sdk/go/README.md) |
+
+The badges name the versions that CI tests. For Rust these are the oldest
+supported release and the one pinned in `rust-toolchain.toml`.
 
 For example, with the Python SDK (`pip install nanocached`), against the node
 started above:
@@ -225,7 +228,10 @@ asyncio.run(main())
 
 Framework adapters (Django, Spring, Spring Boot, JCache, Keyv, cache-manager
 and .NET caching) live under [`adapters/`](adapters); they are described on the
-SDK overview page.
+SDK overview page. CI tests the Django and Spring adapters on:
+
+[![Django 5.2, 6.0, 6.1](https://img.shields.io/badge/Django-5.2%20%7C%206.0%20%7C%206.1-092E20?logo=django&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml)
+[![Spring Boot 4.0, 4.1, 4.2](https://img.shields.io/badge/Spring%20Boot-4.0%20%7C%204.1%20%7C%204.2-6DB33F?logo=springboot&logoColor=white)](https://github.com/nanocached/nanocached/actions/workflows/ci.yaml)
 
 ## Limits
 

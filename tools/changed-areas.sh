@@ -53,6 +53,8 @@ area dotnet_adapter '^(sdk/dotnet/|adapters/dotnet/|global\.json$)'
 area go '^sdk/go/'
 area rust_sdk '^(sdk/rust/|rust-toolchain\.toml$)'
 area e2e_scripts '^(tests/e2e|tools/conformance)/'
+# What tools/check-version-badges.sh compares.
+area version_badges '^(README\.md|sdk/rust/Cargo\.toml|adapters/(spring|spring-boot-starter)/build\.gradle|tools/check-version-badges\.sh)$'
 area bulkbench '^(tools/bulkbench/|rust-toolchain\.toml$)'
 area tools '^tools/[^/]+\.sh$'
 area workflows '^\.github/workflows/'
